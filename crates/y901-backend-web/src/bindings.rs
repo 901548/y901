@@ -47,6 +47,22 @@ extern "C" {
     /// 使用方必须经 [`crate::present::physical_size`] 过滤，不要直接乘。
     #[wasm_bindgen(method, getter, js_name = "devicePixelRatio")]
     pub fn device_pixel_ratio(this: &Window) -> f64;
+
+    /// `window.matchMedia(query)`：查询 CSS 媒体特性（主题、对比度等）。
+    #[wasm_bindgen(method, js_name = "matchMedia")]
+    pub fn match_media(this: &Window, query: &str) -> Option<MediaQueryList>;
+}
+
+/// `MediaQueryList`：媒体查询结果。
+#[wasm_bindgen]
+extern "C" {
+    /// `MediaQueryList`。
+    #[wasm_bindgen(js_name = "MediaQueryList")]
+    pub type MediaQueryList;
+
+    /// `MediaQueryList.matches`：当前查询是否匹配。
+    #[wasm_bindgen(method, getter)]
+    pub fn matches(this: &MediaQueryList) -> bool;
 }
 
 /// `HtmlCanvasElement`。
@@ -130,12 +146,36 @@ extern "C" {
     #[wasm_bindgen(method, getter, js_name = "ownerDocument")]
     pub fn owner_document(this: &HtmlCanvasElement) -> Document;
 
+    /// `canvas.getBoundingClientRect()`：画布在**视口**中的 CSS 像素矩形。
+    ///
+    /// 隐藏 IME 代理使用 `position: fixed`，其 `left/top` 也是视口坐标；
+    /// 只把 caret 的 canvas 内设备像素除以 dpr 还不够，必须再加画布自身的
+    /// 视口偏移，否则画布不在页面左上角时候选窗仍会锚错位置。
+    #[wasm_bindgen(method, js_name = "getBoundingClientRect")]
+    pub fn bounding_client_rect(this: &HtmlCanvasElement) -> DomRect;
+
     /// `canvas.requestFullscreen()`：请求把 canvas 放进全屏。
     ///
     /// 浏览器要求调用发生在用户手势（click/keydown 等）的有效期内；
     /// 调用方必须先检查 `navigator.userActivation.isActive`。
     #[wasm_bindgen(method, catch, js_name = "requestFullscreen")]
     pub fn request_fullscreen(this: &HtmlCanvasElement) -> Result<Promise, JsValue>;
+}
+
+/// `DOMRect`（`getBoundingClientRect()` 的返回值）。
+#[wasm_bindgen]
+extern "C" {
+    /// 元素在视口中的 CSS 像素矩形。
+    #[wasm_bindgen(js_name = "DOMRect")]
+    pub type DomRect;
+
+    /// `rect.left`（视口 CSS 像素）。
+    #[wasm_bindgen(method, getter)]
+    pub fn left(this: &DomRect) -> f64;
+
+    /// `rect.top`（视口 CSS 像素）。
+    #[wasm_bindgen(method, getter)]
+    pub fn top(this: &DomRect) -> f64;
 }
 
 /// `ResizeObserver`——监听**元素自身**的 CSS 尺寸变化。
@@ -366,6 +406,10 @@ extern "C" {
     /// `setPointerCapture` / `releasePointerCapture` 要用它配对。
     #[wasm_bindgen(method, getter, js_name = "pointerId")]
     pub fn pointer_id(this: &PointerEvent) -> i32;
+
+    /// `PointerEvent.pointerType`：`"mouse"` / `"touch"` / `"pen"`。
+    #[wasm_bindgen(method, getter, js_name = "pointerType")]
+    pub fn pointer_type(this: &PointerEvent) -> String;
 }
 
 /// 滚轮事件。
@@ -506,6 +550,13 @@ extern "C" {
     #[wasm_bindgen(method, getter, js_name = "activeElement")]
     pub fn active_element(this: &Document) -> Option<Element>;
 
+    /// `document.hidden`：页面是否处于后台标签页/最小化窗口。
+    ///
+    /// 与 window `focus`/`blur` 是两条独立轴：标签页切到后台通常两者都会变，
+    /// 但页面隐藏也可能发生在 window 尚未失焦的浏览器实现里。
+    #[wasm_bindgen(method, getter)]
+    pub fn hidden(this: &Document) -> bool;
+
     /// `document.execCommand(command)`：**同步**的旧式命令入口。
     ///
     /// 为什么还需要这个已废弃的 API：它是浏览器里**唯一**能在"没有用户手势、
@@ -552,6 +603,14 @@ extern "C" {
     /// `element.setAttribute(name, value)`。
     #[wasm_bindgen(method, js_name = "setAttribute")]
     pub fn set_attribute(this: &Element, name: &str, value: &str);
+
+    /// `element.style`（`CSSStyleDeclaration`）。
+    ///
+    /// 隐藏 IME 代理的初始 `style` 属性只设置一次；之后移动候选锚点必须
+    /// 用 `style.setProperty("left"/"top", ...)` 逐项更新，不能整条覆盖
+    /// `style` 属性，否则会丢掉透明度、尺寸等既有声明。
+    #[wasm_bindgen(method, getter, structural, js_name = "style")]
+    pub fn style(this: &Element) -> CssStyleDeclaration;
 
     /// `element.getAttribute(name)`。
     ///

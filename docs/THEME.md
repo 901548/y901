@@ -1,0 +1,205 @@
+# 主题系统指南（THEME）
+
+> 事实基线：workspace `0.15.0` 为**未发布 release candidate**，crates.io 最新已发布
+> 版本为 `0.14.0`。本文描述 `y901-ui::theme` 与运行时/后端的主题接线；
+> `y901::app` 为实验性 v1。平台主题读取均为**快照**，不是实时监听。
+
+主题把颜色、圆角、边框、选区/光标色与设计令牌从控件实现中抽离，按
+`(Role, State)` 查固定表。主题是复制值（`Copy`），由后端持有并传给
+`RenderCtx`；`UiTree` 不保存颜色。
+
+## 1. 模型：8 槽位 × 5 状态列
+
+`Theme`（`crates/y901-ui/src/theme.rs`）是 `const` 可构造的固定数组：
+
+- **8 个视觉槽位**：`panel`、`button`、`text_input`、`text`、`list`、
+  `scrollbar`、`list_item`、`window`；
+- **5 个状态列**：`Normal`、`Hovered`、`Pressed`、`Focused`、`Disabled`；
+- `Selected` 没有独立列，由 `Normal` 向 `Pressed` 混色 55% 派生；
+- 每个槽位/状态格是一个 `Style`。
+
+### 1.1 Style
+
+`Style` 字段：`fg`、`bg`、`border`、`radius`、`padding`、`selection`、`caret`。
+`Style::new(fg, bg)` 提供最常用构造；`blend_toward(other, t)` 生成派生状态，
+`with_padding` / `with_radius` 提供链式覆盖。
+
+### 1.2 Role → 槽位
+
+`Role` 是开放的语义字符串，无障碍读屏器按它判断控件类型；主题只有 8 个槽位，
+因此 `Theme::slot_index` / `Theme::slot` 做一层**别名映射**，使控件上报真实语义
+角色而仍使用既有视觉槽：
+
+| 语义角色 | 视觉槽位 |
+|---|---|
+| `switch` / `slider` / `checkbox` / `tab` / `radio_group` | `button` |
+| `alert` / `group` / `status` / `progress` / `menu` / `splitter` / `tab_list` / `tooltip` | `panel` |
+| `table` / `tree` / `tree_item` / `row` / `cell` / `grid_cell` / `column_header` / `menu_bar` / `listbox` | `list` |
+| `combobox` / `number_input` | `text_input` |
+| `option` | `list_item` |
+
+未知角色回退到 `panel`（槽位 0），不 panic。运行期可按实例的槽位名表解析，
+因此主题可重命名槽位而不依赖编译期常量表。
+
+### 1.3 内建主题
+
+- `Theme::DARK`（默认）、`Theme::LIGHT`、`Theme::HIGH_CONTRAST`；
+- 模块级 `y901_ui::theme::LIGHT` / `HIGH_CONTRAST` 与 `DARK_THEME` 静态值；
+- `Theme::variant()` 返回 `ThemeVariant::{Dark, Light, HighContrast}`；
+  `is_high_contrast()` 用于诊断。
+- 语义色助手：`muted_text_color()`、`divider_color()`、`info_color()`、
+  `success_color()`、`warning_color()`、`error_color()`；高对比主题提高文本与
+  禁用态可读性，并加粗边框/焦点环。
+
+主题不是“颜色常量集合”：组件通过 `ctx.theme().style(role, state)` 读取对应格，
+不硬编码颜色。
+
+## 2. 令牌（ThemeTokens）
+
+`ThemeTokens` 汇总设计令牌，均为复制值：
+
+| 令牌 | 字段 |
+|---|---|
+| `SpacingTokens` | `xs`/`sm`/`md`/`lg`/`xl`（默认 4/8/12/16/24） |
+| `RadiusTokens` | `sm`/`md`/`lg`（默认 2/4/8） |
+| `BorderTokens` | `width`/`emphasis`（默认 1/2，高对比 2/3） |
+| `ShadowTokens` | `offset_y`/`blur`/`alpha`（高对比为 0） |
+| `ControlMetrics` | `height`/`padding_x`/`padding_y`/`gap`/`icon_size` |
+| `FocusRing` | `width`/`offset`/`color` |
+| `TypographyTokens` | `body_size`/`label_size`/`caption_size`/`line_height` |
+| `disabled_opacity` | 0..=1，`disabled_alpha()` 夹取 |
+
+`ThemeTokens::DEFAULT` 与 `ThemeTokens::HIGH_CONTRAST` 是内建常数。通过
+`Theme::with_tokens(tokens)` 返回新主题，不修改原值。
+
+**采用边界**：当前控件的配色仍主要走 8×5 的 `Style` 表；`ThemeTokens` 已作为
+公开设计令牌契约提供，并由主题测试覆盖，但并非所有控件都已把尺寸/阴影/焦点环
+改为完全由令牌驱动。自定义控件可以读取令牌，但不要假定所有内建控件已消费
+每一个字段。
+
+**焦点环（`focus_ring`）**：`width`、`offset`、`color` 三个字段已由内建控件实际
+消费——Button、TextInput、TextArea、Accordion 头部和 Toast 动作按钮统一经
+`y901_widgets::style::paint_focus_ring`（crate 私有）绘制：宽度与间距按
+`ctx.scale()` 换算到物理像素，`offset` 用于把环**向内**收缩，避免被父级滚动视口
+或格子裁剪切掉；高对比主题因此会得到更宽的黄色焦点环。焦点环只在
+`:focus-visible`（键盘/程序化聚焦）时出现，指针点击聚焦不画。
+
+其余令牌的现状：
+
+- `SpacingTokens` / `RadiusTokens` / `BorderTokens` / `ControlMetrics` 主要供
+  自定义控件与文档示例使用，内建控件仍以各自的常量与 `Style` 表为主；
+- `ShadowTokens` 仅被支持阴影的后端读取，并非所有控件都会绘制阴影；
+- `TypographyTokens` 是字体刻度契约，实际字体族/字号由 `FontConfig` /
+  `TypographyStyle` 决定；
+- `disabled_opacity` 通过 `disabled_alpha()` 暴露，内建控件尚未统一套用。
+
+## 3. 主题解析与系统偏好
+
+### 3.1 ThemeMode 与 resolve
+
+`ThemeMode`：
+
+- `Dark`（默认）、`Light`、`HighContrast`；
+- `System`：由调用方传入 `SystemTheme { dark, high_contrast }`；
+
+`Theme::resolve(mode, system)`：
+
+1. `Dark` / `Light` / `HighContrast` 直接返回对应内建主题；
+2. `System` 在 `system.high_contrast` 为真时返回 `HIGH_CONTRAST`；
+   否则 `system.dark` 为真返回 `DARK`，否则返回 `LIGHT`。
+
+`SystemTheme` 提供 `LIGHT`、`DARK`、`HIGH_CONTRAST` 常量。
+
+### 3.2 平台快照
+
+`y901::system_theme()`（经 `y901-shell` 分发到后端）返回当前快照：
+
+| 平台 | 读取来源 | 失败/缺省 |
+|---|---|---|
+| Windows | 注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme` 与 `SystemParametersInfo(SPI_GETHIGHCONTRAST)` | 读取失败按浅色、非高对比度 |
+| Linux/X11 | `Y901_SYSTEM_THEME`（`dark`/`light`/`high-contrast`）优先，其次 `GTK_THEME`（如 `Adwaita:dark`、`HighContrast`） | 无法判定按浅色 |
+| Web/WASM | `prefers-color-scheme: dark` 与 `forced-colors: active` 媒体查询 | 无 `window`/查询不可用按浅色 |
+
+这些都是**一次性快照**：不注册 OS 回调，也不监听浏览器媒体查询变化。应用若
+需要跟随系统变化，应自行定时/按事件重新调用 `system_theme()` 并通过
+`Cx::set_theme` 或 `Host` 请求通道更新。
+
+## 4. 启动与运行时切换
+
+### 4.1 启动
+
+- `Options::theme(Option<Theme>)`：默认 `None`，平台层使用 `Theme::DARK`；
+- 想跟随系统可在启动前：
+
+```rust
+use y901::ui::theme::{Theme, ThemeMode};
+
+let theme = Theme::resolve(ThemeMode::System, y901::system_theme());
+let options = Options::new("App", 800, 600).theme(Some(theme));
+```
+
+### 4.2 运行时
+
+主题切换走 `Host` 请求通道（`y901-runtime/src/lib.rs`）：
+
+1. 应用设置请求：声明式应用使用 `Cx::set_theme(theme)`；retained-mode 可覆盖
+   `Host::take_theme_request()`；后写覆盖前写；
+2. 运行时在帧步骤中调用 `host.take_theme_request()`，再调用
+   `WindowBackend::set_theme(theme)`；
+3. 成功后执行 `tree.invalidate_all()`，使整树重绘/按需重排；失败只记录错误，
+   不 panic；
+4. 后端把主题保存在自身并传给 `RenderCtx::theme()`。
+
+`Cx::set_theme` 本身不重建视图、不发送消息，只在下一帧生效；若主题切换还需要
+改变布局尺寸，自定义控件应确保其 `layout_version`/失效路径反映尺寸变化。
+
+### 4.3 自定义主题
+
+- 以 `Theme::DARK`/`LIGHT` 为基底，用 `with_role_style(role, state, style)` 覆盖
+  对应槽位；`State::Selected` 会被忽略（仍走派生规则），请覆盖 `Normal`/`Pressed`；
+- `with_slot_style(slot, state, style)` 按槽位下标覆盖，越界下标安全忽略；
+- `with_tokens(tokens)` 替换设计令牌；
+- 不支持的“第 9 个槽位”会折叠到 `panel`；需要独立视觉角色时优先扩展现有
+  槽位映射而不是假定主题有无限槽位。
+
+## 5. 与控件、无障碍和 Web 的关系
+
+- 控件通过 `RenderCtx::theme()` 获取当前主题；焦点可见性遵循
+  `FocusSource::shows_focus_ring()`，指针点击聚焦不显示键盘焦点环。
+- 焦点环的宽度/间距/颜色来自 `ThemeTokens::focus_ring`；内建 Button、
+  TextInput、TextArea、Accordion 头部与 Toast 动作按钮已接入，自定义控件可调用
+  同样的令牌绘制自己的环。
+- 文本选区/光标色来自 `Style::selection` 与 `Style::caret`；部分控件允许显式
+  `selection_color`/`caret_color` 与 `widget_style` 覆盖。
+- 高对比/强制色彩是主题系统的一部分，但屏幕阅读器实际呈现仍取决于平台适配器；
+  Web 的 ARIA 镜像与主题色无关。
+- 主题不提供图标资源、壁纸、字体族切换或全局样式表；字体由 `FontConfig` /
+  `TypographyStyle` 管理。
+
+## 6. 已知限制
+
+- 无实时系统主题监听（Win32/Web/X11 均为快照）；
+- 无主题序列化/反序列化格式（主题是 Rust 值）；
+- 焦点环令牌已覆盖上述内建控件；其余令牌（间距/圆角/边框/阴影/控件度量/
+  禁用不透明度）尚未统一覆盖所有内建控件；
+- 真实 Windows 高对比模式、Narrator 与浏览器强制色彩验收为 **NOT VERIFIED**；
+- 没有 macOS/原生 Wayland 后端，因此不存在对应系统主题探测。
+
+## 7. 测试与验证
+
+| 范围 | 位置 |
+|---|---|
+| 槽位映射一致性、未知角色回退、重命名槽位 | `crates/y901-ui/src/theme.rs` `tests` |
+| Selected 派生、高对比可读性、`resolve` | `crates/y901-ui/src/theme.rs` |
+| 系统主题映射 | Win32 `runtime.rs`、X11 `lib.rs`、Web `lib.rs` 的 `system_theme*` 测试 |
+| 应用层主题请求 | `crates/y901/src/app/tests.rs`（`set_theme` 不触发重建） |
+
+```powershell
+cargo test -p y901-ui --lib theme
+cargo test -p y901-backend-win32 --lib system_theme
+cargo test -p y901-backend-x11 --lib system_theme
+```
+
+相关文档：[LAYOUT.md](LAYOUT.md)、[FRAMEWORK.md](FRAMEWORK.md)、
+[COMPONENT_CATALOG.md](COMPONENT_CATALOG.md)、[APP_LAYER.md](APP_LAYER.md)、
+[ACCESSIBILITY.md](ACCESSIBILITY.md)、[TROUBLESHOOTING.md](TROUBLESHOOTING.md)。

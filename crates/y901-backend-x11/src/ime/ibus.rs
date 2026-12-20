@@ -57,6 +57,7 @@ enum Cmd {
         keyval: u32,
         keycode: u32,
         state: u32,
+        pressed: bool,
         reply: SyncSender<bool>,
     },
     /// 候选窗位置（输入框光标所在的屏幕坐标）。
@@ -174,12 +175,13 @@ impl ImeClient for IbusIme {
         true
     }
 
-    fn filter_key(&mut self, keyval: u32, keycode: u32, state: u32) -> KeyOutcome {
+    fn filter_key(&mut self, keyval: u32, keycode: u32, state: u32, pressed: bool) -> KeyOutcome {
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<bool>(1);
         self.send(Cmd::Key {
             keyval,
             keycode,
             state,
+            pressed,
             reply: reply_tx,
         });
         // 20ms 足够本地 D-Bus 往返；超时按 Forward 处理（不吞键、不卡主循环）。
@@ -388,8 +390,14 @@ fn conn_loop(mut conn: RpcConn, ctx_path: String, cmd_rx: Receiver<Cmd>, evt_tx:
                     keyval,
                     keycode,
                     state,
+                    pressed,
                     reply,
                 } => {
+                    let state = if pressed {
+                        state
+                    } else {
+                        state | crate::keys::IBUS_RELEASE_MASK
+                    };
                     let handled = call_simple(
                         &mut conn,
                         "ProcessKeyEvent",
@@ -413,12 +421,13 @@ fn conn_loop(mut conn: RpcConn, ctx_path: String, cmd_rx: Receiver<Cmd>, evt_tx:
                     let _ = reply.send(handled);
                 }
                 Cmd::Cursor { x, y, w, h } => {
-                    let _ = call_simple(
+                    let _ = call_simple_with_timeout(
                         &mut conn,
                         "SetCursorLocation",
                         &ctx_path,
                         IFACE,
                         SERVICE,
+                        CONTROL_TIMEOUT,
                         |m| {
                             m.body.push_param(x).ok();
                             m.body.push_param(y).ok();
@@ -428,7 +437,15 @@ fn conn_loop(mut conn: RpcConn, ctx_path: String, cmd_rx: Receiver<Cmd>, evt_tx:
                     );
                 }
                 Cmd::FocusIn => {
-                    let _ = call_simple(&mut conn, "FocusIn", &ctx_path, IFACE, SERVICE, |_| {});
+                    let _ = call_simple_with_timeout(
+                        &mut conn,
+                        "FocusIn",
+                        &ctx_path,
+                        IFACE,
+                        SERVICE,
+                        CONTROL_TIMEOUT,
+                        |_| {},
+                    );
                 }
                 Cmd::FocusOut => {
                     let _ = call_simple_with_timeout(

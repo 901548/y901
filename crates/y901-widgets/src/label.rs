@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use y901_ui::{
     Color, Constraints, EventCtx, EventResult, FlexItem, LaidOutText, LiveRegion, MountCtx, Pos,
-    Rect, RenderCtx, Role, Semantics, Size, TextLayoutCache, TextMetrics, TextStyle, UiEvent,
-    Widget,
+    Rect, RenderCtx, Role, Semantics, Size, TextAlign, TextLayoutCache, TextLayoutOptions,
+    TextMetrics, TextStyle, UiEvent, Widget,
 };
 
 /// 静态文本；挂上 `Signal` 后由数据源驱动更新。
@@ -43,7 +43,35 @@ pub struct TextLabel {
     /// 状态行这类"内容会变、但不该抢焦点"的文本应设为 `Polite`：
     /// 文本变化后由平台发 live region 事件，读屏器才会主动播报。
     live: LiveRegion,
+    /// 最多显示的视觉行数；`None` 或 `Some(0)` 表示不限制。
+    ///
+    /// 只在 `wrap(true)` 时有意义：不折行的标签永远只有一行。
+    max_lines: Option<usize>,
+    /// 超出 `max_lines` 时在最后一行末尾追加 `…` 并裁到可用宽度以内。
+    ellipsis: bool,
+    /// 下划线（默认关）。
+    underline: bool,
+    /// 删除线（默认关）。
+    strike_through: bool,
+    /// 是否把绘制裁到控件矩形内（默认开）。
+    clip: bool,
+    /// 控件级排版选项（对齐 / 首行缩进 / 段间距）。
+    layout_options: TextLayoutOptions,
     layout_cache: TextLayoutCache,
+    /// 上一次截断显示文本的缓存（源文本 / 宽度 / 样式 / 行数上限都不变时复用）。
+    display_cache: Option<DisplayCache>,
+}
+
+/// 截断显示文本的缓存键与结果。
+struct DisplayCache {
+    source: String,
+    width_bits: u32,
+    size_bits: Option<u32>,
+    bold: bool,
+    max_lines: Option<usize>,
+    ellipsis: bool,
+    wrap_mode: y901_ui::WrapMode,
+    output: String,
 }
 
 impl TextLabel {
@@ -67,7 +95,14 @@ impl TextLabel {
             rect: Rect::ZERO,
             wrap: false,
             live: LiveRegion::Off,
+            max_lines: None,
+            ellipsis: false,
+            underline: false,
+            strike_through: false,
+            clip: true,
+            layout_options: TextLayoutOptions::new(),
             layout_cache: TextLayoutCache::new(),
+            display_cache: None,
         }
     }
 
@@ -123,6 +158,106 @@ impl TextLabel {
         self
     }
 
+    /// 限制最多显示的视觉行数（默认不限制）。
+    ///
+    /// 只在 [`TextLabel::wrap`] 开启时有意义；超出部分直接丢弃。
+    /// `0` 视为不限制，避免调用方用 0 表示“隐藏”时得到意外空标签。
+    pub fn max_lines(mut self, lines: usize) -> Self {
+        self.max_lines = (lines > 0).then_some(lines);
+        self.layout_cache.clear();
+        self.display_cache = None;
+        self
+    }
+
+    /// 超出 `max_lines` 时在最后一行末尾追加 `…`（默认关闭）。
+    ///
+    /// 省略号会按可用宽度裁剪到最后一个能放下的字素簇；单个 `…`
+    /// 本身比可用宽度还宽时保留它，避免出现空行。
+    pub fn ellipsis(mut self, on: bool) -> Self {
+        self.ellipsis = on;
+        self.layout_cache.clear();
+        self.display_cache = None;
+        self
+    }
+
+    /// 给文本加下划线（默认关闭）。
+    ///
+    /// 下划线由后端按行绘制，行尾空白不画线；与 `TextStyle::underline`
+    /// 的既有像素语义一致。
+    pub fn underline(mut self) -> Self {
+        self.underline = true;
+        self
+    }
+
+    /// 给文本加删除线（默认关闭）。
+    pub fn strike_through(mut self) -> Self {
+        self.strike_through = true;
+        self
+    }
+
+    /// 是否把文本绘制裁剪到控件矩形内（默认开启）。
+    ///
+    /// 关闭后由父级裁剪兜底，适合需要故意溢出绘制（例如局部描边）的场景；
+    /// 常规标签保持开启，避免不折行的长文本画到相邻控件上。
+    pub fn clip(mut self, on: bool) -> Self {
+        self.clip = on;
+        self
+    }
+
+    /// 设置自动折行策略（默认 [`y901_ui::WrapMode::Word`]）。
+    ///
+    /// `Character` 只在字素簇边界断行，适合代码/URL；`NoWrap` 等价于
+    /// 关闭自动折行（仍保留显式换行）。本设置只在 [`TextLabel::wrap`]
+    /// 开启时影响排版宽度。
+    pub fn wrap_mode(mut self, mode: y901_ui::WrapMode) -> Self {
+        self.layout_options.wrap_mode = mode;
+        self.layout_cache.clear();
+        self.display_cache = None;
+        self
+    }
+
+    /// 设置段落基础方向（默认 [`y901_ui::TextDirection::Auto`]）。
+    ///
+    /// `Auto` 逐段执行 Unicode Bidi P2/P3；显式 `Ltr`/`Rtl` 用于把中性
+    /// 标点放进指定方向的上下文。
+    pub fn direction(mut self, direction: y901_ui::TextDirection) -> Self {
+        self.layout_options.direction = direction;
+        self.layout_cache.clear();
+        self
+    }
+
+    /// 设置行内水平对齐（默认左对齐）。
+    ///
+    /// 居中/右对齐以有限可用宽度为容器；不折行的标签宽度就是内容宽度，
+    /// 因此需要父级给出明确宽度才会看到位移。
+    pub fn align(mut self, align: TextAlign) -> Self {
+        self.layout_options.align = align;
+        self.layout_cache.clear();
+        self
+    }
+
+    /// 设置每个段落首行的左缩进（逻辑像素，负数/非有限按 0）。
+    pub fn first_line_indent(mut self, indent: f32) -> Self {
+        self.layout_options.first_line_indent = if indent.is_finite() {
+            indent.max(0.0)
+        } else {
+            0.0
+        };
+        self.layout_cache.clear();
+        self
+    }
+
+    /// 设置段与段之间的额外垂直间距（逻辑像素，负数/非有限按 0）。
+    pub fn paragraph_spacing(mut self, spacing: f32) -> Self {
+        self.layout_options.paragraph_spacing = if spacing.is_finite() {
+            spacing.max(0.0)
+        } else {
+            0.0
+        };
+        self.layout_cache.clear();
+        self
+    }
+
     /// 标记为无障碍实时区域（默认 `Off`）。
     ///
     /// 只影响无障碍树；视觉不变。`Polite` 让读屏器在空闲时播报变化，
@@ -153,6 +288,12 @@ impl TextLabel {
         if let Some(px) = self.size {
             ts = ts.size(px);
         }
+        if self.underline {
+            ts = ts.underline();
+        }
+        if self.strike_through {
+            ts = ts.strike_through();
+        }
         ts
     }
 
@@ -161,10 +302,62 @@ impl TextLabel {
     /// 宽度按 `wrap` 语义规范化：非有限或非正数等价于"不自动折行"，
     /// 与 `y901_ui::wrap` 及 `ProportionalEngine` 保持一致。
     fn layout_for_width(&mut self, metrics: &dyn TextMetrics, width: f32) -> Arc<LaidOutText> {
-        let text = self.current_text();
+        let text = self.display_text(metrics, width);
         let style = self.to_text_style();
-        self.layout_cache
-            .layout_shared(metrics, &text, &style, width)
+        self.layout_cache.layout_shared_with_options(
+            metrics,
+            &text,
+            &style,
+            self.layout_options,
+            width,
+        )
+    }
+
+    /// 当前应参与排版的显示文本（应用 `max_lines` / `ellipsis`）。
+    ///
+    /// 截断必须发生在排版**之前**：`LaidOutText` 的行范围与源文本一一对应，
+    /// 若排版后再丢行，渲染时仍会按原文本的行范围取字，出现“高度是 2 行、
+    /// 画的却是前 2 行原文”。截断后的字符串是自洽的新源文本，行范围、软连
+    /// 字符与选区都按它解释。
+    fn display_text(&mut self, metrics: &dyn TextMetrics, width: f32) -> String {
+        let source = self.current_text();
+        let Some(limit) = self.max_lines.filter(|limit| *limit > 0) else {
+            return source;
+        };
+        let width_bits = width.to_bits();
+        let size_bits = self.size.map(f32::to_bits);
+        if let Some(cache) = &self.display_cache {
+            if cache.source == source
+                && cache.width_bits == width_bits
+                && cache.size_bits == size_bits
+                && cache.bold == self.bold
+                && cache.max_lines == self.max_lines
+                && cache.ellipsis == self.ellipsis
+                && cache.wrap_mode == self.layout_options.wrap_mode
+            {
+                return cache.output.clone();
+            }
+        }
+        let output = truncate_display_text(
+            metrics,
+            &source,
+            &self.to_text_style(),
+            width,
+            limit,
+            self.ellipsis,
+            self.layout_options.wrap_mode,
+        );
+        self.display_cache = Some(DisplayCache {
+            source,
+            width_bits,
+            size_bits,
+            bold: self.bold,
+            max_lines: self.max_lines,
+            ellipsis: self.ellipsis,
+            wrap_mode: self.layout_options.wrap_mode,
+            output: output.clone(),
+        });
+        output
     }
 
     /// 当前应显示的文本（**分配一个新 `String`**）。
@@ -184,6 +377,63 @@ impl TextLabel {
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.text = text.into();
         self.layout_cache.clear();
+        self.display_cache = None;
+    }
+
+    /// 绘制正文（不含裁剪；裁剪由 `Widget::render` 统一压栈）。
+    fn render_unclipped(&mut self, ctx: &mut dyn RenderCtx) {
+        let style = self.to_text_style();
+        let width = if self.wrap { self.rect.w } else { 0.0 };
+        // 与 `layout_for_width` 用**同一份**显示文本：`max_lines`/`ellipsis`
+        // 截断后行范围属于截断串，若这里再取原文，切出来的会是错位的字符。
+        let text = self.display_text(ctx, width);
+        let layout = self.layout_for_width(ctx, width);
+        // **垂直居中**：按整个行盒块的高度居中；容器比行盒矮时保持贴顶（不上溢）。
+        let top = self.rect.y + ((self.rect.h - layout.size.h) * 0.5).max(0.0);
+        for line in &layout.lines {
+            if line.start >= line.end {
+                continue;
+            }
+            let visible_end = trim_trailing_whitespace(&text, line.start, line.end);
+            if visible_end <= line.start {
+                continue;
+            }
+            let mut line_text = text.get(line.start..visible_end).unwrap_or("");
+            if line_text.is_empty() {
+                continue;
+            }
+            // **Soft hyphen 只在断行点可见**：U+00AD 是零宽格式字符，
+            // 行中间的必须完全不可见；只有行尾且后面还有文本（确实发生了
+            // 软断行）时才替换成可见 `-`。
+            let broken = line.end < text.len() && line_text.ends_with('\u{00AD}');
+            let soft_hyphen_line = line_text.contains('\u{00AD}').then(|| {
+                let mut visible = String::with_capacity(line_text.len());
+                for (index, ch) in line_text.char_indices() {
+                    if ch != '\u{00AD}' {
+                        visible.push(ch);
+                    } else if broken && index + ch.len_utf8() == line_text.len() {
+                        visible.push('-');
+                    }
+                }
+                visible
+            });
+            if let Some(visible) = &soft_hyphen_line {
+                line_text = visible;
+            }
+            // 对齐/首行缩进已体现在行盒的 caret/glyph X 上；
+            // `content_left` 就是这一行真实绘制起点（左对齐缩进行不为 0）。
+            let pos = Pos::new(self.rect.x + line.content_left(), top + line.top);
+            // 行尾软连字符已被替换成 `-`，原 run 范围不再匹配绘制文本；
+            // 这条短行只有一个方向，直接按行方向绘制，避免把 run 裁到半个码点。
+            if visible_end == line.end && !broken {
+                ctx.draw_text_line(pos, line_text, &style, &line.runs, line.direction);
+            } else if broken && line_text.ends_with('-') {
+                ctx.draw_text_directional(pos, line_text, &style, line.direction);
+            } else {
+                let runs = y901_ui::clip_line_runs(&line.runs, visible_end - line.start);
+                ctx.draw_text_line(pos, line_text, &style, &runs, line.direction);
+            }
+        }
     }
 }
 
@@ -313,31 +563,12 @@ impl Widget for TextLabel {
         if self.rect.w <= 0.0 || self.rect.h <= 0.0 {
             return;
         }
-        let style = self.to_text_style();
-        let text = self.current_text();
-        let width = if self.wrap { self.rect.w } else { 0.0 };
-        let layout = self.layout_for_width(ctx, width);
-        // **垂直居中**：按整个行盒块的高度居中；容器比行盒矮时保持贴顶（不上溢）。
-        let top = self.rect.y + ((self.rect.h - layout.size.h) * 0.5).max(0.0);
-        for line in &layout.lines {
-            if line.start >= line.end {
-                continue;
-            }
-            let visible_end = trim_trailing_whitespace(&text, line.start, line.end);
-            if visible_end <= line.start {
-                continue;
-            }
-            let line_text = text.get(line.start..visible_end).unwrap_or("");
-            if line_text.is_empty() {
-                continue;
-            }
-            let pos = Pos::new(self.rect.x, top + line.top);
-            if visible_end == line.end {
-                ctx.draw_text_line(pos, line_text, &style, &line.runs, line.direction);
-            } else {
-                let runs = y901_ui::clip_line_runs(&line.runs, visible_end - line.start);
-                ctx.draw_text_line(pos, line_text, &style, &runs, line.direction);
-            }
+        if self.clip {
+            ctx.push_clip(self.rect);
+        }
+        self.render_unclipped(ctx);
+        if self.clip {
+            ctx.pop_clip();
         }
     }
 
@@ -382,6 +613,66 @@ fn trim_trailing_whitespace(text: &str, start: usize, end: usize) -> usize {
         end = start + offset;
     }
     end
+}
+
+/// 按 `max_lines` / `ellipsis` 截断显示文本。
+///
+/// 用与控件排版同源的 `y901_ui::wrap_with_options` 计算行数：先按完整宽度
+/// 折行，超过上限时取前 `limit` 行，再在最后一行末尾追加 `…` 并按宽度
+/// 逐字素簇回退。返回的是**新的源文本**（行之间用 `\n` 连接），因此后续
+/// 排版得到的行范围与它自洽。
+fn truncate_display_text(
+    metrics: &dyn TextMetrics,
+    text: &str,
+    style: &TextStyle,
+    width: f32,
+    limit: usize,
+    ellipsis: bool,
+    mode: y901_ui::WrapMode,
+) -> String {
+    if limit == 0 || width <= 0.0 || !width.is_finite() {
+        return text.to_string();
+    }
+    let measure = |candidate: &str| metrics.measure_text(candidate, style).w.max(0.0);
+    let lines = y901_ui::wrap_with_options(
+        text,
+        width,
+        measure,
+        y901_ui::WrapOptions {
+            mode,
+            max_lines: None,
+            ellipsis: false,
+        },
+    );
+    if lines.len() <= limit {
+        return text.to_string();
+    }
+    let kept = &lines[..limit];
+    let mut output = String::new();
+    for (index, line) in kept.iter().enumerate() {
+        if index > 0 {
+            output.push('\n');
+        }
+        output.push_str(&line.text);
+    }
+    if !ellipsis {
+        return output;
+    }
+    let last = kept.last().map(|line| line.text.as_str()).unwrap_or("");
+    let boundaries = y901_ui::cluster_boundaries(last);
+    let mut best = 0usize;
+    for &cluster in &boundaries {
+        let candidate = format!("{}…", &last[..cluster]);
+        if measure(&candidate) > width {
+            break;
+        }
+        best = cluster;
+    }
+    // 最后一行在输出里从某个 `\n` 之后开始；按字节回退到 `best`。
+    let last_start = output.rfind('\n').map_or(0, |index| index + 1);
+    output.truncate(last_start + best);
+    output.push('…');
+    output
 }
 
 impl TextLabel {
@@ -455,6 +746,7 @@ mod wrap_tests {
     #[derive(Default)]
     struct LineRecorder {
         lines: Vec<String>,
+        origins: Vec<Pos>,
     }
 
     impl TextMetrics for LineRecorder {
@@ -482,6 +774,7 @@ mod wrap_tests {
 
         fn draw_text(&mut self, _pos: Pos, text: &str, _style: &TextStyle) -> f32 {
             self.lines.push(text.to_string());
+            self.origins.push(_pos);
             text.chars().count() as f32 * 10.0
         }
 
@@ -507,10 +800,344 @@ mod wrap_tests {
     }
 
     #[test]
+    fn max_lines_truncates_height_and_drawn_lines() {
+        let mut l = TextLabel::new("a", "aaaaa bbbbb ccccc")
+            .wrap(true)
+            .max_lines(2);
+        let s = measure(&mut l, 60.0);
+        assert_eq!(s.h, 32.0, "2 行 × 16px");
+
+        let mut rec = LineRecorder::default();
+        l.arrange(
+            Rect::new(0.0, 0.0, 60.0, 32.0),
+            &Mono,
+            &mut LayoutCache::new(),
+        );
+        l.render(&mut rec);
+        assert_eq!(
+            rec.lines,
+            vec!["aaaaa".to_string(), "bbbbb".to_string()],
+            "只画前两行，且不画被截断的第三行"
+        );
+    }
+
+    #[test]
+    fn ellipsis_replaces_the_cut_tail_within_available_width() {
+        let mut l = TextLabel::new("a", "aaaaa bbbbb ccccc")
+            .wrap(true)
+            .max_lines(2)
+            .ellipsis(true);
+        let s = measure(&mut l, 60.0);
+        assert_eq!(s.h, 32.0);
+
+        let mut rec = LineRecorder::default();
+        l.arrange(
+            Rect::new(0.0, 0.0, 60.0, 32.0),
+            &Mono,
+            &mut LayoutCache::new(),
+        );
+        l.render(&mut rec);
+        assert_eq!(rec.lines.len(), 2, "{:?}", rec.lines);
+        assert_eq!(rec.lines[0], "aaaaa");
+        let last = &rec.lines[1];
+        assert!(last.ends_with('…'), "最后一行必须以省略号结尾：{last}");
+        assert!(
+            Mono.measure_text(last, &TextStyle::default()).w <= 60.0,
+            "省略号后不得超宽：{last}"
+        );
+    }
+
+    #[test]
+    fn max_lines_zero_keeps_the_full_text() {
+        let mut l = TextLabel::new("a", "aaaaa bbbbb ccccc")
+            .wrap(true)
+            .max_lines(0);
+        let s = measure(&mut l, 60.0);
+        assert_eq!(s.h, 48.0, "0 视为不限制，而不是隐藏全部内容");
+    }
+
+    #[test]
+    fn center_and_right_alignment_shift_the_draw_origin() {
+        // "abc" 宽 30px，容器 60px：居中 → 15，右对齐 → 30。
+        let mut center = TextLabel::new("c", "abc")
+            .wrap(true)
+            .align(TextAlign::Center);
+        center.arrange(
+            Rect::new(0.0, 0.0, 60.0, 16.0),
+            &Mono,
+            &mut LayoutCache::new(),
+        );
+        let mut rec = LineRecorder::default();
+        center.render(&mut rec);
+        assert_eq!(rec.lines, vec!["abc".to_string()]);
+        assert!(
+            (rec.origins[0].x - 15.0).abs() <= 0.01,
+            "居中行起点应为 15：{}",
+            rec.origins[0].x
+        );
+
+        let mut right = TextLabel::new("r", "abc")
+            .wrap(true)
+            .align(TextAlign::Right);
+        right.arrange(
+            Rect::new(0.0, 0.0, 60.0, 16.0),
+            &Mono,
+            &mut LayoutCache::new(),
+        );
+        let mut rec = LineRecorder::default();
+        right.render(&mut rec);
+        assert!(
+            (rec.origins[0].x - 30.0).abs() <= 0.01,
+            "右对齐行起点应为 30：{}",
+            rec.origins[0].x
+        );
+    }
+
+    #[test]
+    fn first_line_indent_shifts_only_the_first_paragraph_line() {
+        let mut l = TextLabel::new("i", "abcdefghij")
+            .wrap(true)
+            .first_line_indent(20.0);
+        // 宽度 50：首行可用 30（3 字符），后续行 5 字符。
+        l.arrange(
+            Rect::new(0.0, 0.0, 50.0, 64.0),
+            &Mono,
+            &mut LayoutCache::new(),
+        );
+        let mut rec = LineRecorder::default();
+        l.render(&mut rec);
+        assert!(rec.lines.len() >= 2, "{:?}", rec.lines);
+        assert!(
+            (rec.origins[0].x - 20.0).abs() <= 0.01,
+            "首行必须右移 20px：{}",
+            rec.origins[0].x
+        );
+        assert!(
+            (rec.origins[1].x - 0.0).abs() <= 0.01,
+            "续行不得继承首行缩进：{}",
+            rec.origins[1].x
+        );
+    }
+
+    #[test]
+    fn paragraph_spacing_adds_vertical_gap_between_paragraphs() {
+        let mut plain = TextLabel::new("p", "a\nb").wrap(true);
+        let plain_h = measure(&mut plain, 60.0).h;
+        let mut spaced = TextLabel::new("s", "a\nb")
+            .wrap(true)
+            .paragraph_spacing(8.0);
+        let spaced_h = measure(&mut spaced, 60.0).h;
+        assert_eq!(plain_h, 32.0);
+        assert_eq!(
+            spaced_h,
+            plain_h + 8.0,
+            "段间距只加在段落之间，不改变单行行高"
+        );
+    }
+
+    #[test]
     fn short_text_is_unaffected_by_wrap_flag() {
         let mut l = TextLabel::new("a", "hi").wrap(true);
         let s = measure(&mut l, 200.0);
         assert_eq!((s.w, s.h), (20.0, 16.0), "放得下就不折");
+    }
+
+    #[test]
+    fn character_wrap_mode_breaks_inside_words() {
+        let mut l = TextLabel::new("c", "abcdefgh")
+            .wrap(true)
+            .wrap_mode(y901_ui::WrapMode::Character);
+        l.arrange(
+            Rect::new(0.0, 0.0, 30.0, 64.0),
+            &Mono,
+            &mut LayoutCache::new(),
+        );
+        let mut rec = LineRecorder::default();
+        l.render(&mut rec);
+        assert_eq!(
+            rec.lines,
+            vec!["abc".to_string(), "def".to_string(), "gh".to_string()],
+            "Character 模式必须在字素簇边界硬切长词"
+        );
+    }
+
+    #[test]
+    fn no_wrap_mode_keeps_one_visual_line() {
+        let mut l = TextLabel::new("n", "aaaaa bbbbb ccccc")
+            .wrap(true)
+            .wrap_mode(y901_ui::WrapMode::NoWrap);
+        let s = measure(&mut l, 60.0);
+        assert_eq!(s.h, 16.0, "NoWrap 不自动折行");
+        l.arrange(
+            Rect::new(0.0, 0.0, 60.0, 16.0),
+            &Mono,
+            &mut LayoutCache::new(),
+        );
+        let mut rec = LineRecorder::default();
+        l.render(&mut rec);
+        assert_eq!(rec.lines, vec!["aaaaa bbbbb ccccc".to_string()]);
+    }
+
+    #[test]
+    fn explicit_rtl_direction_reaches_drawn_lines() {
+        struct DirectionRecorder {
+            directions: Vec<y901_ui::TextDirection>,
+        }
+        impl TextMetrics for DirectionRecorder {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 10.0, 16.0)
+            }
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+        impl RenderCtx for DirectionRecorder {
+            fn size(&self) -> Size {
+                Size::new(200.0, 40.0)
+            }
+            fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+            fn draw_text(&mut self, _pos: Pos, text: &str, _style: &TextStyle) -> f32 {
+                text.chars().count() as f32 * 10.0
+            }
+            fn draw_text_line(
+                &mut self,
+                _pos: Pos,
+                _text: &str,
+                _style: &TextStyle,
+                _runs: &[y901_ui::TextRun],
+                direction: y901_ui::TextDirection,
+            ) -> f32 {
+                self.directions.push(direction);
+                0.0
+            }
+            fn push_clip(&mut self, _rect: Rect) {}
+            fn pop_clip(&mut self) {}
+        }
+
+        let mut l = TextLabel::new("d", "abc")
+            .wrap(true)
+            .direction(y901_ui::TextDirection::Rtl);
+        l.arrange(
+            Rect::new(0.0, 0.0, 200.0, 16.0),
+            &Mono,
+            &mut LayoutCache::new(),
+        );
+        let mut rec = DirectionRecorder {
+            directions: Vec::new(),
+        };
+        l.render(&mut rec);
+        assert_eq!(
+            rec.directions,
+            vec![y901_ui::TextDirection::Rtl],
+            "显式方向必须传到绘制行"
+        );
+    }
+
+    #[test]
+    fn underline_and_strike_through_reach_the_draw_style() {
+        struct StyleRecorder {
+            underline: Vec<bool>,
+            strike: Vec<bool>,
+        }
+        impl TextMetrics for StyleRecorder {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 10.0, 16.0)
+            }
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+        impl RenderCtx for StyleRecorder {
+            fn size(&self) -> Size {
+                Size::new(200.0, 40.0)
+            }
+            fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+            fn draw_text(&mut self, _pos: Pos, text: &str, style: &TextStyle) -> f32 {
+                self.underline.push(style.underline);
+                self.strike.push(style.strike_through);
+                text.chars().count() as f32 * 10.0
+            }
+            fn push_clip(&mut self, _rect: Rect) {}
+            fn pop_clip(&mut self) {}
+        }
+
+        let mut l = TextLabel::new("u", "abc").underline().strike_through();
+        l.arrange(
+            Rect::new(0.0, 0.0, 200.0, 16.0),
+            &Mono,
+            &mut LayoutCache::new(),
+        );
+        let mut rec = StyleRecorder {
+            underline: Vec::new(),
+            strike: Vec::new(),
+        };
+        l.render(&mut rec);
+        assert_eq!(rec.underline, vec![true], "下划线必须进入绘制样式");
+        assert_eq!(rec.strike, vec![true], "删除线必须进入绘制样式");
+    }
+
+    #[test]
+    fn clip_is_enabled_by_default_and_can_be_disabled() {
+        #[derive(Default)]
+        struct ClipRecorder {
+            pushes: usize,
+            pops: usize,
+        }
+        impl TextMetrics for ClipRecorder {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 10.0, 16.0)
+            }
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+        impl RenderCtx for ClipRecorder {
+            fn size(&self) -> Size {
+                Size::new(200.0, 40.0)
+            }
+            fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+            fn draw_text(&mut self, _pos: Pos, text: &str, _style: &TextStyle) -> f32 {
+                text.chars().count() as f32 * 10.0
+            }
+            fn push_clip(&mut self, _rect: Rect) {
+                self.pushes += 1;
+            }
+            fn pop_clip(&mut self) {
+                self.pops += 1;
+            }
+        }
+
+        let mut clipped = TextLabel::new("a", "abc");
+        clipped.arrange(
+            Rect::new(0.0, 0.0, 60.0, 16.0),
+            &Mono,
+            &mut LayoutCache::new(),
+        );
+        let mut rec = ClipRecorder::default();
+        clipped.render(&mut rec);
+        assert_eq!((rec.pushes, rec.pops), (1, 1), "默认必须成对 push/pop 裁剪");
+
+        let mut open = TextLabel::new("b", "abc").clip(false);
+        open.arrange(
+            Rect::new(0.0, 0.0, 60.0, 16.0),
+            &Mono,
+            &mut LayoutCache::new(),
+        );
+        let mut rec = ClipRecorder::default();
+        open.render(&mut rec);
+        assert_eq!((rec.pushes, rec.pops), (0, 0), "clip(false) 不得压栈");
     }
 
     #[test]
@@ -589,6 +1216,31 @@ mod wrap_tests {
             size.h,
             "Label 的测量行数与绘制行数必须同源"
         );
+    }
+
+    #[test]
+    fn label_paints_visible_hyphen_at_soft_hyphen_break() {
+        let mut label = TextLabel::new("a", "hy\u{00ad}phen").wrap(true);
+        let size = measure(&mut label, 40.0);
+        assert_eq!(size.h, 32.0, "soft hyphen 断成两行");
+        let mut cache = LayoutCache::new();
+        label.arrange(Rect::new(0.0, 0.0, 40.0, size.h), &Mono, &mut cache);
+
+        let mut recorder = LineRecorder::default();
+        label.render(&mut recorder);
+        assert_eq!(recorder.lines, vec!["hy-", "phen"]);
+    }
+
+    #[test]
+    fn label_keeps_soft_hyphen_invisible_when_it_fits() {
+        let mut label = TextLabel::new("a", "hy\u{00ad}phen").wrap(true);
+        let size = measure(&mut label, 200.0);
+        let mut cache = LayoutCache::new();
+        label.arrange(Rect::new(0.0, 0.0, 200.0, size.h), &Mono, &mut cache);
+
+        let mut recorder = LineRecorder::default();
+        label.render(&mut recorder);
+        assert_eq!(recorder.lines, vec!["hyphen"]);
     }
 
     #[test]

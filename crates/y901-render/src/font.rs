@@ -392,6 +392,51 @@ pub trait FontEngine {
         None
     }
 
+    /// 在完整文本上下文中解析一个 grapheme cluster 的覆盖与 fallback 选择。
+    ///
+    /// 默认实现只转发单簇 [`Self::resolve_cluster`]，保持旧引擎兼容。支持
+    /// Arabic joining / Indic 保守上下文与 fallback 缓存的引擎（例如
+    /// [`crate::MyFontEngine`]）应覆盖本方法，并把 `range` 解释为 `text` 中
+    /// 的 UTF-8 字节范围。
+    #[doc(hidden)]
+    fn resolve_cluster_in_text(
+        &self,
+        text: &str,
+        range: std::ops::Range<usize>,
+    ) -> Option<ClusterResolution> {
+        text.get(range)
+            .and_then(|cluster| self.resolve_cluster(cluster))
+    }
+
+    /// 在调用方已经解析好的视觉 run 集合上下文中解析 grapheme cluster。
+    ///
+    /// `runs` 中的字节区间必须相对于 `text`，且与 shaping 层实际使用的
+    /// visual runs 完全一致。默认实现忽略 runs，保持 legacy 引擎兼容。
+    #[cfg(feature = "shaping")]
+    #[doc(hidden)]
+    fn resolve_cluster_in_text_with_runs(
+        &self,
+        text: &str,
+        _runs: &[crate::text::ShapingRun],
+        range: std::ops::Range<usize>,
+    ) -> Option<ClusterResolution> {
+        self.resolve_cluster_in_text(text, range)
+    }
+
+    /// 按显式基础方向（而不是 `Auto`）推导 Bidi visual runs 后解析 cluster。
+    ///
+    /// 默认实现忽略方向，保持 legacy 引擎兼容。
+    #[cfg(feature = "shaping")]
+    #[doc(hidden)]
+    fn resolve_cluster_in_text_directional(
+        &self,
+        text: &str,
+        _direction: y901_ui::TextDirection,
+        range: std::ops::Range<usize>,
+    ) -> Option<ClusterResolution> {
+        self.resolve_cluster_in_text(text, range)
+    }
+
     /// **显式 collection face index**（与 [`crate::text::GlyphKey::face`] 的
     /// fallback slot 语义不同）。
     ///
@@ -441,6 +486,17 @@ pub trait FontEngine {
     /// ascent / descent / line gap / units-per-em。
     #[doc(hidden)]
     fn primary_font_metrics(&self, _size_px: f32) -> Option<y901_ui::FontMetrics> {
+        None
+    }
+
+    /// 指定 fallback slot 的规范逻辑像素度量。
+    ///
+    /// 默认 `None` 表示实现没有多 face 规范度量；[`MyFontEngine`](crate::MyFontEngine)
+    /// 覆盖本方法，返回该 slot 所绑定 `FaceSlot` 的 ascent / descent / line gap。
+    /// `line_font_metrics` 聚合只在 `face 0` 与 `face 1` 都提供度量时启用，
+    /// 因而 legacy 引擎与测试替身保持原有单字体行为。
+    #[doc(hidden)]
+    fn font_metrics_for_face(&self, _face: u16, _size_px: f32) -> Option<y901_ui::FontMetrics> {
         None
     }
 
@@ -597,6 +653,29 @@ pub fn glyph_top(origin_y: f32, ascent: f32, bearing_y: f32, height: f32) -> f32
     (origin_y + ascent).round() - bearing_y - height
 }
 
+/// 删除线相对行顶部的 y 偏移；软渲染、GPU 与 Win32 后端共用同一几何基线。
+#[inline]
+pub fn strike_through_y(cell_h: f32) -> f32 {
+    (cell_h * 0.55).floor()
+}
+
+/// 文本装饰线（下划线/删除线）的可见长度。
+///
+/// 空行不画装饰线；正常行只覆盖实际推进宽度，不把行尾空白或最小 cell 宽度
+/// 也画上下划线。三个 shaped 后端必须共用这一判定，否则软渲染、GPU 与 Win32
+/// 会在空格行上出现不同长度的横线。
+#[inline]
+pub fn decoration_width(text: &str, width: f32) -> f32 {
+    if text.trim().is_empty() {
+        return 0.0;
+    }
+    if width.is_finite() && width > 0.0 {
+        width
+    } else {
+        0.0
+    }
+}
+
 /// 由字号推出等宽单元格尺寸 `(宽, 高)`。
 /// 为什么要独立函数：布局、字形引擎、后端必须用同一套格尺寸，否则文字与光标会错位。
 pub fn cell_metrics_for(font_size: f32) -> (f32, f32) {
@@ -650,6 +729,49 @@ pub fn ascent_at_size(base_ascent: f32, base_size: f32, target_size: f32) -> f32
     } else {
         base_ascent
     }
+}
+
+/// 聚合一行内实际命中的字体面的 ascent / descent，并保留主字体 line gap。
+///
+/// 多 face 混排几何契约：`height = max_ascent + max_descent + primary_line_gap`，
+/// `baseline = max_ascent`。主字体的 `line_gap` 始终由 `primary` 提供，避免回退
+/// 面切换导致行距随机变化。文本按 UAX #29 扩展字素簇切分，每个簇使用与 shaping
+/// 相同的 [`FontEngine::resolve_cluster`] 渲染面；只有 `face 0` 与 `face 1` 都
+/// 提供规范度量时才启用聚合，legacy / 单字体引擎原样返回 `primary`。
+#[doc(hidden)]
+pub fn line_font_metrics_for_engine(
+    engine: &dyn FontEngine,
+    text: &str,
+    primary: y901_ui::FontMetrics,
+    size_px: f32,
+) -> y901_ui::FontMetrics {
+    if engine.font_metrics_for_face(0, size_px).is_none()
+        || engine.font_metrics_for_face(1, size_px).is_none()
+    {
+        return primary;
+    }
+    let mut ascent = primary.ascent();
+    let mut descent = primary.descent();
+    let boundaries = crate::text::cluster_boundaries(text);
+    for pair in boundaries.windows(2) {
+        let range = pair[0]..pair[1];
+        let face = engine
+            .resolve_cluster_in_text(text, range)
+            .map(|resolution| resolution.render_slot())
+            .unwrap_or(0);
+        let Some(metrics) = engine.font_metrics_for_face(face, size_px) else {
+            continue;
+        };
+        ascent = ascent.max(metrics.ascent());
+        descent = descent.max(metrics.descent());
+    }
+    y901_ui::FontMetrics::new(
+        ascent,
+        descent,
+        primary.line_gap(),
+        primary.size_px(),
+        primary.units_per_em(),
+    )
 }
 
 #[cfg(test)]

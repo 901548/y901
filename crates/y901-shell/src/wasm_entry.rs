@@ -11,11 +11,13 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use y901_backend_web::bindings::HtmlCanvasElement;
+use y901_backend_web::font_registry::{
+    ExplicitFontRegistry, FontRegistrationId, FontRegistrationSpec, FontRole,
+};
 use y901_backend_web::WasmRuntime;
 use y901_backend_web::WasmState;
-use y901_render::font_engine::{is_supported_font_data, MyFontEngine};
 use y901_runtime::Host;
-use y901_ui::{Command, EventResult, Json, Size, UiEvent};
+use y901_ui::{Command, EventResult, FontFamily, FontStyle, FontWeight, Json, Size, UiEvent};
 
 use crate::web_debug::{command_trace_metadata, event_trace_metadata, trace_key_label};
 
@@ -71,16 +73,10 @@ struct RuntimeEntry {
     /// 只记录经过 Host 的框架事件。每个实例独立，避免多 canvas 串计数。
     #[cfg_attr(not(feature = "devtools"), allow(dead_code))]
     probe: Rc<RefCell<EventProbeState>>,
-    /// 主字体与回退字体的原始字节；主字体重载时重放整条回退链。
-    fonts: RefCell<FontLoadState>,
+    /// 显式字体注册表：管理 bytes / face index / 资源身份与偏好顺序。
+    fonts: RefCell<ExplicitFontRegistry>,
     /// 已请求销毁但当时状态正被帧 / 调试 API 借用。
     dispose_requested: Cell<bool>,
-}
-
-#[derive(Default)]
-struct FontLoadState {
-    primary: Option<Vec<u8>>,
-    fallbacks: Vec<Vec<u8>>,
 }
 
 /// 调试轨迹最多保留的条目数。
@@ -217,6 +213,7 @@ pub(crate) fn register_external_runtime(
     let runtime_id = reservation.runtime_id().to_string();
     let canvas_id = reservation.canvas_id().to_string();
     let state_for_cleanup = Rc::clone(&state);
+    let font_context = state.borrow().soft.font_context().identity();
     let result = register_runtime_entry(
         reservation,
         Rc::new(RuntimeEntry {
@@ -224,7 +221,7 @@ pub(crate) fn register_external_runtime(
             canvas_id,
             state,
             probe: Rc::new(RefCell::new(EventProbeState::new())),
-            fonts: RefCell::new(FontLoadState::default()),
+            fonts: RefCell::new(ExplicitFontRegistry::new(font_context)),
             dispose_requested: Cell::new(false),
         }),
     );
@@ -359,9 +356,9 @@ impl EventProbeState {
                 self.key_up += 1;
                 self.last_key = Some(trace_key_label(*key).to_string());
             }
-            UiEvent::MouseDown { .. } => self.mouse_down += 1,
-            UiEvent::MouseUp { .. } => self.mouse_up += 1,
-            UiEvent::MouseMove { .. } => self.mouse_move += 1,
+            UiEvent::MouseDown { .. } | UiEvent::PointerDown { .. } => self.mouse_down += 1,
+            UiEvent::MouseUp { .. } | UiEvent::PointerUp { .. } => self.mouse_up += 1,
+            UiEvent::MouseMove { .. } | UiEvent::PointerMove { .. } => self.mouse_move += 1,
             UiEvent::Wheel { delta, .. } => {
                 self.wheel += 1;
                 self.last_wheel_delta = *delta;
@@ -871,12 +868,13 @@ fn start_with(
         return Err(JsValue::from_str(&format!("Y901: {error}")));
     }
 
+    let font_context = state.borrow().soft.font_context().identity();
     let entry = Rc::new(RuntimeEntry {
         id: runtime_id.to_string(),
         canvas_id: canvas_id.to_string(),
         state,
         probe,
-        fonts: RefCell::new(FontLoadState::default()),
+        fonts: RefCell::new(ExplicitFontRegistry::new(font_context)),
         dispose_requested: Cell::new(false),
     });
     if let Err(error) = register_runtime_entry(reservation, Rc::clone(&entry)) {
@@ -1727,149 +1725,396 @@ pub fn y901_dispose() {
     }
 }
 
-/// 真字体就绪回调（旧单实例入口；作用于默认实例）。
-#[wasm_bindgen]
-pub fn y901_font_loaded(bytes: Vec<u8>) -> Result<(), JsValue> {
-    let entry = primary_runtime()?;
-    install_font(&entry, bytes)
-}
-
-/// 按实例安装真字体。多 canvas 页面应分别调用，避免只更新其中一个。
-#[wasm_bindgen]
-pub fn y901_font_loaded_for(instance_id: &str, bytes: Vec<u8>) -> Result<(), JsValue> {
-    let entry = runtime_by_id(instance_id)?;
-    install_font(&entry, bytes)
-}
-
-/// 字体回退就绪回调（默认实例）。
+/// WASM 引擎使用的**逻辑**字号；构建引擎前必须乘当前 DPR。
 ///
-/// 回退字体允许先于主字体加载；尚无主字体时先缓存，待主字体到达后统一重建。
-#[wasm_bindgen]
-pub fn y901_font_fallback_loaded(bytes: Vec<u8>) -> Result<(), JsValue> {
-    let entry = primary_runtime()?;
-    install_font_fallback(&entry, bytes)
-}
+/// 早期这里直接把 16 当物理像素用，HiDPI 屏上字体加载后字号只有一半；
+/// 现在统一走 `wasm_font_size_and_cell`，与 backend-web 的 DPR 重建口径一致。
+const WASM_FONT_SIZE_PX: f32 = 16.0;
 
-/// 按实例安装回退字体；已加载的回退字节会在主字体重载时重新 push。
-#[wasm_bindgen]
-pub fn y901_font_fallback_loaded_for(instance_id: &str, bytes: Vec<u8>) -> Result<(), JsValue> {
-    let entry = runtime_by_id(instance_id)?;
-    install_font_fallback(&entry, bytes)
-}
-
-fn install_font(entry: &RuntimeEntry, bytes: Vec<u8>) -> Result<(), JsValue> {
-    // 与 `WasmFontEngine` 的格子保持一致：字号 16，cell 8x16。
-    let cell = Size::new(8.0, 16.0);
-    let fallbacks = entry.fonts.borrow().fallbacks.clone();
-    let engine = parse_font_engine(bytes.clone(), cell)?;
-    rebuild_font(entry, engine, &fallbacks)?;
-    entry.fonts.borrow_mut().primary = Some(bytes);
-    Ok(())
-}
-
-fn install_font_fallback(entry: &RuntimeEntry, bytes: Vec<u8>) -> Result<(), JsValue> {
-    let bytes_len = bytes.len();
-    if !is_supported_font_data(&bytes) {
-        let message = format!("回退字体解析失败（{bytes_len} 字节）");
-        console_error(&format!("[y901] {message}"));
-        return Err(JsValue::from_str(&format!("Y901: {message}")));
-    }
-
-    {
-        let fonts = entry.fonts.borrow();
-        let duplicate_primary = fonts
-            .primary
-            .as_ref()
-            .is_some_and(|primary| primary == &bytes);
-        let duplicate_fallback = fonts.fallbacks.iter().any(|existing| existing == &bytes);
-        if duplicate_primary || duplicate_fallback {
-            console_log(&format!(
-                "[y901] 回退字体已在链中（{bytes_len} 字节）；忽略重复加载"
-            ));
-            return Ok(());
-        }
-    }
-
-    let primary = entry.fonts.borrow().primary.clone();
-    let Some(primary) = primary else {
-        entry.fonts.borrow_mut().fallbacks.push(bytes);
-        console_log(&format!(
-            "[y901] 回退字体已缓存（{bytes_len} 字节）；等待主字体加载"
-        ));
-        return Ok(());
+/// 按当前设备像素比换算引擎物理字号与默认 cell。
+fn wasm_font_size_and_cell(dpr: f32) -> (f32, Size) {
+    let dpr = if dpr.is_finite() && dpr > 0.0 {
+        dpr
+    } else {
+        1.0
     };
-
-    let cell = Size::new(8.0, 16.0);
-    let engine = parse_font_engine(primary, cell)?;
-    let mut fallbacks = entry.fonts.borrow().fallbacks.clone();
-    fallbacks.push(bytes.clone());
-    rebuild_font(entry, engine, &fallbacks)?;
-    entry.fonts.borrow_mut().fallbacks.push(bytes);
-    Ok(())
+    let physical = (WASM_FONT_SIZE_PX * dpr).max(1.0);
+    let (w, h) = y901_render::cell_metrics_for(physical);
+    (physical, Size::new(w, h))
 }
 
-fn parse_font_engine(bytes: Vec<u8>, cell: Size) -> Result<MyFontEngine, JsValue> {
-    let bytes_len = bytes.len();
-    // 现有 JS API 只提供字体字节，没有 family/weight/style 参数，因此引擎保持
-    // 默认请求身份；WASM shaped cache 的 request 指纹是固定默认值，不代表浏览器
-    // 字体族请求。若未来新增带 family 的加载入口，必须在此调用
-    // `with_font_selection`，否则缓存无法区分不同字体族请求。
-    let engine = match MyFontEngine::new(bytes, 16.0, cell) {
-        Ok(e) => e,
-        Err(e) => {
-            console_error(&format!("[y901] 字体解析失败（{} 字节）：{}", bytes_len, e));
-            return Err(JsValue::from_str(&format!("Y901: 字体解析失败: {e}")));
-        }
-    };
-    Ok(engine)
+fn font_js_error(error: impl std::fmt::Display) -> JsValue {
+    let message = format!("Y901: {error}");
+    console_error(&format!("[y901] {message}"));
+    JsValue::from_str(&message)
 }
 
-fn rebuild_font(
-    entry: &RuntimeEntry,
-    mut engine: MyFontEngine,
-    fallbacks: &[Vec<u8>],
-) -> Result<(), JsValue> {
-    for (index, bytes) in fallbacks.iter().enumerate() {
-        let bytes_len = bytes.len();
-        if !engine.push_fallback(bytes.clone()) {
-            let message = format!(
-                "回退字体解析失败（第 {} 个，{} 字节）",
-                index + 1,
-                bytes_len
-            );
-            console_error(&format!("[y901] {message}"));
-            return Err(JsValue::from_str(&format!("Y901: {message}")));
-        }
+fn parse_font_style(value: u8) -> Result<FontStyle, JsValue> {
+    match value {
+        0 => Ok(FontStyle::Normal),
+        1 => Ok(FontStyle::Italic),
+        2 => Ok(FontStyle::Oblique),
+        other => Err(font_js_error(format!(
+            "无效字体样式 {other}（0=Normal, 1=Italic, 2=Oblique）"
+        ))),
     }
+}
 
-    // 先把真字体的度量打出来（诊断用，之后可删）。
-    let real_cell = Size::new(engine.cell_width(), engine.cell_height());
-    console_log(&format!(
-        "[y901] new font metrics: cell_w={}, cell_h={} (旧格子 8x16, 回退 {})",
-        real_cell.w,
-        real_cell.h,
-        fallbacks.len()
-    ));
+fn parse_font_role(value: u8) -> Result<FontRole, JsValue> {
+    match value {
+        0 => Ok(FontRole::Primary),
+        1 => Ok(FontRole::Fallback),
+        other => Err(font_js_error(format!(
+            "无效字体角色 {other}（0=Primary, 1=Fallback）"
+        ))),
+    }
+}
 
-    let mut s = entry
+fn parse_font_weight(value: u16) -> Result<FontWeight, JsValue> {
+    FontWeight::new(value).ok_or_else(|| font_js_error(format!("无效字重 {value}（1..=1000）")))
+}
+
+fn validate_font_family(family: &str) -> Result<FontFamily, JsValue> {
+    if family.trim().is_empty() {
+        return Err(font_js_error("字体族名不能为空"));
+    }
+    Ok(FontFamily::new(family))
+}
+
+/// 把注册表当前状态同步到后端；仅在上下文 revision 实际变化时重排并整窗失效。
+///
+/// 返回 `true` 表示字体环境实际变化并已完成重排。
+fn apply_font_registry(entry: &RuntimeEntry) -> Result<bool, JsValue> {
+    let mut state = entry
         .state
         .try_borrow_mut()
         .map_err(|_| JsValue::from_str("Y901: 状态被重入借用"))?;
+    let mut fonts = entry
+        .fonts
+        .try_borrow_mut()
+        .map_err(|_| JsValue::from_str("Y901: 字体注册表被重入借用"))?;
+    let before = state.soft.font_context().revision();
+    let (size_px, cell) = wasm_font_size_and_cell(state.soft.dpi_scale());
+    let after = fonts
+        .sync_to(&mut state.soft, size_px, cell)
+        .map_err(font_js_error)?;
+    if after == before {
+        return Ok(false);
+    }
+    let cell = state.soft.cell_size();
+    console_log(&format!(
+        "[y901] font metrics: cell_w={}, cell_h={} (revision {})",
+        cell.w,
+        cell.h,
+        after.get()
+    ));
+    let WasmState {
+        canvas, soft, tree, ..
+    } = &mut *state;
+    if let Some(tree) = tree.as_mut() {
+        tree.clear_layout_cache();
+        let (w, h) = (canvas.width(), canvas.height());
+        tree.layout(Size::new(w as f32, h as f32), soft);
+        tree.invalidate_all();
+    }
+    Ok(true)
+}
 
-    // **用真字体的格子尺寸**，而不是沿用零字形时代的 8x16。
-    {
-        let WasmState {
-            canvas, soft, tree, ..
-        } = &mut *s;
-        soft.set_font(Box::new(engine), real_cell);
-        // **必须重排**：布局仍按旧行高算的话，字形会上溢出父容器并被削顶。
-        if let Some(tree) = tree.as_mut() {
-            // **关键**：字体度量变了但视口没变，`layout()` 不会失效缓存 → 必须手动清。
-            tree.clear_layout_cache();
-            let (w, h) = (canvas.width(), canvas.height());
-            tree.layout(Size::new(w as f32, h as f32), soft);
-            tree.invalidate_all();
-        }
+fn install_primary(
+    entry: &RuntimeEntry,
+    bytes: Vec<u8>,
+    face_index: Option<u32>,
+) -> Result<(), JsValue> {
+    let changed = entry
+        .fonts
+        .borrow_mut()
+        .set_primary(bytes, face_index)
+        .map_err(font_js_error)?;
+    if changed {
+        apply_font_registry(entry)?;
     }
     Ok(())
+}
+
+fn install_fallback(
+    entry: &RuntimeEntry,
+    bytes: Vec<u8>,
+    face_index: Option<u32>,
+) -> Result<(), JsValue> {
+    let bytes_len = bytes.len();
+    let changed = entry
+        .fonts
+        .borrow_mut()
+        .add_fallback(bytes, face_index)
+        .map_err(font_js_error)?;
+    if !changed {
+        console_log(&format!(
+            "[y901] 回退字体已在链中（{bytes_len} 字节，face={}）；忽略重复加载",
+            face_index.unwrap_or(0)
+        ));
+        return Ok(());
+    }
+    if !apply_font_registry(entry)? {
+        console_log(&format!(
+            "[y901] 回退字体已缓存（{bytes_len} 字节，face={}）；等待主字体加载",
+            face_index.unwrap_or(0)
+        ));
+    }
+    Ok(())
+}
+
+fn register_font_in(
+    entry: &RuntimeEntry,
+    family: &str,
+    weight: u16,
+    style: u8,
+    role: u8,
+    face_index: Option<u32>,
+    bytes: Vec<u8>,
+) -> Result<u32, JsValue> {
+    let family = validate_font_family(family)?;
+    let spec = FontRegistrationSpec {
+        family,
+        weight: parse_font_weight(weight)?,
+        style: parse_font_style(style)?,
+        role: parse_font_role(role)?,
+        face_index,
+    };
+    let id = entry
+        .fonts
+        .borrow_mut()
+        .register(spec, bytes)
+        .map_err(font_js_error)?;
+    apply_font_registry(entry)?;
+    Ok(id.get())
+}
+
+fn replace_font_in(
+    entry: &RuntimeEntry,
+    registration_id: u32,
+    family: &str,
+    weight: u16,
+    style: u8,
+    role: u8,
+    face_index: Option<u32>,
+    bytes: Vec<u8>,
+) -> Result<(), JsValue> {
+    let id = FontRegistrationId::from_raw(registration_id)
+        .ok_or_else(|| font_js_error("注册句柄 0 无效"))?;
+    let family = validate_font_family(family)?;
+    let spec = FontRegistrationSpec {
+        family,
+        weight: parse_font_weight(weight)?,
+        style: parse_font_style(style)?,
+        role: parse_font_role(role)?,
+        face_index,
+    };
+    let changed = entry
+        .fonts
+        .borrow_mut()
+        .replace(id, spec, bytes)
+        .map_err(font_js_error)?;
+    if changed {
+        apply_font_registry(entry)?;
+    }
+    Ok(())
+}
+
+fn unregister_font_in(entry: &RuntimeEntry, registration_id: u32) -> Result<(), JsValue> {
+    let id = FontRegistrationId::from_raw(registration_id)
+        .ok_or_else(|| font_js_error("注册句柄 0 无效"))?;
+    let changed = entry
+        .fonts
+        .borrow_mut()
+        .unregister(id)
+        .map_err(font_js_error)?;
+    if changed {
+        apply_font_registry(entry)?;
+    }
+    Ok(())
+}
+
+fn clear_fonts_in(entry: &RuntimeEntry) -> Result<(), JsValue> {
+    let changed = entry.fonts.borrow_mut().clear();
+    if changed {
+        apply_font_registry(entry)?;
+    }
+    Ok(())
+}
+
+/// 真字体就绪回调（旧单实例入口；作用于默认实例，face 0）。
+#[wasm_bindgen]
+pub fn y901_font_loaded(bytes: Vec<u8>) -> Result<(), JsValue> {
+    let entry = primary_runtime()?;
+    install_primary(&entry, bytes, None)
+}
+
+/// 按实例安装真字体（face 0）。多 canvas 页面应分别调用，避免只更新其中一个。
+#[wasm_bindgen]
+pub fn y901_font_loaded_for(instance_id: &str, bytes: Vec<u8>) -> Result<(), JsValue> {
+    let entry = runtime_by_id(instance_id)?;
+    install_primary(&entry, bytes, None)
+}
+
+/// 默认实例安装主字体，并显式指定 TTC/OTC collection face index。
+#[wasm_bindgen]
+pub fn y901_font_loaded_with_face(bytes: Vec<u8>, face_index: Option<u32>) -> Result<(), JsValue> {
+    let entry = primary_runtime()?;
+    install_primary(&entry, bytes, face_index)
+}
+
+/// 按实例安装主字体，并显式指定可选 collection face index。
+#[wasm_bindgen]
+pub fn y901_font_loaded_with_face_for(
+    instance_id: &str,
+    bytes: Vec<u8>,
+    face_index: Option<u32>,
+) -> Result<(), JsValue> {
+    let entry = runtime_by_id(instance_id)?;
+    install_primary(&entry, bytes, face_index)
+}
+
+/// 字体回退就绪回调（默认实例，face 0）。
+///
+/// 回退字体允许先于主字体加载；尚无主字体时先缓存，待主字体到达后统一提交。
+#[wasm_bindgen]
+pub fn y901_font_fallback_loaded(bytes: Vec<u8>) -> Result<(), JsValue> {
+    let entry = primary_runtime()?;
+    install_fallback(&entry, bytes, None)
+}
+
+/// 按实例安装回退字体（face 0）。
+#[wasm_bindgen]
+pub fn y901_font_fallback_loaded_for(instance_id: &str, bytes: Vec<u8>) -> Result<(), JsValue> {
+    let entry = runtime_by_id(instance_id)?;
+    install_fallback(&entry, bytes, None)
+}
+
+/// 默认实例安装回退字体，并显式指定可选 collection face index。
+#[wasm_bindgen]
+pub fn y901_font_fallback_loaded_with_face(
+    bytes: Vec<u8>,
+    face_index: Option<u32>,
+) -> Result<(), JsValue> {
+    let entry = primary_runtime()?;
+    install_fallback(&entry, bytes, face_index)
+}
+
+/// 按实例安装回退字体，并显式指定可选 collection face index。
+#[wasm_bindgen]
+pub fn y901_font_fallback_loaded_with_face_for(
+    instance_id: &str,
+    bytes: Vec<u8>,
+    face_index: Option<u32>,
+) -> Result<(), JsValue> {
+    let entry = runtime_by_id(instance_id)?;
+    install_fallback(&entry, bytes, face_index)
+}
+
+/// 在默认实例显式注册一个字体 face，返回非零注册句柄。
+///
+/// `style`: 0=Normal / 1=Italic / 2=Oblique；`role`: 0=Primary / 1=Fallback。
+#[wasm_bindgen]
+pub fn y901_font_register(
+    family: &str,
+    weight: u16,
+    style: u8,
+    role: u8,
+    face_index: Option<u32>,
+    bytes: Vec<u8>,
+) -> Result<u32, JsValue> {
+    let entry = primary_runtime()?;
+    register_font_in(&entry, family, weight, style, role, face_index, bytes)
+}
+
+/// 按实例显式注册一个字体 face，返回非零注册句柄。
+#[wasm_bindgen]
+pub fn y901_font_register_for(
+    instance_id: &str,
+    family: &str,
+    weight: u16,
+    style: u8,
+    role: u8,
+    face_index: Option<u32>,
+    bytes: Vec<u8>,
+) -> Result<u32, JsValue> {
+    let entry = runtime_by_id(instance_id)?;
+    register_font_in(&entry, family, weight, style, role, face_index, bytes)
+}
+
+/// 替换默认实例的一个已注册 face（相同字节复用资源身份）。
+#[wasm_bindgen]
+pub fn y901_font_replace(
+    registration_id: u32,
+    family: &str,
+    weight: u16,
+    style: u8,
+    role: u8,
+    face_index: Option<u32>,
+    bytes: Vec<u8>,
+) -> Result<(), JsValue> {
+    let entry = primary_runtime()?;
+    replace_font_in(
+        &entry,
+        registration_id,
+        family,
+        weight,
+        style,
+        role,
+        face_index,
+        bytes,
+    )
+}
+
+/// 按实例替换一个已注册 face。
+#[wasm_bindgen]
+pub fn y901_font_replace_for(
+    instance_id: &str,
+    registration_id: u32,
+    family: &str,
+    weight: u16,
+    style: u8,
+    role: u8,
+    face_index: Option<u32>,
+    bytes: Vec<u8>,
+) -> Result<(), JsValue> {
+    let entry = runtime_by_id(instance_id)?;
+    replace_font_in(
+        &entry,
+        registration_id,
+        family,
+        weight,
+        style,
+        role,
+        face_index,
+        bytes,
+    )
+}
+
+/// 注销默认实例的一个注册 face；句柄不存在时无操作。
+#[wasm_bindgen]
+pub fn y901_font_unregister(registration_id: u32) -> Result<(), JsValue> {
+    let entry = primary_runtime()?;
+    unregister_font_in(&entry, registration_id)
+}
+
+/// 按实例注销一个注册 face；句柄不存在时无操作。
+#[wasm_bindgen]
+pub fn y901_font_unregister_for(instance_id: &str, registration_id: u32) -> Result<(), JsValue> {
+    let entry = runtime_by_id(instance_id)?;
+    unregister_font_in(&entry, registration_id)
+}
+
+/// 清空默认实例的全部显式字体注册；回到不可见占位字形。
+#[wasm_bindgen]
+pub fn y901_font_clear() -> Result<(), JsValue> {
+    let entry = primary_runtime()?;
+    clear_fonts_in(&entry)
+}
+
+/// 按实例清空全部显式字体注册；回到不可见占位字形。
+#[wasm_bindgen]
+pub fn y901_font_clear_for(instance_id: &str) -> Result<(), JsValue> {
+    let entry = runtime_by_id(instance_id)?;
+    clear_fonts_in(&entry)
 }

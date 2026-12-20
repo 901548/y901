@@ -320,7 +320,7 @@ pub struct WebGlContextStatus {
 struct BlitResources {
     program: WebGlProgram,
     vertex_array: WebGlVertexArrayObject,
-    _buffer: WebGlBuffer,
+    buffer: WebGlBuffer,
     texture: WebGlTexture,
 }
 
@@ -711,6 +711,33 @@ impl WebGlRenderer {
     }
 }
 
+fn delete_gl_resources(gl: &WebGl2RenderingContext, resources: GlResources) {
+    let GlResources { blit, scene } = resources;
+    gl.delete_texture(&blit.texture);
+    gl.delete_buffer(&blit.buffer);
+    gl.delete_vertex_array(&blit.vertex_array);
+    gl.delete_program(&blit.program);
+    if let Some(scene) = scene {
+        for texture in scene.images.into_values() {
+            gl.delete_texture(&texture);
+        }
+        gl.delete_texture(&scene.atlas);
+        gl.delete_buffer(&scene.buffer);
+        gl.delete_vertex_array(&scene.vertex_array);
+        gl.delete_program(&scene.program);
+    }
+}
+
+impl Drop for WebGlRenderer {
+    fn drop(&mut self) {
+        if let Some(resources) = self.resources.take() {
+            if !self.gl.is_context_lost() {
+                delete_gl_resources(&self.gl, resources);
+            }
+        }
+    }
+}
+
 fn link_program(
     gl: &WebGl2RenderingContext,
     vertex_source: &str,
@@ -821,7 +848,7 @@ fn create_blit_resources(gl: &WebGl2RenderingContext) -> Result<BlitResources, S
     Ok(BlitResources {
         program,
         vertex_array,
-        _buffer: buffer,
+        buffer,
         texture,
     })
 }
@@ -1140,5 +1167,31 @@ mod tests {
             body.contains("gl.delete_shader(&vertex);"),
             "片元 shader 编译失败路径必须删除顶点 shader"
         );
+    }
+
+    #[test]
+    fn renderer_drop_deletes_all_gl_resources() {
+        let src = include_str!("webgl.rs");
+        let cleanup_start = src
+            .find("fn delete_gl_resources")
+            .expect("delete_gl_resources 必须存在");
+        let start = src
+            .find("impl Drop for WebGlRenderer")
+            .expect("WebGlRenderer 必须实现 Drop");
+        let rest = &src[start..];
+        let end = rest.find("fn link_program").unwrap_or(rest.len());
+        let body = &rest[..end];
+        assert!(body.contains("delete_gl_resources(&self.gl, resources)"));
+        assert!(body.contains("!self.gl.is_context_lost()"));
+        let cleanup = &src[cleanup_start..start];
+        for call in [
+            "delete_texture",
+            "delete_buffer",
+            "delete_vertex_array",
+            "delete_program",
+        ] {
+            assert!(cleanup.contains(call), "Drop 路径必须释放 {call}");
+        }
+        assert!(cleanup.contains("scene.images.into_values()"));
     }
 }

@@ -25,6 +25,8 @@ pub struct ProgressBar {
     rect: Rect,
     /// 在 Flex 中的尺寸约束
     item: y901_ui::FlexItem,
+    /// 最近一次布局的 DPI 缩放。
+    scale: f32,
 }
 
 impl ProgressBar {
@@ -37,6 +39,7 @@ impl ProgressBar {
             show_text: false,
             rect: Rect::ZERO,
             item: y901_ui::FlexItem::default(),
+            scale: 1.0,
         }
     }
 
@@ -74,7 +77,7 @@ impl ProgressBar {
 
     /// 轨道矩形（垂直居中于自身矩形）。
     fn track(&self) -> Rect {
-        let h = TRACK_H.min(self.rect.h);
+        let h = (TRACK_H * self.scale).min(self.rect.h);
         Rect::new(
             self.rect.x,
             self.rect.y + (self.rect.h - h) * 0.5,
@@ -96,20 +99,22 @@ impl Widget for ProgressBar {
 
     fn measure(
         &mut self,
-        _m: &dyn TextMetrics,
+        m: &dyn TextMetrics,
         c: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        c.constrain(Size::new(c.max.w, TRACK_H))
+        self.scale = m.scale();
+        c.constrain(Size::new(c.max.w, TRACK_H * self.scale))
     }
 
     fn arrange(
         &mut self,
         rect: Rect,
-        _m: &dyn TextMetrics,
+        m: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
+        self.scale = m.scale();
     }
 
     fn flex(&self) -> y901_ui::FlexItem {
@@ -131,15 +136,16 @@ impl Widget for ProgressBar {
         }
         let bg = ctx.theme().style(Role::PANEL, State::Normal);
         let fg = ctx.theme().style(Role::BUTTON, State::Selected);
+        let radius = RADIUS * self.scale;
 
         // 轨道
-        ctx.fill_round_rect(track, bg.bg, RADIUS);
+        ctx.fill_round_rect(track, bg.bg, radius);
 
         // 进度：宽度 = value × 轨道宽。
         // value=0 时宽度为 0 → 直接跳过（画 0 宽矩形没有意义，还会在部分后端产生 1px 伪影）
         let w = track.w * self.value;
         if w > 0.0 {
-            ctx.fill_round_rect(Rect::new(track.x, track.y, w, track.h), fg.bg, RADIUS);
+            ctx.fill_round_rect(Rect::new(track.x, track.y, w, track.h), fg.bg, radius);
         }
 
         if self.show_text {
@@ -266,5 +272,36 @@ mod tests {
             px(&hi, 50, y),
             "value=-0.5 应 clamp 成空格"
         );
+    }
+
+    #[test]
+    fn track_height_scales_with_dpi() {
+        struct Metrics(f32);
+        impl TextMetrics for Metrics {
+            fn measure_text(&self, _: &str, _: &y901_ui::TextStyle) -> Size {
+                Size::ZERO
+            }
+            fn line_height(&self, _: &y901_ui::TextStyle) -> f32 {
+                14.0 * self.0
+            }
+            fn scale(&self) -> f32 {
+                self.0
+            }
+        }
+
+        let mut bar = ProgressBar::new("p", 0.5);
+        let mut cache = y901_ui::layout::LayoutCache::new();
+        let mut metrics = Metrics(1.5);
+        let measured = bar.measure(
+            &metrics,
+            Constraints::loose(Size::new(200.0, 100.0)),
+            &mut cache,
+        );
+        assert!((measured.h - 12.0).abs() < 0.01);
+        bar.arrange(Rect::new(0.0, 0.0, 200.0, 40.0), &metrics, &mut cache);
+        assert!((bar.track().h - 12.0).abs() < 0.01);
+        metrics.0 = 2.0;
+        bar.arrange(Rect::new(0.0, 0.0, 200.0, 40.0), &metrics, &mut cache);
+        assert!((bar.track().h - 16.0).abs() < 0.01);
     }
 }

@@ -550,11 +550,11 @@ fn build_shaped_layout_report_directional(
     // 若在这里再次 gate，`shaped_line_full_directional(.., Auto)` 会对纯
     // Latin 返回 None，与 SoftBackend 的行为分叉。
     if engine.font_context_identity().is_some() {
-        return y901_render::text::shape_text_by_cluster_with_direction_and_resolution(
+        return y901_render::text::shape_text_by_cluster_with_direction_and_resolution_at(
             text,
             px.max(1.0),
             direction,
-            |cluster| engine.resolve_cluster(cluster),
+            |range, _cluster| engine.resolve_cluster_in_text_directional(text, direction, range),
             |face| engine.shaping_face(face),
         );
     }
@@ -582,11 +582,11 @@ fn build_shaped_layout_report_with_runs(
     runs: &[y901_render::text::ShapingRun],
 ) -> Option<y901_render::text::ShapedRunsReport> {
     if engine.font_context_identity().is_some() {
-        return y901_render::text::shape_text_by_cluster_with_runs_and_resolution(
+        return y901_render::text::shape_text_by_cluster_with_runs_and_resolution_at(
             text,
             px.max(1.0),
             runs,
-            |cluster| engine.resolve_cluster(cluster),
+            |range, _cluster| engine.resolve_cluster_in_text_with_runs(text, runs, range),
             |face| engine.shaping_face(face),
         );
     }
@@ -800,6 +800,8 @@ fn create_shaping_engine(
     font: &y901_runtime::FontConfig,
     cell_w: f32,
     cell_h: f32,
+    font_context: &FontContext,
+    refresh_catalog: bool,
 ) -> Result<CreatedShapingEngine, String> {
     let requested = std::env::var("Y901_FONT").ok();
     if requested.as_deref() == Some("legacy") {
@@ -814,35 +816,25 @@ fn create_shaping_engine(
         });
     }
 
-    let path = crate::font_engine::resolve_font_path(font.family());
-    let built = crate::font_engine::load_font(&path).and_then(|data| {
-        crate::font_engine::MyFontEngine::new(data, font.size(), Size::new(cell_w, cell_h)).map(
-            |engine| {
-                engine.with_font_selection(
-                    y901_ui::FontFamily::new(font.family()),
-                    y901_ui::FontWeight::NORMAL,
-                    y901_ui::FontStyle::Normal,
-                )
-            },
-        )
-    });
+    let built = crate::backend::font::build_self_font_engine(
+        font_context,
+        font.family(),
+        font.size(),
+        Size::new(cell_w, cell_h),
+        refresh_catalog,
+    );
     match built {
-        Ok(mut engine) => {
-            let (fallback_count, fallback_candidates) =
-                register_platform_fallbacks(&mut engine, &path);
+        Ok(built) => {
             eprintln!(
                 "[y901] 字形引擎：自研 MyFontEngine（feature shaping；\
-                 Y901_FONT={:?}，字体 {}，回退面 {}）",
-                requested, path, fallback_count
+                 Y901_FONT={:?}，字体 {}，来源 {}，回退面 {}）",
+                requested,
+                font.family(),
+                built.source.name(),
+                built.engine.fallback_count()
             );
-            if fallback_count == 0 && fallback_candidates > 0 {
-                eprintln!(
-                    "[y901] shaping 已发现 {fallback_candidates} 个平台回退字体候选，\
-                     但没有一个成功注册；主字体缺失的复杂字形将显示为缺字"
-                );
-            }
             Ok(CreatedShapingEngine {
-                engine: Box::new(engine),
+                engine: Box::new(built.engine),
                 status: ShapingEngineStatus::SelfEngine,
                 fallback_reason: None,
             })
@@ -860,41 +852,6 @@ fn create_shaping_engine(
             })
         }
     }
-}
-
-/// 把平台候选字体注册为自研引擎的回退面。
-///
-/// `shape_text_by_cluster` 按 `face_for_cluster` 的结果分段，并从
-/// `GlyphKey.face` 取对应字体字节。只加载主字体而没有回退链时，主字体缺阿拉伯/
-/// 印度语系字形就只能得到 `.notdef`；因此 shaping 启动路径必须把
-/// `platform_fallback_paths()` 真正注册进去。
-///
-/// 返回 `(成功注册数, 实际尝试的候选数)`。候选文件存在但读取/解析失败只跳过，
-/// 不阻止后端启动；启动日志会记录注册结果。
-#[cfg(feature = "shaping")]
-fn register_platform_fallbacks(
-    engine: &mut crate::font_engine::MyFontEngine,
-    primary_path: &str,
-) -> (usize, usize) {
-    let mut added = 0usize;
-    let mut tried = 0usize;
-    for path in crate::font_engine::platform_fallback_paths() {
-        if path == primary_path {
-            continue;
-        }
-        tried += 1;
-        match crate::font_engine::load_font(&path) {
-            Ok(data) => {
-                if engine.push_fallback(data) {
-                    added += 1;
-                } else {
-                    eprintln!("[y901] shaping 回退字体解析失败，已跳过：{path}");
-                }
-            }
-            Err(err) => eprintln!("[y901] shaping 回退字体读取失败，已跳过：{err}"),
-        }
-    }
-    (added, tried)
 }
 
 /// D3D11 渲染后端：持有设备、交换链与实例缓冲；它不认识 UI 树，只认实例。
@@ -1060,11 +1017,10 @@ impl D3dBackend {
         let image_marks: Vec<(usize, usize, u64)> = Vec::new();
         // 字号是全局的（不支持富文本）：cell 尺寸由字号推出，见 cell_metrics_for。
         let (cell_w, cell_h) = crate::backend::font::cell_metrics_for(font.size());
-        let font_context =
-            FontContext::new().map_err(|error| format!("字体上下文初始化失败：{error}"))?;
+        let font_context = crate::backend::font::new_font_context()?;
         #[cfg(feature = "shaping")]
         let (text, engine_name, shaping_status) = {
-            let created = create_shaping_engine(font, cell_w, cell_h)?;
+            let created = create_shaping_engine(font, cell_w, cell_h, &font_context, true)?;
             (created.engine, created.status.name(), created.status)
         };
         #[cfg(not(feature = "shaping"))]
@@ -1076,19 +1032,21 @@ impl D3dBackend {
                 .unwrap_or(false);
             let (text, engine_name): (Box<dyn crate::backend::font::FontEngine>, &str) =
                 if want_self {
-                    match crate::font_engine::MyFontEngine::new(
-                        crate::font_engine::load_font(&crate::font_engine::resolve_font_path(
-                            font.family(),
-                        ))
-                        .unwrap_or_default(),
+                    match crate::backend::font::build_self_font_engine(
+                        &font_context,
+                        font.family(),
                         font.size(),
                         Size::new(cell_w, cell_h),
+                        true,
                     ) {
-                        Ok(e) => {
+                        Ok(built) => {
                             eprintln!(
-                                "[y901] 字形引擎：自研 MyFontEngine（ttf-parser + CPU 光栅化）"
+                                "[y901] 字形引擎：自研 MyFontEngine（ttf-parser + CPU 光栅化），\
+                                 来源 {}，回退面 {}",
+                                built.source.name(),
+                                built.engine.fallback_count()
                             );
-                            (Box::new(e), "self")
+                            (Box::new(built.engine), "self")
                         }
                         Err(err) => {
                             eprintln!("[y901] 自研引擎初始化失败（{err}），回退 DirectWrite");
@@ -1269,7 +1227,9 @@ impl D3dBackend {
         context_changed: bool,
     ) -> Result<(), String> {
         let (cell_w, cell_h) = crate::backend::font::cell_metrics_for(font.size());
-        let created = create_shaping_engine(font, cell_w, cell_h)?;
+        let revision_before = self.font_context.revision();
+        let created =
+            create_shaping_engine(font, cell_w, cell_h, &self.font_context, context_changed)?;
         if let Some(err) =
             runtime_fallback_error(created.status, created.fallback_reason.as_deref())
         {
@@ -1284,7 +1244,7 @@ impl D3dBackend {
         self.cell = Size::new(cell_w, cell_h);
         self.font_revision = self.font_revision.wrapping_add(1);
         self.shaped_layouts.clear();
-        if context_changed {
+        if context_changed && self.font_context.revision() == revision_before {
             self.note_font_content_changed();
         }
         Ok(())
@@ -1330,7 +1290,7 @@ impl D3dBackend {
         // **基座裁剪 = 客户区**：之后所有 fill_rect / 字形都必须落在窗口内。
         // 少了这一层，组件只要把内容画到负坐标（例如终端多算了一行），
         // 就会画到窗口标题栏缝隙里。
-        self.state.clear_clips();
+        self.state.clear_frame_stacks();
         self.state
             .push_clip(Rect::new(0.0, 0.0, self.viewport.w, self.viewport.h));
         self.text.begin_frame();
@@ -1865,10 +1825,12 @@ impl D3dBackend {
         );
         let (cell_w, cell_h) = y901_render::cell_metrics_for(px_final);
         let ascent = y901_render::ascent_at_size(self.text.ascent(), self.text.size_px(), px_final);
+        let visible_end = text.trim_end().len();
 
         let mut pen_x = origin.x;
         let start = pen_x;
-        for ch in text.chars() {
+        for (byte, ch) in text.char_indices() {
+            let visible = byte < visible_end;
             // 格数的**唯一来源**是 `y901_core::char_width`（经 `cell_span`），
             // **不做二次加工**；`span = 0` 时仍绘制字形、推进 0。
             let span = self.text.cell_span(ch) as f32;
@@ -1880,9 +1842,20 @@ impl D3dBackend {
                     pen_x, origin.y, span, ch, style.fg, style.bold, px_final, ascent, cell_w,
                 );
             }
-            if style.underline {
+            if style.underline && visible {
                 self.fill_rect(
                     Rect::new(pen_x, origin.y + cell_h - 2.0, span * cell_w, 1.0),
+                    style.fg,
+                );
+            }
+            if style.strike_through && visible {
+                self.fill_rect(
+                    Rect::new(
+                        pen_x,
+                        origin.y + y901_render::strike_through_y(cell_h),
+                        span * cell_w,
+                        1.0,
+                    ),
                     style.fg,
                 );
             }
@@ -1929,7 +1902,7 @@ impl D3dBackend {
             direction,
             self.font_context.generation(),
         )?;
-        Some(self.paint_shaped_layout(origin, style, px_final, &layout))
+        Some(self.paint_shaped_layout(origin, text, style, px_final, &layout))
     }
 
     #[cfg(feature = "shaping")]
@@ -1950,13 +1923,14 @@ impl D3dBackend {
             &shaping_runs,
             self.font_context.generation(),
         )?;
-        Some(self.paint_shaped_layout(origin, style, px_final, &layout))
+        Some(self.paint_shaped_layout(origin, text, style, px_final, &layout))
     }
 
     #[cfg(feature = "shaping")]
     fn paint_shaped_layout(
         &mut self,
         origin: Pos,
+        text: &str,
         style: &TextStyle,
         px_final: f32,
         layout: &CachedShapedLayout,
@@ -1971,10 +1945,27 @@ impl D3dBackend {
             self.fill_rect_device(Rect::new(mapped.x, mapped.y, box_w, cell_h), style.bg);
         }
         if style.underline {
-            self.fill_rect_device(
-                Rect::new(mapped.x, mapped.y + cell_h - 2.0, box_w, 1.0),
-                style.fg,
-            );
+            let decoration_w = layout.layout.decoration_width(text);
+            if decoration_w > 0.0 {
+                self.fill_rect_device(
+                    Rect::new(mapped.x, mapped.y + cell_h - 2.0, decoration_w, 1.0),
+                    style.fg,
+                );
+            }
+        }
+        if style.strike_through {
+            let decoration_w = layout.layout.decoration_width(text);
+            if decoration_w > 0.0 {
+                self.fill_rect_device(
+                    Rect::new(
+                        mapped.x,
+                        mapped.y + y901_render::strike_through_y(cell_h),
+                        decoration_w,
+                        1.0,
+                    ),
+                    style.fg,
+                );
+            }
         }
 
         for glyph in &layout.layout.glyphs {
@@ -2600,6 +2591,13 @@ impl TextMetrics for D3dBackend {
             0,
         )
     }
+
+    fn line_font_metrics(&self, text: &str, style: &TextStyle) -> FontMetrics {
+        let px =
+            y901_render::physical_text_px(style.size, self.text.size_px(), self.dpi_scale, 1.0);
+        let primary = self.font_metrics(style);
+        y901_render::font::line_font_metrics_for_engine(self.text.as_ref(), text, primary, px)
+    }
 }
 
 /// 逐字符光标 X 的默认算法（与 `TextMetrics::caret_x` 的默认实现同口径）。
@@ -2852,9 +2850,11 @@ impl RenderCtx for D3dBackend {
         let Some(r) = self.clip_of(rect) else {
             return;
         };
-        self.push_instance(Instance::gradient_rect(
+        self.push_instance(Instance::gradient_rect_with_basis(
             [r.x, r.y],
             [r.w, r.h],
+            [rect.x, rect.y],
+            [rect.w, rect.h],
             [from.r, from.g, from.b, from.a],
             [to.r, to.g, to.b, to.a],
             [dir.0, dir.1],
@@ -2898,21 +2898,38 @@ impl RenderCtx for D3dBackend {
         dir: (f32, f32),
         radius: f32,
     ) {
+        let rect = self.map_rect(rect);
+        let radius = if self.state.transforms_empty() {
+            radius
+        } else {
+            radius * self.current_scale()
+        };
         let Some(r) = self.clip_of(rect) else {
             return;
         };
         if radius <= 0.5 {
-            self.fill_gradient_rect_dir(r, from, to, dir);
+            self.push_instance(Instance::gradient_rect_with_basis(
+                [r.x, r.y],
+                [r.w, r.h],
+                [rect.x, rect.y],
+                [rect.w, rect.h],
+                [from.r, from.g, from.b, from.a],
+                [to.r, to.g, to.b, to.a],
+                [dir.0, dir.1],
+            ));
             return;
         }
-        self.push_instance(Instance::gradient_round_rect(
+        let mut inst = Instance::gradient_rect_with_basis(
             [r.x, r.y],
             [r.w, r.h],
+            [rect.x, rect.y],
+            [rect.w, rect.h],
             [from.r, from.g, from.b, from.a],
             [to.r, to.g, to.b, to.a],
             [dir.0, dir.1],
-            radius,
-        ));
+        );
+        inst.params = [radius.clamp(0.0, r.w.min(r.h) * 0.5), 1.0, 0.0, 1.0];
+        self.push_instance(inst);
     }
 
     /// 圆角描边：GPU SDF 单实例（`|d| <= width/2` 的轮廓带）。
@@ -2951,6 +2968,10 @@ impl RenderCtx for D3dBackend {
     }
 
     fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
+        if !width.is_finite() || width <= 0.0 || rect.is_empty() {
+            return;
+        }
+        let width = width.max(1.0);
         self.fill_rect(Rect::new(rect.x, rect.y, rect.w, width), color);
         self.fill_rect(
             Rect::new(rect.x, rect.bottom() - width, rect.w, width),
@@ -2983,8 +3004,10 @@ impl RenderCtx for D3dBackend {
             color: style.fg,
             bold: style.bold,
         };
+        let visible_end = text.trim_end().len();
         let mut pen_x = origin.x;
-        for ch in text.chars() {
+        for (byte, ch) in text.char_indices() {
+            let visible = byte < visible_end;
             // 格数只有一个来源（`y901_core::char_width` 经 `cell_span`），不做二次加工；
             // `span = 0` 时仍绘制字形、推进 0（组合字符需叠在前字上）。
             let span = self.text.cell_span(ch) as f32;
@@ -2998,9 +3021,20 @@ impl RenderCtx for D3dBackend {
             if ch != ' ' {
                 self.push_glyph(pen_x, origin.y, span, ch, &run);
             }
-            if style.underline {
+            if style.underline && visible {
                 self.fill_rect(
                     Rect::new(pen_x, origin.y + self.cell.h - 2.0, span * self.cell.w, 1.0),
+                    style.fg,
+                );
+            }
+            if style.strike_through && visible {
+                self.fill_rect(
+                    Rect::new(
+                        pen_x,
+                        origin.y + y901_render::strike_through_y(self.cell.h),
+                        span * self.cell.w,
+                        1.0,
+                    ),
                     style.fg,
                 );
             }
@@ -3478,6 +3512,45 @@ mod gfx_layout_tests {
         assert_eq!(b.color_end, a.color_end, "渐变终点色必须逐字节传递");
         assert_eq!(b.gradient, a.gradient, "渐变参数必须逐字节传递");
         assert_eq!(b.params, a.params, "圆角参数必须逐字节传递");
+    }
+
+    #[test]
+    fn clipped_gradient_instance_keeps_original_basis_phase() {
+        let inst = super::Instance::gradient_rect_with_basis(
+            [50.0, 0.0],
+            [50.0, 100.0],
+            [0.0, 0.0],
+            [100.0, 100.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [1.0, 0.0],
+        );
+        assert_eq!(inst.pos, [50.0, 0.0]);
+        assert_eq!(inst.size, [50.0, 100.0]);
+        assert!((inst.gradient[0] - 0.01).abs() < 1e-6);
+        assert!((inst.gradient[3] - 0.5).abs() < 1e-6);
+        assert!((inst.pos[0] * inst.gradient[0] + inst.gradient[3] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn clipped_gradient_round_instance_keeps_basis_and_radius() {
+        let mut inst = super::Instance::gradient_rect_with_basis(
+            [50.0, 0.0],
+            [50.0, 100.0],
+            [0.0, 0.0],
+            [100.0, 100.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [1.0, 0.0],
+        );
+        inst.params = [
+            12.0_f32.clamp(0.0, 50.0_f32.min(100.0) * 0.5),
+            1.0,
+            0.0,
+            1.0,
+        ];
+        assert!((inst.gradient[3] - 0.5).abs() < 1e-6);
+        assert_eq!(inst.params[0], 12.0);
     }
 }
 

@@ -76,6 +76,7 @@ pub struct Slider {
     change_command: Option<y901_ui::Command>,
     rect: Rect,
     focused: bool,
+    hovered: bool,
     dragging: bool,
     item: y901_ui::FlexItem,
 }
@@ -94,6 +95,7 @@ impl Slider {
             change_command: None,
             rect: Rect::ZERO,
             focused: false,
+            hovered: false,
             dragging: false,
             item: y901_ui::FlexItem::default(),
         }
@@ -294,11 +296,16 @@ impl Widget for Slider {
             return EventResult::Ignored;
         }
         match event {
-            UiEvent::MouseDown { pos, .. } => {
+            UiEvent::MouseDown {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } => {
                 if !self.rect.contains(*pos) {
                     return EventResult::Ignored;
                 }
                 ctx.request_focus(self.id.clone());
+                self.hovered = true;
                 // 点在滑块上 → 拖动模式；点在轨道上 → 直接跳转并进入拖动
                 // （跳转后再拖是滑块的常见手感，用户不必再按一次）
                 self.dragging = true;
@@ -310,18 +317,40 @@ impl Widget for Slider {
                 EventResult::Redraw
             }
             UiEvent::MouseMove { pos } => {
-                if !self.dragging {
-                    return EventResult::Ignored;
+                if self.dragging {
+                    self.set_value_from_input(ctx, self.value_at(pos.x, ctx.scale()));
+                    return EventResult::Redraw;
                 }
-                self.set_value_from_input(ctx, self.value_at(pos.x, ctx.scale()));
-                EventResult::Redraw
+                let hovered = self.rect.contains(*pos);
+                if hovered == self.hovered {
+                    EventResult::Ignored
+                } else {
+                    self.hovered = hovered;
+                    EventResult::Redraw
+                }
             }
-            UiEvent::MouseUp { .. } => {
+            UiEvent::MouseLeave => {
+                if self.hovered {
+                    self.hovered = false;
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            UiEvent::MouseUp { pos, .. } => {
                 if self.dragging {
                     self.dragging = false;
-                    return EventResult::Handled;
+                    ctx.release_pointer_capture();
+                    self.hovered = self.rect.contains(*pos);
+                    return EventResult::Redraw;
                 }
-                EventResult::Ignored
+                let hovered = self.rect.contains(*pos);
+                if hovered == self.hovered {
+                    EventResult::Ignored
+                } else {
+                    self.hovered = hovered;
+                    EventResult::Redraw
+                }
             }
             UiEvent::Focus(focused) => {
                 self.focused = *focused;
@@ -399,14 +428,18 @@ impl Widget for Slider {
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
-        let normal = ctx.theme().style(
-            Role::BUTTON,
-            if self.disabled {
-                State::Disabled
-            } else {
-                State::Normal
-            },
-        );
+        let visual_state = if self.disabled {
+            State::Disabled
+        } else if self.dragging {
+            State::Pressed
+        } else if self.focused {
+            State::Focused
+        } else if self.hovered {
+            State::Hovered
+        } else {
+            State::Normal
+        };
+        let normal = ctx.theme().style(Role::BUTTON, visual_state);
         let accent = ctx.theme().style(Role::BUTTON, State::Selected);
         let track = self.track(ctx.scale());
         if track.w <= 0.0 {
@@ -427,10 +460,8 @@ impl Widget for Slider {
 
         // 滑块：外圈边框 + 内圆，焦点时边框用焦点色
         let thumb = self.thumb(ctx.scale());
-        let border = if self.disabled {
+        let border = if self.disabled || matches!(visual_state, State::Focused | State::Pressed) {
             normal.fg
-        } else if self.focused || self.dragging {
-            ctx.theme().style(Role::BUTTON, State::Focused).fg
         } else {
             accent.bg
         };
@@ -608,6 +639,223 @@ mod tests {
         );
         assert!((sl.value() - 0.25).abs() < 1e-6);
         assert_slider_command(&drag_ctx, sl.value() as f64);
+    }
+
+    #[test]
+    fn pointer_press_drag_release_manage_capture_and_hover() {
+        use y901_ui::{MouseButton, PointerCapture};
+
+        let mut sl = Slider::new("s", 0.25);
+        sl.rect = Rect::new(0.0, 0.0, 100.0, 20.0);
+
+        let mut hover_ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        assert_eq!(
+            sl.event(
+                &mut hover_ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(50.0, 10.0),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            sl.event(
+                &mut hover_ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(50.0, 10.0),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            sl.event(&mut hover_ctx, &UiEvent::MouseLeave),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            sl.event(&mut hover_ctx, &UiEvent::MouseLeave),
+            EventResult::Ignored
+        );
+
+        let mut right_ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        assert_eq!(
+            sl.event(
+                &mut right_ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(25.0, 10.0),
+                    button: MouseButton::Right,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored,
+            "右键不得拖动滑杆"
+        );
+        assert!(
+            right_ctx.pointer_capture.is_none(),
+            "未激活按压不得捕获指针"
+        );
+        assert!((sl.value() - 0.25).abs() < 1e-6);
+
+        let mut down_ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        assert_eq!(
+            sl.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(25.0, 10.0),
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!((sl.value() - 0.25).abs() < 1e-6);
+        assert_eq!(
+            down_ctx.pointer_capture,
+            Some(PointerCapture::Capture("s".to_string()))
+        );
+        assert_eq!(down_ctx.focus_request.as_deref(), Some("s"));
+
+        let mut drag_ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        assert_eq!(
+            sl.event(
+                &mut drag_ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(150.0, 50.0),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(
+            (sl.value() - 1.0).abs() < 1e-6,
+            "捕获期间越界拖动仍应夹紧更新"
+        );
+
+        let mut leave_ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        let _ = sl.event(&mut leave_ctx, &UiEvent::MouseLeave);
+        let mut back_ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        assert_eq!(
+            sl.event(
+                &mut back_ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(50.0, 10.0),
+                }
+            ),
+            EventResult::Redraw,
+            "MouseLeave 不得取消已捕获的拖动"
+        );
+        assert!((sl.value() - 0.5).abs() < 1e-6);
+
+        let mut up_ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        assert_eq!(
+            sl.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(50.0, 10.0),
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(up_ctx.pointer_capture, Some(PointerCapture::Release));
+
+        let mut after_ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        assert_eq!(
+            sl.event(
+                &mut after_ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(150.0, 10.0),
+                }
+            ),
+            EventResult::Redraw,
+            "松开后移动只更新 hover，不得继续改值"
+        );
+        assert!((sl.value() - 0.5).abs() < 1e-6);
+
+        assert_eq!(
+            sl.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(20.0, 10.0),
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        sl.pointer_capture_lost();
+        let mut cancelled_ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        assert_eq!(
+            sl.event(
+                &mut cancelled_ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(150.0, 10.0),
+                }
+            ),
+            EventResult::Redraw,
+            "指针捕获丢失后移动应回到 hover 分支"
+        );
+        assert!(
+            (sl.value() - 0.2).abs() < 1e-6,
+            "捕获丢失后不得继续拖动改值"
+        );
+    }
+
+    #[test]
+    fn disabled_slider_ignores_pointer_keyboard_wheel_and_actions() {
+        let mut sl = Slider::new("s", 0.4).disabled(true);
+        sl.rect = Rect::new(0.0, 0.0, 100.0, 20.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+
+        assert_eq!(
+            sl.event(
+                &mut ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(80.0, 10.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            sl.event(
+                &mut ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(90.0, 10.0),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            sl.event(&mut ctx, &key(Key::Right, false, false)),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            sl.event(
+                &mut ctx,
+                &UiEvent::Wheel {
+                    delta: 120.0,
+                    pos: Pos::new(20.0, 10.0),
+                    mods: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            sl.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "step".to_string(),
+                    args: y901_ui::json::Json::obj().set("delta", 1.0),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(ctx.pointer_capture.is_none());
+        assert!(ctx.focus_request.is_none());
+        assert!(ctx.commands.is_empty());
+        assert!((sl.value() - 0.4).abs() < 1e-6);
+        assert!(sl.semantics().disabled);
     }
 
     #[test]

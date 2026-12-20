@@ -81,12 +81,13 @@ impl InvalidationHandle {
     /// 不保证与 `invalidate` 的先后顺序以外的任何语义。
     #[doc(hidden)]
     pub fn drain(&self) -> Vec<PendingInvalidation> {
-        self.woken.store(false, Ordering::Relaxed);
         let mut queue = self
             .pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::mem::take(&mut *queue)
+        let out = std::mem::take(&mut *queue);
+        self.woken.store(false, Ordering::Relaxed);
+        out
     }
 
     /// 当前是否有未处理的请求（诊断用；**不要**用它替代 `drain`——两者之间有竞态）。
@@ -99,14 +100,74 @@ impl InvalidationHandle {
 
     /// 入队一条请求并置位 `woken`。
     fn push(&self, item: PendingInvalidation) {
-        {
-            let mut queue = self
-                .pending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            queue.push(item);
+        let mut queue = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match item {
+            PendingInvalidation::One(id) => {
+                // `All` 已覆盖任意单节点请求；重复 id 只保留一份。
+                if !queue
+                    .iter()
+                    .any(|pending| matches!(pending, PendingInvalidation::All))
+                    && !queue
+                        .iter()
+                        .any(|pending| matches!(pending, PendingInvalidation::One(existing) if existing == &id))
+                {
+                    queue.push(PendingInvalidation::One(id));
+                }
+            }
+            PendingInvalidation::All => {
+                if !queue
+                    .iter()
+                    .any(|pending| matches!(pending, PendingInvalidation::All))
+                {
+                    queue.clear();
+                    queue.push(PendingInvalidation::All);
+                }
+            }
         }
-        self.woken.store(true, Ordering::Relaxed);
+        if !queue.is_empty() {
+            self.woken.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// 取消一个尚未 drain 的单节点请求。
+    ///
+    /// 返回：`true` = 确实移除了至少一条匹配请求。若队列中已有 `All`，
+    /// 单节点请求本来就被它覆盖，返回 `false` 且不改变队列。
+    pub fn cancel(&self, id: &str) -> bool {
+        let mut queue = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if queue
+            .iter()
+            .any(|pending| matches!(pending, PendingInvalidation::All))
+        {
+            return false;
+        }
+        let before = queue.len();
+        queue.retain(
+            |pending| !matches!(pending, PendingInvalidation::One(existing) if existing == id),
+        );
+        let removed = queue.len() != before;
+        if queue.is_empty() {
+            self.woken.store(false, Ordering::Relaxed);
+        }
+        removed
+    }
+
+    /// 清空所有尚未 drain 的请求，返回被清除的条目数。
+    pub fn clear(&self) -> usize {
+        let mut queue = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = queue.len();
+        queue.clear();
+        self.woken.store(false, Ordering::Relaxed);
+        count
     }
 }
 
@@ -118,3 +179,78 @@ const _: () = {
     fn assert_send_sync<T: Send + Sync>() {}
     let _ = assert_send_sync::<InvalidationHandle>;
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_ids_are_coalesced_but_keep_first_order() {
+        let handle = InvalidationHandle::new();
+        handle.invalidate("a");
+        handle.invalidate("b");
+        handle.invalidate("a");
+        assert!(handle.has_pending());
+        assert_eq!(
+            handle.drain(),
+            vec![
+                PendingInvalidation::One("a".to_string()),
+                PendingInvalidation::One("b".to_string())
+            ]
+        );
+        assert!(!handle.has_pending());
+        assert!(handle.drain().is_empty());
+    }
+
+    #[test]
+    fn invalidate_all_supersedes_and_drops_earlier_single_requests() {
+        let handle = InvalidationHandle::new();
+        handle.invalidate("a");
+        handle.invalidate("b");
+        handle.invalidate_all();
+        handle.invalidate("c");
+        assert_eq!(handle.drain(), vec![PendingInvalidation::All]);
+        assert!(!handle.has_pending());
+    }
+
+    #[test]
+    fn cancel_removes_only_matching_pending_id() {
+        let handle = InvalidationHandle::new();
+        handle.invalidate("a");
+        handle.invalidate("b");
+        assert!(handle.cancel("a"));
+        assert!(!handle.cancel("a"));
+        assert_eq!(
+            handle.drain(),
+            vec![PendingInvalidation::One("b".to_string())]
+        );
+
+        let all = InvalidationHandle::new();
+        all.invalidate_all();
+        assert!(!all.cancel("a"), "All 已覆盖并取代单节点请求");
+        assert_eq!(all.drain(), vec![PendingInvalidation::All]);
+    }
+
+    #[test]
+    fn clear_removes_every_pending_request_and_resets_woken_flag() {
+        let handle = InvalidationHandle::new();
+        handle.invalidate("a");
+        handle.invalidate_all();
+        assert_eq!(handle.clear(), 1);
+        assert!(!handle.has_pending());
+        assert!(handle.drain().is_empty());
+    }
+
+    #[test]
+    fn clone_shares_pending_queue_and_wake_flag() {
+        let handle = InvalidationHandle::new();
+        let clone = handle.clone();
+        clone.invalidate("a");
+        assert!(handle.has_pending());
+        assert_eq!(
+            handle.drain(),
+            vec![PendingInvalidation::One("a".to_string())]
+        );
+        assert!(!clone.has_pending());
+    }
+}

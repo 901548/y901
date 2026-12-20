@@ -1,40 +1,80 @@
 # Y901 文档索引
 
-## 入门
+> 当前工作树版本为 `0.15.0`（未发布 release candidate）；crates.io 最新已发布
+> 版本为 `0.14.0`。发布状态见 [STATUS.md](STATUS.md)，平台边界见
+> [PLATFORMS.md](PLATFORMS.md)。本索引中的相对链接由
+> `scripts/check-doc-links.ps1` 校验。
 
-- `QUICKSTART.md`：从空项目到第一个窗口。
-- `PLATFORMS.md`：平台层级、依赖与出范围声明。
-- `runbooks/win32.md`：Windows / Win32 构建与运行。
-- `runbooks/x11.md`：Linux / X11 构建与运行。
-- `runbooks/web.md`：Web / wasm32 构建与运行。
+## 1. 入门
 
-## 架构与开发
+- [QUICKSTART.md](QUICKSTART.md)：从空项目到第一个窗口。
+- [PLATFORMS.md](PLATFORMS.md)：平台支持层级、构建边界与出范围声明。
+- [runbooks/win32.md](runbooks/win32.md)：Windows / Win32 构建、运行与调试。
+- [runbooks/x11.md](runbooks/x11.md)：Linux / X11 构建与运行。
+- [runbooks/web.md](runbooks/web.md)：Web / wasm32 构建、运行与体积预算。
+- [runbooks/win32-debug.md](runbooks/win32-debug.md)：原生调试探针。
 
-- [APP_LAYER.md](APP_LAYER.md)：当前 `main` 的声明式应用层 v1 / experimental
-  （`App`、`Msg`、`Element`、`AppHost`、`run_app`；不在 `0.14.0` 发布包中）。
-- `FRAMEWORK.md`：组件模型、渲染契约、坐标系与裁剪。
-- `FRAMEWORK_GUIDE.md`：控件和应用开发指南。
-- `ARCHITECTURE_BLOCKS.md`：crate 分块与依赖白名单。
-- `TEXT_PIPELINE.md`：行盒契约、shaping、缓存和簇映射。
-- `COMPONENT_CATALOG.md`：组件目录与 feature 矩阵。
-- `COOKBOOK.md`：定时器、状态栏、浮层和失效模式。
-- `PERFORMANCE.md`：性能设计与历史基线。
-- `design/`：渲染、DPI、弹层、多窗口等专题设计记录。文中 `tests/`、`scripts/`
-  与设备验证路径指向 `v0.14.0` 归档；当前 `main` 只保留最小守卫。
+## 2. 架构与开发
 
-## 发布与维护
+- [ARCHITECTURE.md](ARCHITECTURE.md)：架构总入口与 crate 分层。
+- [ARCHITECTURE_BLOCKS.md](ARCHITECTURE_BLOCKS.md)：依赖白名单与物理块边界。
+- [FRAMEWORK.md](FRAMEWORK.md)：组件模型、布局/渲染契约与坐标系统。
+- [FRAMEWORK_GUIDE.md](FRAMEWORK_GUIDE.md)：控件扩展与应用开发指南。
+- [APP_LAYER.md](APP_LAYER.md)：实验性声明式应用层 v1（`y901::app`）。
+- [WINDOW_GUIDE.md](WINDOW_GUIDE.md)：窗口属性、生命周期、DPI、弹层与会话。
+- [LAYOUT.md](LAYOUT.md)：约束、Flex/Grid/Wrap/Stack 与布局缓存。
+- [COMPONENT_CATALOG.md](COMPONENT_CATALOG.md)：控件目录与 feature 矩阵。
+- [TEXT_PIPELINE.md](TEXT_PIPELINE.md)：字体身份、shaping、断行、诊断与 mapping。
+- [TEXT_EDITING.md](TEXT_EDITING.md)：`TextBuffer`、光标、选区、IME 与编辑控件。
+- [THEME.md](THEME.md)：主题槽位、样式、tokens 与系统主题快照。
+- [I18N.md](I18N.md)：Unicode/Bidi、复杂脚本 shaping、fallback 与 i18n 边界。
+- [RESOURCES.md](RESOURCES.md)：图片/PNG、字体 bytes、WASM registry 与生命周期。
+- [RENDERER.md](RENDERER.md)：渲染契约、图元、合成差异、GPU 资源与恢复。
+- [RUNTIME.md](RUNTIME.md)：Host、会话、事件循环、任务与声明式应用运行时。
+- [BACKEND_GUIDE.md](BACKEND_GUIDE.md)：平台后端契约与集成指南。
+- [ACCESSIBILITY.md](ACCESSIBILITY.md)：AccessKit、UIA、AT-SPI、ARIA 与已知缺口。
+- [COOKBOOK.md](COOKBOOK.md)：定时器、状态栏、浮层和失效模式等常见做法。
 
-- `STATUS.md`：当前仓库状态。
-- `CRATES_IO.md`：crate 发布流程和已踩坑。
-- `DEPENDENCIES.md`：依赖策略和安全公告记录。
-- `ZERO_C_PROOF.md`：零 C 依赖论证。
-- `WASM.md`：浏览器后端设计与限制。
-- `RELEASE_NOTES_v0.14.0.md`：最新发布说明。
-- `MIGRATION_0.14.md`：0.13 → 0.14 迁移。
-- `runbooks/win32-debug.md`：原生调试探针。
+## 3. 工程与发布
 
-## 历史入口
+- [FEATURES.md](FEATURES.md)：feature 转发链、默认依赖边界与体积预算。
+- [API_STABILITY.md](API_STABILITY.md)：API 分级、`doc(hidden)` 规则与 0.x SemVer。
+- [PERFORMANCE.md](PERFORMANCE.md)：性能模型、微基准与 Web 体积基线。
+- [DEPENDENCIES.md](DEPENDENCIES.md)：依赖策略、许可证与安全公告记录。
+- [ZERO_C_PROOF.md](ZERO_C_PROOF.md)：零 C/C++ 源码编译的边界与守卫。
+- [TROUBLESHOOTING.md](TROUBLESHOOTING.md)：常见错误、诊断命令与修复方式。
+- [STATUS.md](STATUS.md)：当前实现范围、平台状态与明确限制。
+- [WASM.md](WASM.md)：Web 后端能力、字体注册、DOM 输入与限制。
+- [CRATES_IO.md](CRATES_IO.md)：crate 发布顺序、门禁与常见失败。
+- [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)：发布前完整检查清单与签核表。
+- [RELEASE_NOTES_v0.15.0.md](RELEASE_NOTES_v0.15.0.md)：0.15.0 release candidate 说明。
+- [MIGRATION_0.15.md](MIGRATION_0.15.md)：0.14 → 0.15 迁移说明。
+- [CHANGELOG.md](../CHANGELOG.md)：累计变更记录。
 
-`ROADMAP.md`、`PLAN_0.13.0.md`、`PLAN_0.14.0.md` 和 `A11Y_ACCEPTANCE.md`
-保留为简短的归档入口。完整计划、测试矩阵、设备证据和验收记录保存在 Git 标签
-`v0.14.0`。
+## 4. 专题设计记录
+
+- [design/a2-multi-fragment-mapping.md](design/a2-multi-fragment-mapping.md)：A2/A3 mapping 契约。
+- [design/a4-diagnostics.md](design/a4-diagnostics.md)：结构化缺字诊断。
+- [design/a5-unicode-acceptance.md](design/a5-unicode-acceptance.md)：Unicode shaping 验收矩阵。
+- [design/runtime-architecture.md](design/runtime-architecture.md)：运行时架构设计。
+- [design/glyph-atlas-contract.md](design/glyph-atlas-contract.md)：图集增量与所有权契约。
+- [design/dpi-policy.md](design/dpi-policy.md)：DPI 策略。
+- [design/text-sharpness.md](design/text-sharpness.md)：文本锐度与 gamma 讨论。
+- [design/multi-window-session.md](design/multi-window-session.md)：多窗口会话设计。
+- [design/web-editable-a11y-mirror.md](design/web-editable-a11y-mirror.md)：Web 可编辑 ARIA 镜像。
+- [design/wayland-backend.md](design/wayland-backend.md)：原生 Wayland 设计评估（NOT IMPLEMENTED）。
+- [design/macos-backend.md](design/macos-backend.md)：macOS 后端设计评估（NOT IMPLEMENTED）。
+
+`design/` 下其余文件保留为历史设计记录；其中出现的历史测试路径或设备证据如已
+移除，应指向 Git 标签 `v0.14.0` 归档，而不是当作当前仓库文件。
+
+## 5. 历史入口
+
+- [ROADMAP.md](ROADMAP.md)
+- [PLAN_0.13.0.md](PLAN_0.13.0.md)
+- [PLAN_0.14.0.md](PLAN_0.14.0.md)
+- [A11Y_ACCEPTANCE.md](A11Y_ACCEPTANCE.md)
+- [MIGRATION_0.14.md](MIGRATION_0.14.md)
+- [RELEASE_NOTES_v0.14.0.md](RELEASE_NOTES_v0.14.0.md)
+
+完整历史计划、测试矩阵、设备证据与验收记录保存在 Git 标签 `v0.14.0`。

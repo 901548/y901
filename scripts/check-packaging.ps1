@@ -7,12 +7,14 @@
 # 原理：下游 crate 的 `cargo package` 会去 registry 解析内部依赖（首次发布时必然失败），
 # 所以用 `--config` 临时给上游打 [patch.crates-io] 指向本地 path，逐个校验打包。
 #
-# 用法：powershell -NoProfile -File scripts/check-packaging.ps1 [-KeepArtifacts] [-Online]
+# 用法：powershell -NoProfile -File scripts/check-packaging.ps1 [-KeepArtifacts] [-Online] [-WorkDir <dir>]
 #   -Online ：不用 `--offline`（CI 上必须加；本机默认离线，依赖已在缓存里时更快）
+#   -WorkDir：可选独立打包/验证目录（默认为仓库下 target\pkg-check）；可指向其他磁盘专用 target
 # 退出码：0 = 全部可打包；1 = 有 crate 打包失败（逐条打印原因）。
 param(
     [switch]$KeepArtifacts,
-    [switch]$Online
+    [switch]$Online,
+    [string]$WorkDir = ''
 )
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
@@ -39,7 +41,12 @@ $order = @(
     'y901'
 )
 
-$tmp = Join-Path $root 'target\pkg-check'
+$tmp = if ([string]::IsNullOrWhiteSpace($WorkDir)) {
+    Join-Path $root 'target\pkg-check'
+} else {
+    [System.IO.Path]::GetFullPath($WorkDir)
+}
+$tmpExisted = Test-Path -LiteralPath $tmp
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 # `cargo package` runs a verification build for each packaged tarball.  Keep
 # that build out of the workspace target: it otherwise writes unhashed rlibs
@@ -100,7 +107,9 @@ finally {
     else {
         $env:CARGO_TARGET_DIR = $previousTargetDir
     }
-    if (-not $KeepArtifacts) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
+    if (-not $KeepArtifacts -and (-not $tmpExisted -or [string]::IsNullOrWhiteSpace($WorkDir))) {
+        Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    }
     Pop-Location
 }
 

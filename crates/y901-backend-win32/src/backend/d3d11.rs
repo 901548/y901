@@ -349,8 +349,26 @@ impl Instance {
         to: [f32; 4],
         dir: [f32; 2],
     ) -> Self {
+        Self::gradient_rect_with_basis(pos, size, pos, size, from, to, dir)
+    }
+
+    /// 以 `basis` 为渐变归一化矩形、以 `pos/size` 为可见裁剪矩形构造渐变实例。
+    pub(crate) fn gradient_rect_with_basis(
+        pos: [f32; 2],
+        size: [f32; 2],
+        basis_pos: [f32; 2],
+        basis_size: [f32; 2],
+        from: [f32; 4],
+        to: [f32; 4],
+        dir: [f32; 2],
+    ) -> Self {
         let len2 = dir[0] * dir[0] + dir[1] * dir[1];
-        if len2 <= f32::EPSILON || size[0] <= 0.0 || size[1] <= 0.0 {
+        if len2 <= f32::EPSILON
+            || size[0] <= 0.0
+            || size[1] <= 0.0
+            || basis_size[0] <= 0.0
+            || basis_size[1] <= 0.0
+        {
             return Self::solid(pos, size, [0.0, 0.0, 0.0, 0.0], from);
         }
         // 四角投影求 t 的区间，保证 t 恰好铺满 [0,1]
@@ -358,9 +376,9 @@ impl Instance {
         let mut t_max = f32::MIN;
         for (cx, cy) in [
             (0.0, 0.0),
-            (size[0], 0.0),
-            (0.0, size[1]),
-            (size[0], size[1]),
+            (basis_size[0], 0.0),
+            (0.0, basis_size[1]),
+            (basis_size[0], basis_size[1]),
         ] {
             let t = (cx * dir[0] + cy * dir[1]) / len2;
             t_min = t_min.min(t);
@@ -370,6 +388,10 @@ impl Instance {
         if span <= f32::EPSILON {
             return Self::solid(pos, size, [0.0, 0.0, 0.0, 0.0], from);
         }
+        let gx = dir[0] / (len2 * span);
+        let gy = dir[1] / (len2 * span);
+        let offset_x = pos[0] - basis_pos[0];
+        let offset_y = pos[1] - basis_pos[1];
         Self {
             pos,
             size,
@@ -377,12 +399,7 @@ impl Instance {
             uv_rect: [0.0, 0.0, 0.0, 0.0],
             color: from,
             color_end: to,
-            gradient: [
-                dir[0] / (len2 * span),
-                dir[1] / (len2 * span),
-                1.0,
-                -t_min / span,
-            ],
+            gradient: [gx, gy, 1.0, offset_x * gx + offset_y * gy - t_min / span],
             params: [0.0, 1.0, 0.0, 0.0],
         }
     }

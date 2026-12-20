@@ -2,43 +2,81 @@
 
 ## 当前版本
 
-- 最新发布：`0.14.0`（2026-12-14，crates.io 12/12 crate 均已发布）。
-- 发布标签：`v0.14.0`。
-- 当前 `main` 分支：框架源码、公开文档、发布脚本和最小示例；声明式应用层
-  `y901::app` 处于 v1 开发中 / 实验性状态，不属于 `0.14.0` 已发布 API。
+- Workspace 版本：`0.15.0`（**未发布 release candidate**）。
+- crates.io 最新已发布：`0.14.0`（12/12 crate）；`0.15.0` 的发布说明、迁移指南
+  和发布清单在 [RELEASE_NOTES_v0.15.0.md](RELEASE_NOTES_v0.15.0.md)、
+  [MIGRATION_0.15.md](MIGRATION_0.15.md) 与 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。
+- 默认 feature 全部为空；可选能力通过显式 feature 开启，详见
+  [FEATURES.md](FEATURES.md) 与 [COMPONENT_CATALOG.md](COMPONENT_CATALOG.md)。
+- `y901::app` 是实验性声明式应用层 v1：能力已实现，但尚未承诺 1.0 API 稳定性；
+  0.x 期间破坏性变更仍可能发生并需要迁移说明。详见
+  [API_STABILITY.md](API_STABILITY.md) 与 [APP_LAYER.md](APP_LAYER.md)。
 
-## 仓库收口说明
+## 当前实现范围
 
-2026-12-14 对仓库做了一次管理性收口：
+- **字体与文本**：`FontContext`/`FontCatalog`/`ResolvedFaceId`/`FaceSlot`、
+  `FontResourceId`、TTC face index、显式字体 registry、Win32 DirectWrite 与
+  Linux fontdb 系统字体 locator 的生产目录接入（只加载请求字族与策略回退字族，
+  失败回退旧路径）、shaping（rustybuzz + Unicode Bidi）、私有 multi-fragment
+  mapping 校验、structured missing-glyph diagnostics、Soft/Win32 shaped 路径的
+  fallback resolver。
+- **Typography 与输入**：`y901-ui::typography`、比例/等宽文本引擎、caret/
+  selection/IME、`TextBuffer`、`TextInput`/`TextArea` 的 shaped 光标与折行；
+  `Word`/`Character`/`NoWrap` 三种折行策略、行尾空白一致的装饰线（下划线/
+  删除线）、`TextLabel` 的 max_lines/省略号/对齐/首行缩进/段间距/段落方向/
+  控件级裁剪，以及 TextArea 的字面制表位对齐。
+- **UI、布局与 Runtime**：Flex/Grid/Wrap/Stack、布局缓存、焦点/事件路由/指针
+  捕获/模态、`y901::app`（消息、命令、任务、多窗口 session）与可保存控件状态。
+- **Renderer 与平台**：SoftBackend、共享 GPU 场景录制、D3D11/EGL-GLES3/WebGL2
+  上屏、device loss 恢复路径（D3D/Web）、Web release 体积门禁。
+- **Accessibility**：AccessKit 语义映射、Win32 UIA、X11 AT-SPI、Web ARIA 隐藏
+  镜像；敏感字段脱敏和主要适配器生命周期已加固。
+- **工程设施**：12 crate、MSRV 1.92、零 C 源码守卫、feature graph 守卫、架构
+  白名单、文档链接审计、打包检查、集成/golden/鲁棒性测试与框架微基准。
 
-- 移除测试日志、验收截图、设备证据和临时构建产物。
-- 移除集成测试、性能测试、验收脚本、展示案例和测试专用 Web 页面。
-- 保留源码内联单元测试，以及 `crates/y901-shell/tests/no_c_deps.rs` 零 C 依赖守卫。
-- 0.14.0 的完整测试与发布证据仍可从 Git 标签 `v0.14.0` 追溯。
+明确的实现边界：
 
-## 平台
+- `crates/y901-render/src/text/mapping.rs` 是 shaping 内部私有校验基础设施，
+  **不是公开 API**；完整跨平台 deterministic fallback、CFF OTC 与真实设备
+  验收尚未完成，不能对外声称“生产 fallback 已全部交付”。
+- Win32 `/` Linux/X11 自研引擎生产构造路径已接入私有 `DirectWriteFontLocator` /
+  `LinuxFontLocator`，目录只包含请求字族与 `FontPolicy` 回退字族，构建失败时
+  回退旧的 `resolve_font_path` / `platform_fallback_paths` 路径；
+  `Y901_FONT=legacy` 与未启用 `shaping` 的默认 Win32 D3D 路径仍使用
+  DirectWrite `TextEngine`。
+- 原生 AccessKit 已映射文本 selection/caret（`TextRun`/`TextSelection`/
+  `SetTextSelection`）；Web 只读 ARIA 镜像不复制选区。系统主题为快照；Win32
+  文件对话框/原生通知、X11 完整 XKB、X11 GPU 失败后重试、原生 Wayland 与
+  macOS 后端未实现。
 
-| 层级 | 平台 | 状态 |
+## 平台状态
+
+| Tier | 平台 | 当前状态 |
 |---|---|---|
-| T1 | Windows / Win32 + D3D11 | 参考平台 |
-| T2 | Linux / X11 + EGL/GLES3 或软件上屏 | 尽力支持 |
-| T3 | Web / wasm32 + WebGL2 或软件渲染 | 演示与触达 |
-| 出范围 | macOS、Wayland 原生后端 | 不承诺 |
+| T1 | Windows / Win32 + D3D11 | 参考平台；CI 编译/单测/集成测试；真实硬件与 Narrator 未在本轮重验 |
+| T2 | Linux / X11 | 尽力支持；CI 编译/单测；真实 X11/Orca 未在本轮重验；Wayland 仅经 XWayland |
+| T3 | Web / wasm32 | 编译/feature 矩阵/release 体积门禁；真实浏览器/IME/读屏器 NOT VERIFIED |
+| 不支持 | macOS、原生 Wayland | 无后端；设计说明见 `docs/design/`，不承诺 |
 
-详见 `docs/PLATFORMS.md`。
+详见 [PLATFORMS.md](PLATFORMS.md) 与 [ACCESSIBILITY.md](ACCESSIBILITY.md)。
 
-## 构建检查
+## 验证命令
 
 ```powershell
 cargo fmt --all -- --check
-cargo check --workspace --all-targets
-cargo test -p y901-shell --test no_c_deps
+cargo check --locked --workspace --all-targets
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --lib
+cargo test --locked --workspace --doc
+cargo doc --locked --workspace --no-deps
+cargo deny --all-features check
 pwsh -NoProfile -File scripts/check-version-consistency.ps1
+pwsh -NoProfile -File scripts/check-architecture.ps1
+pwsh -NoProfile -File scripts/check-feature-graph.ps1
 pwsh -NoProfile -File scripts/check-doc-links.ps1
-```
-
-发布打包检查：
-
-```powershell
 pwsh -NoProfile -File scripts/check-packaging.ps1
 ```
+
+CI 矩阵与 Web 体积预算见 `.github/workflows/ci.yml` 与
+[runbooks/web.md](runbooks/web.md)。真实平台设备、GPU/屏幕阅读器验收和浏览器
+e2e 属于人工/环境专项验证，本轮未执行，不能由本文件或 CI 编译结果替代。

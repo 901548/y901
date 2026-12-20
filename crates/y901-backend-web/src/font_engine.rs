@@ -1,10 +1,11 @@
 //! wasm 端的**等宽回退字体引擎**。
 //!
-//! 为什么需要：`SoftBackend::new` 要求一个 `Box<dyn FontEngine>`，而浏览器端没有 DirectWrite。
-//! S1-b 只需要把管线跑通（布局、命中、出帧），文字可以先不可见；
-//! 真 TTF 加载放在 S1-c（`fetch` + `FontFace`，见 `docs/WASM.md` §3.5）。
+//! 为什么需要：`SoftBackend::new` 要求一个 `Box<dyn FontEngine>`，而浏览器端
+//! 没有 DirectWrite。真实字体加载与替换由 `font_registry::ExplicitFontRegistry`
+//! 负责（`y901_font_loaded(_for)` 等 JS 入口把字节交进来）；本类型是**尚未加载
+//! 任何字体时**的占位/回退引擎。
 //!
-//! 语义：**每个字符占 1 格，字形 0 像素**。于是
+//! 占位语义：**每个字符占 1 格，字形 0 像素**。于是
 //! - `cell_span` 恒 1 → 文本宽度 = 字符数 × 格宽（与桌面等宽模型一致）
 //! - `glyph` 恒返回空字形（`width = height = 0`）→ 不画任何像素
 //! - `atlas` 为空 → 不占图集内存
@@ -17,11 +18,26 @@ use y901_render::font::{DirtyRect, FontEngine, GlyphInfo};
 pub struct WasmFontEngine {
     /// 空字形：尺寸 0×0，advance 为 0（不参与排版推进，排版由 `cell_span` 决定）。
     blank: GlyphInfo,
+    /// 物理字号（已乘 DPR）；占位引擎虽不出像素，但基线/格尺寸必须与布局一致。
+    physical_size_px: f32,
 }
 
 impl WasmFontEngine {
     /// 新建；无参（等宽尺寸由 `SoftBackend` 的 `cell` 参数决定）。
     pub fn new() -> Self {
+        Self::with_physical_size(16.0)
+    }
+
+    /// 按物理字号构造占位引擎。
+    ///
+    /// 仅 crate 内使用：DPR 变化后后端需要让占位引擎的 ascent/descent 与
+    /// 新的物理格高一致，否则基线会停在旧 DPR。
+    pub(crate) fn with_physical_size(physical_size_px: f32) -> Self {
+        let physical_size_px = if physical_size_px.is_finite() && physical_size_px > 0.0 {
+            physical_size_px
+        } else {
+            16.0
+        };
         Self {
             blank: GlyphInfo {
                 width: 0,
@@ -35,6 +51,7 @@ impl WasmFontEngine {
                 ink: 0.0,
                 mips: [None, None, None],
             },
+            physical_size_px,
         }
     }
 }
@@ -72,22 +89,27 @@ impl FontEngine for WasmFontEngine {
 
     /// 基线到格顶的距离：等宽回退取格高的 0.8（与桌面等宽模型一致的常用比例）。
     fn ascent(&self) -> f32 {
-        16.0 * 0.8
+        self.physical_size_px * 0.8
     }
 
     fn descent(&self) -> f32 {
-        // 浏览器端字体度量是占位值（16px × 0.2 = 3.2），与 `ascent` 同一假设。
-        16.0 * 0.2
+        // 浏览器端字体度量是占位值（物理字号 × 0.2），与 `ascent` 同一假设。
+        self.physical_size_px * 0.2
     }
 
     /// 格宽（像素）：等宽回退固定 8。
     fn cell_width(&self) -> f32 {
-        8.0
+        y901_render::cell_metrics_for(self.physical_size_px).0
     }
 
     /// 格高（像素）：固定 16。
     fn cell_height(&self) -> f32 {
-        16.0
+        y901_render::cell_metrics_for(self.physical_size_px).1
+    }
+
+    /// 当前占位引擎的物理字号。
+    fn size_px(&self) -> f32 {
+        self.physical_size_px
     }
 }
 

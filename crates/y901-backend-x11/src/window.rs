@@ -1,4 +1,4 @@
-//! 一个可用的 X11 窗口：把 [`Connection`] 包成 `EventSource` / `Presenter`。
+//! 一个可用的 X11 窗口：把 [`crate::conn::Connection`] 包成 `EventSource` / `Presenter`。
 //!
 //! 它是 S3 “接入框架”的一半：事件与像素呈现都对外就只剩
 //! `y901_runtime` 的两个 trait。另一半（`PlatformRuntime`）还需要一个**平台无关的软渲染器**，
@@ -13,7 +13,10 @@ use std::time::Duration;
 use y901_render::{soft::SoftBackend, GpuCanvas};
 use y901_runtime::render_stats::{BackendKind, RenderStats, StageId};
 use y901_runtime::window::{RenderOutcome, WindowBackend};
-use y901_runtime::{EventSource, FontConfig, Host, Presenter, RawEvent, Waker};
+use y901_runtime::{
+    EventSource, FontConfig, Host, LifecycleEvent, Presenter, RawEvent, Waker, WindowEvent,
+    WindowState,
+};
 use y901_runtime::{WindowAttributes, WindowSize};
 use y901_ui::theme::Theme;
 use y901_ui::tree::{NativePopupLayer, NativePopupStack, MAX_NATIVE_POPUP_LAYERS};
@@ -36,6 +39,48 @@ use crate::X11Event;
 
 /// 焦点恢复是异步收口，不在事件热路径阻塞；失败后最多每 100ms 重试一次。
 const POPUP_FOCUS_RESTORE_RETRY_MS: u64 = 100;
+
+/// 窗口状态查询需要的原子（`WM_STATE` 与 EWMH 最大化标记）。
+///
+/// 全部在创建时 intern 一次：状态检查发生在帧边界，但拖动缩放期间
+/// `ConfigureNotify` 很密集，热路径里再做同步往返不值得。
+#[derive(Clone, Copy, Debug)]
+struct WindowStateAtoms {
+    /// ICCCM `WM_STATE`（1 = Normal，3 = Iconic）。
+    wm_state: u32,
+    /// EWMH `_NET_WM_STATE`（窗口管理器写入的状态原子列表）。
+    net_wm_state: u32,
+    /// `_NET_WM_STATE_MAXIMIZED_VERT`
+    maximized_vert: u32,
+    /// `_NET_WM_STATE_MAXIMIZED_HORZ`
+    maximized_horz: u32,
+}
+
+impl WindowStateAtoms {
+    fn intern(conn: &mut Connection) -> Option<Self> {
+        Some(Self {
+            wm_state: intern(conn, b"WM_STATE").ok()?,
+            net_wm_state: intern(conn, b"_NET_WM_STATE").ok()?,
+            maximized_vert: intern(conn, b"_NET_WM_STATE_MAXIMIZED_VERT").ok()?,
+            maximized_horz: intern(conn, b"_NET_WM_STATE_MAXIMIZED_HORZ").ok()?,
+        })
+    }
+}
+
+/// 把激活状态变化翻译成生命周期事件；重复状态返回 `None`。
+fn lifecycle_transition(active: &mut bool, next_active: bool) -> Option<RawEvent> {
+    if *active == next_active {
+        return None;
+    }
+    *active = next_active;
+    Some(RawEvent::Lifecycle {
+        event: if next_active {
+            LifecycleEvent::Activated
+        } else {
+            LifecycleEvent::Deactivated
+        },
+    })
+}
 
 /// 原生弹层栈到后端表面计划的适配结果。
 #[derive(Clone, Debug, PartialEq)]
@@ -671,6 +716,11 @@ pub struct X11Window {
     ime: Box<dyn crate::ime::ImeClient>,
     /// 是否已经向 IME 声明过焦点（避免每个按键都发 `FocusIn`）。
     ime_focused: bool,
+    /// 窗口当前是否处于前台活动状态。
+    ///
+    /// 与 `ime_focused` 分开：IME 焦点会因原生弹层内部转移、失焦清理等
+    /// 原因变化，而生命周期只关心“本 owner 是否离开前台”。
+    active: bool,
     /// 上一帧归一化后的应用内 IME 焦点 owner。
     ///
     /// IBus 公共协议没有 XID 级 focus object；这里只用于检测 owner 切换并在
@@ -722,6 +772,24 @@ pub struct X11Window {
     stale_popup_pointer_events: u64,
     /// `ConfigureNotify` 后需要主动查询一次指针位置，不能继续用旧客户区坐标。
     pointer_refresh_pending: bool,
+    /// `ConfigureNotify`/映射状态变化后，帧边界需要复查窗口在根窗口中的位置。
+    ///
+    /// 客户区原点只能靠 `TranslateCoordinates` 得到（`ConfigureNotify.x/y` 是
+    /// 相对父窗口的坐标，WM 重父化后不是屏幕坐标）。同步往返放在帧边界，
+    /// 避免拖拽缩放时每个 `ConfigureNotify` 都阻塞事件线程。
+    window_pos_check_pending: bool,
+    /// `WM_STATE` / `_NET_WM_STATE` 变化后，帧边界需要复查最小化/最大化状态。
+    window_state_check_pending: bool,
+    /// 最近一次上报给应用的客户区左上角（根窗口坐标，物理像素）。
+    reported_window_pos: Option<(i32, i32)>,
+    /// 最近一次上报给应用的窗口状态；只在真实转换时入队。
+    reported_window_state: WindowState,
+    /// 帧边界产生的窗口事件，下一次 `wait_events` 先于平台事件交付。
+    pending_window_events: Vec<RawEvent>,
+    /// 缩放提交成功后待交付的 `ScaleChanged`；下一次 `wait_events` 排在最前。
+    pending_scale_event: Option<f32>,
+    /// 窗口状态查询原子；intern 失败时为 `None`，此时不上报状态（不伪造）。
+    window_state_atoms: Option<WindowStateAtoms>,
     /// 原生弹层窗口最近一次收到的光标形状（诊断 / 真 X server 测试用）。
     popup_cursor_now: CursorShape,
     /// 原生弹层实际应用成功的形状；资源不可用或尚未应用时为 `None`。
@@ -751,6 +819,11 @@ pub struct X11Window {
     /// 只能靠最近一次推送的映射判断；按遍历序号反查会在删行后点到邻居。
     #[cfg(feature = "a11y")]
     a11y_node_ids: y901_a11y::platform::NodeIdMap,
+    /// 上一次提交给主窗口 AT-SPI 根的屏幕 bounds（物理像素）。
+    ///
+    /// 窗口移动或缩放时才重发，避免每帧向 AT-SPI 广播同一矩形。
+    #[cfg(feature = "a11y")]
+    a11y_root_bounds: Option<y901_a11y::accesskit::Rect>,
     /// 全屏下按 Esc：`translate`（`&self`）置位，`wait_events`（`&mut self`）消费。
     ///
     /// **为何不用进程级 `static`**：`static` 它会让两个窗口共享同一个标志 ——
@@ -1687,8 +1760,13 @@ impl X11Window {
         let mut conn = Connection::connect(display)?;
         let info = conn.info().clone();
 
-        // 标题只用 ASCII 最简形式：WM_NAME + UTF8_STRING（中文标题需要 _NET_WM_NAME，本轮不做）
+        // 同时设置传统 WM_NAME 与 EWMH 的 _NET_WM_NAME / _NET_WM_ICON_NAME。
+        // ICCCM 规定 WM_NAME 使用 STRING；现代窗口管理器优先消费 UTF8_STRING
+        // 的 _NET_WM_NAME，避免旧 WM 把 UTF-8 当成 Latin-1 显示。
         let name_atom = intern(&mut conn, b"WM_NAME")?;
+        let net_wm_name_atom = intern(&mut conn, b"_NET_WM_NAME")?;
+        let net_wm_icon_name_atom = intern(&mut conn, b"_NET_WM_ICON_NAME")?;
+        let string_atom = intern(&mut conn, b"STRING")?;
         let utf8_atom = intern(&mut conn, b"UTF8_STRING")?;
         let base = info.resource_id_base;
         let wid = base | 0x01;
@@ -1699,10 +1777,12 @@ impl X11Window {
             (ValueMask::BackPixel, 0x0000_0000),
             // ExposureMask(1<<15=0x8000) | KeyPress(1) | KeyRelease(2) | ButtonPress(4)
             // | ButtonRelease(8) | PointerMotion(64) | StructureNotify(1<<17=0x20000)
-            // | FocusChangeMask(1<<21=0x200000)
+            // | FocusChangeMask(1<<21=0x200000) | PropertyChangeMask(1<<22=0x400000)
             // 没有 FocusChangeMask 时 `FocusIn/Out` 永远不会到达，IME 上下文
             // 与 AT-SPI 的窗口焦点状态只能靠第一个按键猜测。
-            (ValueMask::EventMask, 0x0022_804F),
+            // PropertyChangeMask 用于观察 `WM_STATE` / `_NET_WM_STATE`
+            // （最小化/最大化状态），只在本窗口上订阅。
+            (ValueMask::EventMask, 0x0062_804F),
         ];
         conn.send(&encode_create_window(&CreateWindowArgs {
             wid,
@@ -1716,7 +1796,19 @@ impl X11Window {
             visual: info.root_visual,
             values: VALUES,
         }))?;
-        conn.send(&encode_change_title(wid, name_atom, utf8_atom, title))?;
+        conn.send(&encode_change_title(wid, name_atom, string_atom, title))?;
+        conn.send(&encode_change_title(
+            wid,
+            net_wm_name_atom,
+            utf8_atom,
+            title,
+        ))?;
+        conn.send(&encode_change_title(
+            wid,
+            net_wm_icon_name_atom,
+            utf8_atom,
+            title,
+        ))?;
         send_x11_size_hints(
             &mut conn,
             wid,
@@ -1750,6 +1842,10 @@ impl X11Window {
             conn.flush()?;
             (wm_protocols, wm_delete_window)
         };
+
+        // 窗口状态查询原子在创建期一次性 intern；失败只是不上报状态，
+        // 不影响建窗（无窗口管理器时 `WM_STATE` 本来就不会被写入）。
+        let window_state_atoms = WindowStateAtoms::intern(&mut conn);
 
         // **XDND 声明必须在 MapWindow 之前**：拖放源会在窗口刚出现时读取
         // `XdndAware`，映射后才设置会让第一次拖放被误判为不支持。请求在
@@ -1905,6 +2001,7 @@ impl X11Window {
             shm_slot: SHM_SLOT_FIRST + 1,
             ime: Box::new(crate::ime::NoIme),
             ime_focused: false,
+            active: true,
             last_ime_owner: None,
             popup_ime_factory: None,
             popup_ime_isolated: false,
@@ -1924,6 +2021,13 @@ impl X11Window {
             pointer_capture_lost_pending: None,
             stale_popup_pointer_events: 0,
             pointer_refresh_pending: false,
+            window_pos_check_pending: false,
+            window_state_check_pending: false,
+            reported_window_pos: None,
+            reported_window_state: WindowState::Normal,
+            pending_window_events: Vec::new(),
+            pending_scale_event: None,
+            window_state_atoms,
             popup_cursor_now: CursorShape::Default,
             popup_cursor_applied: None,
             last_native_popup_ids: Vec::new(),
@@ -1935,6 +2039,8 @@ impl X11Window {
             a11y: Some(y901_a11y::platform::unix_atspi::UnixAtspi::new()),
             #[cfg(feature = "a11y")]
             a11y_node_ids: y901_a11y::platform::NodeIdMap::default(),
+            #[cfg(feature = "a11y")]
+            a11y_root_bounds: None,
         })
     }
 
@@ -2745,6 +2851,93 @@ impl X11Window {
         Ok(origin)
     }
 
+    /// 读取 `WM_STATE` 与 `_NET_WM_STATE`，把窗口状态变化转成 [`WindowEvent`]。
+    ///
+    /// 为什么需要主动查询：X11 没有"窗口被最小化"的专用事件，`UnmapNotify`
+    /// 也可能是被其它客户端取消映射；ICCCM 的 `WM_STATE` 才是权威来源。
+    /// 最大化是 EWMH 概念，由窗口管理器写入 `_NET_WM_STATE`。
+    ///
+    /// 查询失败时不改变已上报状态，也不伪造事件。
+    fn refresh_window_state(&mut self) {
+        let Some(atoms) = self.window_state_atoms else {
+            return;
+        };
+        let wm_state = match self
+            .conn
+            .get_property_all(self.wid, atoms.wm_state, 0, false, 64)
+        {
+            Ok((_, data)) if data.len() >= 4 => {
+                Some(u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
+            }
+            // 没有 WM_STATE（无窗口管理器或属性尚未写入）时仍然可以读 EWMH。
+            Ok(_) => None,
+            Err(error) => {
+                eprintln!("[y901] X11 读取 WM_STATE 失败：{error}");
+                return;
+            }
+        };
+        let state = if wm_state == Some(3) {
+            WindowState::Minimized
+        } else {
+            match self.read_net_wm_state(atoms) {
+                Some(list) => crate::decode::window_state_from_properties(
+                    wm_state,
+                    &list,
+                    atoms.maximized_vert,
+                    atoms.maximized_horz,
+                ),
+                // 读取 EWMH 失败：保留已上报状态，不把"查询失败"当成 Normal。
+                None => return,
+            }
+        };
+        if state != self.reported_window_state {
+            self.reported_window_state = state;
+            self.pending_window_event(WindowEvent::StateChanged(state));
+        }
+    }
+
+    /// 读取 `_NET_WM_STATE` 原子列表；读取失败或类型不符返回 `None`。
+    fn read_net_wm_state(&mut self, atoms: WindowStateAtoms) -> Option<Vec<u32>> {
+        let data = match self
+            .conn
+            .get_property_all(self.wid, atoms.net_wm_state, 0, false, 1 << 14)
+        {
+            Ok((32, data)) => data,
+            Ok(_) => return Some(Vec::new()),
+            Err(error) => {
+                eprintln!("[y901] X11 读取 _NET_WM_STATE 失败：{error}");
+                return None;
+            }
+        };
+        Some(
+            data.chunks_exact(4)
+                .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .collect(),
+        )
+    }
+
+    /// 查询客户区左上角的根窗口坐标，变化时产生 [`WindowEvent::Moved`]。
+    fn refresh_window_position(&mut self) {
+        let origin = match self.conn.translate_coordinates(self.wid, self.root, 0, 0) {
+            Ok(origin) => origin,
+            Err(error) => {
+                eprintln!("[y901] X11 查询窗口位置失败：{error}");
+                return;
+            }
+        };
+        let pos = (origin.0 as i32, origin.1 as i32);
+        self.owner_origin = Some(origin);
+        if self.reported_window_pos != Some(pos) {
+            self.reported_window_pos = Some(pos);
+            self.pending_window_event(WindowEvent::Moved { x: pos.0, y: pos.1 });
+        }
+    }
+
+    /// 记录一条窗口事件；下一次 `wait_events` 先于平台事件交付。
+    fn pending_window_event(&mut self, event: WindowEvent) {
+        self.pending_window_events.push(RawEvent::Window { event });
+    }
+
     /// 主窗口失焦后查询 X input focus 是否仍属于本窗口或本窗口的原生弹层。
     ///
     /// 弹层用独立连接设置焦点，因此主窗口只看到自己的 FocusOut；必须做一次
@@ -2843,18 +3036,33 @@ impl X11Window {
     /// 这里只置一次性标记，不直接改树或销毁表面；`after_frame` 会调用
     /// `UiTree::close_native_popups()`，随后渲染阶段统一释放焦点、抓取和 XID。
     /// 重复 FocusOut/外部失焦必须幂等。
-    fn request_native_popup_dismiss_on_external_focus_loss(&mut self) {
-        if self.ime_focused {
+    fn request_native_popup_dismiss_on_external_focus_loss(&mut self, out: &mut Vec<RawEvent>) {
+        let was_ime_focused = self.ime_focused;
+        if was_ime_focused {
             self.focus_out_active_ime();
             self.ime_focused = false;
         }
         // 窗口级失焦后，旧上下文的已排队文本不能再插入。
         self.ime_epoch.advance();
+        // 只在真正发生 IME 失焦的那一次投递：本函数在“焦点不在窗口内”
+        // 的每一轮轮询都会被调用，无条件投递会让控件每帧重绘。
+        // 窗口失焦不经过控件级 `Focus(false)`，IBus 的 Reset 也只清自己
+        // 的预编辑串；必须显式给一条空 `Compose` 才能清掉控件 preedit。
+        if was_ime_focused {
+            out.push(RawEvent::Ime {
+                text: String::new(),
+                composition: true,
+                epoch: self.ime_epoch.current(),
+            });
+        }
         // 外部失焦收不到 KeyRelease，清掉按下位，避免回来后首次按键被误判 repeat。
         self.pressed_keys.fill(false);
         self.last_release = None;
         self.request_pointer_capture_lost();
         self.dismiss_native_popups = true;
+        if let Some(event) = lifecycle_transition(&mut self.active, false) {
+            out.push(event);
+        }
     }
 
     /// 当前生效的缩放比（诊断/测试用）。
@@ -3043,7 +3251,11 @@ impl X11Window {
         let info = self.conn.info().clone();
         let xsettings = read_xsettings(&mut self.conn, 0);
         let xft_dpi = read_xft_dpi(&mut self.conn, info.root);
-        let new_scale = dpi_scale_with_xsettings(&info, xsettings, xft_dpi);
+        // 与启动路径保持同一优先级：XRandR 活动输出的物理 DPI 要在屏幕毫米
+        // 估算之前参与；否则运行期缩放变化会丢掉单屏物理 DPI 依据。
+        let outputs = self.conn.active_output_dpis().unwrap_or_default();
+        let new_scale =
+            dpi_scale_with_xsettings_and_outputs(&info, xsettings, xft_dpi, Some(&outputs));
         if (new_scale - self.dpi_scale).abs() <= 0.01 {
             self.rescale = Some(factory);
             return None;
@@ -3168,6 +3380,8 @@ impl X11Window {
         // X server 已确认 ConfigureWindow；从这里开始才提交本地状态。
         self.soft = soft;
         self.dpi_scale = new_scale;
+        // 缩放已提交（字体引擎与软后端都按新 scale 重建），此时才对外声明。
+        self.pending_scale_event = Some(new_scale);
         // 新 SoftBackend 拥有新的 FontContext；即使旧缓存使用 legacy revision，
         // 也不能在本路径上冒误命中风险。真正的 UiTree 清理推迟到 relayout。
         self.layout_cache_invalidation_pending = true;
@@ -3886,7 +4100,15 @@ impl X11Window {
         );
 
         let mut main_requests = Vec::new();
+        let main_bounds = self.current_owner_origin().ok().map(|origin| {
+            crate::a11y::main_window_accesskit_bounds(origin, self.width, self.height)
+        });
+        let bounds_changed = main_bounds.is_some() && main_bounds != self.a11y_root_bounds;
         if let Some(bridge) = self.a11y.as_mut() {
+            if bounds_changed {
+                let bounds = main_bounds.expect("bounds_changed implies Some");
+                bridge.set_root_window_bounds(bounds, bounds);
+            }
             bridge.set_window_focused(main_focused);
             let (update, node_ids) = y901_a11y::to_tree_update_with_map(main_root);
             bridge.push(update);
@@ -3896,6 +4118,9 @@ impl X11Window {
             // 动作是**异步**到达的（AT-SPI 走 D-Bus）；用本 adapter 最近一次
             // 推送的映射反查，不能拿另一个表面的 NodeIdMap 猜。
             self.a11y_node_ids = node_ids;
+        }
+        if bounds_changed {
+            self.a11y_root_bounds = main_bounds;
         }
         crate::a11y::dispatch_a11y_requests(tree, &self.a11y_node_ids, main_requests);
 
@@ -3914,6 +4139,21 @@ impl X11Window {
     /// 键盘映射表（验收用）。
     pub fn keymap(&self) -> &Keymap {
         &self.keymap
+    }
+
+    /// 因 `MappingNotify` 重新向服务器拉取完整键盘映射。
+    ///
+    /// 失败时保留旧表并记一条诊断；不会 panic，也不让事件循环中断。
+    fn reload_keymap(&mut self) {
+        let info = self.conn.info().clone();
+        let count = info
+            .max_keycode
+            .saturating_sub(info.min_keycode)
+            .saturating_add(1);
+        match self.conn.get_keyboard_mapping(info.min_keycode, count) {
+            Ok(keymap) => self.keymap = keymap,
+            Err(error) => eprintln!("[y901] X11 刷新键盘映射失败：{error}"),
+        }
     }
 
     /// 把 X11 事件翻译成平台无关事件；不关心的返回 `None`。
@@ -4193,13 +4433,19 @@ impl X11Window {
     }
 
     /// 主窗口按键交给主上下文过滤。
-    fn filter_ime_key(&mut self, keycode: u8, state: u16) -> bool {
-        self.filter_ime_key_at(None, keycode, state)
+    fn filter_ime_key(&mut self, keycode: u8, state: u16, pressed: bool) -> bool {
+        self.filter_ime_key_at(None, keycode, state, pressed)
     }
 
     /// 原生弹层按键只允许交给该层自己的上下文。
-    fn filter_ime_key_for_popup(&mut self, id: &str, keycode: u8, state: u16) -> bool {
-        self.filter_ime_key_at(Some(id), keycode, state)
+    fn filter_ime_key_for_popup(
+        &mut self,
+        id: &str,
+        keycode: u8,
+        state: u16,
+        pressed: bool,
+    ) -> bool {
+        self.filter_ime_key_at(Some(id), keycode, state, pressed)
     }
 
     /// 把按键交给当前 owner 的 IME 过滤；返回 `true` 表示已被消费。
@@ -4207,20 +4453,31 @@ impl X11Window {
     /// 隔离模式下主窗口事件不能借用弹层上下文，弹层事件也不能借用主上下文：
     /// owner 不匹配时直接放行为普通按键。未安装弹层工厂时保留 M1 的单
     /// 上下文兼容路径。
-    fn filter_ime_key_at(&mut self, popup: Option<&str>, keycode: u8, state: u16) -> bool {
-        let (plain, shifted) = self.keymap.plain_and_shift(keycode);
-        let shift = state & 1 != 0;
-        let Some(ks) = (if shift { shifted.or(plain) } else { plain }) else {
+    fn filter_ime_key_at(
+        &mut self,
+        popup: Option<&str>,
+        keycode: u8,
+        state: u16,
+        pressed: bool,
+    ) -> bool {
+        let Some(ks) = self.keymap.keysym_for_level(
+            keycode,
+            state & 1 != 0,
+            crate::keys::altgr_from_state(state),
+        ) else {
             return false;
         };
         let keyval = crate::keys::ibus_keyval(ks);
-        let ibus_state = crate::keys::ibus_state(state);
+        let ibus_state = crate::keys::ibus_state_for_event(state, pressed);
         if !self.popup_ime_isolated {
             if !self.ime_focused {
                 self.ime.focus_in();
                 self.ime_focused = true;
             }
-            return self.ime.filter_key(keyval, keycode as u32, ibus_state) == KeyOutcome::Consumed;
+            return self
+                .ime
+                .filter_key(keyval, keycode as u32, ibus_state, pressed)
+                == KeyOutcome::Consumed;
         }
 
         let allowed = match (popup, &self.active_ime_target) {
@@ -4236,13 +4493,15 @@ impl X11Window {
             self.ime_focused = true;
         }
         let outcome = match popup {
-            None => self.ime.filter_key(keyval, keycode as u32, ibus_state),
+            None => self
+                .ime
+                .filter_key(keyval, keycode as u32, ibus_state, pressed),
             Some(id) => self
                 .popup_surfaces
                 .find_mut(id)
                 .and_then(|entry| entry.ime.as_mut())
                 .map_or(KeyOutcome::Forward, |ime| {
-                    ime.filter_key(keyval, keycode as u32, ibus_state)
+                    ime.filter_key(keyval, keycode as u32, ibus_state, pressed)
                 }),
         };
         outcome == KeyOutcome::Consumed
@@ -4259,9 +4518,11 @@ impl X11Window {
         state: u16,
         allow_fullscreen_escape: bool,
     ) -> Option<RawEvent> {
-        let (plain, shifted) = self.keymap.plain_and_shift(keycode);
-        let shift = state & 1 != 0;
-        let ks = if shift { shifted.or(plain) } else { plain }?;
+        let ks = self.keymap.keysym_for_level(
+            keycode,
+            state & 1 != 0,
+            crate::keys::altgr_from_state(state),
+        )?;
         let key = keysym_to_key(ks)?;
         if pressed {
             let repeat = self.note_key_press(keycode);
@@ -4314,6 +4575,9 @@ impl X11Window {
                 // 指针不会因窗口移动自动产生 MotionNotify。这里只标脏，
                 // after_frame 再发 QueryPointer，避免在事件热路径里做同步往返。
                 self.pointer_refresh_pending = true;
+                // 客户区原点同样需要复查（x/y 是相对父窗口的坐标，WM 重父化后
+                // 不等于屏幕坐标）；同样推迟到帧边界。
+                self.window_pos_check_pending = true;
                 // 缩放刚变时，事件队列里可能还排着**旧尺寸**的 ConfigureNotify：
                 // 若照它重排，会把刚按新缩放建好的缓冲 resize 回去（字号新、缓冲旧 → 错位）。
                 // 代价：用户恰好把窗口拖回这个尺寸的那一次事件被吞掉（下一次 Expose 会补）。
@@ -4396,6 +4660,20 @@ impl X11Window {
                 y: *event_y as f32,
             },
             X11Event::Focus { .. } => return None,
+            // 映射状态与 `_NET_WM_STATE` 都可能改变最小化/最大化：
+            // 统一在帧边界查询权威属性，不在事件热路径猜测。
+            X11Event::Unmapped { .. } | X11Event::Mapped { .. } => {
+                self.window_state_check_pending = true;
+                return None;
+            }
+            X11Event::Property { atom, .. } => {
+                if let Some(atoms) = self.window_state_atoms {
+                    if *atom == atoms.wm_state || *atom == atoms.net_wm_state {
+                        self.window_state_check_pending = true;
+                    }
+                }
+                return None;
+            }
             X11Event::Destroy { .. } => {
                 // 外部销毁（窗口管理器强杀、其它客户端 DestroyWindow）后，
                 // 连接通常仍在，但窗口已经不能渲染，也没有合法的关闭按钮语义。
@@ -5152,11 +5430,20 @@ impl EventSource for X11Window {
                 Ok((events, errors)) => {
                     self.note_main_poll_errors(&errors);
                     for e in &events {
+                        // 桌面切换键盘布局 / xmodmap 改映射时刷新表；
+                        // 旧 keymap 会把后续按键译成错误字符或功能键。
+                        if let X11Event::MappingNotify { .. } = e {
+                            self.reload_keymap();
+                            continue;
+                        }
                         // 窗口焦点变化不映射成框架事件，但必须驱动 IME 与 AT-SPI：
                         // FocusOut 让 IBus 结束/放弃未完成组字；`ime_focused` 同时
                         // 是 `pump_a11y` 的窗口焦点状态。
                         if let X11Event::Focus { focused, .. } = e {
                             if *focused {
+                                if let Some(event) = lifecycle_transition(&mut self.active, true) {
+                                    out.push(event);
+                                }
                                 if !self.ime_focused {
                                     self.focus_in_active_ime();
                                     self.ime_focused = true;
@@ -5186,13 +5473,22 @@ impl EventSource for X11Window {
                                         // 也要清掉按下位。
                                         self.pressed_keys.fill(false);
                                         self.last_release = None;
+                                        if let Some(event) =
+                                            lifecycle_transition(&mut self.active, true)
+                                        {
+                                            out.push(event);
+                                        }
                                     }
                                     Ok(None) => {
-                                        self.request_native_popup_dismiss_on_external_focus_loss();
+                                        self.request_native_popup_dismiss_on_external_focus_loss(
+                                            &mut out,
+                                        );
                                     }
                                     Err(error) => {
                                         eprintln!("[y901] X11 查询 input focus 失败：{error}");
-                                        self.request_native_popup_dismiss_on_external_focus_loss();
+                                        self.request_native_popup_dismiss_on_external_focus_loss(
+                                            &mut out,
+                                        );
                                     }
                                 }
                             }
@@ -5212,13 +5508,13 @@ impl EventSource for X11Window {
                         // **输入法优先**：组字中的字母、空格选词都应被 IBus 吃掉，
                         // 不能变成 `KeyDown` 去触发快捷键或插入英文。
                         if let X11Event::Key {
-                            pressed: true,
+                            pressed,
                             keycode,
                             state,
                             ..
                         } = e
                         {
-                            if self.filter_ime_key(*keycode, *state) {
+                            if self.filter_ime_key(*keycode, *state, *pressed) {
                                 continue;
                             }
                         }
@@ -5316,11 +5612,9 @@ impl EventSource for X11Window {
                                             keycode,
                                             state,
                                         } => {
-                                            if pressed
-                                                && self.filter_ime_key_for_popup(
-                                                    &popup_id, keycode, state,
-                                                )
-                                            {
+                                            if self.filter_ime_key_for_popup(
+                                                &popup_id, keycode, state, pressed,
+                                            ) {
                                                 continue;
                                             }
                                             if let Some(raw) =
@@ -5449,13 +5743,16 @@ impl EventSource for X11Window {
                                 if reset_any {
                                     self.ime_epoch.advance();
                                 }
+                                if let Some(event) = lifecycle_transition(&mut self.active, true) {
+                                    out.push(event);
+                                }
                             }
                             Ok(None) => {
-                                self.request_native_popup_dismiss_on_external_focus_loss();
+                                self.request_native_popup_dismiss_on_external_focus_loss(&mut out);
                             }
                             Err(error) => {
                                 eprintln!("[y901] X11 查询 input focus 失败：{error}");
-                                self.request_native_popup_dismiss_on_external_focus_loss();
+                                self.request_native_popup_dismiss_on_external_focus_loss(&mut out);
                             }
                         }
                     }
@@ -5785,13 +6082,29 @@ impl WindowBackend for X11Window {
         if self.terminated {
             return Some(Vec::new());
         }
+        // 帧边界产生的窗口事件先交付：它们来自上一帧的缩放提交/位置复查，
+        // 必须早于本轮输入，否则应用会先按旧 DPI 处理输入。
+        let mut early = std::mem::take(&mut self.pending_window_events);
+        if let Some(scale) = self.pending_scale_event.take() {
+            early.insert(
+                0,
+                RawEvent::Window {
+                    event: WindowEvent::ScaleChanged(scale),
+                },
+            );
+        }
         // 原生弹层在独立连接上；主窗口空闲等待时也必须按短切片轮询它，
         // 否则菜单 hover / 点击最多要等满 idle_wait（默认 100ms）。
-        let wait_ms = if !self.popup_surfaces.is_empty() {
+        let mut wait_ms = if !self.popup_surfaces.is_empty() {
             wait_ms.min(8)
         } else {
             wait_ms
         };
+        // 已有帧边界事件时不再等待：这些事件属于上一帧，必须立即交付；
+        // 否则没有平台事件时会白白多等一个 idle timeout。
+        if !early.is_empty() {
+            wait_ms = 0;
+        }
         // 全屏下的 Esc：`translate`（`&self`）只能置标志，在这里（`&mut self`）执行切换。
         if self.want_exit_fs.replace(false) && self.fullscreen {
             if let Err(e) = self.set_fullscreen(false) {
@@ -5812,6 +6125,10 @@ impl WindowBackend for X11Window {
             }
         }
         let mut raws = self.poll(wait_ms);
+        if !early.is_empty() {
+            early.extend(raws);
+            raws = early;
+        }
         if let Some((w, h)) = resized {
             // 合成一个 Resize：`run_loop` 只认事件，重排/全量失效都由它统一处理。
             raws.push(RawEvent::Resize {
@@ -6063,6 +6380,14 @@ impl WindowBackend for X11Window {
         self.last_native_popup_ids = requested_ids;
         // 帧边界统一给 pending 一次机会；失败时 retry_at 保证不会每帧做同步往返。
         self.restore_main_focus_after_native_popup_loss();
+        // 窗口几何/状态查询放在最后：前面的关闭、焦点与 IME 收口可能已经
+        // 改变窗口属性；这里只读、失败不改变已上报状态。
+        if std::mem::take(&mut self.window_pos_check_pending) {
+            self.refresh_window_position();
+        }
+        if std::mem::take(&mut self.window_state_check_pending) {
+            self.refresh_window_state();
+        }
     }
 
     /// 本后端的分阶段统计种类（X11 = CPU + MIT-SHM 或 EGL/GLES3）。
@@ -6096,7 +6421,7 @@ fn intern(conn: &mut Connection, name: &[u8]) -> Result<u32, String> {
     conn.read_reply_u32()
 }
 
-/// 编码 `ChangeProperty`（WM_NAME，UTF8）。
+/// 编码 `ChangeProperty`（窗口标题属性；类型由调用方按 ICCCM/EWMH 指定）。
 fn encode_change_title(wid: u32, name_atom: u32, type_atom: u32, title: &str) -> Vec<u8> {
     crate::encode_change_property(
         wid,
@@ -6246,6 +6571,36 @@ fn fullscreen_atoms(conn: &mut Connection, wid: u32, root: u32, add: bool) -> Re
         &ev,
     ))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::lifecycle_transition;
+    use y901_runtime::{LifecycleEvent, RawEvent};
+
+    #[test]
+    fn active_transitions_are_deduplicated_and_keep_both_axes_independent() {
+        let mut active = true;
+        assert_eq!(
+            lifecycle_transition(&mut active, true),
+            None,
+            "初始 active 不重复上报"
+        );
+        assert_eq!(
+            lifecycle_transition(&mut active, false),
+            Some(RawEvent::Lifecycle {
+                event: LifecycleEvent::Deactivated
+            })
+        );
+        assert_eq!(lifecycle_transition(&mut active, false), None);
+        assert_eq!(
+            lifecycle_transition(&mut active, true),
+            Some(RawEvent::Lifecycle {
+                event: LifecycleEvent::Activated
+            })
+        );
+        assert_eq!(lifecycle_transition(&mut active, true), None);
+    }
 }
 
 #[cfg(test)]
@@ -6685,6 +7040,23 @@ mod runtime_scale_update_tests {
     /// 多个用例并行读取/改写时会互相看到对方的临时值，必须串行化。
     static ROOT_RESOURCE_LOCK: Mutex<()> = Mutex::new(());
 
+    /// 需要真实 X server 的测试入口。
+    ///
+    /// 本机开发没有 DISPLAY 时允许跳过；CI 环境必须由 Xvfb 提供 DISPLAY，
+    /// 缺失时直接失败，避免把"整个 X11 运行时测试没跑"伪装成绿色。
+    fn require_display(test_name: &str) -> Option<String> {
+        match std::env::var("DISPLAY") {
+            Ok(display) if !display.is_empty() => Some(display),
+            _ => {
+                if std::env::var_os("CI").is_some() {
+                    panic!("{test_name} 需要 DISPLAY；CI 必须运行在 Xvfb 下");
+                }
+                eprintln!("[x11-test] 跳过 {test_name}：没有 DISPLAY");
+                None
+            }
+        }
+    }
+
     fn soft_for(width: u16, height: u16, size: f32) -> SoftBackend {
         let (cw, ch) = y901_render::cell_metrics_for(size);
         let cell = Size::new(cw, ch);
@@ -6736,8 +7108,8 @@ mod runtime_scale_update_tests {
             eprintln!("[scale-test] 跳过：显式缩放环境变量已设置");
             return;
         }
-        let Ok(display) = std::env::var("DISPLAY") else {
-            eprintln!("[scale-test] 跳过：没有 DISPLAY");
+        let Some(display) = require_display("configure_failure_keeps_state_and_retries_factory")
+        else {
             return;
         };
         let _root_resource = ROOT_RESOURCE_LOCK
@@ -6821,8 +7193,9 @@ mod runtime_scale_update_tests {
             eprintln!("[scale-test] 跳过：显式缩放环境变量已设置");
             return;
         }
-        let Ok(display) = std::env::var("DISPLAY") else {
-            eprintln!("[scale-test] 跳过：没有 DISPLAY");
+        let Some(display) = require_display(
+            "successful_scale_rebuild_defers_layout_cache_invalidation_until_relayout",
+        ) else {
             return;
         };
         let _root_resource = ROOT_RESOURCE_LOCK
@@ -6938,8 +7311,8 @@ mod runtime_scale_update_tests {
             eprintln!("[scale-test] 跳过：显式缩放环境变量已设置");
             return;
         }
-        let Ok(display) = std::env::var("DISPLAY") else {
-            eprintln!("[scale-test] 跳过：没有 DISPLAY");
+        let Some(display) = require_display("size_hint_conversion_failure_aborts_before_configure")
+        else {
             return;
         };
         let _root_resource = ROOT_RESOURCE_LOCK
@@ -7001,8 +7374,7 @@ mod runtime_scale_update_tests {
 
     #[test]
     fn uncertain_state_requests_forced_close() {
-        let Ok(display) = std::env::var("DISPLAY") else {
-            eprintln!("[scale-test] 跳过：没有 DISPLAY");
+        let Some(display) = require_display("uncertain_state_requests_forced_close") else {
             return;
         };
         let mut window = create_window(&display, "uncertain state");

@@ -507,7 +507,11 @@ replacement 后仍有效。`remove_resource` 在同一把锁内完成“计算�
 - DirectWrite legacy `TextEngine` 不实现新 face 身份方法，继续走默认兼容行为；
   DirectWrite glyph ID 仍不得传入 `MyFontEngine` rasterizer。
 
-### 11.5 当前支持边界
+### 11.5 当前支持边界（T1 / T2-A/C-1 阶段快照）
+
+> 本节记录 T1/T2-A/C-1 阶段的当时边界；后续 P2.2–P2.7 的推进见
+> 11.10–11.15。最终口径以 11.15、[STATUS.md](STATUS.md) 与
+> [I18N.md](I18N.md) 为准。
 
 - **已验证**：固定 DejaVu/Noto fixture 的 TTF face 0 路径、显式传入非零 face
   index 时由 rustybuzz/ttf-parser 拒绝非 collection 字体、资源/face/context 缓存
@@ -518,12 +522,15 @@ replacement 后仍有效。`remove_resource` 在同一把锁内完成“计算�
   SoftBackend 的自研引擎度量已覆盖非零 `line_gap`（内存改写 fixture 的
   `hhea.lineGap`）到 Typography 行盒的端到端路径。Win32/X11 构造路径已写入
   family 请求指纹，但本阶段没有真实窗口运行时验收。
-- **未验证**：TTC/OTC collection face index > 0 的真实 fixture 与运行时路径。
-  接口已支持显式 `u32` face index，但这不等于已验证多 face 容器。
-- **未实现**：平台生产 FontLocator 接入（Windows DirectWrite 发现/定位基础
-  设施见 11.10，但尚未接入 shaping/fallback；Linux fontdb、WASM 新 JS
-  face-index API 尚未实现）、variation font 实例、完整 deterministic fallback、
-  grapheme-cluster fallback 迁移、彩色 emoji 与完整 CJK/Indic/Arabic 支持。
+- **阶段未验证（后续已推进）**：本阶段只有 TTF face 0 fixture；TTC face index 1
+  已由 11.13 的 `DejaVu-test.ttc` 验证。CFF OTC 仍无 fixture，仍未验证；接口
+  支持显式 `u32` face index 不等于 CFF OTC 已通过运行验收。
+- **阶段未实现（后续已推进）**：Windows DirectWrite locator（11.10）、Linux
+  fontdb locator（11.11）与 WASM 显式 face-index 注册 API（11.12）均已实现，
+  Win32 与 Linux/X11 自研引擎生产构造路径也已接入平台 locator（11.16）；
+  private fallback resolver（11.14）已接入 shaped Soft/Win32 路径，但完整跨平台
+  deterministic fallback 尚未交付；variation font 实例、全量彩色 emoji 与完整
+  CJK/Indic/Arabic 复杂脚本验收仍未完成。
 - 旧 `TextStyle`、`FontConfig`、`LineHeight`、`LineBox`、CellGrid 路径与 T1
   Typography 几何契约保持不变；新路径仍为 opt-in。
 
@@ -587,9 +594,11 @@ replacement 后仍有效。`remove_resource` 在同一把锁内完成“计算�
   `fi` 与 Arabic lam-alef 可跨多个 grapheme 合并为一个 shaping cluster，
   `fix` 的相邻 cluster 保持独立源码范围；glyph 0 关联测试随后把真实 shaping
   输出改为 glyph 0 验证映射，不声称真实字体对这些序列产生了缺字。
-- **未验证 / 未实现**：TTC/OTC face index > 0、UVS/emoji sequence 的
-  “单标量 cmap 完整即序列完整”证明、完整 deterministic fallback、shaping 后
-  自动重选 face、Arabic/Indic 上下文安全切面、多 face metrics 生产接线。
+- **阶段未验证 / 后续推进**：TTC face 1 已由 11.13 验证，CFF OTC 仍未验证；
+  UVS/emoji sequence 的“单标量 cmap 完整即序列完整”仍不成立，11.14 的 fallback
+  resolver 增加了整簇 sequence shaping 检查，但未做全量 emoji 验收；完整跨平台
+  deterministic fallback、shaping 后自动重选 face、Arabic/Indic 上下文安全切面
+  仍不完整；多 face metrics 已由 11.15 接入 Soft/GPU/Win32，真实平台验收仍有限。
   `FullyCovered` 只表示当前 face 对 cluster 内所有需要 cmap 的标量都有非零
   直映射；shaping 仍可能产生 glyph 0，此时由独立诊断以
   `GlyphZeroAfterShaping` 报告，不能把 `FullyCovered` 当成序列级行为已验证。
@@ -702,7 +711,8 @@ shaping 对照。
 - **固定 fixtures**：在既有 DejaVu Sans、DejaVu Sans Mono、Noto Sans SC、
   Noto Emoji 基础上新增 Noto Sans Devanagari、Noto Sans JP、Noto Sans KR、
   Noto Sans TC 与 Noto Emoji Sequences 文本子集。README 记录来源与许可证，
-  `SHA256SUMS` 覆盖全部 9 个字体 payload，fixture 测试校验哈希与 cmap 覆盖。
+  `SHA256SUMS` 覆盖全部字体 payload（P2.5/P2.6 又加入一个两 face TTC 与四个
+  派生诊断子集，总计 14 个 payload），fixture 测试校验哈希与 cmap 覆盖。
 - **矩阵范围**：Latin（ASCII、Extended Latin、combining mark、fi/fl
   ligature、kerning）、Arabic（RTL、joining、lam-alef、ZWNJ、combining
   mark、mixed direction）、Devanagari（reordering、conjunct、complex
@@ -731,7 +741,7 @@ A5 仍不实现生产 font fallback、自动选面、复杂脚本上下文安全
 runtime 验证或新的公开 mapping API。完整矩阵、真实数据断言与验证记录见
 `docs/design/a5-unicode-acceptance.md`。
 
-### 11.10 P2.2 Windows DirectWrite Font Locator（私有基础设施）
+### 11.10 P2.2 Windows DirectWrite Font Locator
 
 `y901-backend-win32` 的手写 DirectWrite COM 层新增字体发现/定位封装：
 `IDWriteFontCollection`、`IDWriteFontFamily`/`IDWriteFontList`、
@@ -750,8 +760,9 @@ runtime 验证或新的公开 mapping API。完整矩阵、真实数据断言与
   size 与 last-write-time 未变化时复用同一份快照，因此同一文件的重复枚举
   保持 `FontResourceId` 稳定；文件元数据变化会产生新快照与新 ID。
 - **TTC/OTC face index**：使用 `IDWriteFontFace::GetIndex()` 取得 collection
-  face index，并原样写入 `ResolvedFaceId.face_index`。当前没有 TTC fixture，
-  因此非零 face index 的真实 runtime 仍未验证；该限制留给 P2.5。
+  face index，并原样写入 `ResolvedFaceId.face_index`。本节编写时还没有 TTC
+  fixture；P2.5（11.13）随后加入 `DejaVu-test.ttc` 并验证 face 1。CFF OTC 仍无
+  fixture，仍未验证。
 - **刷新与系统字体变化**：`refresh` 调用
   `IDWriteFontCollection` 获取时的 `check_for_updates = TRUE` 请求 DirectWrite
   刷新系统字体缓存，先完整构建并验证新 `FontCatalog`，再通过
@@ -762,6 +773,202 @@ runtime 验证或新的公开 mapping API。完整矩阵、真实数据断言与
   集合替换的原子性及旧 snapshot 生命周期；另有只读的 system collection 刷新
   查询冒烟测试。fixture 测试不依赖宿主机已安装字体，也不把 DirectWrite glyph
   ID 混入纯 Rust shaping/rasterization。
-- **未接入生产**：`DirectWriteFontLocator` 目前保持私有基础设施地位，
-  没有替换现有的 `resolve_font_path` / `platform_fallback_paths` 路径，
-  没有实现完整 deterministic fallback，也没有实现 Linux/WASM locator。
+- **生产接线**：`DirectWriteFontLocator` 仍是私有模块，但已接入 Win32 自研引擎
+  生产构造路径；目录只加载请求字族与策略回退字族，刷新失败或空结果时保留旧
+  catalog 并回退旧的 `resolve_font_path` / `platform_fallback_paths` 路径。
+  完整接线与入口清单见 11.16；完整 deterministic fallback 与复杂脚本上下文安全
+  切面见 11.14。
+
+### 11.11 P2.3 Linux Font Locator
+
+`y901-backend-x11` 在 Linux 目标上新增纯 Rust、file-backed 的字体定位器
+`font_locator.rs`。Linux 专用依赖为
+`fontdb = { version = "0.24", default-features = false, features = ["std", "fs"] }`，
+不启用 memmap/fontconfig，不把平台字体发现引入 `y901-ui` 或 `y901-render`；
+宿主测试通过 `#[cfg(any(target_os = "linux", test))]` 编译，不改变其他平台。
+
+- **发现契约**：私有 `LinuxFontLocator` 与 Windows DirectWrite locator 对称，
+  接受 `DiscoveredFace { path, face_index, family, weight, style }` 列表并构建
+  `FontCatalog`。路径会 canonicalize、排序去重，保证相同输入得到确定性顺序。
+  每个 face 都经由 `ttf_parser` 与 `FaceSlot::from_resource` 验证，支持 TTC
+  非零 `face_index`，坏字体或越界 face 被跳过而不是污染 catalog。
+- **资源身份与刷新**：按 `(len, modified)` 文件戳复用 `FontResourceSnapshot`，
+  内容/元数据未变时保持 `FontResourceId` 与 `FontContextRevision` 稳定；
+  文件变化时分配新资源身份。`refresh_from_faces` 先完整构建新 catalog，再通过
+  `FontContext::replace_catalog` 原子发布；空输入或构建失败返回明确错误并保留
+  旧 catalog。成功刷新后只保留新 catalog 仍引用的缓存资源。
+- **系统字体枚举**：`#[cfg(target_os = "linux")]` 的 `fontdb` 枚举使用
+  `fontdb::Database::load_system_fonts()`，仅接受 `Source::File`，优先
+  `en-US` 本地化 family 名，字重/样式映射到 Typography 类型，非法元数据跳过。
+  `refresh_system` 可全量刷新，`refresh_system_for_families` 按请求字族与策略
+  回退字族过滤并可选复用上次发现结果；生产启动使用 rescan，弹层与缩放复用
+  已枚举 face 与文件快照。该模块不访问网络，也不写文件系统。
+- **测试与边界**：宿主单元测试覆盖确定性排序/去重、无变化刷新不递增 revision、
+  TTC face 1 与无效 face 9/损坏文件拒绝、空刷新 fail-closed、文件变化后新
+  resource ID 与未变化复用、移除资源回收、metadata 变化仍复用资源。
+  Linux 目标执行了 `cargo check --target x86_64-unknown-linux-gnu --features shaping`
+  编译验证；当前环境没有 Linux 运行时，`refresh_system` 的真实系统字体刷新
+  仍未做 runtime 验收。
+- **生产接线**：`LinuxFontLocator` 仍是私有模块，但已接入 X11 生产软后端的启动
+  扫描与弹层/DPI 重建缓存路径；目录只加载请求字族与策略回退字族，刷新失败时
+  保留旧 catalog 并回退旧的 `resolve_font_path` / `platform_fallback_paths`
+  路径。系统字体后台热更新与真实 Linux 桌面运行验收仍未完成；完整接线语义见
+  11.16。
+
+### 11.12 P2.4 WASM Font Adapter
+
+WASM 端新增显式字体适配器，只接受调用方提供的字体 bytes：不枚举系统字体、
+不访问网络、不依赖浏览器 `FontFace`/CSS 字体匹配，也不引入 URL 下载。
+
+- **注册表契约**：`y901-backend-web/src/font_registry.rs` 提供私有集成类型
+  `ExplicitFontRegistry`、`FontRegistrationId`、`FontRole`、
+  `FontRegistrationSpec` 与 `FontRegistryError`。注册表绑定
+  `FontContextIdentity`，支持 primary/fallback 角色、可选 collection
+  `face_index`，以及 register / replace / unregister / clear 生命周期。
+  相同 bytes 复用同一个 `FontResourceSnapshot` 与 `FontResourceId`；同一资源
+  的不同 face 共享资源 ID、用 `ResolvedFaceId.face_index` 区分身份。face 越界
+  或字体损坏时整个操作失败且不改变旧状态。
+- **原子提交**：`sync_to` 构建新的 `FontCatalog` 与 `MyFontEngine`（无 primary
+  时使用占位 `WasmFontEngine`），先校验上下文与引擎绑定，再发布 catalog 和
+  引擎。内容未变化时不递增 `FontContextRevision`；实际变化只递增一次。角色
+  互换导致 catalog 不变但引擎 fallback 链变化时，会额外推进一次 revision 并
+  使 shaped/layout 缓存失效。目标 `SoftBackend` 上下文不一致时 fail closed。
+  `SoftBackend::install_font_engine` 是 `#[doc(hidden)]` 的内部入口，负责
+  rebind、替换引擎、递增 legacy `font_revision` 并清缓存，不重复递增
+  `FontContextRevision`。
+- **JS 边界**：`y901-shell/src/wasm_entry.rs` 保留旧导出
+  `y901_font_loaded(_for)` 与 `y901_font_fallback_loaded(_for)`，并新增带 face
+  index 的旧式入口及显式生命周期导出：
+  `y901_font_loaded_with_face(_for)`、
+  `y901_font_fallback_loaded_with_face(_for)`、
+  `y901_font_register(_for)`、`y901_font_replace(_for)`、
+  `y901_font_unregister(_for)`、`y901_font_clear(_for)`。style 编码为
+  0=Normal / 1=Italic / 2=Oblique，role 编码为 0=Primary / 1=Fallback；
+  字体 revision 变化后清 layout cache、重新布局并整窗失效。
+- **测试与边界**：`font_registry.rs` 的 9 个宿主测试覆盖 TTC face 0/1 共享
+  资源与不同 `face_index`、无效 face 回滚、重复注册 no-op 与单次 revision、
+  同字节复用资源与新字节新 ID、角色互换单次失效、注销/清空生命周期、无
+  primary 的 fallback 暂存、未知句柄与上下文不匹配 fail-closed、metadata 变化
+  复用资源。WASM 目标执行了 `cargo check --target wasm32-unknown-unknown
+  --features shaping`；浏览器 runtime 手工验收未执行。
+
+### 11.13 P2.5 TTC/OTC Runtime 验证
+
+新增固定 fixture `DejaVu-test.ttc`：由仓库内 DejaVu Sans 2.37 与
+DejaVu Sans Mono 2.37 两份 TTF 使用 fontTools 4.57.0 确定性生成的两 face
+TrueType Collection，不改动任一面表的 outline/cmap/metrics/name；来源、
+生成方式、许可证与预期场景记录在 `testdata/fonts/README.md`，SHA-256 已加入
+`SHA256SUMS`。
+
+- **真实 runtime 矩阵**：测试直接驱动 `FaceSlot`、`MyFontEngine`、
+  `SoftBackend` 与 WASM `ExplicitFontRegistry`，覆盖：
+  - TTF face 0 与 TTC face 0 的 metrics/glyph 结果一致；
+  - TTC 非零 face（face 1）可解析、shape、rasterize，且
+    `shaping_face(0).face_index()`、`GlyphKey.face.face_index()` 与
+    rasterization 使用同一 collection face index；
+  - 越界 face index（2、`u32::MAX`）与损坏 `ttcf` 容器明确拒绝；
+  - 同一 TTC 的两个 face 共享 `FontResourceId`，但
+    `ResolvedFaceId`（含 `face_index`）与 metrics 不同；
+  - glyph cache 键与 rasterization 结果按精确 `ResolvedFaceId` 分离；
+  - `push_face_slot`/`ExplicitFontRegistry` 路径保留正确的 face index 与资源
+    复用。
+- **OTC 边界**：TTC 与 OTC 共用 `ttcf` 容器布局；本仓库没有 CFF 轮廓的 OTC
+  fixture，因此“CFF OTC face”仍属未验证项，不能把 TTC 测试结果外推为 CFF
+  OTC 已通过 runtime 验收。字体字节始终由 `ttf_parser::Face::parse(data,
+  face_index)` 与 rustybuzz 的显式 collection face 入口消费。
+
+### 11.14 P2.6 Font Fallback Resolver
+
+`font_engine/fallback.rs` 实现 private fallback itemization；
+`MyFontEngine::resolve_cluster_in_text` / `_with_runs` / `_directional`
+把完整文本与 Bidi visual runs 纳入解析，不再只看单簇孤立文本。
+
+- **分段规则**：以 extended grapheme cluster 为最小 fallback 单元，绝不拆分
+  组合记号、ZWJ family、variation selector、区域指示符、keycap 或肤色序列。
+  `FallbackContext` 区分为 `PerGrapheme`、`Arabic`（同脚本最大 joining run）与
+  `Indic(script)`（同脚本保守连续段）；每个段限制在同一个 Bidi visual run
+  内，段的换行/空白/标点会断开上下文。继承类中性簇仅在不跨 visual run、无
+  空白分隔且紧邻前一复杂上下文时并入，避免误拼接。
+- **确定性与覆盖**：`choose_full_face` 按引擎 face chain 顺序选择第一个
+  “cmap 完整覆盖且 sequence shaping 成功”的 face；cmap coverage 与 sequence
+  support 分开判定，glyph 0 永远不算覆盖。emoji 序列通过比较整簇 shaping 与
+  逐标量独立 shaping 的 glyph ID 序列识别真实替换路径，缺 ZWJ 支持的字体即使
+  cmap 覆盖全部标量也会被标为 `SequenceUnsupported`。完整覆盖但切面会破坏
+  Arabic/Indic 上下文时报告 `ContextUnsafe`，不中途换 face。
+- **缓存与失效**：`MyFontEngine` 维护按完整文本、visual runs 与完整 face 身份
+  匹配的有界 fallback plan 缓存（容量 8）和 sequence support 缓存（容量
+  1024）；`push_face_slot`/`push_fallback`、上下文 rebinding 与字体链变化会
+  清空缓存。缓存键不含短 hash 身份，避免碰撞误命中。
+- **生产接线**：`SoftBackend`（GPU 复用）与 Win32 的 shaped 路径分别调用
+  `resolve_cluster_in_text_directional` / `resolve_cluster_in_text_with_runs`；
+  `line_font_metrics_for_engine` 也用同一解析结果选择实际命中的 face。诊断仍由
+  existing `ClusterResolution`/A4 诊断通道输出，glyph 0 与 missing 原因保持不变。
+- **fixtures 与测试**：新增 4 个派生 fixture：
+  `DejaVuSansArabicMeem-test.ttf`、`DejaVuSansArabicRa-test.ttf`、
+  `NotoSansDevanagariKa-test.ttf`、`NotoEmojiFamilyNoZwj-test.ttf`，分别验证
+  Arabic joining 部分覆盖、Arab/Indic 上下文安全边界和“cmap 覆盖但序列不支持”；
+  `fallback.rs` 与 `engine.rs::fallback_resolver_tests` 覆盖分段、候选顺序、
+  缓存失效、runs 上下文、emoji 单元与上下文 `ContextUnsafe`，并通过
+  `text/layout/acceptance.rs` 的最终布局验证。当前 Typography 尚无 locale /
+  language tag 输入，language 阶段表现为确定性的单桶；后续若加入 locale，
+  必须插在 script 与 face selection 之间。
+
+### 11.15 P2.7 Multi-face Metrics
+
+多字体混排的几何契约集中在 `font::line_font_metrics_for_engine`，并由
+`TextMetrics::line_font_metrics`（`y901-ui` 的内部扩展点，默认退化为
+`font_metrics(style)`）暴露给 `ProportionalEngine`。
+
+- **聚合策略**：对一行文本按与 shaping 相同的扩展字素簇解析实际命中的
+  render slot，取该行所有实际使用 face 的最大 `ascent` 与最大 `descent`；
+  `line_gap` 始终来自主 face，`units_per_em`、`size_px` 也保持主 face 值。
+  因此 `natural_line_height = max_ascent + max_descent + primary_line_gap`，
+  `baseline = max_ascent`。切面不会导致 line gap 随机变化。
+- **兼容边界**：只有当引擎同时提供 face 0 与 face 1 的规范度量时才启用
+  聚合；legacy 引擎或测试替身保持旧的单字体/零 line-gap 推导。纯主字体行
+  直接保持主 face metrics，不因存在未使用的 fallback 面而抬升行高。
+- **接线与测试**：SoftBackend、GPU（委托 Soft）与 Win32 backend 覆盖
+  `line_font_metrics`；`ProportionalEngine` 的 Typography 几何使用聚合结果。
+  测试覆盖 Latin+CJK 混排行高抬升、`line_gap` 保持主 face、重复布局确定性、
+  hhea lineGap 进入行盒、SoftBackend metrics/baseline 与 shaping 一致以及
+  legacy 引擎兼容。
+
+### 11.16 P2.2/P2.3 生产字体目录接入
+
+平台 font locator 已接入 Win32 与 Linux/X11 自研引擎的生产构造路径；locator
+类型仍保持在后端私有模块中，没有新增公开 API，也没有把平台字体发现引入
+`y901-ui` 或 `y901-render`。
+
+- **Win32 生产路径**：`new_font_context()` 使用固定顺序的
+  `platform_font_policy()` 创建 `FontContext`；`build_self_font_engine()` 将请求
+  字族与策略回退字族交给线程局部复用的 `DirectWriteFontLocator`。
+  `refresh_selected` 查询最新系统字体集合，只读取命中字族的文件字节，经
+  `ttf-parser`/`FaceSlot` 验证后构建 `FontCatalog`，再由
+  `FontContext::replace_catalog` 原子发布；随后 `MyFontEngine::from_font_context`
+  按 `FontResolver::candidates` 构造主面与回退链。该路径覆盖 shaped D3D、显式
+  `Y901_FONT=self`、forced-soft 窗口、原生软/硬弹层与 DPI/scale 引擎重建；
+  `Y901_FONT=legacy` 与未启用 `shaping` 的默认 D3D 路径仍使用 DirectWrite
+  `TextEngine`。
+- **Linux/X11 生产路径**：X11 runtime 持有线程内共享的
+  `Rc<RefCell<LinuxFontLocator>>`。主窗口启动时使用 `rescan = true` 调用
+  `refresh_system_for_families`，通过 `fontdb` 枚举系统字体；弹层与运行期缩放
+  重建以 `rescan = false` 复用已枚举 face 与按文件戳缓存的资源快照。目录只包含
+  请求字族与策略回退字族，发布与引擎构造流程与 Win32 对称；目录刷新失败时回退
+  既有 `resolve_font_path` / `platform_fallback_paths` 路径。X11 运行期
+  `set_font` 仍不支持，字体在启动时固定。
+- **失败与刷新语义**：刷新失败、空目录或 catalog 构建失败时，旧 catalog、
+  revision 与资源缓存保持不变；空目录 fail-closed，不发布半构造 catalog。
+  目录内容实际变化时 `replace_catalog` 递增一次 `FontContextRevision`；在使用
+  平台目录的 Win32 shaped/forced-soft 路径中，一次 `set_font` 切换只让
+  generation 前进一次，不因目录发布与引擎替换重复递增；Win32 的 DPI/scale
+  重建通过 `set_font_for_scale` 保持原 context identity/revision。X11 弹层与
+  运行期缩放会重建整个 `SoftBackend` 与新的 `FontContext`，但复用 locator
+  的发现结果及文件戳快照缓存。目录不可用且无候选时回退旧路径并把引擎重绑到
+  同一 context identity，不返回半绑定 face slot。
+- **验证与边界**：Win32 单元测试覆盖选中字族目录过滤、资源复用、空结果回滚、
+  `FontResolver` 元数据、`MyFontEngine` 主/回退 face 链与实际光栅化，并在
+  forced-soft、DPI 与原生弹层测试中走生产构造路径；X11 locator 单元测试覆盖
+  对应目录过滤、回滚与引擎链断言，Linux 专属枚举路径通过
+  `x86_64-unknown-linux-gnu` 目标编译检查。当前环境没有真实 Linux/X11 运行
+  验收，Windows 真实设备/Narrator 也未在本轮重验；系统字体后台热更新、完整
+  deterministic fallback、CFF OTC 与 variable font 仍属于后续范围。

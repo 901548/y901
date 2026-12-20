@@ -13,10 +13,12 @@
 //!    只放宽上限，返回的内容尺寸始终有限；滚动容器的子节点排在**内容坐标系**里，
 //!    平移由渲染/命中阶段处理。
 //!
-//! **已做**：wrap（`Flex::wrap(true)`）、align-items（`Flex::align`）、justify-content、per-child min/max。
+//! **已做**：wrap（`Flex::wrap(true)`）、align-items（`Flex::align`）、justify-content、
+//! per-child min/max、`flex-basis` / `flex-shrink`、margin、aspect-ratio、
+//! absolute（`FlexItem::absolute`，相对父容器内容盒定位与拉伸）。
 //!
-//! **仍不做**：absolute（定位逃逸）、aspect-ratio。理由：它们与“所有子控件由父容器分配 rect”
-//! 的模型直接冲突；当前层叠需求已由 `Stack` + 各控件自算 rect 满足。
+//! **仍不做**：baseline 对齐、多行 `align-content` 分布、`order`、relative / sticky、
+//! RTL 逻辑轴与书写模式；这些留待样式与国际化阶段。
 
 use crate::fasthash::{fast_map, fast_set, FastMap, FastSet};
 
@@ -71,13 +73,13 @@ struct Entry {
 /// 这种 legacy generation 不跨 backend 唯一，替换 legacy backend 且 `UiTree`
 /// 存活时必须显式清空布局缓存。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct MetricIdentity {
+pub(crate) struct MetricIdentity {
     scale_bits: u32,
     font_generation: FontGeneration,
 }
 
 impl MetricIdentity {
-    fn from_metrics(metrics: &dyn TextMetrics) -> Self {
+    pub(crate) fn from_metrics(metrics: &dyn TextMetrics) -> Self {
         Self {
             scale_bits: metrics.scale().to_bits(),
             font_generation: metrics.font_generation(),
@@ -502,10 +504,17 @@ fn resolve_bound(d: Dimension, avail: f32, content: f32, scale: f32) -> f32 {
 ///
 /// `scale`：`min`/`max` 里的 `Px` 是**逻辑像素**，要按 DPI 缩放（见 `resolve_bound`）。
 fn clamp_axis(v: f32, min: Dimension, max: Dimension, avail: f32, scale: f32) -> f32 {
-    let floor = resolve_bound(min, avail, 0.0, scale).max(0.0);
+    let floor = finite_non_negative(resolve_bound(min, avail, 0.0, scale));
     let ceil = match max {
         Dimension::Auto => f32::INFINITY,
-        d => resolve_bound(d, avail, v, scale),
+        d => {
+            let resolved = resolve_bound(d, avail, v, scale);
+            if resolved.is_nan() {
+                f32::INFINITY
+            } else {
+                resolved
+            }
+        }
     };
     let mut out = v.max(floor).min(ceil);
     if !out.is_finite() {
@@ -531,10 +540,17 @@ pub(crate) fn clamp_axis_content(
     if !v.is_finite() {
         return 0.0;
     }
-    let floor = resolve_bound(min, avail, 0.0, scale).max(0.0);
+    let floor = finite_non_negative(resolve_bound(min, avail, 0.0, scale));
     let ceil = match max {
         Dimension::Auto => f32::INFINITY,
-        d => resolve_bound(d, avail, v, scale),
+        d => {
+            let resolved = resolve_bound(d, avail, v, scale);
+            if resolved.is_nan() {
+                f32::INFINITY
+            } else {
+                resolved
+            }
+        }
     };
     let out = v.max(floor).min(ceil);
     if out.is_finite() {
@@ -542,6 +558,35 @@ pub(crate) fn clamp_axis_content(
     } else {
         v.max(0.0)
     }
+}
+
+fn finite_or_zero(v: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+fn finite_non_negative(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_padding(padding: Edges) -> Edges {
+    Edges {
+        top: finite_or_zero(padding.top),
+        right: finite_or_zero(padding.right),
+        bottom: finite_or_zero(padding.bottom),
+        left: finite_or_zero(padding.left),
+    }
+}
+
+fn finite_shrink(item: FlexItem) -> f32 {
+    finite_non_negative(item.shrink)
 }
 
 /// 把 `(main, cross)` 按主/交叉轴各自的 min/max clamp（两处共用）。
@@ -554,6 +599,10 @@ fn clamp_pair(
     cross: f32,
     scale: f32,
 ) -> (f32, f32) {
+    // margin 占用容器内容盒：夹取上限按 margin 让出空间（默认 margin=0 时与
+    // 旧实现逐像素一致）。百分比 min/max 仍按完整容器内容盒解析。
+    let margin = scaled_margin(item, scale);
+    let (m_main, m_cross) = margin_main_cross(axis, margin);
     let (mw, mh, cw, ch) = match axis {
         Axis::Horizontal => (
             item.min_width,
@@ -568,10 +617,253 @@ fn clamp_pair(
             item.max_width,
         ),
     };
-    (
-        clamp_axis(main, mw, mh, main_avail, scale),
-        clamp_axis(cross, cw, ch, cross_avail, scale),
+    let mut main_out = clamp_axis(main, mw, mh, main_avail, scale);
+    let mut cross_out = clamp_axis(cross, cw, ch, cross_avail, scale);
+    if main_avail.is_finite() {
+        main_out = main_out.min((main_avail - m_main).max(0.0));
+    }
+    if cross_avail.is_finite() {
+        cross_out = cross_out.min((cross_avail - m_cross).max(0.0));
+    }
+    (main_out, cross_out)
+}
+
+/// 主轴尺寸来源：`basis` 非 `Auto` 时优先，否则退回 `width` / `height`。
+fn main_dimension(axis: Axis, item: FlexItem) -> Dimension {
+    if matches!(item.basis, Dimension::Auto) {
+        match axis {
+            Axis::Horizontal => item.width,
+            Axis::Vertical => item.height,
+        }
+    } else {
+        item.basis
+    }
+}
+
+/// 主轴增长权重：`width` / `height` 上的 `Flex` 优先，其次 `basis` 上的 `Flex`。
+fn grow_factor(axis: Axis, item: FlexItem) -> Option<f32> {
+    let explicit = match axis {
+        Axis::Horizontal => item.width,
+        Axis::Vertical => item.height,
+    };
+    explicit.flex_factor().or_else(|| item.basis.flex_factor())
+}
+
+/// 交叉轴尺寸来源。
+fn cross_dimension(axis: Axis, item: FlexItem) -> Dimension {
+    match axis {
+        Axis::Horizontal => item.height,
+        Axis::Vertical => item.width,
+    }
+}
+
+/// 弹性子项在分配 grow / shrink 之前的主轴基准尺寸（内容盒，不含 margin）。
+///
+/// * `basis` 非 `Auto` 且非 `Flex`：`resolve_item_size` 已把基准解析进 `size`，
+///   直接沿用。
+/// * `basis: Auto`（或 `Flex`）配合 `width/height: Flex`：基准 0，只分配剩余
+///   空间 —— 与引入 `basis` 之前的历史语义逐像素一致。
+/// * 非弹性项：取解析后的主轴尺寸。
+fn main_base(axis: Axis, size: Size, item: FlexItem) -> f32 {
+    let size_main = match axis {
+        Axis::Horizontal => size.w,
+        Axis::Vertical => size.h,
+    };
+    if grow_factor(axis, item).is_some()
+        && matches!(item.basis, Dimension::Auto | Dimension::Flex(_))
+    {
+        0.0
+    } else {
+        size_main
+    }
+}
+
+/// 主轴 min/max 约束。
+fn main_bounds(axis: Axis, item: FlexItem) -> (Dimension, Dimension) {
+    match axis {
+        Axis::Horizontal => (item.min_width, item.max_width),
+        Axis::Vertical => (item.min_height, item.max_height),
+    }
+}
+
+/// margin 按 DPI 缩放后的物理像素（负值按 0 处理）。
+fn scaled_margin(item: FlexItem, scale: f32) -> Edges {
+    let m = item.margin;
+    let scale = finite_or_zero(scale);
+    Edges {
+        top: finite_non_negative(m.top) * scale,
+        right: finite_non_negative(m.right) * scale,
+        bottom: finite_non_negative(m.bottom) * scale,
+        left: finite_non_negative(m.left) * scale,
+    }
+}
+
+/// margin 的主轴/交叉轴总占用。
+fn margin_main_cross(axis: Axis, margin: Edges) -> (f32, f32) {
+    match axis {
+        Axis::Horizontal => (margin.left + margin.right, margin.top + margin.bottom),
+        Axis::Vertical => (margin.top + margin.bottom, margin.left + margin.right),
+    }
+}
+
+/// 有效宽高比（`width / height`）。
+fn valid_aspect_ratio(item: FlexItem) -> Option<f32> {
+    item.aspect_ratio
+        .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+}
+
+/// 由主轴长度按 `width / height` 比例推导交叉轴长度。
+fn cross_from_main(axis: Axis, main: f32, ratio: f32) -> f32 {
+    match axis {
+        Axis::Horizontal => main / ratio,
+        Axis::Vertical => main * ratio,
+    }
+}
+
+/// 由交叉轴长度按 `width / height` 比例推导主轴长度。
+fn main_from_cross(axis: Axis, cross: f32, ratio: f32) -> f32 {
+    match axis {
+        Axis::Horizontal => cross * ratio,
+        Axis::Vertical => cross / ratio,
+    }
+}
+
+/// 把 margin 从可用尺寸里扣掉（无界轴保持无界）。
+fn inset_size(avail: Size, margin: Edges) -> Size {
+    if margin.top == 0.0 && margin.right == 0.0 && margin.bottom == 0.0 && margin.left == 0.0 {
+        return avail;
+    }
+    Size::new(
+        if avail.w.is_finite() {
+            (avail.w - margin.horizontal()).max(0.0)
+        } else {
+            avail.w
+        },
+        if avail.h.is_finite() {
+            (avail.h - margin.vertical()).max(0.0)
+        } else {
+            avail.h
+        },
     )
+}
+
+/// 按 `shrink` 权重把主轴基准尺寸收缩到可用长度以内，不低于各自下限。
+///
+/// 只有存在 `shrink > 0` 的项且确实溢出时才会调用；返回与 `bases` 等长的
+/// 最终主轴长度。容量不足且所有可收缩项都触底时允许剩余溢出（由外层裁切）。
+fn shrink_main_sizes(bases: &[f32], shrink: &[f32], floors: &[f32], avail: f32) -> Vec<f32> {
+    let mut out = bases.to_vec();
+    let total: f32 = out.iter().sum();
+    let mut deficit = (total - avail).max(0.0);
+    let rounds = out.len().saturating_add(1).max(1);
+    for _ in 0..rounds {
+        if deficit <= 0.01 {
+            break;
+        }
+        let mut weight = 0.0f32;
+        for i in 0..out.len() {
+            let reducible = (out[i] - floors.get(i).copied().unwrap_or(0.0)).max(0.0);
+            if reducible > 0.01 {
+                weight += shrink.get(i).copied().unwrap_or(0.0).max(0.0) * bases[i].max(1e-6);
+            }
+        }
+        if weight <= 0.0 {
+            break;
+        }
+        let mut used = 0.0f32;
+        for i in 0..out.len() {
+            let floor = floors.get(i).copied().unwrap_or(0.0);
+            let reducible = (out[i] - floor).max(0.0);
+            if reducible <= 0.01 {
+                continue;
+            }
+            let w = shrink.get(i).copied().unwrap_or(0.0).max(0.0) * bases[i].max(1e-6);
+            if w <= 0.0 {
+                continue;
+            }
+            let take = (deficit * w / weight).min(reducible);
+            out[i] -= take;
+            used += take;
+        }
+        if used <= 1e-4 {
+            break;
+        }
+        deficit -= used;
+    }
+    out
+}
+
+/// 解析一行 Flex 子项的最终主轴尺寸（内容盒，不含 margin）。
+///
+/// 同时服务于 wrap 分行回填与纵向布局：先用 `basis` / 固定尺寸 / 内容尺寸
+/// 得到基准，再在“总基准 + margin + gap”与可用主轴长度之间分配 grow 或按
+/// `shrink` 收缩。返回长度与 `measured` 一致。
+fn resolve_line_main_sizes(
+    axis: Axis,
+    measured: &[(Size, FlexItem)],
+    main_avail: f32,
+    gap: f32,
+    scale: f32,
+) -> Vec<f32> {
+    let n = measured.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut bases = Vec::with_capacity(n);
+    let mut shrink_factors = Vec::with_capacity(n);
+    let mut margins_total = 0.0f32;
+    let mut flex_total = 0.0f32;
+    let mut shrink_total = 0.0f32;
+    let mut flow_count = 0usize;
+    for (size, item) in measured {
+        if item.absolute.is_some() {
+            bases.push(0.0);
+            shrink_factors.push(0.0);
+            continue;
+        }
+        flow_count += 1;
+        let margin = scaled_margin(*item, scale);
+        margins_total += margin_main_cross(axis, margin).0;
+        bases.push(main_base(axis, *size, *item));
+        if let Some(factor) = grow_factor(axis, *item) {
+            flex_total += factor;
+        }
+        shrink_factors.push(finite_shrink(*item));
+        shrink_total += finite_shrink(*item);
+    }
+    let gaps = if flow_count > 1 {
+        gap * (flow_count - 1) as f32
+    } else {
+        0.0
+    };
+    let avail_for_items = (main_avail - margins_total - gaps).max(0.0);
+    let base_total: f32 = bases.iter().sum();
+    if shrink_total > 0.0 && base_total - avail_for_items > 0.01 {
+        let floors: Vec<f32> = measured
+            .iter()
+            .map(|(_, item)| {
+                if item.absolute.is_some() {
+                    return 0.0;
+                }
+                let (min_dim, _) = main_bounds(axis, *item);
+                resolve_bound(min_dim, main_avail, 0.0, scale).max(0.0)
+            })
+            .collect();
+        return shrink_main_sizes(&bases, &shrink_factors, &floors, avail_for_items);
+    }
+    let leftover = (avail_for_items - base_total).max(0.0);
+    if flex_total > 0.0 {
+        return bases
+            .iter()
+            .zip(measured.iter())
+            .map(|(base, (_, item))| match grow_factor(axis, *item) {
+                _ if item.absolute.is_some() => 0.0,
+                Some(factor) => *base + leftover * factor / flex_total,
+                None => *base,
+            })
+            .collect();
+    }
+    bases
 }
 
 /// 布局尺寸比较的容差。
@@ -594,6 +886,7 @@ fn rebase_percent_sizes(
     scale: f32,
     rebase_width: bool,
     rebase_height: bool,
+    main_axis: Option<Axis>,
 ) {
     for (size, item) in measured.iter_mut() {
         if rebase_width {
@@ -624,6 +917,34 @@ fn rebase_percent_sizes(
                 }
             }
         }
+        // `basis: Percent` 以主轴内容盒为基数；不随主轴重解析会让 arrange
+        // 继续用 measure 阶段的旧尺寸（与 `width: Percent` 同样的漂移）。
+        // 绝对定位项忽略 `basis`：只重解析显式的 `width` / `height` 百分比。
+        if item.absolute.is_none() {
+            if let Some(axis) = main_axis {
+                let rebase_main = match axis {
+                    Axis::Horizontal => rebase_width,
+                    Axis::Vertical => rebase_height,
+                };
+                if rebase_main {
+                    if let Dimension::Percent(p) = item.basis {
+                        let base = match axis {
+                            Axis::Horizontal => inner.w,
+                            Axis::Vertical => inner.h,
+                        };
+                        if base.is_finite() && base >= 0.0 {
+                            let (min_dim, max_dim) = main_bounds(axis, *item);
+                            let resolved =
+                                clamp_axis(base * (p / 100.0), min_dim, max_dim, base, scale);
+                            match axis {
+                                Axis::Horizontal => size.w = resolved,
+                                Axis::Vertical => size.h = resolved,
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -632,19 +953,26 @@ fn rebase_percent_sizes(
 /// 这不是 `constraints.constrain` 之后的尺寸：百分比子项在 measure 时可能把
 /// 自然尺寸撑得比父级上限更大。arrange 只有拿到**未被父级钳制**的自然尺寸，
 /// 才能判断"最终 rect 是否真的与 measure 不同"。
-fn natural_inner_size(axis: Axis, measured: &[(Size, FlexItem)], gap: f32) -> Size {
+fn natural_inner_size(axis: Axis, measured: &[(Size, FlexItem)], gap: f32, scale: f32) -> Size {
     let mut main = 0.0f32;
     let mut cross = 0.0f32;
-    for (size, _) in measured {
+    let mut flow_count = 0usize;
+    for (size, item) in measured {
+        if item.absolute.is_some() {
+            continue;
+        }
+        flow_count += 1;
+        let margin = scaled_margin(*item, scale);
+        let (m_main, m_cross) = margin_main_cross(axis, margin);
         let (m, c) = match axis {
             Axis::Horizontal => (size.w, size.h),
             Axis::Vertical => (size.h, size.w),
         };
-        main += m;
-        cross = cross.max(c);
+        main += m + m_main;
+        cross = cross.max(c + m_cross);
     }
-    if measured.len() > 1 {
-        main += gap * (measured.len() - 1) as f32;
+    if flow_count > 1 {
+        main += gap * (flow_count - 1) as f32;
     }
     match axis {
         Axis::Horizontal => Size::new(main, cross),
@@ -664,10 +992,8 @@ fn resolve_item_size(
     content: Size,
     scale: f32,
 ) -> Size {
-    let (main_dim, cross_dim) = match axis {
-        Axis::Horizontal => (item.width, item.height),
-        Axis::Vertical => (item.height, item.width),
-    };
+    let main_dim = main_dimension(axis, item);
+    let cross_dim = cross_dimension(axis, item);
     let (main_content, cross_content) = match axis {
         Axis::Horizontal => (content.w, content.h),
         Axis::Vertical => (content.h, content.w),
@@ -676,22 +1002,162 @@ fn resolve_item_size(
         Axis::Horizontal => (inner_max.w, inner_max.h),
         Axis::Vertical => (inner_max.h, inner_max.w),
     };
-    let main = match main_dim {
+    let mut main = match main_dim {
         Dimension::Px(v) => v * scale,
         Dimension::Percent(p) if main_avail.is_finite() => main_avail * (p / 100.0),
         Dimension::Percent(_) | Dimension::Flex(_) | Dimension::Auto => main_content,
     };
-    let cross = match cross_dim {
+    let mut cross = match cross_dim {
         Dimension::Px(v) => v * scale,
         Dimension::Percent(p) if cross_avail.is_finite() => cross_avail * (p / 100.0),
         Dimension::Percent(_) => cross_content,
         Dimension::Flex(_) | Dimension::Auto => cross_content,
     };
+    if let Some(ratio) = valid_aspect_ratio(item) {
+        match (
+            matches!(main_dim, Dimension::Auto),
+            matches!(cross_dim, Dimension::Auto),
+        ) {
+            // 交叉轴未显式指定：按主轴（内容或显式尺寸）推导。
+            (_, true) => cross = cross_from_main(axis, main, ratio),
+            // 仅主轴为 Auto：由交叉轴显式尺寸推导主轴。
+            (true, false) => main = main_from_cross(axis, cross, ratio),
+            (false, false) => {}
+        }
+    }
     let (main, cross) = clamp_pair(axis, item, main_avail, cross_avail, main, cross, scale);
     match axis {
         Axis::Horizontal => Size::new(main, cross),
         Axis::Vertical => Size::new(cross, main),
     }
+}
+
+/// 绝对定位子项在 measure 阶段解析出的内容尺寸。
+///
+/// 绝对定位项脱离 Flex 流：`basis` / grow / shrink 不参与；`width` / `height`
+/// 的 `Px`、`Percent`、`Auto` 与 `Flex`（按内容）语义与普通项一致。
+pub(crate) fn resolve_absolute_size(
+    item: FlexItem,
+    inner_max: Size,
+    content: Size,
+    scale: f32,
+) -> Size {
+    let mut width = match item.width {
+        Dimension::Px(v) => v * scale,
+        Dimension::Percent(p) if inner_max.w.is_finite() => inner_max.w * (p / 100.0),
+        _ => content.w,
+    };
+    let mut height = match item.height {
+        Dimension::Px(v) => v * scale,
+        Dimension::Percent(p) if inner_max.h.is_finite() => inner_max.h * (p / 100.0),
+        _ => content.h,
+    };
+    if let Some(ratio) = valid_aspect_ratio(item) {
+        match (
+            matches!(item.width, Dimension::Auto),
+            matches!(item.height, Dimension::Auto),
+        ) {
+            (_, true) => height = width / ratio,
+            (true, false) => width = height * ratio,
+            (false, false) => {}
+        }
+    }
+    let width = clamp_axis_content(width, item.min_width, item.max_width, inner_max.w, scale);
+    let height = clamp_axis_content(height, item.min_height, item.max_height, inner_max.h, scale);
+    Size::new(width, height)
+}
+
+/// 绝对定位的纯几何部分：给定已解析的尺寸，算出相对内容盒的矩形。
+///
+/// 规则：
+/// * 只给一边：贴该边按偏移 + margin 定位；
+/// * 给相对两边且该轴尺寸为 `Auto` / `Flex`：沿该轴拉伸；
+/// * 两边都未给：从内容盒原点 + margin 开始；
+/// * `min/max` 始终生效；绝对定位**允许溢出**容器（逃生舱语义）。
+///
+/// `backfilled_height`：宽度相关的文本高度回填结果；`Some` 时覆盖
+/// `Auto` 高度（与历史行为一致）。
+pub(crate) fn absolute_frame(
+    item: FlexItem,
+    size: Size,
+    container: Rect,
+    scale: f32,
+    backfilled_height: Option<f32>,
+) -> Rect {
+    let Some(placement) = item.absolute else {
+        return Rect::new(container.x, container.y, size.w, size.h);
+    };
+    let left = placement.left.map(|v| v * scale);
+    let right = placement.right.map(|v| v * scale);
+    let top = placement.top.map(|v| v * scale);
+    let bottom = placement.bottom.map(|v| v * scale);
+    let margin = scaled_margin(item, scale);
+    let inner_w = (container.w - margin.horizontal()).max(0.0);
+    let inner_h = (container.h - margin.vertical()).max(0.0);
+    let stretch_w = left.is_some()
+        && right.is_some()
+        && matches!(item.width, Dimension::Auto | Dimension::Flex(_));
+    let stretch_h = top.is_some()
+        && bottom.is_some()
+        && matches!(item.height, Dimension::Auto | Dimension::Flex(_));
+    let mut width = if stretch_w {
+        (inner_w - left.unwrap_or(0.0) - right.unwrap_or(0.0)).max(0.0)
+    } else {
+        size.w
+    };
+    let mut height = if stretch_h {
+        (inner_h - top.unwrap_or(0.0) - bottom.unwrap_or(0.0)).max(0.0)
+    } else {
+        size.h
+    };
+    if let Some(ratio) = valid_aspect_ratio(item) {
+        if matches!(item.height, Dimension::Auto) && !stretch_h {
+            height = width / ratio;
+        } else if matches!(item.width, Dimension::Auto) && !stretch_w {
+            width = height * ratio;
+        }
+    }
+    if let Some(value) = backfilled_height {
+        height = value;
+    }
+    width = clamp_axis_content(width, item.min_width, item.max_width, container.w, scale);
+    height = clamp_axis_content(height, item.min_height, item.max_height, container.h, scale);
+    let x = match (left, right) {
+        (Some(l), _) => container.x + l + margin.left,
+        (None, Some(r)) => container.right() - r - margin.right - width,
+        (None, None) => container.x + margin.left,
+    };
+    let y = match (top, bottom) {
+        (Some(t), _) => container.y + t + margin.top,
+        (None, Some(b)) => container.bottom() - b - margin.bottom - height,
+        (None, None) => container.y + margin.top,
+    };
+    Rect::new(x, y, width, height)
+}
+
+/// 计算绝对定位子项的最终矩形（相对父容器内容盒 `container`），并按需回填高度。
+fn absolute_rect(
+    item: FlexItem,
+    size: Size,
+    container: Rect,
+    metrics: &dyn TextMetrics,
+    cache: &mut LayoutCache,
+    child: &mut dyn Widget,
+) -> Rect {
+    let scale = metrics.scale();
+    let rect = absolute_frame(item, size, container, scale, None);
+    let needs_backfill = matches!(item.height, Dimension::Auto)
+        && valid_aspect_ratio(item).is_none()
+        && child.is_width_dependent_height()
+        && rect.w.is_finite();
+    if !needs_backfill {
+        return rect;
+    }
+    let Some(value) = child.height_for_width(metrics, rect.w.max(0.0), cache) else {
+        return rect;
+    };
+    let height = clamp_axis_content(value, item.min_height, item.max_height, container.h, scale);
+    absolute_frame(item, size, container, scale, Some(height))
 }
 
 /// 同 [`flex_measure`]，额外把每个子节点的 `(实测尺寸, flex 参数)` 写进 `measured`。
@@ -772,6 +1238,8 @@ pub fn flex_measure_into_with_align_flag(
     measured: &mut Vec<(Size, FlexItem)>,
 ) -> (Size, bool) {
     let scale = metrics.scale();
+    let padding = sanitize_padding(padding);
+    let gap = finite_or_zero(gap);
     measured.clear();
     // 主轴无界时，子节点在主轴方向不设上限（ScrollView 场景）
     let inner_max = Size::new(
@@ -794,81 +1262,30 @@ pub fn flex_measure_into_with_align_flag(
 
     for child in children.iter_mut() {
         let item = child.flex();
-        let size = cache.measure(child.as_mut(), metrics, Constraints::loose(inner_max));
+        let margin = scaled_margin(item, scale);
+        let child_max = inset_size(inner_max, margin);
+        let content = cache.measure(child.as_mut(), metrics, Constraints::loose(child_max));
+        if item.absolute.is_some() {
+            let size = resolve_absolute_size(item, inner_max, content, scale);
+            measured.push((size, item));
+            continue;
+        }
         supports_width_dependent |= child.is_width_dependent_height();
-        let _ = &size;
 
-        let (main_dim, cross_dim) = match axis {
-            Axis::Horizontal => (item.width, item.height),
-            Axis::Vertical => (item.height, item.width),
-        };
-        let (main_content, cross_content) = match axis {
+        let size = resolve_item_size(axis, item, inner_max, content, scale);
+        let (main, cross) = match axis {
             Axis::Horizontal => (size.w, size.h),
             Axis::Vertical => (size.h, size.w),
         };
-
-        let main = match main_dim {
-            Dimension::Px(v) => v * scale,
-            Dimension::Percent(p) => {
-                let base = match axis {
-                    Axis::Horizontal => inner_max.w,
-                    Axis::Vertical => inner_max.h,
-                };
-                if base.is_finite() {
-                    base * (p / 100.0)
-                } else {
-                    main_content // 无界主轴不能算百分比
-                }
-            }
-            Dimension::Flex(_) | Dimension::Auto => main_content,
-        };
-        let cross = match cross_dim {
-            Dimension::Px(v) => v * scale,
-            Dimension::Percent(p) => {
-                let base = match axis {
-                    Axis::Horizontal => inner_max.h,
-                    Axis::Vertical => inner_max.w,
-                };
-                if base.is_finite() {
-                    base * (p / 100.0)
-                } else {
-                    cross_content
-                }
-            }
-            _ => cross_content,
-        };
-
-        // **min/max clamp**（在尺寸解析之后、累加之前）。
-        // 默认 min=Px(0)/max=Auto 时不改变任何值 —— 与加该能力前逐像素一致。
-        let (main, cross) = clamp_pair(
-            axis,
-            item,
-            match axis {
-                Axis::Horizontal => inner_max.w,
-                Axis::Vertical => inner_max.h,
-            },
-            match axis {
-                Axis::Horizontal => inner_max.h,
-                Axis::Vertical => inner_max.w,
-            },
-            main,
-            cross,
-            scale,
-        );
-        main_total += main;
-        cross_max = cross_max.max(cross);
+        let (m_main, m_cross) = margin_main_cross(axis, margin);
+        main_total += main + m_main;
+        cross_max = cross_max.max(cross + m_cross);
         visible += 1;
         // **存"解析后的尺寸"而不是控件自报的尺寸**：这是 measure 与 arrange
         // 对 `Px`/`Percent` 达成一致的关键。旧实现存自报尺寸，arrange 再按容器的
         // 实际 rect 重算一次百分比 —— 只要容器尺寸是内容驱动的（自动高度 + `Align::Center`），
         // 两处就会得出不同结果：量出 100 高的列，子项摆进去只有 50 高（列里留空洞）。
-        measured.push((
-            match axis {
-                Axis::Horizontal => Size::new(main, cross),
-                Axis::Vertical => Size::new(cross, main),
-            },
-            item,
-        ));
+        measured.push((size, item));
     }
 
     // 第二遍：宽度已知后，让文字类控件按最终宽度回填高度。
@@ -877,7 +1294,11 @@ pub fn flex_measure_into_with_align_flag(
     // `height_for_width` 之前完全一致。只有真正返回 `Some` 时才重算主轴/交叉轴
     // 汇总，避免默认路径新增分配和虚调用之外的副作用。
     let mut width_dependent = false;
-    if supports_width_dependent && !measured.is_empty() {
+    let flow_count = measured
+        .iter()
+        .filter(|(_, item)| item.absolute.is_none())
+        .count();
+    if supports_width_dependent && flow_count > 0 {
         let main_avail = match axis {
             Axis::Horizontal => inner_max.w,
             Axis::Vertical => inner_max.h,
@@ -886,56 +1307,113 @@ pub fn flex_measure_into_with_align_flag(
             Axis::Horizontal => inner_max.h,
             Axis::Vertical => inner_max.w,
         };
-        let gaps = gap * measured.len().saturating_sub(1) as f32;
-        let mut fixed_total = 0.0f32;
+        let gaps = gap * flow_count.saturating_sub(1) as f32;
+        let mut base_total = 0.0f32;
         let mut flex_total = 0.0f32;
+        let mut margins_total = 0.0f32;
+        let mut shrink_total = 0.0f32;
         for (size, item) in measured.iter() {
-            let main_dim = match axis {
-                Axis::Horizontal => item.width,
-                Axis::Vertical => item.height,
-            };
-            if let Some(factor) = main_dim.flex_factor() {
-                flex_total += factor;
-            } else {
-                fixed_total += match axis {
-                    Axis::Horizontal => size.w,
-                    Axis::Vertical => size.h,
-                };
+            if item.absolute.is_some() {
+                continue;
             }
+            base_total += main_base(axis, *size, *item);
+            if let Some(factor) = grow_factor(axis, *item) {
+                flex_total += factor;
+            }
+            margins_total += margin_main_cross(axis, scaled_margin(*item, scale)).0;
+            shrink_total += finite_shrink(*item);
         }
-        let leftover = (main_avail - fixed_total - gaps).max(0.0);
+        let avail_for_items = (main_avail - margins_total - gaps).max(0.0);
+        let shrunk = if shrink_total > 0.0 && base_total - avail_for_items > 0.01 {
+            let bases: Vec<f32> = measured
+                .iter()
+                .map(|(size, item)| {
+                    if item.absolute.is_some() {
+                        0.0
+                    } else {
+                        main_base(axis, *size, *item)
+                    }
+                })
+                .collect();
+            let shrink_factors: Vec<f32> = measured
+                .iter()
+                .map(|(_, item)| {
+                    if item.absolute.is_some() {
+                        0.0
+                    } else {
+                        finite_shrink(*item)
+                    }
+                })
+                .collect();
+            let floors: Vec<f32> = measured
+                .iter()
+                .map(|(_, item)| {
+                    if item.absolute.is_some() {
+                        return 0.0;
+                    }
+                    let (min_dim, _) = main_bounds(axis, *item);
+                    resolve_bound(min_dim, main_avail, 0.0, scale).max(0.0)
+                })
+                .collect();
+            Some(shrink_main_sizes(
+                &bases,
+                &shrink_factors,
+                &floors,
+                avail_for_items,
+            ))
+        } else {
+            None
+        };
+        let leftover = (avail_for_items - base_total).max(0.0);
 
         let mut changed = false;
         for (idx, child) in children.iter_mut().enumerate() {
+            if measured[idx].1.absolute.is_some() {
+                continue;
+            }
             if !child.is_width_dependent_height() {
                 continue;
             }
             let (size, item) = measured[idx];
-            let main_dim = match axis {
-                Axis::Horizontal => item.width,
-                Axis::Vertical => item.height,
-            };
+            // 宽高比优先：交叉轴由主轴按比例推导，不再询问 height_for_width。
+            if valid_aspect_ratio(item).is_some() && matches!(item.height, Dimension::Auto) {
+                continue;
+            }
             let (size_main, size_cross) = match axis {
                 Axis::Horizontal => (size.w, size.h),
                 Axis::Vertical => (size.h, size.w),
             };
-            let main = match main_dim.flex_factor() {
-                Some(factor) if flex_total > 0.0 => leftover * factor / flex_total,
-                _ => size_main,
+            let base = main_base(axis, size, item);
+            let main = if let Some(sizes) = &shrunk {
+                sizes[idx]
+            } else if let Some(factor) = grow_factor(axis, item) {
+                if flex_total > 0.0 {
+                    base + leftover * factor / flex_total
+                } else {
+                    base
+                }
+            } else {
+                size_main
             };
             let (main, cross) =
                 clamp_pair(axis, item, main_avail, cross_avail, main, size_cross, scale);
+            let (_, m_cross) = margin_main_cross(axis, scaled_margin(item, scale));
+            let cross_area = if cross_avail.is_finite() {
+                (cross_avail - m_cross).max(0.0)
+            } else {
+                cross_avail
+            };
             let width = match axis {
                 Axis::Horizontal => main,
                 Axis::Vertical => {
                     let auto_width = matches!(item.width, Dimension::Auto);
                     let resolved = if auto_width && align == Align::Stretch {
-                        cross_avail
+                        cross_area
                     } else {
                         cross
                     };
                     if resolved.is_finite() {
-                        resolved.min(cross_avail.max(0.0))
+                        resolved.min(cross_area.max(0.0))
                     } else {
                         cross
                     }
@@ -971,13 +1449,18 @@ pub fn flex_measure_into_with_align_flag(
             main_total = 0.0;
             cross_max = 0.0;
             visible = 0;
-            for (size, _) in measured.iter() {
+            for (size, item) in measured.iter() {
+                if item.absolute.is_some() {
+                    continue;
+                }
+                let margin = scaled_margin(*item, scale);
+                let (m_main, m_cross) = margin_main_cross(axis, margin);
                 let (main, cross) = match axis {
                     Axis::Horizontal => (size.w, size.h),
                     Axis::Vertical => (size.h, size.w),
                 };
-                main_total += main;
-                cross_max = cross_max.max(cross);
+                main_total += main + m_main;
+                cross_max = cross_max.max(cross + m_cross);
                 visible += 1;
             }
         }
@@ -1044,154 +1527,225 @@ pub fn flex_arrange_with(
     cache: &mut LayoutCache,
     measured: &[(Size, FlexItem)],
 ) {
+    flex_arrange_impl(
+        axis, padding, gap, align, justify, children, rect, metrics, cache, measured, true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flex_arrange_impl(
+    axis: Axis,
+    padding: Edges,
+    gap: f32,
+    align: Align,
+    justify: Justify,
+    children: &mut [Box<dyn Widget>],
+    rect: Rect,
+    metrics: &dyn TextMetrics,
+    cache: &mut LayoutCache,
+    measured: &[(Size, FlexItem)],
+    place_absolute: bool,
+) {
     // 尺寸本身消费的是 measure 阶段**已经缩放**的解析值；但 `min/max` 是 `Dimension`，
     // 每次 clamp 都要用**同一个** DPI 缩放去解析（见 `resolve_bound`），所以这里仍需 metrics。
     if children.is_empty() {
         return;
     }
+    let scale = metrics.scale();
+    let padding = sanitize_padding(padding);
+    let gap = finite_or_zero(gap);
     let inner = rect.inset(padding);
     let (main_avail, cross_avail) = match axis {
         Axis::Horizontal => (inner.w, inner.h),
         Axis::Vertical => (inner.h, inner.w),
     };
 
-    // 第一遍：固定尺寸 + flex 因子（全部走缓存）
+    // 第一遍：主轴基准 + grow/shrink 权重 + margin 占用（全部走缓存）
     //
     // **正常路径不再分配 `sizes`**：`measured.len() == children.len()` 时
     // "第 i 个子项解析后的尺寸"就是 `measured[i].0`，没必要再拷一份到新 Vec。
     // 旧实现每个容器都 `Vec::with_capacity(n)` —— 11k 节点的树有 1113 个容器，
     // 一次重排就是 1113 次分配（`perf_alloc` 的 `cold_allocs` 正好也是 1113）。
     // 只有"测量快照与子项数量不一致"（增删子节点的那一帧）才临时建一份。
-    let mut fixed_total = 0.0f32;
+    let mut base_total = 0.0f32;
     let mut flex_total = 0.0f32;
+    let mut margins_total = 0.0f32;
+    let mut shrink_total = 0.0f32;
     let reuse = measured.len() == children.len();
     let mut fallback: Vec<Size> = Vec::new();
     if !reuse {
         fallback.reserve(children.len());
     }
+    let mut flow_count = 0usize;
 
     for (idx, child) in children.iter_mut().enumerate() {
         // 复用 measure 阶段的成果：省掉一次 id 哈希 + 一次 flex() 虚调用
         let (size, item) = if reuse {
             measured[idx]
         } else {
-            let s =
-                cache.size_for_arrange(child.as_mut(), metrics, Constraints::loose(inner.size()));
+            let item = child.flex();
+            let margin = scaled_margin(item, scale);
+            let max = inset_size(inner.size(), margin);
+            let mut s = cache.size_for_arrange(child.as_mut(), metrics, Constraints::loose(max));
+            if item.absolute.is_some() {
+                s = resolve_absolute_size(item, inner.size(), s, scale);
+            }
             fallback.push(s);
-            (s, child.flex())
+            (s, item)
         };
-        let main_dim = match axis {
-            Axis::Horizontal => item.width,
-            Axis::Vertical => item.height,
-        };
-
-        if let Some(factor) = main_dim.flex_factor() {
-            flex_total += factor;
-        } else {
-            // 一律用 measure 解析好的尺寸：`Px`/`Percent` 不再在这里二次解析。
-            fixed_total += match axis {
-                Axis::Horizontal => size.w,
-                Axis::Vertical => size.h,
-            };
+        if item.absolute.is_some() {
+            continue;
         }
+        flow_count += 1;
+        base_total += main_base(axis, size, item);
+        if let Some(factor) = grow_factor(axis, item) {
+            flex_total += factor;
+        }
+        margins_total += margin_main_cross(axis, scaled_margin(item, scale)).0;
+        shrink_total += finite_shrink(item);
     }
     let size_of = |i: usize| if reuse { measured[i].0 } else { fallback[i] };
 
     // 竖直 Flex 的第二遍预扫：主轴高度可能随最终宽度变化。先只对
     // `height: Auto` 的子项询问一次；只有真的返回 `Some` 才建立高度表，
     // 因此所有旧控件仍走原来的零分配快路径。
-    let mut adjusted_main: Option<Vec<f32>> = None;
+    //
+    // 每项为 `(最终主轴尺寸, 是否由 height_for_width 回填)`：回填高度允许
+    // 溢出容器（交给外层滚动/裁切），其余项仍受容器上限钳制。
+    let mut adjusted: Option<Vec<(f32, bool)>> = None;
     if axis == Axis::Vertical {
-        for (idx, child) in children.iter_mut().enumerate() {
+        let mut sizes: Vec<(Size, FlexItem)> = Vec::new();
+        let mut backfilled: Vec<bool> = Vec::new();
+        for idx in 0..children.len() {
             let (size, item) = if reuse {
                 measured[idx]
             } else {
-                (fallback[idx], child.flex())
+                (fallback[idx], children[idx].flex())
             };
+            if item.absolute.is_some() {
+                continue;
+            }
             if !matches!(item.height, Dimension::Auto) {
                 continue;
             }
-            if !child.is_width_dependent_height() {
+            if !children[idx].is_width_dependent_height() {
                 continue;
             }
+            // 宽高比优先：宽度由主轴高度按比例推导，不再询问 height_for_width。
+            if valid_aspect_ratio(item).is_some() {
+                continue;
+            }
+            let margin = scaled_margin(item, scale);
+            let (_, m_cross) = margin_main_cross(Axis::Vertical, margin);
+            let cross_area = if cross_avail.is_finite() {
+                (cross_avail - m_cross).max(0.0)
+            } else {
+                cross_avail
+            };
             let content_cross = size.w;
             let cross = match item.width {
                 Dimension::Px(_) | Dimension::Percent(_) => content_cross,
                 _ => match align {
-                    Align::Stretch => cross_avail,
+                    Align::Stretch => cross_area,
                     _ => content_cross,
                 },
             };
-            let (_, cross) = clamp_pair(
-                axis,
-                item,
-                main_avail,
-                cross_avail,
-                size.h,
-                cross,
-                metrics.scale(),
-            );
-            let width = cross.min(cross_avail);
+            let (_, cross) = clamp_pair(axis, item, main_avail, cross_avail, size.h, cross, scale);
+            let width = cross.min(cross_area.max(0.0));
             if !width.is_finite() {
                 continue;
             }
-            let Some(height) = child.height_for_width(metrics, width.max(0.0), cache) else {
+            let Some(height) = children[idx].height_for_width(metrics, width.max(0.0), cache)
+            else {
                 continue;
             };
-            let height = clamp_axis_content(
-                height,
-                item.min_height,
-                item.max_height,
-                main_avail,
-                metrics.scale(),
-            );
-            if adjusted_main.is_none() {
-                adjusted_main = Some(if reuse {
-                    measured.iter().map(|(size, _)| size.h).collect()
-                } else {
-                    fallback.iter().map(|size| size.h).collect()
-                });
-            }
-            if let Some(mains) = adjusted_main.as_mut() {
-                mains[idx] = height;
-            }
-        }
-
-        if let Some(mains) = &adjusted_main {
-            fixed_total = 0.0;
-            flex_total = 0.0;
-            for (idx, child) in children.iter().enumerate() {
-                let item = if reuse { measured[idx].1 } else { child.flex() };
-                if let Some(factor) = item.height.flex_factor() {
-                    flex_total += factor;
-                } else {
-                    fixed_total += mains[idx];
+            let height =
+                clamp_axis_content(height, item.min_height, item.max_height, main_avail, scale);
+            if sizes.is_empty() {
+                sizes.reserve(children.len());
+                backfilled = vec![false; children.len()];
+                for i in 0..children.len() {
+                    let it = if reuse {
+                        measured[i].1
+                    } else {
+                        children[i].flex()
+                    };
+                    sizes.push((size_of(i), it));
                 }
             }
+            sizes[idx].0.h = height;
+            backfilled[idx] = true;
+        }
+        if !sizes.is_empty() {
+            let finals = resolve_line_main_sizes(axis, &sizes, main_avail, gap, scale);
+            adjusted = Some(finals.into_iter().zip(backfilled).collect());
         }
     }
 
-    let gaps = if children.len() > 1 {
-        gap * (children.len() - 1) as f32
+    let gaps = if flow_count > 1 {
+        gap * (flow_count - 1) as f32
     } else {
         0.0
     };
-    let leftover = (main_avail - fixed_total - gaps).max(0.0);
+    let avail_for_items = (main_avail - margins_total - gaps).max(0.0);
+    let mut shrunk: Option<Vec<f32>> = None;
+    if adjusted.is_none() && shrink_total > 0.0 && base_total - avail_for_items > 0.01 {
+        let mut bases = Vec::with_capacity(children.len());
+        let mut shrink_factors = Vec::with_capacity(children.len());
+        let mut floors = Vec::with_capacity(children.len());
+        for idx in 0..children.len() {
+            let (size, item) = if reuse {
+                measured[idx]
+            } else {
+                (fallback[idx], children[idx].flex())
+            };
+            if item.absolute.is_some() {
+                bases.push(0.0);
+                shrink_factors.push(0.0);
+                floors.push(0.0);
+            } else {
+                bases.push(main_base(axis, size, item));
+                shrink_factors.push(finite_shrink(item));
+                let (min_dim, _) = main_bounds(axis, item);
+                floors.push(resolve_bound(min_dim, main_avail, 0.0, scale).max(0.0));
+            }
+        }
+        shrunk = Some(shrink_main_sizes(
+            &bases,
+            &shrink_factors,
+            &floors,
+            avail_for_items,
+        ));
+    }
+    let leftover = (avail_for_items - base_total).max(0.0);
 
     // **主轴分布**（justify-content）：用"已分配的主轴总长" 算剩余，
     // 再转成"起始偏移 + 额外间距"。
     // **`Justify::Start` 时 offset 与 gap_extra 均为 0** —— 与加该能力前逐像素一致。
-    let n = children.len() as f32;
-    let main_used = fixed_total + if flex_total > 0.0 { leftover } else { 0.0 } + gaps;
+    let n = flow_count as f32;
+    let items_total = if let Some(adj) = &adjusted {
+        adj.iter().map(|(main, _)| *main).sum::<f32>()
+    } else if let Some(sizes) = &shrunk {
+        sizes.iter().sum::<f32>()
+    } else if flex_total > 0.0 {
+        base_total + leftover
+    } else {
+        base_total
+    };
+    let main_used = items_total + margins_total + gaps;
     let free = (main_avail - main_used).max(0.0);
     let free = if free.is_finite() { free } else { 0.0 };
-    let (mut cursor, gap_extra) = match justify {
-        Justify::Start => (0.0, 0.0),
-        Justify::Center => (free * 0.5, 0.0),
-        Justify::End => (free, 0.0),
-        // `n == 1` 时退化为 Start（避免 0 除法）
-        Justify::SpaceBetween => (0.0, if n > 1.0 { free / (n - 1.0) } else { 0.0 }),
-        Justify::SpaceAround => (free / n * 0.5, free / n),
+    let (mut cursor, gap_extra) = if n == 0.0 {
+        (0.0, 0.0)
+    } else {
+        match justify {
+            Justify::Start => (0.0, 0.0),
+            Justify::Center => (free * 0.5, 0.0),
+            Justify::End => (free, 0.0),
+            // `n == 1` 时退化为 Start（避免 0 除法）
+            Justify::SpaceBetween => (0.0, if n > 1.0 { free / (n - 1.0) } else { 0.0 }),
+            Justify::SpaceAround => (free / n * 0.5, free / n),
+        }
     };
     for (idx, child) in children.iter_mut().enumerate() {
         // **复用 measure 阶段的 flex 参数**（有快照时）：下面算 `main` 用的 `item`
@@ -1199,11 +1753,18 @@ pub fn flex_arrange_with(
         // 否则 `justify` 的偏移来自一次取值、几何来自另一次取值，
         // 对"`flex()` 是计算出来的"控件就会自相矛盾。
         let item = if reuse { measured[idx].1 } else { child.flex() };
+        if item.absolute.is_some() {
+            continue;
+        }
         let size = size_of(idx);
-        let (main_dim, cross_dim) = match axis {
-            Axis::Horizontal => (item.width, item.height),
-            Axis::Vertical => (item.height, item.width),
+        let margin = scaled_margin(item, scale);
+        let (m_main, m_cross) = margin_main_cross(axis, margin);
+        let cross_area = if cross_avail.is_finite() {
+            (cross_avail - m_cross).max(0.0)
+        } else {
+            cross_avail
         };
+        let cross_dim = cross_dimension(axis, item);
 
         // **主轴尺寸直接取 measure 解析好的值**（`measured[idx].0`）。
         //
@@ -1211,12 +1772,19 @@ pub fn flex_arrange_with(
         // 百分比在 measure 里按"父级给的可用空间"解析，在 arrange 里按容器实际 rect
         // 解析；容器尺寸一旦是内容驱动的（自动高度 + `Align::Center`），
         // 就会"量出 100、摆下 50"（列里留空洞）。现在**测量结果就是唯一事实**。
-        let main = match main_dim.flex_factor() {
-            Some(factor) if flex_total > 0.0 => leftover * factor / flex_total,
-            _ => match axis {
-                Axis::Horizontal => size.w,
-                Axis::Vertical => size.h,
-            },
+        let base = main_base(axis, size, item);
+        let main = if let Some(adj) = &adjusted {
+            adj[idx].0
+        } else if let Some(sizes) = &shrunk {
+            sizes[idx]
+        } else if let Some(factor) = grow_factor(axis, item) {
+            if flex_total > 0.0 {
+                base + leftover * factor / flex_total
+            } else {
+                base
+            }
+        } else {
+            base
         };
 
         // **交叉轴尺寸**：
@@ -1229,8 +1797,15 @@ pub fn flex_arrange_with(
         let cross = match cross_dim {
             // 显式交叉轴尺寸同样取 measure 解析好的值（含 min/max 钳制）
             Dimension::Px(_) | Dimension::Percent(_) => content_cross,
-            _ => match align {
-                Align::Stretch => cross_avail,
+            Dimension::Auto => match valid_aspect_ratio(item) {
+                Some(ratio) => cross_from_main(axis, main, ratio),
+                None => match align {
+                    Align::Stretch => cross_area,
+                    _ => content_cross,
+                },
+            },
+            Dimension::Flex(_) => match align {
+                Align::Stretch => cross_area,
                 _ => content_cross,
             },
         };
@@ -1239,22 +1814,11 @@ pub fn flex_arrange_with(
         // **min/max clamp**（默认不改变任何值）。
         // arrange 里也要用**同一个** DPI 缩放：`measured` 存的是已缩放的尺寸，
         // 若这里按未缩放的 min/max 再 clamp 一次，125% 下会被压回逻辑像素值。
-        let (main, cross) = clamp_pair(
-            axis,
-            item,
-            main_avail,
-            cross_avail,
-            main,
-            cross,
-            metrics.scale(),
-        );
-        let main = if axis == Axis::Vertical {
-            adjusted_main
-                .as_ref()
-                .map(|mains| mains[idx])
-                .unwrap_or(main)
-        } else {
-            main
+        let (main_clamped, cross) =
+            clamp_pair(axis, item, main_avail, cross_avail, main, cross, scale);
+        let main = match &adjusted {
+            Some(adj) if adj[idx].1 => adj[idx].0,
+            _ => main_clamped,
         };
 
         // 水平 Flex 的交叉轴高度也可由宽度决定：按**最终主轴宽**回填。
@@ -1264,6 +1828,7 @@ pub fn flex_arrange_with(
         let mut backfilled_cross = false;
         let cross = if axis == Axis::Horizontal
             && matches!(item.height, Dimension::Auto)
+            && valid_aspect_ratio(item).is_none()
             && main.is_finite()
             && child.is_width_dependent_height()
         {
@@ -1273,7 +1838,7 @@ pub fn flex_arrange_with(
                     item.min_height,
                     item.max_height,
                     cross_avail,
-                    metrics.scale(),
+                    scale,
                 );
                 backfilled_cross = true;
                 if align == Align::Stretch {
@@ -1295,18 +1860,41 @@ pub fn flex_arrange_with(
         // 交叉轴偏移（`Stretch` / `Start` 为 0）。
         let cross_off = match align {
             Align::Start | Align::Stretch => 0.0,
-            Align::Center => ((cross_avail - cross) * 0.5).max(0.0),
-            Align::End => (cross_avail - cross).max(0.0),
+            Align::Center => ((cross_area - cross) * 0.5).max(0.0),
+            Align::End => (cross_area - cross).max(0.0),
         };
         let child_rect = match axis {
-            Axis::Horizontal => Rect::new(inner.x + cursor, inner.y + cross_off, main, cross),
-            Axis::Vertical => Rect::new(inner.x + cross_off, inner.y + cursor, cross, main),
+            Axis::Horizontal => Rect::new(
+                inner.x + cursor + margin.left,
+                inner.y + cross_off + margin.top,
+                main,
+                cross,
+            ),
+            Axis::Vertical => Rect::new(
+                inner.x + cross_off + margin.left,
+                inner.y + cursor + margin.top,
+                cross,
+                main,
+            ),
         };
 
         cache.stats.arranged += 1;
         child.arrange(child_rect, metrics, cache);
         // `gap_extra` 仅在 SpaceBetween / SpaceAround 下非零。
-        cursor += main + gap + gap_extra;
+        cursor += main + m_main + gap + gap_extra;
+    }
+
+    if place_absolute {
+        for (idx, child) in children.iter_mut().enumerate() {
+            let item = if reuse { measured[idx].1 } else { child.flex() };
+            if item.absolute.is_none() {
+                continue;
+            }
+            let child_rect =
+                absolute_rect(item, size_of(idx), inner, metrics, cache, child.as_mut());
+            cache.stats.arranged += 1;
+            child.arrange(child_rect, metrics, cache);
+        }
     }
 }
 
@@ -1328,6 +1916,54 @@ pub fn content_rect(viewport: Rect, content: Size, offset: f32) -> Rect {
 }
 
 // ============================ Flex 容器 ============================
+
+/// 计算 wrap 交叉轴的行带起始偏移与额外行间距（`align-content`）。
+///
+/// `bands` 是各行交叉尺寸，`gap` 是基础行间距，`available` 是交叉轴可用空间。
+/// 返回 `(start_offset, extra_gap)`：
+/// - `start_offset` 是首行带相对内容盒起点的偏移；
+/// - `extra_gap` 是相邻行带之间在 `gap` 之上额外增加的间距。
+///
+/// `Stretch` 的行带放大由调用方处理，本函数只负责位置分布；剩余空间为负
+/// （内容溢出）时全部按 0 处理，不把行带推到内容盒外。
+fn align_content_layout(
+    align_content: Align,
+    justify_content: Justify,
+    bands: &[f32],
+    gap: f32,
+    available: f32,
+) -> (f32, f32) {
+    if bands.is_empty() || !available.is_finite() {
+        return (0.0, 0.0);
+    }
+    let total: f32 =
+        bands.iter().copied().sum::<f32>() + gap * bands.len().saturating_sub(1) as f32;
+    let free = (available - total).max(0.0);
+    let count = bands.len() as f32;
+    match justify_content {
+        Justify::SpaceBetween => {
+            let extra = if bands.len() > 1 {
+                free / (count - 1.0)
+            } else {
+                0.0
+            };
+            (0.0, extra)
+        }
+        // CSS `space-around`：每行两侧各半份，因此首行前也留半份。
+        Justify::SpaceAround => {
+            let extra = free / count;
+            (extra * 0.5, extra)
+        }
+        Justify::Start | Justify::Center | Justify::End => {
+            let start = match align_content {
+                Align::Start | Align::Stretch => 0.0,
+                Align::Center => free * 0.5,
+                Align::End => free,
+            };
+            (start, 0.0)
+        }
+    }
+}
 
 /// 一维弹性容器：按主轴排列子控件，支持 padding、gap 与弹性分配。
 pub struct Flex {
@@ -1364,6 +2000,10 @@ pub struct Flex {
     align_items: Align,
     /// 主轴分布（`justify-content`）。默认 `Start` = 加该能力前的行为。
     justify_content: Justify,
+    /// 多行 wrap 的交叉轴行带分布（`align-content`）。默认 `Start` = 加该能力前的行为。
+    align_content: Align,
+    /// 多行 wrap 的交叉轴行带间距分配（`align-content: space-*`）。
+    align_content_justify: Justify,
     background: Option<Color>,
     /// **背景圆角半径**。`0.0`（默认）= 直角，
     /// 与加该字段前的行为**逐像素相同**。
@@ -1414,6 +2054,8 @@ impl Flex {
             wrap_line_heights: Vec::new(),
             align_items: Align::Stretch,
             justify_content: Justify::Start,
+            align_content: Align::Start,
+            align_content_justify: Justify::Start,
             background: None,
             radius: 0.0,
             border: None,
@@ -1512,15 +2154,16 @@ impl Flex {
     /// 命中阈值之类）时用 `padding_fixed()`。
     fn padding_for(&self, scale: f32) -> Edges {
         if let Some(fixed) = self.fixed_padding {
-            return fixed;
+            return sanitize_padding(fixed);
         }
         let base = self.scaled_padding.unwrap_or(self.padding);
-        Edges {
+        let scale = finite_or_zero(scale);
+        sanitize_padding(Edges {
             left: base.left * scale,
             top: base.top * scale,
             right: base.right * scale,
             bottom: base.bottom * scale,
-        }
+        })
     }
 
     /// **开启换行**（`flex-wrap: wrap`）。默认不开启。
@@ -1536,9 +2179,9 @@ impl Flex {
     /// `gap_fixed()` 则不缩放。
     fn gap_for(&self, scale: f32) -> f32 {
         if let Some(fixed) = self.fixed_gap {
-            return fixed;
+            return finite_or_zero(fixed);
         }
-        self.scaled_gap.unwrap_or(self.gap) * scale
+        finite_or_zero(self.scaled_gap.unwrap_or(self.gap) * finite_or_zero(scale))
     }
 
     /// **按容器主轴可用宽度分行**（纯函数，不碰 `self`）。
@@ -1549,14 +2192,16 @@ impl Flex {
     /// * `main_total`：全部行中**最宽那行**的主轴长度；
     /// * `cross_total`：`Σ行高 + gap × (行数 - 1)`。
     ///
-    /// **`Dimension::Flex` 子项不吃剩余空间**：分行需要“先知道每个子项宽”，
-    /// 而 flex 因子的宽度取决于同行其他子项 —— **互相依赖**。
-    /// 因此 wrap 模式下 flex 因子被**忽略**，按内容尺寸分行（已写入文档）。
+    /// 分行使用每个子项的**假想主轴尺寸**（`basis` / 固定尺寸 / 内容尺寸），
+    /// 不考虑 grow 因子 —— 否则“每行能放几项”与“行内如何分配剩余空间”
+    /// 会互相依赖。分行完成后，`flex_arrange_with` 仍会在**本行剩余空间**内
+    /// 按 grow / shrink 调整最终尺寸，因此 flex 子项不会越出行宽。
     fn wrap_lines_of(
         axis: Axis,
         measured: &[(Size, FlexItem)],
         main_max: f32,
         gap: f32,
+        scale: f32,
     ) -> (Vec<Vec<usize>>, Vec<f32>, f32, f32) {
         let mut lines: Vec<Vec<usize>> = Vec::new();
         let mut heights: Vec<f32> = Vec::new();
@@ -1565,22 +2210,33 @@ impl Flex {
         let mut cur_cross = 0.0f32;
         let mut max_main = 0.0f32;
 
-        for (i, (size, _item)) in measured.iter().enumerate() {
+        for (i, (size, item)) in measured.iter().enumerate() {
+            if item.absolute.is_some() {
+                continue;
+            }
             let (m, c) = match axis {
                 Axis::Horizontal => (size.w, size.h),
                 Axis::Vertical => (size.h, size.w),
             };
+            let margin = scaled_margin(*item, scale);
+            let (m_main, m_cross) = margin_main_cross(axis, margin);
+            let outer_main = m + m_main;
+            let outer_cross = c + m_cross;
             // 行内已有子项时才需要 gap；换行后重新从 0 累加。
             let extra = if cur.is_empty() { 0.0 } else { gap };
-            if !cur.is_empty() && cur_main + extra + m > main_max {
+            if !cur.is_empty() && cur_main + extra + outer_main > main_max {
                 max_main = max_main.max(cur_main);
                 lines.push(std::mem::take(&mut cur));
                 heights.push(cur_cross);
                 cur_main = 0.0;
                 cur_cross = 0.0;
             }
-            cur_main += if cur.is_empty() { m } else { gap + m };
-            cur_cross = cur_cross.max(c);
+            cur_main += if cur.is_empty() {
+                outer_main
+            } else {
+                gap + outer_main
+            };
+            cur_cross = cur_cross.max(outer_cross);
             cur.push(i);
         }
         if !cur.is_empty() {
@@ -1602,6 +2258,7 @@ impl Flex {
         axis: Axis,
         align: Align,
         main_max: f32,
+        gap: f32,
         children: &mut [Box<dyn Widget>],
         measured: &mut [(Size, FlexItem)],
         lines: &[Vec<usize>],
@@ -1620,34 +2277,59 @@ impl Flex {
         let mut changed = false;
         let mut saw_width_dependent = false;
         for (line, indices) in lines.iter().enumerate() {
+            // 行内 grow/shrink 会改变最终主轴宽；文本回填必须按**最终宽度**询问。
+            let line_items: Vec<(Size, FlexItem)> =
+                indices.iter().map(|&idx| measured[idx]).collect();
+            let final_mains = resolve_line_main_sizes(axis, &line_items, main_max, gap, scale);
             let mut line_h = 0.0f32;
-            for &idx in indices {
+            for (pos, &idx) in indices.iter().enumerate() {
                 let (size, item) = measured[idx];
+                let margin = scaled_margin(item, scale);
+                let (_, m_cross) = margin_main_cross(axis, margin);
                 let mut cross = size.h;
-                if matches!(item.height, Dimension::Auto)
-                    && children[idx].is_width_dependent_height()
-                {
-                    let width = clamp_axis(size.w, item.min_width, item.max_width, main_max, scale);
-                    if width.is_finite() {
-                        if let Some(height) =
-                            children[idx].height_for_width(metrics, width.max(0.0), cache)
-                        {
-                            saw_width_dependent = true;
-                            cross = clamp_axis_content(
-                                height,
-                                item.min_height,
-                                item.max_height,
-                                heights.get(line).copied().unwrap_or(0.0),
-                                scale,
-                            );
-                            if measured[idx].0.h != cross {
-                                measured[idx].0.h = cross;
-                                changed = true;
+                if matches!(item.height, Dimension::Auto) {
+                    if let Some(ratio) = valid_aspect_ratio(item) {
+                        // 宽高比优先：高度由最终宽度推导。
+                        cross = clamp_axis_content(
+                            cross_from_main(axis, final_mains[pos], ratio),
+                            item.min_height,
+                            item.max_height,
+                            f32::INFINITY,
+                            scale,
+                        );
+                        if (measured[idx].0.h - cross).abs() > 0.01 {
+                            measured[idx].0.h = cross;
+                            changed = true;
+                        }
+                    } else if children[idx].is_width_dependent_height() {
+                        let width = clamp_axis(
+                            final_mains[pos],
+                            item.min_width,
+                            item.max_width,
+                            main_max,
+                            scale,
+                        );
+                        if width.is_finite() {
+                            if let Some(height) =
+                                children[idx].height_for_width(metrics, width.max(0.0), cache)
+                            {
+                                saw_width_dependent = true;
+                                cross = clamp_axis_content(
+                                    height,
+                                    item.min_height,
+                                    item.max_height,
+                                    heights.get(line).copied().unwrap_or(0.0),
+                                    scale,
+                                );
+                                if measured[idx].0.h != cross {
+                                    measured[idx].0.h = cross;
+                                    changed = true;
+                                }
                             }
                         }
                     }
                 }
-                line_h = line_h.max(cross);
+                line_h = line_h.max(cross + m_cross);
             }
             if let Some(slot) = heights.get_mut(line) {
                 if *slot != line_h {
@@ -1674,14 +2356,16 @@ impl Flex {
         metrics: &dyn TextMetrics,
         cache: &mut LayoutCache,
     ) -> (Vec<Vec<usize>>, Vec<f32>, f32, f32, bool) {
+        let scale = metrics.scale();
         let (lines, mut heights, main_total, mut cross_total) =
-            Self::wrap_lines_of(self.axis, &self.measured, main_max, gap);
+            Self::wrap_lines_of(self.axis, &self.measured, main_max, gap, scale);
 
         if self.axis == Axis::Horizontal {
             let (changed, width_dependent) = Self::backfill_wrap_line_heights(
                 self.axis,
                 self.align_items,
                 main_max,
+                gap,
                 &mut self.children,
                 &mut self.measured,
                 &lines,
@@ -1696,7 +2380,6 @@ impl Flex {
             return (lines, heights, main_total, cross_total, width_dependent);
         }
 
-        let scale = metrics.scale();
         let mut lines = lines;
         let mut width_dependent = false;
         for _ in 0..8 {
@@ -1710,13 +2393,17 @@ impl Flex {
                     let (size, item) = self.measured[idx];
                     if !matches!(item.height, Dimension::Auto)
                         || !self.children[idx].is_width_dependent_height()
+                        || valid_aspect_ratio(item).is_some()
                     {
                         continue;
                     }
+                    let margin = scaled_margin(item, scale);
+                    let (_, m_cross) = margin_main_cross(Axis::Vertical, margin);
+                    let cross_area = (column_width - m_cross).max(0.0);
                     let width = if matches!(item.width, Dimension::Auto)
                         && self.align_items == Align::Stretch
                     {
-                        column_width
+                        cross_area
                     } else {
                         clamp_axis(size.w, item.min_width, item.max_width, column_width, scale)
                     };
@@ -1742,7 +2429,7 @@ impl Flex {
             }
 
             let (next_lines, next_heights, next_main_total, next_cross_total) =
-                Self::wrap_lines_of(self.axis, &self.measured, main_max, gap);
+                Self::wrap_lines_of(self.axis, &self.measured, main_max, gap, scale);
             let stable = !heights_changed
                 && lines == next_lines
                 && heights.len() == next_heights.len()
@@ -1760,7 +2447,7 @@ impl Flex {
         }
 
         let (lines, heights, main_total, cross_total) =
-            Self::wrap_lines_of(self.axis, &self.measured, main_max, gap);
+            Self::wrap_lines_of(self.axis, &self.measured, main_max, gap, scale);
         (lines, heights, main_total, cross_total, width_dependent)
     }
 
@@ -1796,6 +2483,7 @@ impl Flex {
                 scale,
                 true,
                 false,
+                Some(self.axis),
             );
             self.measured_inner.w = inner_w;
         }
@@ -1814,12 +2502,13 @@ impl Flex {
                 return height.is_finite().then_some(height.max(0.0));
             }
             let (lines, mut heights, _main_total, _cross_total) =
-                Self::wrap_lines_of(self.axis, &self.measured, inner_w, gap);
+                Self::wrap_lines_of(self.axis, &self.measured, inner_w, gap, scale);
             let mut measured = self.measured.clone();
             let _ = Self::backfill_wrap_line_heights(
                 self.axis,
                 self.align_items,
                 inner_w,
+                gap,
                 &mut self.children,
                 &mut measured,
                 &lines,
@@ -1833,77 +2522,100 @@ impl Flex {
             return height.is_finite().then_some(height.max(0.0));
         }
 
-        let gaps = gap * self.children.len().saturating_sub(1) as f32;
         let height = match self.axis {
             Axis::Horizontal => {
-                let mut fixed_total = 0.0f32;
-                let mut flex_total = 0.0f32;
-                for (size, item) in &self.measured {
-                    if let Some(factor) = item.width.flex_factor() {
-                        flex_total += factor;
-                    } else {
-                        fixed_total += size.w;
-                    }
-                }
-                let leftover = (inner_w - fixed_total - gaps).max(0.0);
+                let mains =
+                    resolve_line_main_sizes(Axis::Horizontal, &self.measured, inner_w, gap, scale);
                 let mut cross_max = 0.0f32;
                 for (idx, child) in self.children.iter_mut().enumerate() {
                     let (size, item) = self.measured[idx];
-                    let main = match item.width.flex_factor() {
-                        Some(factor) if flex_total > 0.0 => leftover * factor / flex_total,
-                        _ => size.w,
-                    };
+                    if item.absolute.is_some() {
+                        continue;
+                    }
+                    let margin = scaled_margin(item, scale);
+                    let (_, m_cross) = margin_main_cross(Axis::Horizontal, margin);
                     let (main, _) = clamp_pair(
                         Axis::Horizontal,
                         item,
                         inner_w,
                         f32::INFINITY,
-                        main,
+                        mains.get(idx).copied().unwrap_or(size.w),
                         size.h,
                         scale,
                     );
                     let mut cross = size.h;
-                    if matches!(item.height, Dimension::Auto) && child.is_width_dependent_height() {
-                        if let Some(value) = child.height_for_width(metrics, main.max(0.0), cache) {
+                    if matches!(item.height, Dimension::Auto) {
+                        if let Some(ratio) = valid_aspect_ratio(item) {
                             cross = clamp_axis_content(
-                                value,
+                                cross_from_main(Axis::Horizontal, main, ratio),
                                 item.min_height,
                                 item.max_height,
                                 f32::INFINITY,
                                 scale,
                             );
+                        } else if child.is_width_dependent_height() {
+                            if let Some(value) =
+                                child.height_for_width(metrics, main.max(0.0), cache)
+                            {
+                                cross = clamp_axis_content(
+                                    value,
+                                    item.min_height,
+                                    item.max_height,
+                                    f32::INFINITY,
+                                    scale,
+                                );
+                            }
                         }
                     }
-                    cross_max = cross_max.max(cross);
+                    cross_max = cross_max.max(cross + m_cross);
                 }
                 padding.vertical() + cross_max
             }
             Axis::Vertical => {
+                let flow_count = self
+                    .measured
+                    .iter()
+                    .filter(|(_, item)| item.absolute.is_none())
+                    .count();
+                let gaps = gap * flow_count.saturating_sub(1) as f32;
                 let mut main_total = 0.0f32;
                 for (idx, child) in self.children.iter_mut().enumerate() {
                     let (size, item) = self.measured[idx];
-                    let width = if matches!(item.width, Dimension::Auto)
-                        && self.align_items == Align::Stretch
-                    {
-                        inner_w
+                    if item.absolute.is_some() {
+                        continue;
+                    }
+                    let margin = scaled_margin(item, scale);
+                    let (m_main, m_cross) = margin_main_cross(Axis::Vertical, margin);
+                    let cross_area = (inner_w - m_cross).max(0.0);
+                    let width = if matches!(item.width, Dimension::Auto) {
+                        match valid_aspect_ratio(item) {
+                            Some(ratio) => cross_from_main(Axis::Vertical, size.h, ratio),
+                            None if self.align_items == Align::Stretch => cross_area,
+                            None => size.w,
+                        }
                     } else {
                         size.w
                     };
                     let width = clamp_axis(width, item.min_width, item.max_width, inner_w, scale);
                     let mut main = size.h;
-                    if matches!(item.height, Dimension::Auto) && child.is_width_dependent_height() {
-                        if let Some(value) = child.height_for_width(metrics, width.max(0.0), cache)
-                        {
-                            main = clamp_axis_content(
-                                value,
-                                item.min_height,
-                                item.max_height,
-                                f32::INFINITY,
-                                scale,
-                            );
+                    if matches!(item.height, Dimension::Auto) {
+                        if let Some(ratio) = valid_aspect_ratio(item) {
+                            main = main_from_cross(Axis::Vertical, width, ratio);
+                        } else if child.is_width_dependent_height() {
+                            if let Some(value) =
+                                child.height_for_width(metrics, width.max(0.0), cache)
+                            {
+                                main = clamp_axis_content(
+                                    value,
+                                    item.min_height,
+                                    item.max_height,
+                                    f32::INFINITY,
+                                    scale,
+                                );
+                            }
                         }
                     }
-                    main_total += main;
+                    main_total += main + m_main;
                 }
                 padding.vertical() + main_total + gaps
             }
@@ -1944,8 +2656,14 @@ impl Flex {
         self.measured.clear();
         for child in self.children.iter_mut() {
             let item = child.flex();
-            let content = cache.measure(child.as_mut(), metrics, Constraints::loose(inner_max));
-            let size = resolve_item_size(self.axis, item, inner_max, content, scale);
+            let margin = scaled_margin(item, scale);
+            let child_max = inset_size(inner_max, margin);
+            let content = cache.measure(child.as_mut(), metrics, Constraints::loose(child_max));
+            let size = if item.absolute.is_some() {
+                resolve_absolute_size(item, inner_max, content, scale)
+            } else {
+                resolve_item_size(self.axis, item, inner_max, content, scale)
+            };
             self.measured.push((size, item));
         }
 
@@ -1993,10 +2711,49 @@ impl Flex {
         // arrange 宽度与 measure 不同时分行数可以变化；**以 arrange 为准**。
         // 这里不能断言行数相等：resize 正是合法的分行变化场景。
 
+        // 宽高比子项在行内 grow/shrink 后交叉轴尺寸会变化；行带必须容纳
+        // 最终尺寸，否则 `flex_arrange_with` 的容器上限会把比例压回去。
+        let mut bands = heights;
+        for (line, indices) in lines.iter().enumerate() {
+            if indices.is_empty() {
+                continue;
+            }
+            let line_items: Vec<(Size, FlexItem)> =
+                indices.iter().map(|&idx| self.measured[idx]).collect();
+            let mains = resolve_line_main_sizes(self.axis, &line_items, main_max, gap, scale);
+            let mut band = bands.get(line).copied().unwrap_or(0.0);
+            for (pos, &idx) in indices.iter().enumerate() {
+                let item = self.measured[idx].1;
+                if !matches!(cross_dimension(self.axis, item), Dimension::Auto) {
+                    continue;
+                }
+                let Some(ratio) = valid_aspect_ratio(item) else {
+                    continue;
+                };
+                let margin = scaled_margin(item, scale);
+                let (_, m_cross) = margin_main_cross(self.axis, margin);
+                let (min_dim, max_dim) = match self.axis {
+                    Axis::Horizontal => (item.min_height, item.max_height),
+                    Axis::Vertical => (item.min_width, item.max_width),
+                };
+                let derived = clamp_axis_content(
+                    cross_from_main(self.axis, mains[pos], ratio),
+                    min_dim,
+                    max_dim,
+                    f32::INFINITY,
+                    scale,
+                );
+                band = band.max(derived + m_cross);
+            }
+            if let Some(slot) = bands.get_mut(line) {
+                *slot = band;
+            }
+        }
+
         // 把最新分行写回字段：下次同宽 measure 若命中缓存，这里保持与 arrange 一致。
         let line_ranges: Vec<(usize, usize, f32)> = lines
             .iter()
-            .zip(heights.iter())
+            .zip(bands.iter())
             .map(|(l, h)| {
                 let start = *l.first().unwrap_or(&0);
                 let end = *l.last().unwrap_or(&0) + 1;
@@ -2004,7 +2761,32 @@ impl Flex {
             })
             .collect();
         self.wrap_lines = lines;
-        self.wrap_line_heights = heights;
+        self.wrap_line_heights = bands;
+
+        // 交叉轴行带分布（`align-content`）。`Stretch` 把剩余空间均分给行带；
+        // 其余模式只平移起点，行带尺寸不变。
+        let cross_available = match self.axis {
+            Axis::Horizontal => inner.h,
+            Axis::Vertical => inner.w,
+        };
+        let mut bands = self.wrap_line_heights.clone();
+        if self.align_content == Align::Stretch && !bands.is_empty() {
+            let total: f32 =
+                bands.iter().copied().sum::<f32>() + gap * bands.len().saturating_sub(1) as f32;
+            let free = (cross_available - total).max(0.0);
+            let share = free / bands.len() as f32;
+            for band in &mut bands {
+                *band += share;
+            }
+            self.wrap_line_heights = bands.clone();
+        }
+        let (content_start, extra_gap) = align_content_layout(
+            self.align_content,
+            self.align_content_justify,
+            &bands,
+            gap,
+            cross_available,
+        );
 
         // 逐行摆放：拆分借用（children 需 &​mut，measured 需 &）。
         let Self {
@@ -2017,39 +2799,18 @@ impl Flex {
         let mut cursor = match self.axis {
             Axis::Horizontal => inner.y,
             Axis::Vertical => inner.x,
-        };
-        for (start, end, h) in line_ranges {
+        } + content_start;
+        for (line, (start, end, _)) in line_ranges.into_iter().enumerate() {
+            let h = bands.get(line).copied().unwrap_or(0.0);
             let sub = match self.axis {
                 // 横向 wrap：每一行是一条水平带。
                 Axis::Horizontal => Rect::new(inner.x, cursor, inner.w, h),
                 // 纵向 wrap：每一列是一条竖带。
                 Axis::Vertical => Rect::new(cursor, inner.y, h, inner.h),
             };
-            // **行内必须忽略 flex 因子**：分行时按内容宽算的行数，
-            // 若排列时又让 flex 子项吃剩余空间，它会溢出本行（与文档不符）。
-            // 做法：把 flex 维度换成 `Px(实测尺寸)` 的临时副本，**不改 `flex_arrange_with`**。
-            let line_measured: Vec<(Size, FlexItem)> = measured[start..end]
-                .iter()
-                .map(|(size, item)| {
-                    let main_flex = match self.axis {
-                        Axis::Horizontal => item.width.flex_factor(),
-                        Axis::Vertical => item.height.flex_factor(),
-                    };
-                    let mut item = *item;
-                    if main_flex.is_some() {
-                        let px = match self.axis {
-                            Axis::Horizontal => size.w,
-                            Axis::Vertical => size.h,
-                        };
-                        match self.axis {
-                            Axis::Horizontal => item.width = crate::Dimension::Px(px),
-                            Axis::Vertical => item.height = crate::Dimension::Px(px),
-                        }
-                    }
-                    (*size, item)
-                })
-                .collect();
-            flex_arrange_with(
+            // 行内允许 flex 子项吃本行剩余空间：分行按内容/基准宽完成，
+            // 行内 grow 不会让内容越过行宽（只填满剩余空间）。
+            flex_arrange_impl(
                 self.axis,
                 Edges::ZERO,
                 gap,
@@ -2059,9 +2820,20 @@ impl Flex {
                 sub,
                 metrics,
                 cache,
-                &line_measured,
+                &measured[start..end],
+                false,
             );
-            cursor += h + gap;
+            cursor += h + gap + extra_gap;
+        }
+
+        for (idx, child) in children.iter_mut().enumerate() {
+            let (size, item) = measured[idx];
+            if item.absolute.is_none() {
+                continue;
+            }
+            let child_rect = absolute_rect(item, size, inner, metrics, cache, child.as_mut());
+            cache.stats.arranged += 1;
+            child.arrange(child_rect, metrics, cache);
         }
     }
 
@@ -2078,6 +2850,28 @@ impl Flex {
     /// 默认 `Justify::Start`（从起点紧排）。
     pub fn justify(mut self, justify: Justify) -> Self {
         self.justify_content = justify;
+        self
+    }
+
+    /// 设置**多行 wrap 的交叉轴行带分布**（`align-content`）。
+    ///
+    /// 只在 [`Flex::wrap`] 开启且交叉轴有剩余空间时生效：
+    /// - `Start`（默认）/`Center`/`End`：整组行带贴起点/居中/贴终点；
+    /// - `Stretch`：剩余空间平均分给各行带（行带变高，行内 `align-items`
+    ///   仍按行带生效）。
+    ///
+    /// `SpaceBetween`/`SpaceAround` 用 [`Flex::align_content_justify`] 表达。
+    pub fn align_content(mut self, align: Align) -> Self {
+        self.align_content = align;
+        self
+    }
+
+    /// 设置多行 wrap 的行间距分配（`align-content: space-between/around`）。
+    ///
+    /// `Start`/`Center`/`End` 与 [`Flex::align_content`] 组合决定整组位置；
+    /// `SpaceBetween`/`SpaceAround` 在此之上把剩余空间分到行间。
+    pub fn align_content_justify(mut self, justify: Justify) -> Self {
+        self.align_content_justify = justify;
         self
     }
 
@@ -2164,8 +2958,12 @@ impl Widget for Flex {
             &mut self.measured,
         );
         self.width_dependent_height = width_dependent;
-        self.measured_inner =
-            natural_inner_size(self.axis, &self.measured, self.gap_for(metrics.scale()));
+        self.measured_inner = natural_inner_size(
+            self.axis,
+            &self.measured,
+            self.gap_for(metrics.scale()),
+            metrics.scale(),
+        );
         size
     }
 
@@ -2200,6 +2998,55 @@ impl Widget for Flex {
         }
     }
 
+    fn min_content_size(&mut self, metrics: &dyn TextMetrics, cache: &mut LayoutCache) -> Size {
+        cache.with_intrinsic(|cache| {
+            let scale = metrics.scale();
+            let gap = self.gap_for(scale);
+            let inner_max = Size::new(f32::INFINITY, f32::INFINITY);
+            let mut main_sum = 0.0f32;
+            let mut main_max = 0.0f32;
+            let mut cross_max = 0.0f32;
+            let mut flow_count = 0usize;
+            for child in self.children.iter_mut() {
+                let item = child.flex();
+                if item.absolute.is_some() {
+                    continue;
+                }
+                let natural = child.min_content_size(metrics, cache);
+                let size = resolve_item_size(self.axis, item, inner_max, natural, scale);
+                let margin = scaled_margin(item, scale);
+                let (m_main, m_cross) = margin_main_cross(self.axis, margin);
+                let (m, c) = match self.axis {
+                    Axis::Horizontal => (size.w, size.h),
+                    Axis::Vertical => (size.h, size.w),
+                };
+                flow_count += 1;
+                main_sum += m + m_main;
+                main_max = main_max.max(m + m_main);
+                cross_max = cross_max.max(c + m_cross);
+            }
+            let main = if self.wrap {
+                main_max
+            } else {
+                main_sum
+                    + if flow_count > 1 {
+                        gap * (flow_count - 1) as f32
+                    } else {
+                        0.0
+                    }
+            };
+            let padding = self.padding_for(scale);
+            match self.axis {
+                Axis::Horizontal => {
+                    Size::new(main + padding.horizontal(), cross_max + padding.vertical())
+                }
+                Axis::Vertical => {
+                    Size::new(cross_max + padding.horizontal(), main + padding.vertical())
+                }
+            }
+        })
+    }
+
     fn arrange(&mut self, rect: Rect, metrics: &dyn TextMetrics, cache: &mut LayoutCache) {
         self.rect = rect;
         let scale = metrics.scale();
@@ -2209,7 +3056,14 @@ impl Widget for Flex {
         // 重解析。若最终 rect 恰好等于自然尺寸，保留 measure 结果 —— 这样
         // "自动高度容器 + 百分比子项撑起自身"的既有语义不会被改掉。
         if !size_approx_eq(inner.size(), self.measured_inner) {
-            rebase_percent_sizes(&mut self.measured, inner.size(), scale, true, true);
+            rebase_percent_sizes(
+                &mut self.measured,
+                inner.size(),
+                scale,
+                true,
+                true,
+                Some(self.axis),
+            );
             self.measured_inner = inner.size();
         }
         if self.wrap && self.axis == Axis::Vertical {
@@ -2792,7 +3646,7 @@ mod align_justify_tests {
 }
 
 #[cfg(test)]
-mod gap_scaled_tests {
+mod flex_item_tests {
     use super::*;
     use crate::widget::Constraints;
     use crate::{Size, TextStyle};
@@ -2826,6 +3680,11 @@ mod gap_scaled_tests {
                 rect: Rect::ZERO,
                 item: FlexItem::default(),
             }
+        }
+
+        fn with_item(mut self, item: FlexItem) -> Self {
+            self.item = item;
+            self
         }
     }
     impl Widget for Box1 {
@@ -2873,6 +3732,18 @@ mod gap_scaled_tests {
         out
     }
 
+    fn layout(flex: &mut Flex, w: f32, h: f32) -> Vec<Rect> {
+        let mut cache = LayoutCache::new();
+        let m = ScaledMetrics(1.0);
+        let _ = cache.measure(flex, &m, Constraints::tight(Size::new(w, h)));
+        flex.arrange(Rect::from_size(Size::new(w, h)), &m, &mut cache);
+        let mut out = Vec::new();
+        for c in flex.children_mut().unwrap_or(&mut Vec::new()).iter_mut() {
+            out.push(c.rect());
+        }
+        out
+    }
+
     fn three_boxes(gap_fixed: Option<f32>, gap_scaled: Option<f32>) -> Flex {
         let mut f = Flex::row("row");
         if let Some(g) = gap_fixed {
@@ -2912,6 +3783,382 @@ mod gap_scaled_tests {
         let r = layout_with(&mut f, 1.25);
         assert_eq!(r[0].x, 10.0, "左内边距应 8*1.25=10");
         assert_eq!(r[0].y, 10.0, "上内边距应 8*1.25=10");
+    }
+
+    #[test]
+    fn basis_is_used_as_grow_base() {
+        let fixed = FlexItem::NO_LIMITS.basis(Dimension::Px(40.0));
+        let mut grow = FlexItem::NO_LIMITS;
+        grow.basis = Dimension::Px(40.0);
+        grow.width = Dimension::Flex(1.0);
+
+        let mut f = Flex::row("row")
+            .push(Box::new(Box1::new("a", 10.0, 10.0).with_item(fixed)))
+            .push(Box::new(Box1::new("b", 10.0, 10.0).with_item(grow)));
+        let rects = layout(&mut f, 200.0, 100.0);
+        assert_eq!(rects[0].w, 40.0, "固定 basis 应作为主轴尺寸");
+        assert_eq!(rects[1].x, 40.0);
+        assert_eq!(
+            rects[1].w, 160.0,
+            "grow 应在 basis 之上分配剩余空间：40 + (200 - 80)"
+        );
+    }
+
+    #[test]
+    fn shrink_respects_floors_and_zero_shrink_overflows() {
+        let mut shrinkable = FlexItem::NO_LIMITS;
+        shrinkable.shrink = 1.0;
+        let mut f = Flex::row("row")
+            .push(Box::new(Box1::new("a", 120.0, 10.0).with_item(shrinkable)))
+            .push(Box::new(Box1::new("b", 120.0, 10.0).with_item(shrinkable)));
+        let rects = layout(&mut f, 200.0, 100.0);
+        assert_eq!(rects[0].w, 100.0);
+        assert_eq!(rects[1].x, 100.0);
+        assert_eq!(rects[1].w, 100.0);
+
+        // 不可收缩：保持历史溢出行为。
+        let mut f = Flex::row("row")
+            .push(Box::new(Box1::new("a", 120.0, 10.0)))
+            .push(Box::new(Box1::new("b", 120.0, 10.0)));
+        let rects = layout(&mut f, 200.0, 100.0);
+        assert_eq!(rects[0].w, 120.0);
+        assert_eq!(rects[1].w, 120.0);
+        assert!(rects[1].right() > 200.0);
+    }
+
+    #[test]
+    fn shrink_never_goes_below_min_width() {
+        let mut a = FlexItem::NO_LIMITS;
+        a.shrink = 1.0;
+        a.min_width = Dimension::Px(130.0);
+        let mut b = FlexItem::NO_LIMITS;
+        b.shrink = 1.0;
+        b.min_width = Dimension::Px(60.0);
+        let mut f = Flex::row("row")
+            .push(Box::new(Box1::new("a", 140.0, 10.0).with_item(a)))
+            .push(Box::new(Box1::new("b", 140.0, 10.0).with_item(b)));
+        let rects = layout(&mut f, 200.0, 100.0);
+        assert_eq!(rects[0].w, 130.0, "a 已触底，缺口应由 b 继续承担");
+        assert_eq!(rects[1].x, 130.0);
+        assert_eq!(rects[1].w, 70.0);
+    }
+
+    #[test]
+    fn margin_offsets_children_and_counts_in_measure() {
+        let mut a = FlexItem::NO_LIMITS;
+        a.margin = Edges {
+            top: 5.0,
+            right: 20.0,
+            bottom: 7.0,
+            left: 10.0,
+        };
+        let mut b = FlexItem::NO_LIMITS;
+        b.margin = Edges::all(5.0);
+        let mut f = Flex::row("row")
+            .push(Box::new(Box1::new("a", 40.0, 10.0).with_item(a)))
+            .push(Box::new(Box1::new("b", 40.0, 10.0).with_item(b)));
+
+        let mut cache = LayoutCache::new();
+        let natural = cache.measure(
+            &mut f,
+            &ScaledMetrics(1.0),
+            Constraints::loose(Size::new(300.0, 300.0)),
+        );
+        assert_eq!(
+            natural,
+            Size::new(120.0, 22.0),
+            "margin 应计入容器的自然尺寸"
+        );
+
+        f.arrange(
+            Rect::from_size(Size::new(200.0, 100.0)),
+            &ScaledMetrics(1.0),
+            &mut cache,
+        );
+        let ra = f.children()[0].rect();
+        let rb = f.children()[1].rect();
+        assert_eq!(ra, Rect::new(10.0, 5.0, 40.0, 88.0));
+        assert_eq!(rb, Rect::new(75.0, 5.0, 40.0, 90.0));
+    }
+
+    #[test]
+    fn justify_accounts_for_margin() {
+        let mut item = FlexItem::NO_LIMITS;
+        item.margin = Edges {
+            left: 10.0,
+            right: 10.0,
+            ..Edges::ZERO
+        };
+        let mut f = Flex::row("row")
+            .justify(Justify::Center)
+            .push(Box::new(Box1::new("a", 40.0, 10.0).with_item(item)));
+        let rects = layout(&mut f, 200.0, 100.0);
+        assert_eq!(
+            rects[0].x, 80.0,
+            "free = 200 - (40 + 20) = 140，居中偏移 70 再加左边距 10"
+        );
+        assert_eq!(rects[0].w, 40.0);
+    }
+
+    #[test]
+    fn aspect_ratio_derives_cross_axis_from_final_main_size() {
+        let mut item = FlexItem::NO_LIMITS;
+        item.width = Dimension::Flex(1.0);
+        item.aspect_ratio = Some(2.0);
+        let mut f = Flex::row("row").push(Box::new(Box1::new("a", 50.0, 10.0).with_item(item)));
+        let rects = layout(&mut f, 200.0, 100.0);
+        assert_eq!(rects[0], Rect::new(0.0, 0.0, 200.0, 100.0));
+
+        // 两轴都显式时，比例不得覆盖显式尺寸。
+        let mut explicit = FlexItem::NO_LIMITS;
+        explicit.width = Dimension::Px(100.0);
+        explicit.height = Dimension::Px(40.0);
+        explicit.aspect_ratio = Some(2.0);
+        let mut f = Flex::row("row").push(Box::new(Box1::new("b", 50.0, 10.0).with_item(explicit)));
+        let rects = layout(&mut f, 200.0, 100.0);
+        assert_eq!(rects[0].size(), Size::new(100.0, 40.0));
+    }
+
+    #[test]
+    fn aspect_ratio_in_column_derives_width_from_height() {
+        let mut item = FlexItem::NO_LIMITS;
+        item.height = Dimension::Flex(1.0);
+        item.aspect_ratio = Some(0.5);
+        let mut f = Flex::column("col").push(Box::new(Box1::new("a", 30.0, 20.0).with_item(item)));
+        let rects = layout(&mut f, 200.0, 100.0);
+        assert_eq!(rects[0], Rect::new(0.0, 0.0, 50.0, 100.0));
+    }
+
+    #[test]
+    fn percent_basis_rebases_to_final_content_box() {
+        let mut item = FlexItem::NO_LIMITS;
+        item.basis = Dimension::Percent(50.0);
+        let mut f = Flex::row("row").push(Box::new(Box1::new("a", 10.0, 10.0).with_item(item)));
+        let mut cache = LayoutCache::new();
+        let measured = cache.measure(
+            &mut f,
+            &ScaledMetrics(1.0),
+            Constraints::loose(Size::new(100.0, 100.0)),
+        );
+        assert_eq!(measured.w, 50.0, "50% basis 在 100 宽下为 50");
+
+        f.arrange(
+            Rect::from_size(Size::new(200.0, 100.0)),
+            &ScaledMetrics(1.0),
+            &mut cache,
+        );
+        assert_eq!(
+            f.children()[0].rect().w,
+            100.0,
+            "arrange 最终宽度变化后，百分比 basis 必须重解析"
+        );
+    }
+
+    #[test]
+    fn absolute_positions_relative_to_content_box() {
+        let a = FlexItem::fixed(30.0, 20.0)
+            .absolute(crate::AbsolutePlacement::new().left(5.0).top(5.0));
+        let b = FlexItem::fixed(40.0, 10.0)
+            .absolute(crate::AbsolutePlacement::new().right(10.0).bottom(5.0));
+        let mut f = Flex::row("row")
+            .padding(Edges::all(10.0))
+            .push(Box::new(Box1::new("a", 30.0, 20.0).with_item(a)))
+            .push(Box::new(Box1::new("b", 40.0, 10.0).with_item(b)));
+        let rects = layout(&mut f, 200.0, 100.0);
+        assert_eq!(
+            rects[0],
+            Rect::new(15.0, 15.0, 30.0, 20.0),
+            "left/top 相对去掉 padding 的内容盒"
+        );
+        assert_eq!(
+            rects[1],
+            Rect::new(140.0, 75.0, 40.0, 10.0),
+            "right/bottom 贴内容盒右/下边"
+        );
+    }
+
+    #[test]
+    fn absolute_stretch_detaches_from_flex_flow() {
+        let mut abs_item = FlexItem::NO_LIMITS;
+        abs_item.height = Dimension::Px(20.0);
+        abs_item.absolute = Some(crate::AbsolutePlacement::new().stretch_x(8.0).bottom(6.0));
+        let mut f = Flex::row("row")
+            .align(Align::Start)
+            .push(Box::new(Box1::new("a", 50.0, 20.0)))
+            .push(Box::new(Box1::new("abs", 30.0, 20.0).with_item(abs_item)))
+            .push(Box::new(Box1::new("b", 40.0, 20.0)));
+        let rects = layout(&mut f, 200.0, 100.0);
+        assert_eq!(rects[0], Rect::new(0.0, 0.0, 50.0, 20.0));
+        assert_eq!(
+            rects[1],
+            Rect::new(8.0, 74.0, 184.0, 20.0),
+            "left+right 且 width=Auto 时横向拉伸，不参与主轴推进"
+        );
+        assert_eq!(
+            rects[2],
+            Rect::new(50.0, 0.0, 40.0, 20.0),
+            "后续 flow 子项紧接前一个 flow 子项"
+        );
+    }
+
+    #[test]
+    fn absolute_does_not_affect_natural_or_min_content_size() {
+        let abs_item = FlexItem::fixed(120.0, 80.0)
+            .absolute(crate::AbsolutePlacement::new().left(5.0).top(5.0));
+        let mut f = Flex::row("row")
+            .align(Align::Start)
+            .push(Box::new(Box1::new("flow", 30.0, 10.0)))
+            .push(Box::new(Box1::new("abs", 120.0, 80.0).with_item(abs_item)));
+        let mut cache = LayoutCache::new();
+        let metrics = ScaledMetrics(1.0);
+        let measured = cache.measure(
+            &mut f,
+            &metrics,
+            Constraints::loose(Size::new(200.0, 100.0)),
+        );
+        assert_eq!(measured, Size::new(30.0, 10.0));
+        assert_eq!(
+            f.min_content_size(&metrics, &mut cache),
+            Size::new(30.0, 10.0),
+            "min-content 也不得包含 absolute 子项"
+        );
+
+        f.arrange(
+            Rect::from_size(Size::new(200.0, 100.0)),
+            &metrics,
+            &mut cache,
+        );
+        assert_eq!(f.children()[0].rect(), Rect::new(0.0, 0.0, 30.0, 10.0));
+        assert_eq!(f.children()[1].rect(), Rect::new(5.0, 5.0, 120.0, 80.0));
+    }
+
+    #[test]
+    fn absolute_in_wrap_is_not_a_line_item() {
+        let abs_item = FlexItem::fixed(10.0, 10.0)
+            .absolute(crate::AbsolutePlacement::new().right(0.0).bottom(0.0));
+        let mut f = Flex::row("r")
+            .wrap(true)
+            .align(Align::Start)
+            .push(Box::new(Box1::new("a", 20.0, 10.0)))
+            .push(Box::new(Box1::new("b", 20.0, 10.0)))
+            .push(Box::new(Box1::new("abs", 10.0, 10.0).with_item(abs_item)))
+            .push(Box::new(Box1::new("c", 20.0, 10.0)));
+        let rects = layout(&mut f, 50.0, 100.0);
+        assert_eq!(rects[0], Rect::new(0.0, 0.0, 20.0, 10.0));
+        assert_eq!(rects[1], Rect::new(20.0, 0.0, 20.0, 10.0));
+        assert_eq!(rects[3], Rect::new(0.0, 10.0, 20.0, 10.0));
+        assert_eq!(
+            rects[2],
+            Rect::new(40.0, 90.0, 10.0, 10.0),
+            "wrap 内的 absolute 相对整个容器，而不是某一行带"
+        );
+        assert_eq!(f.wrap_lines, vec![vec![0, 1], vec![3]]);
+    }
+
+    #[test]
+    fn absolute_aspect_ratio_and_margin_resolve_against_content_box() {
+        let mut item = FlexItem::NO_LIMITS;
+        item.width = Dimension::Px(60.0);
+        item.aspect_ratio = Some(2.0);
+        item.margin = Edges {
+            right: 5.0,
+            bottom: 5.0,
+            ..Edges::ZERO
+        };
+        item.absolute = Some(crate::AbsolutePlacement::new().right(10.0).bottom(10.0));
+        let mut f = Flex::row("row").push(Box::new(Box1::new("abs", 60.0, 10.0).with_item(item)));
+        let rects = layout(&mut f, 200.0, 100.0);
+        assert_eq!(rects[0], Rect::new(125.0, 55.0, 60.0, 30.0));
+    }
+
+    #[test]
+    fn wrap_align_content_center_shifts_the_whole_line_block() {
+        // 两行、每行高 10、容器高 100 → 剩余 80，居中起点 40。
+        let mut f = Flex::row("r")
+            .wrap(true)
+            .align(Align::Start)
+            .align_content(Align::Center)
+            .push(Box::new(Box1::new("a", 20.0, 10.0)))
+            .push(Box::new(Box1::new("b", 20.0, 10.0)))
+            .push(Box::new(Box1::new("c", 20.0, 10.0)));
+        let rects = layout(&mut f, 40.0, 100.0);
+        assert_eq!(rects[0], Rect::new(0.0, 40.0, 20.0, 10.0));
+        assert_eq!(rects[1], Rect::new(20.0, 40.0, 20.0, 10.0));
+        assert_eq!(rects[2], Rect::new(0.0, 50.0, 20.0, 10.0));
+    }
+
+    #[test]
+    fn wrap_align_content_end_anchors_to_cross_axis_end() {
+        let mut f = Flex::row("r")
+            .wrap(true)
+            .align(Align::Start)
+            .align_content(Align::End)
+            .push(Box::new(Box1::new("a", 20.0, 10.0)))
+            .push(Box::new(Box1::new("b", 20.0, 10.0)))
+            .push(Box::new(Box1::new("c", 20.0, 10.0)));
+        let rects = layout(&mut f, 40.0, 100.0);
+        assert_eq!(rects[0], Rect::new(0.0, 80.0, 20.0, 10.0));
+        assert_eq!(rects[2], Rect::new(0.0, 90.0, 20.0, 10.0));
+    }
+
+    #[test]
+    fn wrap_align_content_stretch_grows_bands() {
+        // 两行 × 10、容器 100：每行带再分 40 → 行带 50。
+        let mut f = Flex::row("r")
+            .wrap(true)
+            .align(Align::Stretch)
+            .align_content(Align::Stretch)
+            .push(Box::new(Box1::new("a", 20.0, 10.0)))
+            .push(Box::new(Box1::new("b", 20.0, 10.0)))
+            .push(Box::new(Box1::new("c", 20.0, 10.0)));
+        let rects = layout(&mut f, 40.0, 100.0);
+        assert_eq!(rects[0], Rect::new(0.0, 0.0, 20.0, 50.0));
+        assert_eq!(rects[2], Rect::new(0.0, 50.0, 20.0, 50.0));
+        assert_eq!(f.wrap_line_heights, vec![50.0, 50.0]);
+    }
+
+    #[test]
+    fn wrap_align_content_space_between_distributes_free_space_between_lines() {
+        // 两行 × 10、容器 100：剩余 80 全放在两行之间 → 第二行起点 90。
+        let mut f = Flex::row("r")
+            .wrap(true)
+            .align(Align::Start)
+            .align_content_justify(Justify::SpaceBetween)
+            .push(Box::new(Box1::new("a", 20.0, 10.0)))
+            .push(Box::new(Box1::new("b", 20.0, 10.0)))
+            .push(Box::new(Box1::new("c", 20.0, 10.0)));
+        let rects = layout(&mut f, 40.0, 100.0);
+        assert_eq!(rects[0], Rect::new(0.0, 0.0, 20.0, 10.0));
+        assert_eq!(rects[2], Rect::new(0.0, 90.0, 20.0, 10.0));
+    }
+
+    #[test]
+    fn wrap_align_content_space_around_leaves_half_a_gap_at_both_ends() {
+        // 两行 × 10、容器 100：剩余 80 → 每行两侧各 20，首行起点 20。
+        let mut f = Flex::row("r")
+            .wrap(true)
+            .align(Align::Start)
+            .align_content_justify(Justify::SpaceAround)
+            .push(Box::new(Box1::new("a", 20.0, 10.0)))
+            .push(Box::new(Box1::new("b", 20.0, 10.0)))
+            .push(Box::new(Box1::new("c", 20.0, 10.0)));
+        let rects = layout(&mut f, 40.0, 100.0);
+        assert_eq!(rects[0], Rect::new(0.0, 20.0, 20.0, 10.0));
+        assert_eq!(rects[2], Rect::new(0.0, 70.0, 20.0, 10.0));
+    }
+
+    #[test]
+    fn wrap_align_content_default_keeps_historical_start_layout() {
+        let mut f = Flex::row("r")
+            .wrap(true)
+            .align(Align::Start)
+            .push(Box::new(Box1::new("a", 20.0, 10.0)))
+            .push(Box::new(Box1::new("b", 20.0, 10.0)))
+            .push(Box::new(Box1::new("c", 20.0, 10.0)));
+        let rects = layout(&mut f, 40.0, 100.0);
+        assert_eq!(rects[0], Rect::new(0.0, 0.0, 20.0, 10.0));
+        assert_eq!(rects[2], Rect::new(0.0, 10.0, 20.0, 10.0));
+        assert_eq!(f.wrap_line_heights, vec![10.0, 10.0]);
     }
 }
 
@@ -3118,6 +4365,49 @@ mod wrap_tests {
                 r.right()
             );
         }
+    }
+
+    /// wrap 行内的 flex 子项应吃满**本行**剩余空间，同时不得越出行宽。
+    #[test]
+    fn wrap_line_grows_flex_child_without_overflow() {
+        let mut grow = Box1::new("g", 20.0, 10.0);
+        grow.item.width = crate::Dimension::Flex(1.0);
+        let mut f = Flex::row("r")
+            .wrap(true)
+            .push(Box::new(Box1::new("a", 40.0, 10.0)))
+            .push(Box::new(grow))
+            .push(Box::new(Box1::new("c", 30.0, 10.0)));
+        let (_size, rects) = layout(&mut f, 100.0, 100.0);
+        assert_eq!(rects[0].w, 40.0);
+        assert_eq!(rects[1].x, 40.0);
+        assert_eq!(rects[1].w, 30.0, "grow 子项应吃满本行剩余空间");
+        assert_eq!(rects[2].x, 70.0);
+        assert_eq!(rects[2].right(), 100.0);
+    }
+
+    /// margin 必须计入分行宽度：两项各 60 外宽时，100 宽容器应分成两行。
+    #[test]
+    fn wrap_counts_margin_in_line_breaks() {
+        let mut a = Box1::new("a", 40.0, 10.0);
+        a.item.margin = Edges {
+            left: 10.0,
+            right: 10.0,
+            ..Edges::ZERO
+        };
+        let mut b = Box1::new("b", 40.0, 10.0);
+        b.item.margin = Edges {
+            left: 10.0,
+            right: 10.0,
+            ..Edges::ZERO
+        };
+        let mut f = Flex::row("r")
+            .wrap(true)
+            .push(Box::new(a))
+            .push(Box::new(b));
+        let (_size, rects) = layout(&mut f, 100.0, 100.0);
+        assert!(rects[1].y > rects[0].y, "margin 外宽 120 > 100 应换行");
+        assert_eq!(rects[0].x, 10.0);
+        assert_eq!(rects[1].x, 10.0);
     }
 
     #[test]

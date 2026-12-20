@@ -1215,9 +1215,9 @@ impl Widget for DockLayout {
     }
 
     fn on_unmount(&mut self) {
-        // children_mut() 为 None（槽位索引不能被外部增删），框架的
-        // unmount_recursive 不会继续下钻；这里必须自己转发给所有面板，
-        // 包括当前不在活动子树里的隐藏面板。
+        // unmount_recursive 已通过 children_mut_for_traversal 递归卸载活动
+        // kids；这里仍需转发给不在 kids 里的隐藏面板，并保证两条路径都只
+        // 卸载一次。
         for widget in std::mem::take(&mut self.kids) {
             unmount_owned(widget);
         }

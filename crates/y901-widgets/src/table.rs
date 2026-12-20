@@ -430,6 +430,16 @@ pub struct Table {
     page_rows: usize,
 }
 
+/// 虚拟化数据表格的语义别名。
+///
+/// 与 [`Table`] 完全等价：行虚拟化、排序、过滤、选择与编辑契约不变。
+pub type VirtualizedTable = Table;
+
+/// 数据网格（DataGrid）的语义别名。
+///
+/// 与 [`Table`] 完全等价，供"多列可编辑数据网格"场景使用同一实现。
+pub type DataGrid = Table;
+
 impl Table {
     /// 当前活动列（列数变少时自动夹到合法范围）。
     /// 活动格的节点 id（与 `a11y_virtual_children` 合成的单元格 id 同构）。

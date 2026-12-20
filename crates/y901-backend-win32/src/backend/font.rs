@@ -172,9 +172,6 @@ com_type!(FontFileStream, "IDWriteFontFileStream");
 com_type!(LocalizedStrings, "IDWriteLocalizedStrings");
 com_type!(GlyphRunAnalysis, "IDWriteGlyphRunAnalysis");
 
-// P2.2 的 Windows 字体发现/定位器尚未接入生产 fallback 路径；模块保持编译并由
-// fixture 测试覆盖，避免在完成 P2.6 前改变现有 shaping 行为。
-#[allow(dead_code)]
 pub(crate) mod locator;
 
 // ============================ 结构 ============================
@@ -1015,6 +1012,148 @@ use y901_render::atlas::SkylinePacker;
 /// 图集里的一块脏区，供渲染层做 UpdateSubresource。
 // 已搬到 `y901-render::font`（平台无关），这里只保留 re-export 以保持旧路径可用。
 pub use y901_render::font::{cell_metrics_for, DirtyRect, FontEngine, GlyphInfo};
+
+/// 生产自研字体引擎的实际构造来源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelfEngineSource {
+    /// 来自系统字体目录与 `FontPolicy` 的确定性候选链。
+    Catalog,
+    /// 系统目录不可用时的既有路径加载回退。
+    LegacyPaths,
+}
+
+impl SelfEngineSource {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Catalog => "font-catalog",
+            Self::LegacyPaths => "legacy-paths",
+        }
+    }
+}
+
+/// 已绑定到目标 [`y901_render::backend_font::FontContext`] 的自研字体引擎。
+pub(crate) struct BuiltSelfEngine {
+    pub(crate) engine: y901_render::MyFontEngine,
+    pub(crate) source: SelfEngineSource,
+}
+
+/// Win32 生产字体策略：请求字族之后按固定顺序尝试常见系统多语言字族。
+///
+/// 不存在的字族由目录解析自动跳过；表本身不查询宿主状态，顺序固定以保持
+/// 候选链、缓存身份和缺字诊断可复现。
+pub(crate) fn platform_font_policy() -> y901_ui::FontPolicy {
+    y901_ui::FontPolicy::with_fallback(y901_ui::FontFallback::new(
+        [
+            "Segoe UI",
+            "Segoe UI Symbol",
+            "Segoe UI Emoji",
+            "Segoe UI Historic",
+            "Tahoma",
+            "Microsoft YaHei UI",
+            "Microsoft YaHei",
+            "SimSun",
+            "NSimSun",
+            "Malgun Gothic",
+            "Yu Gothic UI",
+            "Microsoft JhengHei UI",
+            "Nirmala UI",
+            "Mangal",
+            "Leelawadee UI",
+            "Myanmar Text",
+            "Khmer UI",
+            "Lao UI",
+            "Ebrima",
+            "Microsoft Himalaya",
+            "Mongolian Baiti",
+            "Arial Unicode MS",
+        ]
+        .into_iter()
+        .map(y901_ui::FontFamily::new),
+    ))
+}
+
+/// 创建带 Win32 生产字体策略的新上下文。
+pub(crate) fn new_font_context() -> Result<y901_render::backend_font::FontContext, String> {
+    y901_render::backend_font::FontContext::with_policy(platform_font_policy())
+        .map_err(|error| format!("字体上下文初始化失败：{error}"))
+}
+
+/// 用生产目录构造自研引擎；目录不可用时逐级回退到旧路径。
+///
+/// `refresh_catalog` 为真或上下文尚无目录时，会先按请求字族与策略字族刷新
+/// 系统目录。刷新只加载命中的系统字体文件。目录引擎成功时其全部 `FaceSlot`
+/// 已绑定到 `context`；失败时不返回半构造引擎。
+pub(crate) fn build_self_font_engine(
+    context: &y901_render::backend_font::FontContext,
+    family: &str,
+    size_px: f32,
+    cell: y901_ui::Size,
+    refresh_catalog: bool,
+) -> Result<BuiltSelfEngine, String> {
+    let requested = y901_ui::FontFamily::new(family);
+    let policy = context.policy();
+    let mut selected = Vec::with_capacity(1 + policy.fallback().len());
+    selected.push(requested.clone());
+    selected.extend(policy.fallback().families().iter().cloned());
+
+    if refresh_catalog || context.catalog().is_empty() {
+        if let Err(error) = locator::refresh_production_catalog(context, &selected) {
+            eprintln!("[y901] 系统字体目录刷新失败，将尝试旧字体路径：{error}");
+        }
+    }
+
+    match y901_render::MyFontEngine::from_font_context(
+        context,
+        &requested,
+        y901_ui::FontWeight::NORMAL,
+        y901_ui::FontStyle::Normal,
+        size_px,
+        cell,
+    ) {
+        Ok(engine) => Ok(BuiltSelfEngine {
+            engine,
+            source: SelfEngineSource::Catalog,
+        }),
+        Err(catalog_error) => match build_legacy_self_font_engine(family, size_px, cell) {
+            Ok(mut engine) => {
+                engine
+                    .rebind_font_context(context.identity())
+                    .map_err(|error| format!("字体上下文绑定失败：{error}"))?;
+                eprintln!("[y901] 字体目录无可用候选，回退旧字体路径：{catalog_error}");
+                Ok(BuiltSelfEngine {
+                    engine,
+                    source: SelfEngineSource::LegacyPaths,
+                })
+            }
+            Err(legacy_error) => Err(format!(
+                "自研字体引擎初始化失败：目录路径（{catalog_error}）；旧路径（{legacy_error}）"
+            )),
+        },
+    }
+}
+
+fn build_legacy_self_font_engine(
+    family: &str,
+    size_px: f32,
+    cell: y901_ui::Size,
+) -> Result<y901_render::MyFontEngine, String> {
+    let path = y901_render::resolve_font_path(family);
+    let data = y901_render::load_font(&path)?;
+    let mut engine = y901_render::MyFontEngine::new(data, size_px, cell)?.with_font_selection(
+        y901_ui::FontFamily::new(family),
+        y901_ui::FontWeight::NORMAL,
+        y901_ui::FontStyle::Normal,
+    );
+    for fallback_path in y901_render::platform_fallback_paths() {
+        if fallback_path == path {
+            continue;
+        }
+        if let Ok(bytes) = y901_render::load_font(&fallback_path) {
+            engine.push_fallback(bytes);
+        }
+    }
+    Ok(engine)
+}
 
 impl FontEngine for TextEngine {
     fn glyph(&mut self, ch: char) -> Option<&GlyphInfo> {
@@ -1882,6 +2021,32 @@ mod options_tests {
         assert_ne!(w, 8.0, "20px 字体的单元格宽度不应还是 8");
         assert_eq!((w, h), (10.0, 20.0));
         assert_eq!(f.family(), "JetBrains Mono");
+    }
+}
+
+#[cfg(test)]
+mod platform_policy_tests {
+    use super::{new_font_context, platform_font_policy};
+    use y901_render::backend_font::FontContextRevision;
+    use y901_ui::FontFamily;
+
+    #[test]
+    fn production_policy_is_deterministic_and_seeds_an_empty_context() {
+        let policy = platform_font_policy();
+        let families = policy.fallback().families();
+        assert!(
+            families.len() >= 20,
+            "Windows production policy must provide a broad deterministic fallback list"
+        );
+        assert_eq!(families.first(), Some(&FontFamily::new("Segoe UI")));
+        assert!(families.contains(&FontFamily::new("Microsoft YaHei UI")));
+        assert!(families.contains(&FontFamily::new("Nirmala UI")));
+        assert_eq!(policy, platform_font_policy());
+
+        let context = new_font_context().expect("production font context");
+        assert_eq!(context.policy(), policy);
+        assert_eq!(context.revision(), FontContextRevision::INITIAL);
+        assert!(context.catalog().is_empty());
     }
 }
 

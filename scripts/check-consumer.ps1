@@ -8,7 +8,7 @@
 #   powershell -NoProfile -File scripts/check-consumer.ps1                 # 测 crates.io 最新已发布版
 #   powershell -NoProfile -File scripts/check-consumer.ps1 -Version 0.2.5  # 指定版本
 #   powershell -NoProfile -File scripts/check-consumer.ps1 -Offline        # 用本地 cargo 缓存
-#   powershell -NoProfile -File scripts/check-consumer.ps1 -PathRoot F:\Y901
+#   powershell -NoProfile -File scripts/check-consumer.ps1 -PathRoot <worktree>
 #                                                                          # 测未发布工作树（path 依赖）
 #
 # 矩阵：
@@ -38,7 +38,7 @@ function Write-Utf8NoBom([string]$path, [string]$text) {
 $local = -not [string]::IsNullOrWhiteSpace($PathRoot)
 if ($local) {
     $PathRoot = [System.IO.Path]::GetFullPath($PathRoot)
-    $facadeManifest = Join-Path $PathRoot 'crates\y901\Cargo.toml'
+    $facadeManifest = Join-Path $PathRoot (Join-Path 'crates' (Join-Path 'y901' 'Cargo.toml'))
     if (-not (Test-Path -LiteralPath $facadeManifest -PathType Leaf)) {
         Fail "PathRoot 不是 Y901 仓库根目录（缺少 crates/y901/Cargo.toml）：$PathRoot"
     }
@@ -79,7 +79,7 @@ try {
     # 生成工程自带空 `[workspace]`，即使调用方把 WorkDir 放在仓库内的
     # `target-*` 下，也不会被 Cargo 当成现有的 workspace 成员。
     $depLine = if ($local) {
-        $facadePath = (Join-Path $PathRoot 'crates\y901') -replace '\\', '/'
+        $facadePath = (Join-Path $PathRoot (Join-Path 'crates' 'y901')) -replace '\\', '/'
         "y901 = { path = `"$facadePath`" }"
     }
     else {

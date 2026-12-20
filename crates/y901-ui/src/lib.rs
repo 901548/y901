@@ -71,7 +71,9 @@ pub use cluster::{cluster_boundaries, is_combining_mark, next_boundary, prev_bou
 pub use color::{Color, TextStyle};
 pub use command::Command;
 pub use event::{
-    DroppedFile, EventPhase, EventResult, Key, Modifiers, MouseButton, PointerCapture, UiEvent,
+    DispatchOutcome, DragPayload, DropTarget, DroppedFile, EventPhase, EventResult, FocusSource,
+    Key, Modifiers, MouseButton, PointerCapture, PointerId, PointerKind, ScrollDelta, ScrollSource,
+    UiEvent,
 };
 pub use geometry::{place_popup, Edges, Pos, Rect, Size};
 pub use invalidate::{InvalidationHandle, PendingInvalidation};
@@ -83,15 +85,17 @@ pub use proportional::{
 };
 pub use query::{run as query_nodes, Query};
 pub use shortcut::{Shortcut, ShortcutConflict};
-pub use signal::{Invalidation, Signal};
+pub use signal::{batch, Invalidation, Signal, Subscription};
 pub use text::TextBuffer;
 pub use text_bidi::{
     clip_line_runs, direction_for_level, shape_line_runs, shape_line_runs_with_caret_stops,
     shape_line_runs_with_visual_stops, BidiParagraph,
 };
 pub use text_layout::{
-    CaretRect, CellGridEngine, LaidOutText, LineBox, LineBoxGeometry, LineHeight, TextLayoutCache,
-    TextLayoutEngine, TextMeasurement,
+    rectangular_selection_ranges, rectangular_selection_rects, selection_change_dirty_rects,
+    CaretRect, CellGridEngine, LaidOutText, LineBox, LineBoxGeometry, LineHeight,
+    RectangularSelection, TextAlign, TextLayoutCache, TextLayoutEngine, TextLayoutOptions,
+    TextMeasurement,
 };
 pub use theme::{State, Style, Theme};
 pub use timer::{CancelToken, Timer, UiTask};
@@ -107,9 +111,13 @@ pub use typography::{
 pub use widget::MountCtx;
 pub use widget::VisualCaretStop;
 pub use widget::{
-    ink_margin_for, ActionSpec, Align, Axis, Axis2, Constraints, Cursor, Dimension, EventCtx,
-    FlexItem, InputKind, Justify, LiveRegion, PopupKind, RenderCtx, Role, Semantics,
-    ShapedLineLayout, ShapedLineMetrics, TextCaret, TextDirection, TextGlyph, TextMetrics, TextRun,
-    Widget, AA_SAMPLES, DEFAULT_DOUBLE_CLICK_WINDOW, GRADIENT_STEPS,
+    ink_margin_for, AbsolutePlacement, ActionSpec, Align, Axis, Axis2, Constraints, Cursor,
+    Dimension, EventCtx, FlexItem, InputKind, Justify, LiveRegion, PopupKind, RenderCtx, Role,
+    Semantics, ShapedLineLayout, ShapedLineMetrics, TextCaret, TextDirection, TextGlyph,
+    TextMetrics, TextRun, TextSelectionSemantics, Widget, AA_SAMPLES, DEFAULT_DOUBLE_CLICK_WINDOW,
+    GRADIENT_STEPS,
 };
-pub use wrap::{is_paragraph_separator, logical_line_count, paragraph_ranges, wrap, WrappedLine};
+pub use wrap::{
+    is_paragraph_separator, logical_line_count, paragraph_ranges, wrap, wrap_with_options,
+    WrapMode, WrapOptions, WrappedLine,
+};

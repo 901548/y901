@@ -17,16 +17,19 @@
 //! 点击命中和上下移动直接查表。渲染时再按同一份表逐行画，
 //! **保证"画在哪"与"点在哪"用的是同一套坐标**。
 
+use std::ops::Range;
 use std::time::Duration;
 
 use web_time::Instant;
 
 use y901_ui::text::TextBuffer;
 use y901_ui::{
-    shape_line_runs, shape_line_runs_with_visual_stops, BidiParagraph, Color, Command, Constraints,
-    Dimension, Edges, EventCtx, EventResult, FlexItem, Json, Key, Modifiers, Pos, Rect, RenderCtx,
-    Role, Semantics, ShapedLineLayout, Size, State, TextCaret, TextDirection, TextMetrics, TextRun,
-    TextStyle, UiEvent, VisualCaretStop, Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
+    cluster_boundaries, rectangular_selection_rects, shape_line_runs,
+    shape_line_runs_with_visual_stops, BidiParagraph, Color, Command, Constraints, Dimension,
+    Edges, EventCtx, EventResult, FlexItem, FontGeneration, Json, Key, LaidOutText, LineBox,
+    Modifiers, Pos, Rect, RectangularSelection, RenderCtx, Role, Semantics, ShapedLineLayout, Size,
+    State, TextCaret, TextDirection, TextGlyph, TextMetrics, TextRun, TextStyle, UiEvent,
+    VisualCaretStop, Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
 };
 
 use crate::text_input::{
@@ -68,6 +71,9 @@ struct LineShape {
     carets: Vec<TextCaret>,
     /// 未按逻辑偏移去重的全部视觉停靠点；bidi 左右导航使用。
     visual_carets: Vec<VisualCaretStop>,
+    /// 已完成定位的字形；矩形选区用它把边界扩展到完整 shaping 簇，
+    /// 避免把连字切成两半。逐字符近似路径为空。
+    glyphs: Vec<TextGlyph>,
     /// 塑造与绘制共用的基础方向。
     direction: TextDirection,
     /// 段落级 Bidi 解析后、相对本可视行起点的视觉 run。
@@ -90,6 +96,7 @@ impl LineShape {
             width: shape.width,
             visual_carets,
             carets: shape.carets,
+            glyphs: Vec::new(),
             direction: TextDirection::Auto,
             runs: Vec::new(),
         }
@@ -110,6 +117,7 @@ impl LineShape {
             width: shape.width,
             visual_carets,
             carets: shape.carets,
+            glyphs: shape.glyphs,
             direction,
             runs,
         }
@@ -122,6 +130,7 @@ impl LineShape {
             width: shape.width,
             carets: shape.carets,
             visual_carets,
+            glyphs: Vec::new(),
             direction: shape.direction,
             runs: shape.runs,
         }
@@ -395,9 +404,14 @@ pub struct TextArea {
     scroll_x: f32,
     /// 是否启用软换行。关闭后超宽逻辑行横向滚动。
     wrap: bool,
+    /// 软换行策略：`Word`（默认）按 UAX #14 词边界，`Character` 只在
+    /// 字素簇边界硬切，`NoWrap` 等价于关闭软换行。
+    wrap_mode: y901_ui::WrapMode,
     /// 当前最长逻辑行的宽度（物理像素），用于钳制水平滚动。
     max_line_w: f32,
     focused: bool,
+    /// 焦点环是否可见（`:focus-visible`）：指针点击聚焦为 false，键盘/程序化聚焦为 true。
+    focus_visible: bool,
     disabled: bool,
     caret_visible: bool,
     last_blink: Instant,
@@ -405,11 +419,21 @@ pub struct TextArea {
     clipboard: Box<dyn Clipboard>,
     version: u64,
     dragging: bool,
+    /// 本控件是否发起并仍持有指针捕获（与 `TextInput` 同口径）。
+    capture_owned: bool,
     /// 行号槽拖拽锚点：`(逻辑行首, 含行尾换行符的逻辑行尾)`。
     ///
     /// 与正文拖拽分开存：一旦从行号槽开始拖拽，指针即使进入正文区域
     /// 也仍按完整逻辑行扩选，不会退化成逐字符选区。
     gutter_anchor: Option<(usize, usize)>,
+    /// Alt+拖拽产生的矩形选区（内容坐标：x 相对正文左缘、y 相对首行顶部，
+    /// 均不含滚动偏移）。`None` 时使用 `TextBuffer` 的连续选区。
+    ///
+    /// 矩形选区可能对应多段不连续逻辑区间，`TextBuffer` 只能表达单个连续
+    /// 选区；因此这里独立保存几何矩形，在复制/删除/替换时通过
+    /// `rectangular_ranges` 临时换算成逻辑区间。坐标不含滚动偏移，
+    /// 滚动时无需改写选区。
+    rect_selection: Option<RectangularSelection>,
     /// 上下移动时保持的**目标 x**（像素）：连续按 ↑↓ 不应左右漂移。
     goal_x: Option<f32>,
     /// 上一次左键按下的时间与位置：用于识别**双击**（选词）。
@@ -428,6 +452,9 @@ pub struct TextArea {
     needs_relayout: bool,
     /// 上次 `render` 用到的可视宽度（宽度变化也要重排）。
     inner_w_last: f32,
+    /// 上次真实排版使用的 DPI / 字体代次；变化时必须重排。
+    layout_scale: f32,
+    layout_generation: Option<FontGeneration>,
     /// 事件阶段用缓存格宽重排过，下一次 `render` 必须用真实 `TextMetrics` 再校准。
     cached_relayout: bool,
     /// **Tab 是否用于缩进**（默认 `false`：Tab 归框架做焦点遍历）。
@@ -499,8 +526,10 @@ impl TextArea {
             scroll_y: 0.0,
             scroll_x: 0.0,
             wrap: true,
+            wrap_mode: y901_ui::WrapMode::Word,
             max_line_w: 0.0,
             focused: false,
+            focus_visible: false,
             disabled: false,
             caret_visible: true,
             last_blink: Instant::now(),
@@ -508,7 +537,9 @@ impl TextArea {
             clipboard: Box::new(NullClipboard),
             version: 0,
             dragging: false,
+            capture_owned: false,
             gutter_anchor: None,
+            rect_selection: None,
             goal_x: None,
             last_click: None,
             double_click_window: DEFAULT_DOUBLE_CLICK_WINDOW,
@@ -517,6 +548,8 @@ impl TextArea {
             rows: DEFAULT_ROWS,
             needs_relayout: true,
             inner_w_last: 0.0,
+            layout_scale: 0.0,
+            layout_generation: None,
             cached_relayout: false,
             tab_indents: false,
             tab_width: 4,
@@ -579,6 +612,7 @@ impl TextArea {
             return;
         }
         self.line_numbers = on;
+        self.rect_selection = None;
         self.touch();
     }
 
@@ -647,6 +681,27 @@ impl TextArea {
         self
     }
 
+    /// 设置软换行策略（默认 [`y901_ui::WrapMode::Word`]）。
+    ///
+    /// `Character` 只在字素簇边界断行（适合代码、URL 与窄列）；
+    /// `NoWrap` 等价于 [`TextArea::wrap`]`(false)`，保留显式换行。
+    /// 只在软换行开启时生效；切换后调用方仍需 `invalidate(id)`。
+    pub fn wrap_mode(mut self, mode: y901_ui::WrapMode) -> Self {
+        self.wrap_mode = mode;
+        self.needs_relayout = true;
+        self
+    }
+
+    /// 运行时切换软换行策略。
+    pub fn set_wrap_mode(&mut self, mode: y901_ui::WrapMode) {
+        if self.wrap_mode == mode {
+            return;
+        }
+        self.wrap_mode = mode;
+        self.rect_selection = None;
+        self.touch();
+    }
+
     /// 运行时切换软换行。调用方仍需 `invalidate(id)`。
     pub fn set_wrap(&mut self, on: bool) {
         if self.wrap == on {
@@ -654,6 +709,7 @@ impl TextArea {
         }
         self.wrap = on;
         self.scroll_x = 0.0;
+        self.rect_selection = None;
         self.touch();
     }
 
@@ -706,32 +762,39 @@ impl TextArea {
             // 每个码点都显示成一个 `*`，显示列也按这个口径走。
             return self.buffer.text()[start..cursor].chars().count();
         }
-        let mut cols = 0usize;
+        let mut column = 0usize;
         for ch in self.buffer.text()[start..cursor].chars() {
-            if is_zero_width_mark(ch) {
-                continue;
-            }
-            cols += if (ch as u32) >= 0x2E80 { 2 } else { 1 };
+            column = cell_column_span(ch, column, self.tab_width, false);
         }
-        cols
+        column
     }
 
     /// `Tab`：插到下一个制表位（不足一个制表位也补齐）。
     fn indent(&mut self) -> bool {
+        if let Some((start, end)) = self.buffer.selection() {
+            if let Some(changed) = self.indent_selected_lines(start, end) {
+                return changed;
+            }
+        }
         let col = self.caret_column();
         let n = self.tab_width - (col % self.tab_width);
-        if self.buffer.has_selection() {
-            self.buffer.delete_selection();
+        let changed = self.buffer.insert_str(&" ".repeat(n));
+        if changed {
+            self.touch_text();
         }
-        self.buffer.insert_str(&" ".repeat(n));
-        self.touch_text();
-        true
+        changed
     }
 
-    /// `Shift+Tab`：删掉光标前最多一个制表位的空格（只吃空格，不吃别的字符）。
+    /// `Shift+Tab`：删掉光标前最多一个制表位的缩进。
+    ///
+    /// 行首是**字面制表符**时整颗删掉（与多行版本的规则一致）；否则只吃空格。
+    /// 不吃别的字符：缩进操作不能意外删掉正文。
     fn outdent(&mut self) -> bool {
+        if let Some((start, end)) = self.buffer.selection() {
+            return self.outdent_selected_lines(start, end);
+        }
         let cursor = self.buffer.cursor();
-        if cursor == 0 || self.buffer.has_selection() {
+        if cursor == 0 {
             return false;
         }
         let start = self.buffer.line_start(cursor);
@@ -740,6 +803,12 @@ impl TextArea {
         let mut idx = cursor;
         while idx > start && remove < self.tab_width {
             let (i, ch) = text[..idx].char_indices().next_back().unwrap();
+            if ch == '\t' {
+                // 一颗制表符就是一级缩进，直接整颗吃掉。
+                idx = i;
+                remove += 1;
+                break;
+            }
             if ch != ' ' {
                 break;
             }
@@ -749,11 +818,117 @@ impl TextArea {
         if remove == 0 {
             return false;
         }
-        for _ in 0..remove {
-            self.buffer.backspace();
+        let text = self.buffer.text();
+        let mut new_text = String::with_capacity(text.len() - remove);
+        new_text.push_str(&text[..idx]);
+        new_text.push_str(&text[cursor..]);
+        let changed = self.buffer.replace_text(new_text, idx, idx);
+        if changed {
+            self.touch_text();
         }
-        self.touch_text();
-        true
+        changed
+    }
+
+    /// 与选区相交的逻辑行范围（行内容不含段落分隔符）。
+    fn selected_line_ranges(&self, start: usize, end: usize) -> Vec<std::ops::Range<usize>> {
+        let text = self.buffer.text();
+        y901_ui::paragraph_ranges(text)
+            .into_iter()
+            .filter(|range| range.start < end && (range.end > start || range.start >= start))
+            .collect()
+    }
+
+    /// 多行选区 `Tab`：给每条被选中的逻辑行加一个制表位缩进，整体只记一步撤销。
+    fn indent_selected_lines(&mut self, start: usize, end: usize) -> Option<bool> {
+        let spaces = " ".repeat(self.tab_width);
+        let ranges = self.selected_line_ranges(start, end);
+        if ranges.is_empty() {
+            return None;
+        }
+        let offsets: Vec<usize> = ranges.iter().map(|range| range.start).collect();
+        let text = self.buffer.text();
+        let mut new_text = String::with_capacity(text.len() + offsets.len() * spaces.len());
+        let mut copied = 0;
+        for &offset in &offsets {
+            new_text.push_str(&text[copied..offset]);
+            new_text.push_str(&spaces);
+            copied = offset;
+        }
+        new_text.push_str(&text[copied..]);
+
+        let shift = |pos: usize| -> usize {
+            let count = offsets.iter().filter(|&&offset| offset < pos).count();
+            pos + count * spaces.len()
+        };
+        let new_start = shift(start);
+        let new_end = shift(end);
+        let (anchor, cursor) = if self.buffer.anchor() <= self.buffer.cursor() {
+            (new_start, new_end)
+        } else {
+            (new_end, new_start)
+        };
+        let changed = self.buffer.replace_text(new_text, anchor, cursor);
+        if changed {
+            self.touch_text();
+        }
+        Some(changed)
+    }
+
+    /// 多行选区 `Shift+Tab`：每条被选中的逻辑行移除最多一个制表位的行首缩进。
+    fn outdent_selected_lines(&mut self, start: usize, end: usize) -> bool {
+        let ranges = self.selected_line_ranges(start, end);
+        if ranges.is_empty() {
+            return false;
+        }
+        let text = self.buffer.text().to_string();
+        let mut removals: Vec<(usize, usize)> = Vec::new();
+        for range in ranges {
+            let tail = &text[range.start..range.end];
+            if let Some(first) = tail.chars().next() {
+                if first == '\t' {
+                    removals.push((range.start, 1));
+                    continue;
+                }
+            }
+            let count = tail
+                .bytes()
+                .take(self.tab_width)
+                .take_while(|byte| *byte == b' ')
+                .count();
+            if count > 0 {
+                removals.push((range.start, count));
+            }
+        }
+        if removals.is_empty() {
+            return false;
+        }
+        let mut new_text = String::with_capacity(text.len());
+        let mut copied = 0;
+        for &(offset, count) in &removals {
+            new_text.push_str(&text[copied..offset]);
+            copied = offset + count;
+        }
+        new_text.push_str(&text[copied..]);
+
+        let map = |pos: usize| -> usize {
+            let removed: usize = removals
+                .iter()
+                .map(|&(offset, count)| count.min(pos.saturating_sub(offset)))
+                .sum();
+            pos.saturating_sub(removed)
+        };
+        let new_start = map(start);
+        let new_end = map(end);
+        let (anchor, cursor) = if self.buffer.anchor() <= self.buffer.cursor() {
+            (new_start, new_end)
+        } else {
+            (new_end, new_start)
+        };
+        let changed = self.buffer.replace_text(new_text, anchor, cursor);
+        if changed {
+            self.touch_text();
+        }
+        changed
     }
 
     /// 设置初始文本，光标落在末尾。
@@ -842,6 +1017,7 @@ impl TextArea {
             return;
         }
         self.password = on;
+        self.rect_selection = None;
         self.touch();
     }
 
@@ -875,6 +1051,16 @@ impl TextArea {
         self.goal_x = None;
         self.last_click = None;
         self.touch_text();
+    }
+
+    /// 只在本控件确实持有捕获时请求释放。
+    fn release_own_capture(&mut self, ctx: &mut EventCtx) -> bool {
+        if !self.capture_owned {
+            return false;
+        }
+        self.capture_owned = false;
+        ctx.release_pointer_capture();
+        true
     }
 
     /// 清空。
@@ -939,6 +1125,7 @@ impl TextArea {
 
     /// 文本真的被编辑时调用：常规脏标记 + 变更计数。
     fn touch_text(&mut self) {
+        self.rect_selection = None;
         self.touch();
         self.text_epoch = self.text_epoch.wrapping_add(1);
     }
@@ -995,6 +1182,9 @@ impl TextArea {
     /// - 断行优先取最近一个空格之后（词边界），没有空格就硬断（与主流编辑器一致）；
     /// - 空逻辑行也占一条可视行（否则空行无法点进去）。
     fn relayout(&mut self, metrics: &dyn TextMetrics) {
+        self.ui_scale = metrics.scale();
+        self.layout_scale = metrics.scale();
+        self.layout_generation = Some(metrics.font_generation());
         self.line_h = metrics.line_height(&self.style).max(1.0);
         self.cell_w = metrics.measure_text("M", &self.style).w.max(1.0);
         self.wide_w = metrics.measure_text("中", &self.style).w.max(self.cell_w);
@@ -1016,7 +1206,7 @@ impl TextArea {
         let cell_w = self.cell_w;
         let wide_w = self.wide_w;
         self.relayout_cells(move |ch| {
-            if is_zero_width_mark(ch) {
+            if is_zero_width_mark(ch) || ch == '\u{00AD}' {
                 0.0
             } else if (ch as u32) >= 0x2E80 {
                 wide_w
@@ -1033,7 +1223,8 @@ impl TextArea {
     fn relayout_metrics(&mut self, metrics: &dyn TextMetrics) {
         let password = self.password;
         let mask_w = self.mask_w;
-        let wrap = self.wrap;
+        let wrap = self.wrap && self.wrap_mode != y901_ui::WrapMode::NoWrap;
+        let word_wrap = self.wrap_mode == y901_ui::WrapMode::Word;
         let mut lines = std::mem::take(&mut self.lines);
         lines.clear();
         let mut shapes = std::mem::take(&mut self.line_shapes);
@@ -1042,7 +1233,15 @@ impl TextArea {
         let gutter_w = self.gutter_width_for(text);
         let width = (self.inner_w - gutter_w).max(1.0);
         let mut max_line_w = 0.0f32;
-        let mut cell_wrap = CellWrapContext::new(width, wrap, password, mask_w);
+        let mut cell_wrap = CellWrapContext::new(
+            width,
+            wrap,
+            word_wrap,
+            password,
+            mask_w,
+            self.cell_w,
+            self.tab_width,
+        );
         let style = self.style;
         let mut width_of = |ch| TextBuffer::char_width(ch, metrics, &style);
 
@@ -1052,7 +1251,10 @@ impl TextArea {
             let logical_number = logical_index + 1;
             let logical_start = logical_range.start;
             let logical = &text[logical_range];
-            if !password {
+            // 含字面制表符的逻辑行不走 shaped 测量：制表位宽度取决于行内像素
+            // 位置，shaped 宽度无法表达“跳到下一个制表位”。这类行走下方
+            // 制表位感知的 cell 折行，绘制时也按同一组制表位分段画。
+            if !password && !logical.contains('\t') {
                 let bidi = BidiParagraph::new(logical, TextDirection::Auto);
                 let direction = bidi.direction();
                 let full_runs = bidi.runs_for_line(0..logical.len());
@@ -1072,6 +1274,7 @@ impl TextArea {
                 };
                 if let Some(probe) = probe {
                     let prefix_measure = ShapedPrefixMeasure::new(&probe);
+                    let hyphen_w = metrics.measure_text("-", &style).w.max(0.0);
                     let measure_candidate = |start: usize, end: usize| {
                         let candidate = &logical[start..end];
                         let measured = prefix_measure
@@ -1095,13 +1298,19 @@ impl TextArea {
                                     .filter(|width| width.is_finite())
                             })
                             .unwrap_or_else(|| metrics.measure_text(candidate, &style).w);
-                        if measured.is_finite() {
-                            measured.max(0.0)
-                        } else {
+                        let extra = if password {
                             0.0
+                        } else {
+                            soft_hyphen_extra_width(logical, start, end, hyphen_w)
+                        };
+                        if measured.is_finite() {
+                            measured.max(0.0) + extra
+                        } else {
+                            extra
                         }
                     };
-                    let ranges = shaped_wrap_ranges(logical, width, wrap, measure_candidate);
+                    let ranges =
+                        shaped_wrap_ranges(logical, width, wrap, word_wrap, measure_candidate);
                     let mut first_segment = true;
                     for range in ranges {
                         let segment = &logical[range.clone()];
@@ -1137,7 +1346,12 @@ impl TextArea {
                         } else {
                             shape.width
                         };
-                        max_line_w = max_line_w.max(segment_w);
+                        let extra = if password {
+                            0.0
+                        } else {
+                            soft_hyphen_extra_width(logical, range.start, range.end, hyphen_w)
+                        };
+                        max_line_w = max_line_w.max(segment_w + extra);
                         lines.push(VisLine {
                             start: logical_start + range.start,
                             end: logical_start + range.end,
@@ -1170,7 +1384,8 @@ impl TextArea {
     fn relayout_cells(&mut self, mut width_of: impl FnMut(char) -> f32) {
         let password = self.password;
         let mask_w = self.mask_w;
-        let wrap = self.wrap;
+        let wrap = self.wrap && self.wrap_mode != y901_ui::WrapMode::NoWrap;
+        let word_wrap = self.wrap_mode == y901_ui::WrapMode::Word;
         // 复用上一轮的行表容量：大文档每次重排若重新分配，Vec 会经历多轮扩容拷贝。
         let mut lines = std::mem::take(&mut self.lines);
         lines.clear();
@@ -1184,7 +1399,15 @@ impl TextArea {
         // `measure_text` 在真实后端上是一次塑形查询。同一轮排版里字体、
         // 样式和字号都不变，同一个字符的宽度一定相同；ASCII 最常见，
         // 用 128 槽缓存即可把整篇英文的查询次数从“字符数”降到“不同字符数”。
-        let mut cell_wrap = CellWrapContext::new(width, wrap, password, mask_w);
+        let mut cell_wrap = CellWrapContext::new(
+            width,
+            wrap,
+            word_wrap,
+            password,
+            mask_w,
+            self.cell_w,
+            self.tab_width,
+        );
 
         for (logical_index, logical_range) in
             y901_ui::paragraph_ranges(text).into_iter().enumerate()
@@ -1204,6 +1427,10 @@ impl TextArea {
                 // 近似排版仍必须保留段落级 run 与 RTL 推进；只把真实 shaped
                 // 字宽替换成缓存字宽，不能退回“逻辑偏移越大、x 越大”。
                 shapes.push(if password {
+                    None
+                } else if logical.contains('\t') {
+                    // 制表位推进取决于行内列；近似 shaped 表无法表达，
+                    // 直接留空让命中/选区走列感知的 `x_in_line`。
                     None
                 } else {
                     let shape = visual_line_approx(logical, range.clone(), &mut width_of);
@@ -1227,7 +1454,9 @@ impl TextArea {
         self.lines = lines;
         self.line_shapes = shapes;
         self.max_line_w = max_line_w;
-        self.visual_caret_hint = None;
+        // 纯重排（首次 render 校准、DPI/字体变化）不主动丢弃 Bidi 亲和性：
+        // 提示中的 (byte, x) 会在绘制前对照新 `visual_carets`，仍匹配则保留，
+        // 几何已变则自然失配回退。文本/显式光标编辑已在 `touch()` 中清除。
         // **滚动偏移必须跟着内容收缩**：文本从 20 行变回 1 行时，旧的 `scroll_y`
         // 会把第一条可视行推到窗口外，`first` 直接等于 `lines.len()` ——
         // 结果是整块空白（看起来像 set_text 没生效），而且要等重新聚焦才恢复。
@@ -1287,6 +1516,394 @@ impl TextArea {
         let pad = self.padding_scaled(self.ui_scale);
         let gutter_left = self.rect.x + pad.left;
         pos.x >= gutter_left && pos.x < gutter_left + self.gutter_w
+    }
+
+    /// 屏幕位置 → 矩形选区使用的内容坐标。
+    ///
+    /// x 相对正文左缘（已扣除内边距与行号槽），y 相对首行顶部；两者都不含
+    /// 滚动偏移，因此滚动后同一矩形仍指向同一批文字。
+    fn content_pos(&self, pos: Pos) -> Pos {
+        let pad = self.padding_scaled(self.ui_scale);
+        Pos::new(
+            pos.x - (self.rect.x + pad.left + self.gutter_w) + self.scroll_x,
+            pos.y - (self.rect.y + pad.top) + self.scroll_y,
+        )
+    }
+
+    /// 把当前可视行表转换成 `LaidOutText`，供 `y901_ui` 的矩形选区几何
+    /// 基础函数复用同一套停靠点/行盒契约。
+    fn rectangular_layout_snapshot(&self) -> LaidOutText {
+        let text = self.buffer.text();
+        let mut lines = Vec::with_capacity(self.lines.len());
+        for (index, line) in self.lines.iter().enumerate() {
+            let range = self.line_range(line);
+            let (width, carets, direction, runs) = if let Some(shape) =
+                self.line_shapes.get(index).and_then(Option::as_ref)
+            {
+                (
+                    shape.width.max(0.0),
+                    shape.carets.clone(),
+                    shape.direction,
+                    shape.runs.clone(),
+                )
+            } else {
+                let segment = &text[range.clone()];
+                let boundaries = cluster_boundaries(segment);
+                let mut carets = Vec::with_capacity(boundaries.len());
+                let mut width = 0.0;
+                let mut column = 0usize;
+                for (boundary_index, &offset) in boundaries.iter().enumerate() {
+                    carets.push(TextCaret { offset, x: width });
+                    if let Some(&next) = boundaries.get(boundary_index + 1) {
+                        for ch in segment[offset..next].chars() {
+                            let (advance, next_column) = self.advance_in_line(ch, column, width);
+                            width += advance;
+                            column = next_column;
+                        }
+                    }
+                }
+                (width, carets, TextDirection::Auto, Vec::new())
+            };
+            lines.push(LineBox {
+                start: range.start,
+                end: range.end,
+                top: index as f32 * self.line_h,
+                width,
+                height: self.line_h,
+                baseline: self.line_h,
+                carets,
+                glyphs: Vec::new(),
+                direction,
+                runs,
+            });
+        }
+        LaidOutText {
+            lines,
+            size: Size::new(self.max_line_w, self.lines.len() as f32 * self.line_h),
+            max_width: self.inner_w,
+            text_len: text.len(),
+        }
+    }
+
+    /// 某条可视行的全部视觉停靠点（offset 相对该行起点）。
+    ///
+    /// 优先消费 shaped 行的 `visual_carets`：它保留 bidi run 边界上同一逻辑偏移
+    /// 的两个视觉 X，这是矩形选区按视觉列切片时不可丢失的信息。没有 shaping
+    /// 结果（事件阶段近似尚未建立或密码模式）时，按字素簇边界与缓存字宽合成
+    /// 一套单 run 停靠点，保证命中与绘制仍使用同一套簇宽度。
+    fn rectangular_visual_stops(&self, index: usize, range: &Range<usize>) -> Vec<VisualCaretStop> {
+        if let Some(shape) = self.line_shapes.get(index).and_then(Option::as_ref) {
+            if !shape.visual_carets.is_empty() {
+                return shape.visual_carets.clone();
+            }
+            return shape
+                .carets
+                .iter()
+                .copied()
+                .map(|caret| VisualCaretStop {
+                    caret,
+                    run_index: 0,
+                })
+                .collect();
+        }
+        let text = self.buffer.text();
+        let segment = &text[range.clone()];
+        let boundaries = cluster_boundaries(segment);
+        let mut stops = Vec::with_capacity(boundaries.len());
+        let mut width = 0.0;
+        let mut column = 0usize;
+        for (boundary_index, &offset) in boundaries.iter().enumerate() {
+            stops.push(VisualCaretStop {
+                caret: TextCaret { offset, x: width },
+                run_index: 0,
+            });
+            if let Some(&next) = boundaries.get(boundary_index + 1) {
+                for ch in segment[offset..next].chars() {
+                    let (advance, next_column) = self.advance_in_line(ch, column, width);
+                    width += advance;
+                    column = next_column;
+                }
+            }
+        }
+        stops
+    }
+
+    /// 当前矩形选区覆盖的逻辑字节区间（按逻辑顺序、彼此不重叠）。
+    ///
+    /// 与 `y901_ui::rectangular_selection_ranges` 的差别：这里直接消费控件内部的
+    /// `visual_carets`（含 run 归属），因此 bidi run 边界上同一逻辑偏移的两个视觉
+    /// 停靠点不会被“按 offset 去重”抹掉。切片按**视觉 run 内**相邻 X 列进行，
+    /// 每个切片覆盖两列之间的全部逻辑偏移；候选边界再吸附到完整字素簇，绝不
+    /// 切开组合记号、连字或 emoji ZWJ 序列。跨可视行的区间保持独立，供复制时
+    /// 按逻辑行插入换行。
+    fn rectangular_ranges(&self) -> Vec<Range<usize>> {
+        let Some(selection) = self.rect_selection else {
+            return Vec::new();
+        };
+        let bounds = selection.bounds();
+        if bounds.w <= 0.0 || bounds.h <= 0.0 {
+            return Vec::new();
+        }
+        let text = self.buffer.text();
+        let mut out: Vec<Range<usize>> = Vec::new();
+        for (index, line) in self.lines.iter().enumerate() {
+            let top = index as f32 * self.line_h;
+            let bottom = top + self.line_h;
+            if bounds.bottom() <= top || bounds.y >= bottom {
+                continue;
+            }
+            let range = self.line_range(line);
+            if range.start >= range.end {
+                continue;
+            }
+            let segment = &text[range.clone()];
+            let boundaries = cluster_boundaries(segment);
+            let snap_start = |offset: usize| -> usize {
+                boundaries
+                    .iter()
+                    .copied()
+                    .take_while(|&boundary| boundary <= offset)
+                    .last()
+                    .unwrap_or(0)
+            };
+            let snap_end = |offset: usize| -> usize {
+                boundaries
+                    .iter()
+                    .copied()
+                    .find(|&boundary| boundary >= offset)
+                    .unwrap_or(segment.len())
+            };
+            let stops = self.rectangular_visual_stops(index, &range);
+            if stops.is_empty() {
+                continue;
+            }
+            // shaping 簇（连字/复杂脚本重排）可能跨越多个字素；把候选边界再
+            // 向外扩到完整字形簇，避免矩形选区只选中连字的一半。
+            let mut shaping_starts: Vec<usize> = self
+                .line_shapes
+                .get(index)
+                .and_then(Option::as_ref)
+                .map(|shape| {
+                    shape
+                        .glyphs
+                        .iter()
+                        .map(|glyph| glyph.offset)
+                        .filter(|&offset| offset < segment.len())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            shaping_starts.sort_unstable();
+            shaping_starts.dedup();
+            let expand_shaping_cluster = |mut start: usize, mut end: usize| {
+                for (cluster_index, &cluster_start) in shaping_starts.iter().enumerate() {
+                    let cluster_end = shaping_starts
+                        .get(cluster_index + 1)
+                        .copied()
+                        .unwrap_or(segment.len());
+                    if start > cluster_start && start < cluster_end {
+                        start = cluster_start;
+                    }
+                    if end > cluster_start && end < cluster_end {
+                        end = cluster_end;
+                    }
+                }
+                (start, end)
+            };
+            // 按视觉 run 分组：同一 run 内 X 单调，跨 run 的同一 X 不能合并，
+            // 否则会把两个方向的字素混进同一个切片。
+            let mut by_run: Vec<(usize, Vec<VisualCaretStop>)> = Vec::new();
+            for stop in stops {
+                if !stop.caret.x.is_finite() || stop.caret.offset > segment.len() {
+                    continue;
+                }
+                match by_run.iter_mut().find(|(run, _)| *run == stop.run_index) {
+                    Some((_, list)) => list.push(stop),
+                    None => by_run.push((stop.run_index, vec![stop])),
+                }
+            }
+            let mut line_ranges: Vec<Range<usize>> = Vec::new();
+            for (_, mut run_stops) in by_run {
+                run_stops.sort_by(|a, b| a.caret.x.total_cmp(&b.caret.x));
+                // 合并同一 X 的停靠点：连字/零宽簇会在同一位置给出多个逻辑偏移，
+                // 它们必须作为一个整体列参与切片。
+                let mut columns: Vec<(f32, usize, usize)> = Vec::new();
+                for stop in run_stops {
+                    let x = stop.caret.x;
+                    let offset = stop.caret.offset;
+                    match columns.last_mut() {
+                        Some((last_x, min, max)) if (x - *last_x).abs() <= 0.01 => {
+                            *min = (*min).min(offset);
+                            *max = (*max).max(offset);
+                        }
+                        _ => columns.push((x, offset, offset)),
+                    }
+                }
+                for pair in columns.windows(2) {
+                    let (x0, a_min, a_max) = pair[0];
+                    let (x1, b_min, b_max) = pair[1];
+                    let (span_x0, span_x1) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+                    if span_x1 <= span_x0 {
+                        continue;
+                    }
+                    if span_x1 <= bounds.x || span_x0 >= bounds.right() {
+                        continue;
+                    }
+                    let start = snap_start(a_min.min(b_min));
+                    let end = snap_end(a_max.max(b_max));
+                    let (start, end) = expand_shaping_cluster(start, end);
+                    let start = start.min(segment.len());
+                    let end = end.min(segment.len());
+                    if start < end
+                        && segment.is_char_boundary(start)
+                        && segment.is_char_boundary(end)
+                    {
+                        line_ranges.push(range.start + start..range.start + end);
+                    }
+                }
+            }
+            // 同一可视行内合并重叠/相邻区间；跨可视行保持独立。
+            line_ranges.sort_by_key(|range| (range.start, range.end));
+            let mut merged: Vec<Range<usize>> = Vec::with_capacity(line_ranges.len());
+            for range in line_ranges {
+                match merged.last_mut() {
+                    Some(last) if range.start <= last.end => {
+                        last.end = last.end.max(range.end);
+                    }
+                    _ => merged.push(range),
+                }
+            }
+            out.extend(merged);
+        }
+        out.sort_by_key(|range| (range.start, range.end));
+        out
+    }
+
+    /// 当前矩形选区可复制文本。
+    ///
+    /// 同一逻辑行内的多个不连续区间（包括软换行产生的续行）按逻辑顺序直接
+    /// 拼接；只有跨越**逻辑行**时才插入一个换行符。用可视行下标判断会把软换行
+    /// 误当成硬换行，复制出原文不存在的 `\n`。
+    fn rectangular_selected_text(&self) -> Option<String> {
+        let selection = self.rect_selection?;
+        let bounds = selection.bounds();
+        if bounds.w <= 0.0 || bounds.h <= 0.0 {
+            return None;
+        }
+        let ranges = self.rectangular_ranges();
+        let text = self.buffer.text();
+        // 可视行 → 逻辑行：软换行续行沿用上一逻辑行。
+        let mut logical_lines = Vec::with_capacity(self.lines.len());
+        let mut logical = 0usize;
+        for line in &self.lines {
+            if let Some(number) = line.number {
+                logical = number.saturating_sub(1);
+            }
+            logical_lines.push(logical);
+        }
+        // 按**逻辑行**收集本次矩形覆盖到的区间。空逻辑行没有任何字符，
+        // `rectangular_ranges` 会跳过它；但复制必须保留这行换行占位，
+        // 否则纵向跨过空行时 `a\nc` 会冒充 `a\n\nc`。
+        let mut entries: Vec<(usize, Vec<Range<usize>>)> = Vec::new();
+        for (index, line) in self.lines.iter().enumerate() {
+            let top = index as f32 * self.line_h;
+            let bottom = top + self.line_h;
+            if bounds.bottom() <= top || bounds.y >= bottom {
+                continue;
+            }
+            let Some(&logical) = logical_lines.get(index) else {
+                continue;
+            };
+            if entries.last().map(|(last, _)| *last) != Some(logical) {
+                entries.push((logical, Vec::new()));
+            }
+            let range = self.line_range(line);
+            for covered in &ranges {
+                if covered.start >= range.start && covered.end <= range.end {
+                    entries.last_mut().unwrap().1.push(covered.clone());
+                }
+            }
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        let mut first = true;
+        for (_, mut line_ranges) in entries {
+            if !first {
+                out.push('\n');
+            }
+            first = false;
+            // 同一逻辑行内按逻辑顺序拼接；软换行续行不插额外换行。
+            line_ranges.sort_by_key(|range| (range.start, range.end));
+            for range in line_ranges {
+                out.push_str(&text[range]);
+            }
+        }
+        Some(out)
+    }
+
+    /// 矩形选区覆盖到的**逻辑行**区间（含首行起点与末行行尾换行符）。
+    ///
+    /// 空逻辑行没有字符，`rectangular_ranges` 会跳过它；块缩进必须按逻辑行
+    /// 处理，否则跨空行时会少缩进一行。
+    fn rectangular_logical_span(&self) -> Option<(usize, usize)> {
+        let selection = self.rect_selection?;
+        let bounds = selection.bounds();
+        if bounds.w <= 0.0 || bounds.h <= 0.0 {
+            return None;
+        }
+        let mut covered = self.lines.iter().enumerate().filter(|(index, _)| {
+            let top = *index as f32 * self.line_h;
+            let bottom = top + self.line_h;
+            bounds.bottom() > top && bounds.y < bottom
+        });
+        let (first, _) = covered.next()?;
+        let last = covered.next_back().map_or(first, |(index, _)| index);
+        Some((
+            self.logical_line_bounds_inclusive(first).0,
+            self.logical_line_bounds_inclusive(last).1,
+        ))
+    }
+
+    /// 用 `insertion` 替换当前矩形选区并清除矩形状态。
+    ///
+    /// 矩形区间在逻辑上是多段的；本轮采用保守且可撤销的语义：删除全部选中区间，
+    /// 只在最靠前的区间起点插入一次 `insertion`（空串即删除）。整个结果通过
+    /// [`TextBuffer::replace_text`] 一次写回，因此只产生一个撤销步骤。
+    /// 返回 `None` 表示当前没有矩形选区；`Some(changed)` 表示矩形状态已清除，
+    /// 且（有覆盖区间时）按矩形替换结果，或（零面积矩形）按普通光标插入结果
+    /// 更新了文本。
+    fn replace_rectangular_selection(&mut self, insertion: &str) -> Option<bool> {
+        self.rect_selection?;
+        let ranges = self.rectangular_ranges();
+        self.rect_selection = None;
+        if ranges.is_empty() {
+            if insertion.is_empty() {
+                return Some(false);
+            }
+            return Some(self.buffer.insert_str(insertion));
+        }
+        let text = self.buffer.text();
+        let removed: usize = ranges.iter().map(|range| range.end - range.start).sum();
+        let capacity = text
+            .len()
+            .saturating_sub(removed)
+            .saturating_add(insertion.len());
+        let mut rewritten = String::with_capacity(capacity);
+        let mut cursor = 0usize;
+        for (index, range) in ranges.iter().enumerate() {
+            rewritten.push_str(&text[cursor..range.start]);
+            if index == 0 {
+                rewritten.push_str(insertion);
+            }
+            cursor = range.end;
+        }
+        rewritten.push_str(&text[cursor..]);
+        let new_cursor = ranges[0]
+            .start
+            .saturating_add(insertion.len())
+            .min(rewritten.len());
+        Some(self.buffer.replace_text(rewritten, new_cursor, new_cursor))
     }
 
     /// 某条可视行所属的**完整逻辑行**字节区间（含行尾换行符）。
@@ -1376,10 +1993,40 @@ impl TextArea {
             return shape.caret_x(byte - range.start);
         }
         let mut w = 0.0;
+        let mut column = 0usize;
         for ch in self.buffer.text()[range.start..byte].chars() {
-            w += self.char_w(ch);
+            let (advance, next_column) = self.advance_in_line(ch, column, w);
+            w += advance;
+            column = next_column;
         }
         w
+    }
+
+    /// **当前光标**在本行内的视觉 X；Bidi run 边界保留最近导航选中的一侧。
+    ///
+    /// shaped 行的去重 `carets` 每个逻辑偏移只留一个 X，但视觉停靠点
+    /// `visual_carets` 可能在同一偏移保留两个 X。若最近左右移动留下了
+    /// `visual_caret_hint`，绘制、滚动、IME 锚点与预编辑基点都必须沿用该侧，
+    /// 否则导航落点与视觉 caret 会分离。
+    fn cursor_x_in_line(&self, line_index: usize, byte: usize) -> f32 {
+        let Some(line) = self.lines.get(line_index) else {
+            return 0.0;
+        };
+        let range = self.line_range(line);
+        let byte = byte.clamp(range.start, range.end);
+        if let Some((hint_byte, hint_x)) = self.visual_caret_hint {
+            if hint_byte == byte {
+                if let Some(shape) = self.line_shapes.get(line_index).and_then(Option::as_ref) {
+                    let local = byte - range.start;
+                    if shape.visual_carets.iter().any(|stop| {
+                        stop.caret.offset == local && (stop.caret.x - hint_x).abs() <= 0.01
+                    }) {
+                        return hint_x;
+                    }
+                }
+            }
+        }
+        self.x_in_line(line_index, byte)
     }
 
     /// 一条可视行内的选区视觉区间。
@@ -1486,20 +2133,41 @@ impl TextArea {
         }
     }
 
-    /// 把光标移到视觉水平目标；`extend` 时保留原锚点扩选。
-    fn apply_horizontal_target(&mut self, target: usize, extend: bool) -> bool {
-        let before = (self.buffer.anchor(), self.buffer.cursor());
+    /// 当前 caret 的完整视觉状态：选区端点 + 解析后的视觉 X。
+    ///
+    /// 同一逻辑字节在 Bidi run 边界可能有两个视觉 X。只比较字节会漏掉
+    /// “换到另一侧”的移动，导致 hint 已变、屏幕却不重绘。
+    fn caret_visual_state(&self) -> (usize, usize, f32) {
+        let cursor = self.buffer.cursor();
+        let index = self.line_index_of_byte(cursor);
+        (
+            self.buffer.anchor(),
+            cursor,
+            self.cursor_x_in_line(index, cursor),
+        )
+    }
+
+    /// 把光标移到视觉目标；`extend` 时保留原锚点扩选。
+    ///
+    /// 返回值按**视觉状态**判断：同一字节换到 Bidi 另一侧也算移动，必须
+    /// 请求重绘。完全没有变化时回滚 hint，避免“几何变了但没重绘”。
+    fn move_caret_to(&mut self, target: usize, hint: Option<(usize, f32)>, extend: bool) -> bool {
+        let before = self.caret_visual_state();
+        let previous_hint = self.visual_caret_hint;
         if extend {
             let anchor = self.buffer.anchor();
             self.buffer.set_selection(anchor, target);
         } else {
             self.buffer.set_cursor(target);
         }
-        let moved = (self.buffer.anchor(), self.buffer.cursor()) != before;
-        if moved {
-            self.touch_caret();
+        self.visual_caret_hint = hint.filter(|(byte, _)| *byte == self.buffer.cursor());
+        if self.caret_visual_state() == before {
+            self.visual_caret_hint = previous_hint;
+            return false;
         }
-        moved
+        // 只重置闪烁与目标列，保留刚选定的 Bidi 一侧。
+        self.reset_caret_blink();
+        true
     }
 
     /// 按视觉相邻停靠点移动光标；`None` = 当前路径不支持视觉导航，调用方
@@ -1546,8 +2214,7 @@ impl TextArea {
             self.line_visual_stop(index + 1, true)
                 .unwrap_or((self.line_visual_edge(index + 1, true), 0.0))
         };
-        let moved = self.apply_horizontal_target(target.0, extend);
-        self.visual_caret_hint = (self.buffer.cursor() == target.0).then_some((target.0, target.1));
+        let moved = self.move_caret_to(target.0, Some((target.0, target.1)), extend);
         Some(moved)
     }
 
@@ -1568,11 +2235,38 @@ impl TextArea {
         if is_zero_width_mark(ch) {
             return 0.0;
         }
+        // SOFT HYPHEN 零推进：断行点的可见 `-` 由 `render` 单独补画。
+        if ch == '\u{00AD}' {
+            return 0.0;
+        }
         if (ch as u32) >= 0x2E80 {
             self.wide_w
         } else {
             self.cell_w
         }
+    }
+
+    /// 字符在当前显示列上的 `(像素推进, 新列)`。
+    ///
+    /// 与 [`Self::char_w`] 的唯一差别是字面制表符：它必须按**当前列**跳到
+    /// 下一个制表位。普通字符的推进与列跨度分开返回，因为宽字的实测宽度
+    /// 不一定恰好等于两倍格宽，而制表位按格对齐。
+    fn advance_in_line(&self, ch: char, column: usize, pen: f32) -> (f32, usize) {
+        if self.password {
+            return (self.mask_w, column + 1);
+        }
+        if ch == '\t' {
+            let tab_width = self.tab_width.max(1);
+            // 制表位在**像素空间**按 `tab_width × cell_w` 的整数倍对齐：
+            // 宽字/比例字宽可能使 `pen` 与 `column × cell_w` 略有偏差，
+            // 以像素为准才能保证画面上的制表位真的对齐。
+            let stop = (tab_width as f32 * self.cell_w).max(1.0);
+            let target = (pen / stop).floor() * stop + stop;
+            let next_column = (target / self.cell_w).round().max(0.0) as usize;
+            return ((target - pen).max(0.0), next_column);
+        }
+        let span = cell_column_span(ch, column, self.tab_width, false);
+        (self.char_w(ch), column + span)
     }
 
     /// 某条可视行的起始 y（相对可视区顶部，已含滚动）。
@@ -1591,12 +2285,14 @@ impl TextArea {
             return range.start + shape.caret_offset(x).min(range.len());
         }
         let mut acc = 0.0;
+        let mut column = 0usize;
         for (off, ch) in self.buffer.text()[range.start..range.end].char_indices() {
-            let cw = self.char_w(ch);
+            let (cw, next_column) = self.advance_in_line(ch, column, acc);
             if x < acc + cw * 0.5 {
                 return range.start + off;
             }
             acc += cw;
+            column = next_column;
         }
         range.end
     }
@@ -1654,7 +2350,7 @@ impl TextArea {
         if self.wrap {
             self.scroll_x = 0.0;
         } else {
-            let caret_x = self.x_in_line(index, self.buffer.cursor());
+            let caret_x = self.cursor_x_in_line(index, self.buffer.cursor());
             let view_w = self.viewport_text_w();
             if caret_x < self.scroll_x {
                 self.scroll_x = caret_x;
@@ -1674,10 +2370,12 @@ impl TextArea {
         let index = self.line_index_of_byte(cursor) as i32;
         let goal = self
             .goal_x
-            .unwrap_or_else(|| self.x_in_line(index as usize, cursor));
+            .unwrap_or_else(|| self.cursor_x_in_line(index as usize, cursor));
         let last = self.lines.len() as i32 - 1;
         // **越界时退化到文档首/尾**（与主流编辑器一致）：
         // 第一行再按 ↑ 回到全文开头，最后一行再按 ↓ 回到全文末尾。
+        // 越界后不再保留 goal_x：文档首/尾没有“目标列”可延续，继续钉住旧
+        // x 会让下一次同向移动仍然落在边缘，和主流编辑器不一致。
         let byte = if index + delta < 0 {
             if extend {
                 let anchor = self.buffer.anchor();
@@ -1685,6 +2383,7 @@ impl TextArea {
             } else {
                 self.buffer.set_cursor(0);
             }
+            self.goal_x = None;
             0
         } else if index + delta > last {
             let end = self.buffer.text().len();
@@ -1694,6 +2393,7 @@ impl TextArea {
             } else {
                 self.buffer.set_cursor(end);
             }
+            self.goal_x = None;
             end
         } else {
             let target = (index + delta) as usize;
@@ -1704,9 +2404,9 @@ impl TextArea {
             } else {
                 self.buffer.set_cursor(b);
             }
+            self.goal_x = Some(goal);
             b
         };
-        self.goal_x = Some(goal);
         self.caret_visible = true;
         self.visual_caret_hint = None;
         byte != cursor
@@ -1751,15 +2451,36 @@ impl TextArea {
         if repeat && !key.is_repeatable() {
             return EventResult::Handled;
         }
-        // **组字中不碰正文**：预编辑串非空时，删字归输入法管。
-        // 放在 Ctrl 分支前，确保 `Ctrl+Backspace/Delete` 也不能误删正文。
-        if !self.preedit.is_empty() && matches!(key, Key::Backspace | Key::Delete) {
+        // **组字中不碰正文或选区**：预编辑串非空时，导航、删除、剪贴板、
+        // 撤销、缩进与提交都归输入法管；只有 Escape 显式取消组字。
+        if !self.preedit.is_empty() {
+            if key == Key::Escape {
+                self.preedit.clear();
+                ctx.clear_ime_candidate();
+                return EventResult::Redraw;
+            }
             return EventResult::Handled;
         }
+        ctx.clear_ime_candidate();
         // **Tab 缩进**（仅 `tab_indents(true)` 时走到这里：框架会先问 `wants_tab()`，
         // 未开启时 Tab 早在 `UiTree::dispatch` 里被焦点遍历消费掉了）。
         // `Ctrl+Tab` 永远不会到这里 —— 框架把它固定为"切焦点"的逃生口。
         if key == Key::Tab && self.tab_indents && !mods.ctrl {
+            // 矩形选区下 Tab 是**块缩进**，不是替换整块正文：先按矩形覆盖的
+            // 逻辑行范围缩进，再清掉矩形状态，避免落回单点插入。
+            if let Some((start, end)) = self.rectangular_logical_span() {
+                self.rect_selection = None;
+                let changed = if mods.shift {
+                    self.outdent_selected_lines(start, end)
+                } else {
+                    self.indent_selected_lines(start, end).unwrap_or(false)
+                };
+                return if changed {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Handled
+                };
+            }
             let changed = if mods.shift {
                 self.outdent()
             } else {
@@ -1770,6 +2491,84 @@ impl TextArea {
             } else {
                 EventResult::Handled
             };
+        }
+        // **矩形选区**：文本替换、复制/剪切与删除必须消费整块区间，不能落回
+        // `TextBuffer` 的单个连续选区。其余导航键清除矩形后走普通路径。
+        if self.rect_selection.is_some() {
+            if mods.ctrl {
+                match key {
+                    Key::Char('c') | Key::Char('C') => {
+                        if let Some(text) = self.rectangular_selected_text() {
+                            self.clipboard.set(&text);
+                        }
+                        return EventResult::Handled;
+                    }
+                    Key::Char('x') | Key::Char('X') => {
+                        if let Some(text) = self.rectangular_selected_text() {
+                            self.clipboard.set(&text);
+                        }
+                        let changed = self.replace_rectangular_selection("").unwrap_or(false);
+                        if changed {
+                            self.touch_text();
+                        }
+                        return EventResult::Redraw;
+                    }
+                    Key::Char('v') | Key::Char('V') => {
+                        if let Some(text) = self.clipboard.get() {
+                            let changed =
+                                self.replace_rectangular_selection(&text).unwrap_or(false);
+                            if changed {
+                                self.touch_text();
+                            }
+                            return EventResult::Redraw;
+                        }
+                        return EventResult::Handled;
+                    }
+                    Key::Char('a') | Key::Char('A') => {
+                        self.rect_selection = None;
+                        self.buffer.select_all();
+                        return EventResult::Redraw;
+                    }
+                    _ => {
+                        self.rect_selection = None;
+                    }
+                }
+            } else {
+                match key {
+                    Key::Escape => {
+                        self.rect_selection = None;
+                        self.touch_caret();
+                        return EventResult::Redraw;
+                    }
+                    Key::Backspace | Key::Delete => {
+                        let changed = self.replace_rectangular_selection("").unwrap_or(false);
+                        if changed {
+                            self.touch_text();
+                        }
+                        return EventResult::Redraw;
+                    }
+                    Key::Enter => {
+                        let changed = self.replace_rectangular_selection("\n").unwrap_or(false);
+                        if changed {
+                            self.touch_text();
+                        }
+                        return EventResult::Redraw;
+                    }
+                    Key::Char(c) if !c.is_control() => {
+                        let mut encoded = [0u8; 4];
+                        let changed = self
+                            .replace_rectangular_selection(c.encode_utf8(&mut encoded))
+                            .unwrap_or(false);
+                        if changed {
+                            self.touch_text();
+                        }
+                        return EventResult::Redraw;
+                    }
+                    _ => {
+                        self.rect_selection = None;
+                    }
+                }
+            }
         }
         // Ctrl 组合优先（与 TextInput 同序：先组合键，再普通键）
         if mods.ctrl {
@@ -1797,7 +2596,11 @@ impl TextArea {
                 }
                 Key::Char('v') | Key::Char('V') => {
                     if let Some(text) = self.clipboard.get() {
+                        // 粘贴是独立撤销步骤：事务会把整段粘贴合成一步，
+                        // 并打断与紧邻连续打字的合并。
+                        self.buffer.begin_transaction();
                         self.buffer.insert_str(&text);
+                        self.buffer.commit_transaction();
                         self.touch_text();
                         return EventResult::Redraw;
                     }
@@ -1954,34 +2757,25 @@ impl TextArea {
                 // 按**可视行**的视觉左端；bidi 行不能直接用逻辑行首。
                 let index = self.line_index_of_byte(self.buffer.cursor());
                 let start = self.line_visual_edge(index, true);
-                if mods.shift {
-                    let anchor = self.buffer.anchor();
-                    self.buffer.set_selection(anchor, start);
+                let hint = self.line_visual_stop(index, true);
+                // 已在行首时是无位移操作：不要重置闪烁、不要请求重绘。
+                if self.move_caret_to(start, hint, mods.shift) {
+                    EventResult::Redraw
                 } else {
-                    self.buffer.set_cursor(start);
+                    EventResult::Handled
                 }
-                self.touch_caret();
-                if let Some(stop) = self.line_visual_stop(index, true) {
-                    self.visual_caret_hint = Some(stop);
-                }
-                EventResult::Redraw
             }
             Key::End => {
                 // 按**可视行**的视觉右端；纯 RTL / 尾部 RTL run 的逻辑行尾
                 // 通常落在视觉中间，不能作为 End 的终点。
                 let index = self.line_index_of_byte(self.buffer.cursor());
                 let end = self.line_visual_edge(index, false);
-                if mods.shift {
-                    let anchor = self.buffer.anchor();
-                    self.buffer.set_selection(anchor, end);
+                let hint = self.line_visual_stop(index, false);
+                if self.move_caret_to(end, hint, mods.shift) {
+                    EventResult::Redraw
                 } else {
-                    self.buffer.set_cursor(end);
+                    EventResult::Handled
                 }
-                self.touch_caret();
-                if let Some(stop) = self.line_visual_stop(index, false) {
-                    self.visual_caret_hint = Some(stop);
-                }
-                EventResult::Redraw
             }
             // **回车真的换行**（与单行输入框的关键区别）。
             Key::Enter => {
@@ -2012,10 +2806,15 @@ impl TextArea {
 
     /// 光标移动（不改变文本）：只重置闪烁与目标列。
     fn touch_caret(&mut self) {
+        self.reset_caret_blink();
+        self.visual_caret_hint = None;
+    }
+
+    /// 只重置闪烁与目标列，**不清视觉 hint**（Bidi 换侧后还要沿用新一侧）。
+    fn reset_caret_blink(&mut self) {
         self.caret_visible = true;
         self.last_blink = Instant::now();
         self.goal_x = None;
-        self.visual_caret_hint = None;
     }
 }
 
@@ -2029,6 +2828,7 @@ struct TextAreaState {
     scroll_x: f32,
     scroll_y: f32,
     password: bool,
+    rect_selection: Option<RectangularSelection>,
 }
 
 impl Widget for TextArea {
@@ -2096,6 +2896,7 @@ impl Widget for TextArea {
             scroll_x: self.scroll_x,
             scroll_y: self.scroll_y,
             password: self.password,
+            rect_selection: self.rect_selection,
         }))
     }
 
@@ -2117,13 +2918,16 @@ impl Widget for TextArea {
             scroll_x,
             scroll_y,
             password,
+            rect_selection,
         } = *state;
         if password != self.password || self.buffer.text() != buffer.text() {
             return;
         }
         self.buffer = buffer;
+        self.rect_selection = rect_selection;
         self.preedit.clear();
         self.dragging = false;
+        self.capture_owned = false;
         self.gutter_anchor = None;
         self.goal_x = None;
         self.last_click = None;
@@ -2143,6 +2947,8 @@ impl Widget for TextArea {
         self.visual_caret_hint = None;
         self.needs_relayout = true;
         self.cached_relayout = false;
+        self.layout_scale = 0.0;
+        self.layout_generation = None;
         for shape in &mut self.line_shapes {
             *shape = None;
         }
@@ -2212,12 +3018,16 @@ impl Widget for TextArea {
         self.inner_w = (rect.w - pad.horizontal()).max(0.0);
         self.inner_h = (rect.h - pad.vertical()).max(0.0);
         self.relayout(metrics);
+        // `arrange` 已经用真实度量重排过；记住该宽度，避免首次 `render`
+        // 因 `inner_w_last == 0` 再重排一次并丢弃刚建立的 Bidi 亲和性。
+        self.inner_w_last = self.inner_w;
         self.needs_relayout = false;
         self.ensure_caret_visible();
     }
 
     fn pointer_capture_lost(&mut self) {
         self.dragging = false;
+        self.capture_owned = false;
         self.gutter_anchor = None;
     }
 
@@ -2227,6 +3037,23 @@ impl Widget for TextArea {
         // 事件主体放在一次性闭包里：这样 `return` 仍只结束本次处理，
         // 而文本真的变化后可以在外层统一回调 / 发命令。
         let result: EventResult = (|| {
+            if matches!(event, UiEvent::Focus(false)) {
+                let was_focused = self.focused;
+                let was_visible = self.focus_visible;
+                let had_preedit = !self.preedit.is_empty();
+                self.focused = false;
+                self.focus_visible = false;
+                self.caret_visible = false;
+                self.last_blink = Instant::now();
+                self.preedit.clear();
+                ctx.clear_ime_candidate();
+                self.last_click = None;
+                return if was_focused || was_visible || had_preedit {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                };
+            }
             if self.disabled {
                 return EventResult::Ignored;
             }
@@ -2242,6 +3069,7 @@ impl Widget for TextArea {
                         ctx.clear_ime_candidate();
                     }
                     self.focused = *on;
+                    self.focus_visible = *on && ctx.is_focus_visible();
                     self.caret_visible = *on;
                     self.last_blink = Instant::now();
                     EventResult::Redraw
@@ -2252,15 +3080,24 @@ impl Widget for TextArea {
                     button,
                     modifiers,
                 } => {
+                    if !ctx.is_target() {
+                        return EventResult::Ignored;
+                    }
                     if !matches!(button, y901_ui::MouseButton::Left) {
                         return EventResult::Ignored;
                     }
                     if !self.rect.contains(*pos) {
                         return EventResult::Ignored;
                     }
+                    // 组字中点击正文不得改光标/选区；让输入法先完成或取消组字。
+                    if !self.preedit.is_empty() {
+                        return EventResult::Handled;
+                    }
+                    self.rect_selection = None;
                     // 只**请求**焦点：是否真的给由框架（Modal 作用域）决定。
                     ctx.request_focus(self.id.clone());
                     ctx.set_pointer_capture(self.id.clone());
+                    self.capture_owned = true;
                     self.dragging = true;
                     if self.in_line_number_gutter(*pos) {
                         let visual_index = self.visual_line_at_screen(*pos);
@@ -2273,6 +3110,20 @@ impl Widget for TextArea {
                         return EventResult::Redraw;
                     }
                     self.gutter_anchor = None;
+                    if modifiers.alt {
+                        // Alt+拖拽：建立矩形选区。订阅指针捕获后，拖出窗口也能
+                        // 继续扩展（选区保存在内容坐标，不随滚动漂移）。
+                        let anchor = self.content_pos(*pos);
+                        self.rect_selection = Some(RectangularSelection::new(anchor, anchor));
+                        let byte = self.byte_at_screen(*pos);
+                        self.buffer.set_cursor(byte);
+                        self.visual_caret_hint = None;
+                        self.goal_x = None;
+                        self.last_click = None;
+                        self.caret_visible = true;
+                        self.last_blink = Instant::now();
+                        return EventResult::Redraw;
+                    }
                     let byte = self.byte_at_screen(*pos);
                     if modifiers.shift {
                         // Shift+点击：保留原锚点，把光标延伸到点击位置。
@@ -2297,6 +3148,13 @@ impl Widget for TextArea {
                     if !self.dragging {
                         return EventResult::Ignored;
                     }
+                    if self.rect_selection.is_some() {
+                        let focus = self.content_pos(*pos);
+                        if let Some(selection) = self.rect_selection.as_mut() {
+                            selection.focus = focus;
+                        }
+                        return EventResult::Redraw;
+                    }
                     if self.gutter_anchor.is_some() {
                         self.extend_gutter_selection(*pos);
                         return EventResult::Redraw;
@@ -2310,10 +3168,14 @@ impl Widget for TextArea {
                 }
 
                 UiEvent::MouseUp { .. } => {
-                    if self.dragging {
-                        self.dragging = false;
-                        self.gutter_anchor = None;
-                        ctx.release_pointer_capture();
+                    if !ctx.is_target() {
+                        return EventResult::Ignored;
+                    }
+                    let was_dragging = self.dragging;
+                    self.dragging = false;
+                    self.gutter_anchor = None;
+                    let released = self.release_own_capture(ctx);
+                    if was_dragging || released {
                         return EventResult::Handled;
                     }
                     EventResult::Ignored
@@ -2336,6 +3198,12 @@ impl Widget for TextArea {
                     // 提交即消费预编辑串（否则候选串会叠在正文上重复显示）。
                     self.preedit.clear();
                     ctx.clear_ime_candidate();
+                    if let Some(changed) = self.replace_rectangular_selection(text) {
+                        if changed {
+                            self.touch_text();
+                        }
+                        return EventResult::Redraw;
+                    }
                     self.buffer.insert_str(text);
                     self.touch_text();
                     EventResult::Redraw
@@ -2346,7 +3214,6 @@ impl Widget for TextArea {
                         return EventResult::Ignored;
                     }
                     let repeat = matches!(event, UiEvent::KeyRepeat { .. });
-                    ctx.clear_ime_candidate();
                     self.handle_key(ctx, *key, *modifiers, repeat)
                 }
 
@@ -2354,13 +3221,17 @@ impl Widget for TextArea {
                     if !self.focused {
                         return EventResult::Ignored;
                     }
+                    if self.rect_selection.take().is_some() {
+                        let cursor = self.buffer.cursor();
+                        self.buffer.set_cursor(cursor);
+                    }
                     self.preedit = text.clone();
                     // 把 IME 候选窗钉在完整 preedit 的视觉后端
                     // （多行必须用光标所在行的 y）。
                     let index = self.line_index_of_byte(self.buffer.cursor());
                     let text_left =
                         self.rect.x + self.padding_scaled(self.ui_scale).left + self.gutter_w;
-                    let base_x = self.x_in_line(index, self.buffer.cursor());
+                    let base_x = self.cursor_x_in_line(index, self.buffer.cursor());
                     let x = text_left + self.preedit_after_in_line(base_x) - self.scroll_x;
                     let y =
                         self.rect.y + self.padding_scaled(self.ui_scale).top + self.line_top(index);
@@ -2415,6 +3286,35 @@ impl Widget for TextArea {
                     }
                 }
 
+                // ---- 无障碍平台选区 ----
+                UiEvent::SetTextSelection { anchor, focus } => {
+                    if self.password {
+                        return EventResult::Ignored;
+                    }
+                    let len = self.buffer.len_bytes();
+                    let anchor = (*anchor).min(len);
+                    let focus = (*focus).min(len);
+                    let before = (self.buffer.anchor(), self.buffer.cursor());
+                    let had_preedit = !self.preedit.is_empty();
+                    let had_rect_selection = self.rect_selection.is_some();
+                    self.preedit.clear();
+                    if had_preedit {
+                        ctx.clear_ime_candidate();
+                    }
+                    self.rect_selection = None;
+                    self.buffer.set_selection(anchor, focus);
+                    let changed = before != (self.buffer.anchor(), self.buffer.cursor());
+                    if changed || had_preedit || had_rect_selection {
+                        if self.focused {
+                            self.caret_visible = true;
+                            self.last_blink = Instant::now();
+                        }
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Ignored
+                    }
+                }
+
                 UiEvent::Action { name, args } => match name.as_str() {
                     "set_text" => {
                         let text = args
@@ -2423,6 +3323,7 @@ impl Widget for TextArea {
                             .unwrap_or_default()
                             .to_string();
                         self.set_text(text);
+                        self.release_own_capture(ctx);
                         EventResult::Redraw
                     }
                     "focus" => {
@@ -2430,6 +3331,7 @@ impl Widget for TextArea {
                         EventResult::Redraw
                     }
                     "select_all" => {
+                        self.rect_selection = None;
                         self.buffer.select_all();
                         EventResult::Redraw
                     }
@@ -2439,6 +3341,12 @@ impl Widget for TextArea {
                             .and_then(|v| v.as_str())
                             .unwrap_or_default()
                             .to_string();
+                        if let Some(changed) = self.replace_rectangular_selection(&text) {
+                            if changed {
+                                self.touch_text();
+                            }
+                            return EventResult::Redraw;
+                        }
                         self.buffer.insert_str(&text);
                         self.touch_text();
                         EventResult::Redraw
@@ -2458,6 +3366,7 @@ impl Widget for TextArea {
                         let had_preedit = !self.preedit.is_empty();
                         self.preedit.clear();
                         ctx.clear_ime_candidate();
+                        self.rect_selection = None;
                         let text_changed = self.buffer.replace_text(text, anchor, cursor);
                         let selection_changed =
                             selection_before != (self.buffer.anchor(), self.buffer.cursor());
@@ -2486,6 +3395,12 @@ impl Widget for TextArea {
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
         let rect = self.rect;
+        // **先同步 DPI**：`arrange` 之后窗口可能只发生缩放（父级 rect 不变），
+        // 此时内边距仍按旧 `ui_scale` 计算，文字与光标会相对边框偏移。
+        let scale = ctx.scale();
+        if scale.is_finite() && scale > 0.0 {
+            self.ui_scale = scale;
+        }
         let pad = self.padding_scaled(self.ui_scale);
         let inner = Rect::new(
             rect.x + pad.left,
@@ -2502,9 +3417,12 @@ impl Widget for TextArea {
 
         // **软换行必须跟着文本走**：编辑只返回 `Redraw`（不触发布局），
         // 而 `RenderCtx` 恰好实现了 `TextMetrics`，所以重排放在这里。
+        let metrics_changed = (ctx.scale() - self.layout_scale).abs() > 0.0001
+            || self.layout_generation != Some(ctx.font_generation());
         if self.needs_relayout
             || self.cached_relayout
             || (self.inner_w - self.inner_w_last).abs() > 0.01
+            || metrics_changed
         {
             self.inner_w_last = self.inner_w;
             self.relayout(ctx);
@@ -2520,8 +3438,8 @@ impl Widget for TextArea {
         };
         let themed = ctx.theme().style(Role::TEXT_INPUT, state);
         ctx.fill_rect(rect, themed.bg);
-        if self.focused {
-            ctx.stroke_round_rect(rect, themed.fg, 1.0, 0.0);
+        if self.focused && self.focus_visible {
+            crate::style::paint_focus_ring(ctx, rect, 0.0);
         }
 
         // 2) 光标跟随滚动（放在渲染期：编辑只返回 Redraw，不会再 arrange）
@@ -2603,14 +3521,63 @@ impl Widget for TextArea {
                         &shape.runs,
                         shape.direction,
                     );
+                } else if !self.password && display.contains('\t') {
+                    // **字面制表符**：后端不知道制表位，直接把 `\t` 交给
+                    // `draw_text` 会按字体自带的（通常为零）推进画，后续文字
+                    // 全部叠在制表符位置。这里按制表位分段绘制：每段起点由
+                    // `x_in_line` 的列感知推进算出，制表符本身不绘制。
+                    let mut piece_start = 0usize;
+                    for (offset, ch) in display.char_indices() {
+                        if ch != '\t' {
+                            continue;
+                        }
+                        if offset > piece_start {
+                            let piece = &display[piece_start..offset];
+                            let x = text_x + self.x_in_line(i, line.start + piece_start);
+                            ctx.draw_text(Pos::new(x, y), piece, &style);
+                        }
+                        piece_start = offset + ch.len_utf8();
+                    }
+                    if piece_start < display.len() {
+                        let piece = &display[piece_start..];
+                        let x = text_x + self.x_in_line(i, line.start + piece_start);
+                        ctx.draw_text(Pos::new(x, y), piece, &style);
+                    }
                 } else {
                     ctx.draw_text(Pos::new(text_x, y), display, &style);
+                }
+                // **Soft hyphen 只在真实断行点可见**：源文本、光标偏移与选区
+                // 都仍使用 U+00AD 的原始字节位置，这里只在行尾补画一个 `-`。
+                // U+00AD 本身零推进，所以这个位置就是连字符应占的起点。
+                if !self.password && soft_hyphen_break_at(text, line.end) {
+                    let hyphen_x = text_x + self.x_in_line(i, line.end).max(0.0);
+                    ctx.draw_char(Pos::new(hyphen_x, y), '-', &style);
                 }
             }
         }
 
         // 5) 选区高亮（画在文字上面、透明叠加，避免遮住墨迹）
-        if let Some((sel_start, sel_end)) = self.buffer.selection() {
+        if let Some(selection) = self.rect_selection {
+            let snapshot = self.rectangular_layout_snapshot();
+            let viewport = Rect::new(content_left, inner.y, text_w, inner.h);
+            let mut paint = Vec::new();
+            for rect in rectangular_selection_rects(&snapshot, selection) {
+                let screen = Rect::new(
+                    text_x + rect.x,
+                    inner.y - self.scroll_y + rect.y,
+                    rect.w,
+                    rect.h,
+                );
+                let clipped = screen.intersect(viewport);
+                if clipped.w > 0.0 && clipped.h > 0.0 {
+                    paint.push(clipped);
+                }
+            }
+            // 几何并集：同一区域只混合一次，避免重叠矩形把半透明选区画深。
+            for rect in y901_ui::text_layout::union_paint_rects(paint) {
+                ctx.fill_rect(rect, self.selection_color);
+            }
+        } else if let Some((sel_start, sel_end)) = self.buffer.selection() {
             for i in first..(first + visible).min(self.lines.len()) {
                 let line = self.lines[i];
                 let s = sel_start.max(line.start);
@@ -2652,7 +3619,7 @@ impl Widget for TextArea {
         // 6) IME 预编辑：画在光标处，带下划线
         let caret_index = self.line_index_of_byte(self.buffer.cursor());
         let caret_y = inner.y + self.line_top(caret_index);
-        let mut caret_x = text_x + self.x_in_line(caret_index, self.buffer.cursor());
+        let mut caret_x = text_x + self.cursor_x_in_line(caret_index, self.buffer.cursor());
         if !self.preedit.is_empty() {
             let display = self.preedit_display_text();
             let mut preedit_style = self.style;
@@ -2690,7 +3657,11 @@ impl Widget for TextArea {
         }
 
         // 7) 光标
-        if self.focused && self.caret_visible && caret_x >= content_left && caret_x <= inner.right()
+        if self.focused
+            && self.caret_visible
+            && self.rect_selection.is_none()
+            && caret_x >= content_left
+            && caret_x <= inner.right()
         {
             ctx.fill_rect(
                 Rect::new(caret_x, caret_y, CARET_W, line_h),
@@ -2727,7 +3698,7 @@ impl Widget for TextArea {
             raw.to_string()
         };
         // **名字与内容分离**：名字来自 `.label(..)`；没设就留空（不再拿内容顶替）。
-        Semantics::default()
+        let sem = Semantics::default()
             .exposed(true)
             .label(self.a11y_label.clone())
             .value(text.clone())
@@ -2749,7 +3720,14 @@ impl Widget for TextArea {
             .state("caret", self.buffer.cursor())
             .state("anchor", self.buffer.anchor())
             .disabled(self.disabled)
-            .sensitive(self.password)
+            .sensitive(self.password);
+        if self.password {
+            sem
+        } else {
+            // 选区偏移相对 `state("text")` / `value` 的 UTF-8 字节序列；
+            // 密码模式的字符掩码会改变字节长度，因此不导出选区。
+            sem.text_selection(self.buffer.anchor(), self.buffer.cursor())
+        }
     }
 
     fn ime_anchor(&self) -> Option<Pos> {
@@ -2758,7 +3736,7 @@ impl Widget for TextArea {
         }
         let index = self.line_index_of_byte(self.buffer.cursor());
         let text_left = self.rect.x + self.padding_scaled(self.ui_scale).left + self.gutter_w;
-        let base_x = self.x_in_line(index, self.buffer.cursor());
+        let base_x = self.cursor_x_in_line(index, self.buffer.cursor());
         let x = text_left + self.preedit_after_in_line(base_x) - self.scroll_x;
         let y = self.rect.y + self.padding_scaled(self.ui_scale).top + self.line_top(index);
         Some(Pos::new(x, y + self.line_h))
@@ -2775,20 +3753,35 @@ impl Widget for TextArea {
 struct CellWrapContext {
     width: f32,
     wrap: bool,
+    /// 是否按 UAX #14 词边界断行；`false` 时只在字素簇边界硬切。
+    word_wrap: bool,
     password: bool,
     mask_w: f32,
+    cell_w: f32,
+    tab_width: usize,
     ascii_widths: [f32; 128],
     ascii_known: [bool; 128],
     ranges: Vec<std::ops::Range<usize>>,
 }
 
 impl CellWrapContext {
-    fn new(width: f32, wrap: bool, password: bool, mask_w: f32) -> Self {
+    fn new(
+        width: f32,
+        wrap: bool,
+        word_wrap: bool,
+        password: bool,
+        mask_w: f32,
+        cell_w: f32,
+        tab_width: usize,
+    ) -> Self {
         Self {
             width,
             wrap,
+            word_wrap,
             password,
             mask_w,
+            cell_w,
+            tab_width: tab_width.max(1),
             ascii_widths: [0.0; 128],
             ascii_known: [false; 128],
             ranges: Vec::new(),
@@ -2796,27 +3789,107 @@ impl CellWrapContext {
     }
 }
 
+/// 整个字素簇是否只由 Unicode 空白组成。
+fn cluster_is_whitespace(slice: &str) -> bool {
+    !slice.is_empty() && slice.chars().all(char::is_whitespace)
+}
+
+/// 行尾 U+00AD 是否表示一次**真实软断行**（后面还有同一段落内的正文）。
+///
+/// 段落末尾（或紧接 `\n`）的 U+00AD 不是断行点：显示它会在换行符前多画一条
+/// 连字符。可视行 `end` 只到段落内容末尾，下一字节就是段落分隔符。
+fn soft_hyphen_break_at(text: &str, end: usize) -> bool {
+    end < text.len()
+        && text[..end].ends_with('\u{00AD}')
+        && !text[end..].starts_with('\n')
+        && !text[end..].starts_with('\r')
+}
+
+/// 候选行尾是 soft hyphen 且后面还有正文时，绘制需要额外预留的连字符宽度。
+fn soft_hyphen_extra_width(text: &str, start: usize, end: usize, hyphen_w: f32) -> f32 {
+    if end > start && soft_hyphen_break_at(text, end) {
+        hyphen_w.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// 行首禁则：跳过候选行首的空白簇后再判定。
+fn kinsoku_line_start_forbidden(text: &str, boundaries: &[usize], mut index: usize) -> bool {
+    let cluster_count = boundaries.len().saturating_sub(1);
+    while index < cluster_count
+        && cluster_is_whitespace(&text[boundaries[index]..boundaries[index + 1]])
+    {
+        index += 1;
+    }
+    index < cluster_count
+        && y901_ui::wrap::is_line_start_forbidden(&text[boundaries[index]..boundaries[index + 1]])
+}
+
+/// 行尾禁则：跳过候选行尾的空白簇后再判定。
+fn kinsoku_line_end_forbidden(
+    text: &str,
+    boundaries: &[usize],
+    first_cluster: usize,
+    mut index: usize,
+) -> bool {
+    let cluster_count = boundaries.len().saturating_sub(1);
+    while index > first_cluster
+        && index < cluster_count
+        && cluster_is_whitespace(&text[boundaries[index]..boundaries[index + 1]])
+    {
+        index -= 1;
+    }
+    index < cluster_count
+        && y901_ui::wrap::is_line_end_forbidden(&text[boundaries[index]..boundaries[index + 1]])
+}
+
 fn cell_wrap_ranges(
     logical: &str,
     context: &mut CellWrapContext,
     width_of: &mut impl FnMut(char) -> f32,
 ) -> f32 {
+    // 含字面制表符的行必须按“当前行内像素位置”计算推进；宽度不再是字符的
+    // 纯函数，因此绕过按字符缓存的快路径，改用制表位感知的簇折行。
+    if !context.password && logical.contains('\t') {
+        return cell_wrap_ranges_tabs(logical, context, width_of);
+    }
     let CellWrapContext {
         width,
         wrap,
+        word_wrap,
         password,
         mask_w,
         ascii_widths,
         ascii_known,
         ranges: out,
+        ..
     } = context;
-    let (width, wrap, password, mask_w) = (*width, *wrap, *password, *mask_w);
+    let (width, wrap, word_wrap, password, mask_w) =
+        (*width, *wrap, *word_wrap, *password, *mask_w);
     out.clear();
 
     // ---------- ASCII 快路径 ----------
     // 共享禁则表只含非 ASCII 标点，因此纯 ASCII 行不需要 cluster 扫描，
-    // 也不会触发避头尾调整。这里保持原逐字节算法与宽度缓存。
+    // 也不会触发避头尾调整；但连字符/标点后的 UAX #14 断行机会仍必须生效，
+    // 否则 `alpha-beta` 会被硬切成 `alpha-b` / `eta`。纯字母数字与空格
+    // 的常见行继续走不分配机会表的原快路径。
     if logical.is_ascii() {
+        let uax14_breaks: Vec<usize> = if wrap
+            && word_wrap
+            && !password
+            && logical
+                .bytes()
+                .any(|byte| !byte.is_ascii_alphanumeric() && byte != b' ')
+        {
+            y901_ui::line_break_opportunities(logical)
+                .into_iter()
+                .filter(|offset| *offset > 0 && *offset < logical.len())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut next_break = 0usize;
         let mut total = 0.0f32;
         let mut seg_start = 0usize;
         let mut w = 0.0f32;
@@ -2824,6 +3897,14 @@ fn cell_wrap_ranges(
         let mut since_break_w = 0.0f32;
 
         for (off, &byte) in logical.as_bytes().iter().enumerate() {
+            while next_break < uax14_breaks.len() && uax14_breaks[next_break] <= off {
+                let candidate = uax14_breaks[next_break];
+                if candidate > seg_start {
+                    last_break = Some(candidate);
+                    since_break_w = 0.0;
+                }
+                next_break += 1;
+            }
             let cw = if password {
                 mask_w
             } else {
@@ -2837,10 +3918,18 @@ fn cell_wrap_ranges(
             total += cw;
 
             if wrap && w + cw > width && off > seg_start {
-                let cut = match last_break {
-                    Some(b) if b > seg_start && b <= off => b,
+                let mut cut = match last_break {
+                    Some(b) if word_wrap && b > seg_start && b <= off => b,
                     _ => off,
                 };
+                // 两种模式都不得产出纯空白行：字符模式仍按簇硬切，但
+                // “整行只有空格”会让行数虚增且无法点中，和共享 wrap 语义冲突。
+                if logical[seg_start..cut].trim_end().is_empty() {
+                    cut = extend_past_ascii_whitespace(logical, cut);
+                }
+                if cut <= seg_start {
+                    cut = (off + 1).min(logical.len());
+                }
                 out.push(seg_start..cut);
                 seg_start = cut;
                 w = if last_break == Some(cut) {
@@ -2850,7 +3939,7 @@ fn cell_wrap_ranges(
                 };
             }
 
-            if byte == b' ' && !password {
+            if word_wrap && byte == b' ' && !password {
                 last_break = Some(off + 1);
                 since_break_w = 0.0;
             } else {
@@ -2872,6 +3961,11 @@ fn cell_wrap_ranges(
         let cluster = &logical[boundaries[index]..boundaries[index + 1]];
         let mut cw = 0.0f32;
         for ch in cluster.chars() {
+            // SOFT HYPHEN 是零宽格式字符；断行点额外预留的 `-` 宽度在下面的
+            // `hyphen_w` 里单独计入，不能再按普通字符累计一次。
+            if ch == '\u{00AD}' {
+                continue;
+            }
             cw += if password {
                 mask_w
             } else if ch.is_ascii() {
@@ -2900,7 +3994,15 @@ fn cell_wrap_ranges(
         let mut w = 0.0f32;
         while fit_end < cluster_count {
             let cw = widths[fit_end];
-            if w + cw > width && fit_end > line_start {
+            let hyphen_w = if !password
+                && fit_end + 1 < cluster_count
+                && logical[..boundaries[fit_end + 1]].ends_with('\u{00AD}')
+            {
+                width_of('-')
+            } else {
+                0.0
+            };
+            if w + cw + hyphen_w > width && fit_end > line_start {
                 break;
             }
             w += cw;
@@ -2908,7 +4010,7 @@ fn cell_wrap_ranges(
         }
 
         let mut cut = fit_end;
-        if fit_end < cluster_count {
+        if word_wrap && fit_end < cluster_count {
             if let Some(&candidate) = break_indices
                 .iter()
                 .take_while(|index| **index <= fit_end)
@@ -2921,26 +4023,182 @@ fn cell_wrap_ranges(
                 line_start,
                 cut,
                 cluster_count,
-                |index| {
-                    y901_ui::wrap::is_line_start_forbidden(
-                        &logical[boundaries[index]..boundaries[index + 1]],
-                    )
-                },
-                |index| {
-                    y901_ui::wrap::is_line_end_forbidden(
-                        &logical[boundaries[index]..boundaries[index + 1]],
-                    )
-                },
+                |index| kinsoku_line_start_forbidden(logical, &boundaries, index),
+                |index| kinsoku_line_end_forbidden(logical, &boundaries, line_start, index),
             );
         }
         // 单 cluster 超宽时上面会强制放入；这里再兜底，保证任何情况下都前进。
         if cut <= line_start {
             cut = line_start + 1;
         }
+        if logical[boundaries[line_start]..boundaries[cut]]
+            .trim_end()
+            .is_empty()
+        {
+            cut = extend_past_whitespace_clusters(logical, &boundaries, cut);
+        }
         out.push(boundaries[line_start]..boundaries[cut]);
         line_start = cut;
     }
     total
+}
+
+/// 含字面制表符的逻辑行折行：制表位按**行内列**对齐。
+///
+/// 普通字符的宽度仍是逐字符实测值；`\t` 的推进是“跳到下一个制表位”，
+/// 即 `(下一制表位列 × cell_w − 当前像素位置)`。因此宽度不再是字符的纯函数，
+/// 不能复用上面的按字符缓存或预先物化的 `widths` 数组，必须在每一行内
+/// 同时推进像素位置与列号。
+fn cell_wrap_ranges_tabs(
+    logical: &str,
+    context: &mut CellWrapContext,
+    width_of: &mut impl FnMut(char) -> f32,
+) -> f32 {
+    let CellWrapContext {
+        width,
+        wrap,
+        word_wrap,
+        password,
+        mask_w,
+        cell_w,
+        tab_width,
+        ranges: out,
+        ..
+    } = context;
+    let (width, wrap, word_wrap, password, mask_w) =
+        (*width, *wrap, *word_wrap, *password, *mask_w);
+    let (cell_w, tab_width) = (*cell_w, (*tab_width).max(1));
+    out.clear();
+
+    let boundaries = y901_ui::cluster_boundaries(logical);
+    let cluster_count = boundaries.len().saturating_sub(1);
+    if cluster_count == 0 {
+        out.push(0..logical.len());
+        return 0.0;
+    }
+    let break_indices = uax14_cluster_breaks(logical, &boundaries);
+
+    // 未折行的总宽（用于 `max_line_w` / 水平滚动）。
+    let mut total = 0.0f32;
+    let mut column = 0usize;
+    for index in 0..cluster_count {
+        let cluster = &logical[boundaries[index]..boundaries[index + 1]];
+        for ch in cluster.chars() {
+            let (advance, next_column) = tab_advance(
+                ch, column, total, cell_w, tab_width, password, mask_w, width_of,
+            );
+            total += advance;
+            column = next_column;
+        }
+    }
+
+    if !wrap || width <= 0.0 {
+        out.push(0..logical.len());
+        return total;
+    }
+
+    let mut line_start = 0usize;
+    while line_start < cluster_count {
+        let mut fit_end = line_start;
+        let mut pen = 0.0f32;
+        let mut column = 0usize;
+        while fit_end < cluster_count {
+            let cluster = &logical[boundaries[fit_end]..boundaries[fit_end + 1]];
+            let mut cw = 0.0f32;
+            let mut next_pen = pen;
+            let mut next_column = column;
+            for ch in cluster.chars() {
+                let (advance, after) = tab_advance(
+                    ch,
+                    next_column,
+                    next_pen,
+                    cell_w,
+                    tab_width,
+                    password,
+                    mask_w,
+                    width_of,
+                );
+                next_pen += advance;
+                next_column = after;
+                cw += advance;
+            }
+            // 断行判定用“推进后是否超过可用宽度”，与 ASCII/cell 快路径一致：
+            // 恰好填满不算溢出。
+            if pen + cw > width && fit_end > line_start {
+                break;
+            }
+            pen = next_pen;
+            column = next_column;
+            fit_end += 1;
+        }
+
+        let mut cut = fit_end;
+        if word_wrap && fit_end < cluster_count {
+            if let Some(&candidate) = break_indices
+                .iter()
+                .take_while(|index| **index <= fit_end)
+                .filter(|index| **index > line_start)
+                .last()
+            {
+                cut = candidate;
+            }
+            cut = y901_ui::wrap::adjust_kinsoku_boundary(
+                line_start,
+                cut,
+                cluster_count,
+                |index| kinsoku_line_start_forbidden(logical, &boundaries, index),
+                |index| kinsoku_line_end_forbidden(logical, &boundaries, line_start, index),
+            );
+        }
+        if cut <= line_start {
+            cut = line_start + 1;
+        }
+        if logical[boundaries[line_start]..boundaries[cut]]
+            .trim_end()
+            .is_empty()
+        {
+            cut = extend_past_whitespace_clusters(logical, &boundaries, cut);
+        }
+        out.push(boundaries[line_start]..boundaries[cut]);
+        line_start = cut;
+    }
+    total
+}
+
+/// 一个字符在制表位折行中的推进量（像素）与推进后的列号。
+///
+/// `pen` 是当前行内像素位置，`column` 是当前显示列；制表位按
+/// `column × cell_w` 的整数倍对齐，因此 `\t` 的推进是
+/// `下一制表位列 × cell_w − pen`，不会因前面的宽字/比例字宽而漂移。
+#[allow(clippy::too_many_arguments)]
+fn tab_advance(
+    ch: char,
+    column: usize,
+    pen: f32,
+    cell_w: f32,
+    tab_width: usize,
+    password: bool,
+    mask_w: f32,
+    width_of: &mut impl FnMut(char) -> f32,
+) -> (f32, usize) {
+    if password {
+        return (mask_w, column + 1);
+    }
+    if ch == '\t' {
+        // 与 `TextArea::advance_in_line` 同一口径：制表位是像素空间的
+        // `tab_width × cell_w` 整数倍，不是“列号 × 格宽”。
+        let stop = (tab_width as f32 * cell_w).max(1.0);
+        let target = (pen / stop).floor() * stop + stop;
+        let next_column = (target / cell_w.max(1e-6)).round().max(0.0) as usize;
+        return ((target - pen).max(0.0), next_column);
+    }
+    let span = cell_column_span(ch, column, tab_width, false);
+    let advance = if ch == '\u{00AD}' {
+        0.0
+    } else {
+        width_of(ch).max(0.0)
+    };
+    (advance, column + span)
 }
 
 /// shaped 逻辑行的软换行区间（相对逻辑行起点）。
@@ -2994,6 +4252,7 @@ fn shaped_wrap_ranges(
     text: &str,
     width: f32,
     wrap: bool,
+    word_wrap: bool,
     measure: impl Fn(usize, usize) -> f32,
 ) -> Vec<std::ops::Range<usize>> {
     if text.is_empty() {
@@ -3018,13 +4277,16 @@ fn shaped_wrap_ranges(
         let mut end = fit_end;
 
         // 优先使用 UAX #14 词/字断机会；长 URL 等没有机会时才按簇硬切。
-        if let Some(&candidate) = break_indices
-            .iter()
-            .take_while(|index| **index <= end)
-            .filter(|index| **index > start)
-            .last()
-        {
-            end = candidate;
+        // Character 模式跳过词机会，只在字素簇边界硬切。
+        if word_wrap {
+            if let Some(&candidate) = break_indices
+                .iter()
+                .take_while(|index| **index <= end)
+                .filter(|index| **index > start)
+                .last()
+            {
+                end = candidate;
+            }
         }
 
         // shaped 路径同样执行共享避头尾；切点只允许前后挪一个 cluster。
@@ -3032,19 +4294,17 @@ fn shaped_wrap_ranges(
             start,
             end,
             cluster_count,
-            |index| {
-                y901_ui::wrap::is_line_start_forbidden(
-                    &text[boundaries[index]..boundaries[index + 1]],
-                )
-            },
-            |index| {
-                y901_ui::wrap::is_line_end_forbidden(
-                    &text[boundaries[index]..boundaries[index + 1]],
-                )
-            },
+            |index| kinsoku_line_start_forbidden(text, &boundaries, index),
+            |index| kinsoku_line_end_forbidden(text, &boundaries, start, index),
         );
         if end <= start {
             end = start + 1;
+        }
+        if text[boundaries[start]..boundaries[end]]
+            .trim_end()
+            .is_empty()
+        {
+            end = extend_past_whitespace_clusters(text, &boundaries, end);
         }
         out.push(boundaries[start]..boundaries[end]);
         start = end;
@@ -3053,6 +4313,31 @@ fn shaped_wrap_ranges(
         out.push(0..text.len());
     }
     out
+}
+
+/// 当前行只含空白时，把切点扩到首个非空白字素簇之后。
+fn extend_past_whitespace_clusters(text: &str, boundaries: &[usize], cut: usize) -> usize {
+    let cluster_count = boundaries.len().saturating_sub(1);
+    let mut cluster = cut;
+    while cluster < cluster_count {
+        let slice = &text[boundaries[cluster]..boundaries[cluster + 1]];
+        cluster += 1;
+        if !slice.chars().all(char::is_whitespace) {
+            break;
+        }
+    }
+    cluster
+}
+
+/// ASCII 快路径版本：跳过后随空格并包含一个可见字节。
+fn extend_past_ascii_whitespace(text: &str, mut cut: usize) -> usize {
+    while cut < text.len() && text.as_bytes()[cut].is_ascii_whitespace() {
+        cut += 1;
+    }
+    if cut < text.len() {
+        cut += 1;
+    }
+    cut
 }
 
 /// 把 UAX #14 的字节机会点映射成簇下标，供 TextArea 的折行器使用。
@@ -3122,6 +4407,28 @@ fn is_zero_width_mark(ch: char) -> bool {
     )
 }
 
+/// 一个字符在当前显示列上的占格数（含 `\t` 跳到下一个制表位）。
+///
+/// `tab_width` 为制表位宽度（以**格**计）；密码模式下每个码点只占一格。
+/// 返回值是**列跨度**，不是像素宽度：调用方用各自的格宽把它换算成像素。
+fn cell_column_span(ch: char, column: usize, tab_width: usize, password: bool) -> usize {
+    if password {
+        return 1;
+    }
+    if ch == '\t' {
+        let tab_width = tab_width.max(1);
+        return tab_width - column % tab_width;
+    }
+    if is_zero_width_mark(ch) || ch == '\u{00AD}' {
+        return 0;
+    }
+    if (ch as u32) >= 0x2E80 {
+        2
+    } else {
+        1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3129,7 +4436,7 @@ mod tests {
     use std::rc::Rc;
     use y901_ui::layout::LayoutCache;
     use y901_ui::tree::TabRoute;
-    use y901_ui::{MouseButton, ShapedLineMetrics, TextCaret, UiTree};
+    use y901_ui::{EventPhase, FontGeneration, MouseButton, ShapedLineMetrics, TextCaret, UiTree};
 
     /// 等宽度量：ASCII 8px、CJK 16px、行高 16px（与 TextInput 的测试口径一致）。
     struct Mono;
@@ -3321,6 +4628,62 @@ mod tests {
         assert_eq!(ends, [5, 7, 10, 15, 17, 19]);
     }
 
+    #[test]
+    fn character_wrap_mode_ignores_word_boundaries() {
+        // inner_w = 56 - 16 = 40 → 每行 5 个 ASCII 字符。
+        let text = "aa bb cc";
+        let mut word = TextArea::new("w").with_text(text);
+        mount(&mut word, 56.0, 100.0);
+        assert_eq!(
+            cell_line_texts(&word, text),
+            vec!["aa ", "bb cc"],
+            "Word 模式优先在空格后的 UAX #14 机会断行"
+        );
+
+        let mut character = TextArea::new("c")
+            .with_text(text)
+            .wrap_mode(y901_ui::WrapMode::Character);
+        mount(&mut character, 56.0, 100.0);
+        assert_eq!(
+            cell_line_texts(&character, text),
+            vec!["aa bb", " cc"],
+            "Character 模式只在字素簇边界硬切，不回到词边界"
+        );
+    }
+
+    #[test]
+    fn no_wrap_mode_keeps_a_long_line_single_until_scrolled() {
+        let text = "aa bb cc dd";
+        let mut area = TextArea::new("n")
+            .with_text(text)
+            .wrap_mode(y901_ui::WrapMode::NoWrap);
+        mount(&mut area, 56.0, 100.0);
+        assert_eq!(
+            cell_line_texts(&area, text),
+            vec![text],
+            "NoWrap 不得自动折行，超宽部分靠水平滚动"
+        );
+        assert!(area.max_line_w > area.viewport_text_w());
+    }
+
+    #[test]
+    fn shaped_wrap_respects_character_mode_without_break_opportunities() {
+        let text = "aa bb cc";
+        let word = shaped_wrap_ranges(text, 40.0, true, true, |start, end| {
+            text[start..end].chars().count() as f32 * 8.0
+        });
+        let character = shaped_wrap_ranges(text, 40.0, true, false, |start, end| {
+            text[start..end].chars().count() as f32 * 8.0
+        });
+        let word_lines: Vec<&str> = word.iter().map(|range| &text[range.clone()]).collect();
+        let character_lines: Vec<&str> =
+            character.iter().map(|range| &text[range.clone()]).collect();
+        assert_eq!(word_lines, vec!["aa ", "bb cc"]);
+        assert_eq!(character_lines, vec!["aa bb", " cc"]);
+        assert_eq!(word_lines.concat(), text);
+        assert_eq!(character_lines.concat(), text);
+    }
+
     fn cell_line_texts<'a>(area: &TextArea, text: &'a str) -> Vec<&'a str> {
         area.lines
             .iter()
@@ -3351,6 +4714,68 @@ mod tests {
         } else {
             8.0
         }
+    }
+
+    /// 软连字符只在真实断行点显示：行内不显示，段落末尾也不显示。
+    #[test]
+    fn text_area_paints_hyphen_only_at_soft_hyphen_wrap() {
+        let text = "hy\u{00AD}phen";
+        let mut area = TextArea::new("a").with_text(text);
+        // 正文宽 = 48 - 16 = 32px：`hy-` 与 `phen` 各占 24/32px，
+        // 整行 `hyphen` 需要 48px，因此应在 soft hyphen 处断行。
+        mount(&mut area, 48.0, 100.0);
+        let lines = cell_line_texts(&area, text);
+        assert_eq!(lines, ["hy\u{00AD}", "phen"], "应在 soft hyphen 后断行");
+
+        let mut rec = Recorder::default();
+        area.render(&mut rec);
+        assert!(
+            rec.texts.iter().any(|line| line == "-"),
+            "断行点必须补画可见连字符：{:?}",
+            rec.texts
+        );
+        assert!(
+            rec.texts.iter().any(|line| line == "phen"),
+            "第二行正文应正常绘制：{:?}",
+            rec.texts
+        );
+        assert_eq!(
+            rec.texts.iter().filter(|line| *line == "-").count(),
+            1,
+            "只应在真实断行点画一个连字符：{:?}",
+            rec.texts
+        );
+    }
+
+    #[test]
+    fn text_area_keeps_soft_hyphen_invisible_when_line_fits() {
+        let text = "hy\u{00AD}phen";
+        let mut area = TextArea::new("a").with_text(text);
+        mount(&mut area, 240.0, 100.0);
+        assert_eq!(area.visual_line_count(), 1);
+
+        let mut rec = Recorder::default();
+        area.render(&mut rec);
+        assert!(
+            !rec.texts.iter().any(|line| line == "-"),
+            "未断行时不得显示 soft hyphen：{:?}",
+            rec.texts
+        );
+    }
+
+    #[test]
+    fn text_area_keeps_trailing_soft_hyphen_invisible_before_newline() {
+        let text = "hy\u{00AD}\nnext";
+        let mut area = TextArea::new("a").with_text(text);
+        mount(&mut area, 240.0, 100.0);
+
+        let mut rec = Recorder::default();
+        area.render(&mut rec);
+        assert!(
+            !rec.texts.iter().any(|line| line == "-"),
+            "段落末尾的 soft hyphen 不是断行点：{:?}",
+            rec.texts
+        );
     }
 
     #[test]
@@ -3407,10 +4832,53 @@ mod tests {
     }
 
     #[test]
+    fn cell_wrap_kinsoku_skips_intervening_spaces() {
+        let text = "中 ，中";
+        let mut area = TextArea::new("a").with_text(text);
+        // 外框 40px - 左右 padding 16px = 24px 正文宽：恰好放下“中 + 空格”。
+        mount(&mut area, 40.0, 100.0);
+        let lines = cell_line_texts(&area, text);
+        assert_eq!(
+            lines,
+            ["中 ，", "中"],
+            "避开空白后仍不得让逗号落到下一行行首"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| !y901_ui::wrap::line_starts_forbidden(line.trim_start())),
+            "行首（跳过空白）不得是收尾标点：{lines:?}"
+        );
+        assert_eq!(lines.concat(), text);
+    }
+
+    #[test]
+    fn shaped_wrap_kinsoku_skips_intervening_spaces() {
+        let text = "中 ，中";
+        let metrics = CountingShaped::new(8.0, 8.0);
+        let mut area = TextArea::new("a").with_text(text).wrap(true);
+        // 外框 32px - 左右 padding 16px = 16px 正文宽：恰好放下“中 + 空格”。
+        mount_with(&mut area, &metrics, 32.0, 100.0);
+        let lines = cell_line_texts(&area, text);
+        assert_eq!(
+            lines,
+            ["中 ，", "中"],
+            "shaped 路径的避头尾也必须跳过中间空白判定下一行行首"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| !y901_ui::wrap::line_starts_forbidden(line.trim_start())),
+            "shaped 行首（跳过空白）不得是收尾标点：{lines:?}"
+        );
+        assert_eq!(lines.concat(), text);
+    }
+
+    #[test]
     fn shaped_wrap_kinsoku_avoids_forbidden_line_edges() {
         for (text, width) in [("中文，中文", 16.0), ("中《文", 16.0), ("「你好」", 16.0)]
         {
-            let ranges = shaped_wrap_ranges(text, width, true, |start, end| {
+            let ranges = shaped_wrap_ranges(text, width, true, true, |start, end| {
                 text[start..end].chars().count() as f32 * 8.0
             });
             assert!(!ranges.is_empty());
@@ -3429,11 +4897,41 @@ mod tests {
     #[test]
     fn shaped_wrap_kinsoku_keeps_grapheme_cluster_whole() {
         let text = "e\u{301}x";
-        let ranges = shaped_wrap_ranges(text, 10.0, true, |start, end| {
+        let ranges = shaped_wrap_ranges(text, 10.0, true, true, |start, end| {
             text[start..end].chars().count() as f32 * 10.0
         });
         let lines: Vec<&str> = ranges.iter().map(|range| &text[range.clone()]).collect();
         assert_eq!(lines, vec!["e\u{301}", "x"]);
+    }
+
+    #[test]
+    fn shaped_wrap_never_emits_a_whitespace_only_line() {
+        for text in ["  abc", " \t abc"] {
+            let ranges = shaped_wrap_ranges(text, 8.0, true, true, |start, end| {
+                text[start..end].chars().count() as f32 * 8.0
+            });
+            let lines: Vec<&str> = ranges.iter().map(|range| &text[range.clone()]).collect();
+            assert!(
+                lines.iter().all(|line| !line.trim_end().is_empty()),
+                "{text:?} 不应产生纯空白行：{lines:?}"
+            );
+            assert_eq!(lines.concat(), text, "{text:?} 的软换行必须无损");
+        }
+    }
+
+    #[test]
+    fn cell_wrap_never_emits_a_whitespace_only_line() {
+        for text in ["  abc", " \t abc"] {
+            let mut area = TextArea::new("a").with_text(text);
+            let mut cell_width = |_ch: char| 8.0f32;
+            area.relayout_cells(&mut cell_width);
+            let lines = cell_line_texts(&area, text);
+            assert!(
+                lines.iter().all(|line| !line.trim_end().is_empty()),
+                "{text:?} 不应产生纯空白行：{lines:?}"
+            );
+            assert_eq!(lines.concat(), text, "{text:?} 的 cell 折行必须无损");
+        }
     }
 
     #[test]
@@ -3715,6 +5213,19 @@ mod tests {
     }
 
     #[test]
+    fn cell_wrap_uses_uax14_break_after_hyphen() {
+        let text = "alpha-beta";
+        let mut area = TextArea::new("a").with_text(text).wrap(true);
+        // 72px 外框给出 56px 正文宽度（7 个 8px 等宽格）。
+        mount(&mut area, 72.0, 100.0);
+        assert_eq!(
+            cell_line_texts(&area, text),
+            ["alpha-", "beta"],
+            "未启用 shaping 的 ASCII 快路径也必须消费 UAX #14 连字符断点"
+        );
+    }
+
+    #[test]
     fn empty_lines_are_clickable() {
         let mut area = TextArea::new("a").with_text("a\n\nb");
         mount(&mut area, 240.0, 100.0);
@@ -3733,6 +5244,46 @@ mod tests {
         // 最后一行再按 ↓：退化到全文末尾（主流编辑器行为）
         key(&mut area, Key::Down);
         assert_eq!(area.cursor(), area.text().len());
+    }
+
+    #[test]
+    fn vertical_edge_jump_goal_column_semantics() {
+        let text = "abcdef\nab\nabcdef";
+        let mut area = TextArea::new("a").with_text(text);
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+
+        // 第二行（"ab"，起始字节 7）第 1 列 → 按 ↓ 到第三行同列。
+        area.buffer.set_cursor(8);
+        area.goal_x = None;
+        key(&mut area, Key::Down);
+        assert_eq!(area.cursor(), 11, "第二行第 1 列下移到第三行同列");
+        assert_eq!(area.goal_x, Some(8.0));
+
+        // 最后一行再按 ↓：退化到全文末尾并清空目标列。
+        key(&mut area, Key::Down);
+        assert_eq!(area.cursor(), text.len(), "最后一行 ↓ 应退化到全文末尾");
+        assert_eq!(area.goal_x, None, "越界跳转后不得保留旧的目标列");
+
+        // 清空 goal_x 后 ↑ 必须按文末列（6 字符 = 48px）重新计算，
+        // 而不是继续钉住上一步的列 1；第二行只有 2 列，应钳到行尾。
+        key(&mut area, Key::Up);
+        assert_eq!(
+            area.cursor(),
+            9,
+            "清空 goal_x 后 ↑ 从文末列出发并钳到第二行行尾"
+        );
+        assert_eq!(area.goal_x, Some(48.0));
+
+        // 第一行越界 ↑ 同样清空目标列：后续 ↓ 必须从文首列 0 出发。
+        area.buffer.set_cursor(3);
+        area.goal_x = None;
+        key(&mut area, Key::Up);
+        assert_eq!(area.cursor(), 0, "第一行 ↑ 应退化到全文开头");
+        assert_eq!(area.goal_x, None);
+        key(&mut area, Key::Down);
+        assert_eq!(area.cursor(), 7, "越界后 ↓ 从文首列 0 落到第二行行首");
+        assert_eq!(area.goal_x, Some(0.0));
     }
 
     #[test]
@@ -4100,6 +5651,687 @@ mod tests {
         assert_eq!(area.text(), "hello\nworld");
         assert_eq!(area.buffer.undo_depth(), 0);
         assert!(area.buffer.can_redo(), "撤销剪切后应可重做");
+    }
+
+    #[test]
+    fn paste_is_its_own_undo_step() {
+        let mut area = TextArea::new("paste.undo")
+            .with_clipboard(Box::new(crate::text_input::MemoryClipboard::default()));
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        // 先连续打字，再立刻粘贴：两者不得合并成同一步撤销。
+        area.buffer.insert_str("abc");
+        assert_eq!(area.buffer.undo_depth(), 1, "连续打字应只有一步");
+        area.clipboard.set("PASTE");
+        assert!(ctrl_key(&mut area, Key::Char('v')).needs_redraw());
+        assert_eq!(area.text(), "abcPASTE");
+        assert_eq!(area.buffer.undo_depth(), 2, "粘贴必须另起一步撤销");
+
+        assert!(ctrl_key(&mut area, Key::Char('z')).needs_redraw());
+        assert_eq!(area.text(), "abc", "第一次撤销只撤粘贴");
+        assert!(ctrl_key(&mut area, Key::Char('z')).needs_redraw());
+        assert_eq!(area.text(), "", "第二次撤销才撤连续打字");
+    }
+
+    #[test]
+    fn home_at_line_start_is_noop_without_redraw() {
+        let mut area = TextArea::new("home.noop").with_text("abc\ndef");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        area.buffer.set_cursor(4); // 第二行行首
+        assert!(
+            !key(&mut area, Key::Home).needs_redraw(),
+            "已在行首按 Home 不应请求重绘"
+        );
+        assert_eq!(area.cursor(), 4);
+
+        area.buffer.set_cursor(7); // 第二行行尾
+        assert!(
+            !key(&mut area, Key::End).needs_redraw(),
+            "已在行尾按 End 不应请求重绘"
+        );
+        assert_eq!(area.cursor(), 7);
+
+        area.buffer.set_cursor(0);
+        assert!(key(&mut area, Key::End).needs_redraw(), "真正移动才重绘");
+        assert_eq!(area.cursor(), 3);
+    }
+
+    #[test]
+    fn single_line_outdent_removes_leading_tab() {
+        let mut area = TextArea::new("tab.outdent").with_text("\tab");
+        mount(&mut area, 240.0, 100.0);
+        area.buffer.set_cursor(1);
+        assert!(area.outdent());
+        assert_eq!(area.text(), "ab", "Shift+Tab 必须吃掉行首字面制表符");
+        assert_eq!(area.cursor(), 0);
+        assert!(area.buffer.undo());
+        assert_eq!(area.text(), "\tab");
+    }
+
+    #[test]
+    fn tab_advances_to_next_stop_in_hit_test() {
+        // Mono：ASCII 8px、制表位 4 格 → 32px 一个制表位。
+        let mut area = TextArea::new("tab.hit").with_text("\ta").tab_width(4);
+        mount(&mut area, 240.0, 100.0);
+        area.relayout(&Mono);
+        assert!(
+            (area.x_in_line(0, 1) - 32.0).abs() <= 0.01,
+            "制表符后的字符必须从 32px 开始：{}",
+            area.x_in_line(0, 1)
+        );
+        assert_eq!(
+            area.byte_of_line_x(0, 10.0),
+            0,
+            "落在制表符前半段应吸附到制表符之前"
+        );
+        assert_eq!(
+            area.byte_of_line_x(0, 20.0),
+            1,
+            "越过制表符中点应吸附到制表符之后"
+        );
+    }
+
+    #[test]
+    fn tab_stop_depends_on_current_column_not_a_fixed_width() {
+        // "ab\tc"：a/b 各 8px，制表符从 16px 跳到 32px（4 格 × 8px）。
+        let mut area = TextArea::new("tab.column").with_text("ab\tc").tab_width(4);
+        mount(&mut area, 240.0, 100.0);
+        area.relayout(&Mono);
+        assert!(
+            (area.x_in_line(0, 3) - 32.0).abs() <= 0.01,
+            "制表位必须按当前列对齐：{}",
+            area.x_in_line(0, 3)
+        );
+        // 行首制表符同样跳到 32px，而不是固定加 32px。
+        let mut leading = TextArea::new("tab.leading").with_text("\ta").tab_width(4);
+        mount(&mut leading, 240.0, 100.0);
+        leading.relayout(&Mono);
+        assert!((leading.x_in_line(0, 1) - 32.0).abs() <= 0.01);
+    }
+
+    #[test]
+    fn tab_wrap_breaks_after_the_stop_and_keeps_source_offsets() {
+        // 正文宽 32px：`a`(8) + 制表位跳到 32 + `b`(8) 超过宽度，
+        // 断点必须在制表符之后、`b` 之前，且源码偏移保持为 0..2 / 2..3。
+        let mut area = TextArea::new("tab.wrap")
+            .with_text("a\tb")
+            .tab_width(4)
+            .wrap(true);
+        mount(&mut area, 48.0, 100.0);
+        area.relayout(&Mono);
+        assert_eq!(area.visual_line_count(), 2, "{:?}", area.lines);
+        assert_eq!(area.lines[0].start, 0);
+        assert_eq!(area.lines[0].end, 2, "第一行必须包含制表符");
+        assert_eq!(area.lines[1].start, 2);
+        assert_eq!(area.lines[1].end, 3);
+    }
+
+    #[test]
+    fn tab_is_not_drawn_and_following_text_starts_at_the_stop() {
+        let mut area = TextArea::new("tab.render").with_text("a\tb").tab_width(4);
+        mount(&mut area, 240.0, 100.0);
+        let mut rec = Recorder::default();
+        area.render(&mut rec);
+        assert!(
+            rec.texts.iter().any(|t| t == "a"),
+            "制表符前的片段必须绘制：{:?}",
+            rec.texts
+        );
+        assert!(
+            rec.texts.iter().any(|t| t == "b"),
+            "制表符后的片段必须绘制：{:?}",
+            rec.texts
+        );
+        assert!(
+            rec.texts.iter().all(|t| !t.contains('\t')),
+            "制表符本身不得交给后端：{:?}",
+            rec.texts
+        );
+        let b_index = rec.texts.iter().position(|t| t == "b").expect("第二个片段");
+        // 正文左缘 = 内边距 8px；`b` 从制表位 32px 开始 → 屏幕 x = 40。
+        assert!(
+            (rec.origins[b_index].x - 40.0).abs() <= 0.01,
+            "制表符后的文字必须从制表位开始：{}",
+            rec.origins[b_index].x
+        );
+    }
+
+    #[test]
+    fn bidi_same_byte_affinity_move_requests_redraw() {
+        // "aאבb" 的 byte 1 有两个视觉停靠点（x=8 与 x=24）。去重表只保留
+        // x=8；导航选中另一侧时字节不变、X 变，必须仍然算移动并请求重绘。
+        let text = "aאבb";
+        let mut area = TextArea::new("bidi.affinity").with_text(text);
+        mount_with(&mut area, &MixedBidiShaped, 360.0, 100.0);
+        focus(&mut area);
+        area.buffer.set_cursor(1);
+        assert!(
+            (area.cursor_x_in_line(0, 1) - 8.0).abs() <= 0.01,
+            "无 hint 时走去重表的一侧"
+        );
+
+        // 同一字节换到另一视觉侧：字节没变，但几何变了。
+        assert!(
+            area.move_caret_to(1, Some((1, 24.0)), false),
+            "同字节换侧必须报告为移动"
+        );
+        assert_eq!(area.buffer.cursor(), 1);
+        assert!(
+            (area.cursor_x_in_line(0, 1) - 24.0).abs() <= 0.01,
+            "换侧后 cursor_x 必须沿用新 hint"
+        );
+
+        // 同一字节、同一侧：真正的 no-op，不得报告移动。
+        assert!(
+            !area.move_caret_to(1, Some((1, 24.0)), false),
+            "同字节同侧不应报告移动"
+        );
+
+        // 键盘路径仍按视觉停靠点前进，并且每次几何变化都请求重绘。
+        area.buffer.set_cursor(0);
+        let mut previous_x = area.cursor_x_in_line(0, 0);
+        let mut same_byte_affinity_seen = false;
+        for _ in 0..4 {
+            assert!(key(&mut area, Key::Right).needs_redraw());
+            let x = area.cursor_x_in_line(0, area.cursor());
+            if (x - previous_x).abs() > 0.01 && area.buffer.cursor() == 1 {
+                same_byte_affinity_seen = true;
+            }
+            previous_x = x;
+        }
+        assert!(
+            same_byte_affinity_seen,
+            "导航必须真实经过 byte 1 的另一视觉侧"
+        );
+    }
+
+    #[test]
+    fn rectangular_copy_preserves_blank_lines() {
+        let mut area = TextArea::new("rect.blank")
+            .with_text("ab\n\ncd")
+            .with_clipboard(Box::new(crate::text_input::MemoryClipboard::default()));
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        let mut c = ctx();
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        // 从第一行第 0 列拖到第三行第 1 列，纵向跨过空逻辑行。
+        area.event(
+            &mut c,
+            &UiEvent::MouseDown {
+                pos: Pos::new(8.0, 4.5),
+                button: MouseButton::Left,
+                modifiers: alt,
+            },
+        );
+        area.event(
+            &mut c,
+            &UiEvent::MouseMove {
+                pos: Pos::new(16.0, 40.5),
+            },
+        );
+        area.event(
+            &mut c,
+            &UiEvent::MouseUp {
+                pos: Pos::new(16.0, 40.5),
+                button: MouseButton::Left,
+                modifiers: alt,
+            },
+        );
+        assert_eq!(
+            area.rectangular_ranges(),
+            vec![0..1, 4..5],
+            "空逻辑行没有字符，不产生区间"
+        );
+        assert!(ctrl_key(&mut area, Key::Char('c')).is_handled());
+        assert_eq!(
+            area.clipboard.get().as_deref(),
+            Some("a\n\nc"),
+            "块复制必须保留空行占位"
+        );
+    }
+
+    #[test]
+    fn tab_with_rect_selection_indents_lines_not_inserts_text() {
+        let mut area = TextArea::new("rect.tab")
+            .with_text("ab\ncd")
+            .tab_indents(true);
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        let mut c = ctx();
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        area.event(
+            &mut c,
+            &UiEvent::MouseDown {
+                pos: Pos::new(8.0, 4.5),
+                button: MouseButton::Left,
+                modifiers: alt,
+            },
+        );
+        area.event(
+            &mut c,
+            &UiEvent::MouseMove {
+                pos: Pos::new(16.0, 24.5),
+            },
+        );
+        area.event(
+            &mut c,
+            &UiEvent::MouseUp {
+                pos: Pos::new(16.0, 24.5),
+                button: MouseButton::Left,
+                modifiers: alt,
+            },
+        );
+        assert!(!area.rectangular_ranges().is_empty());
+        assert!(key(&mut area, Key::Tab).needs_redraw());
+        assert_eq!(
+            area.text(),
+            "    ab\n    cd",
+            "矩形选区下 Tab 必须按逻辑行缩进，而不是替换整块正文"
+        );
+        assert!(area.rect_selection.is_none(), "缩进后应清除矩形状态");
+    }
+
+    #[test]
+    fn alt_drag_rectangular_selection_maps_columns_ranges_and_render_rects() {
+        let mut area = TextArea::new("a")
+            .with_text("abc\ndef")
+            .with_clipboard(Box::new(crate::text_input::MemoryClipboard::default()));
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+
+        let mut c = ctx();
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        area.event(
+            &mut c,
+            &UiEvent::MouseDown {
+                pos: Pos::new(16.0, 4.5),
+                button: MouseButton::Left,
+                modifiers: alt,
+            },
+        );
+        assert!(area.rectangular_ranges().is_empty(), "按下瞬间选区宽度为 0");
+        area.event(
+            &mut c,
+            &UiEvent::MouseMove {
+                pos: Pos::new(32.0, 35.5),
+            },
+        );
+        area.event(
+            &mut c,
+            &UiEvent::MouseUp {
+                pos: Pos::new(32.0, 35.5),
+                button: MouseButton::Left,
+                modifiers: alt,
+            },
+        );
+
+        assert_eq!(area.rectangular_ranges(), vec![1..3, 5..7]);
+        assert_eq!(area.buffer.selection(), None, "矩形选区不复用连续选区");
+        assert_eq!(area.selection(), None);
+
+        let result = ctrl_key(&mut area, Key::Char('c'));
+        assert!(matches!(result, EventResult::Handled));
+        assert_eq!(area.clipboard.get().as_deref(), Some("bc\nef"));
+
+        let mut rec = Recorder::default();
+        area.render(&mut rec);
+        let selection_fills: Vec<Rect> = rec
+            .colored_fills
+            .iter()
+            .filter(|(_, color)| *color == area.selection_color)
+            .map(|(rect, _)| *rect)
+            .collect();
+        // 两条被覆盖行的矩形在 y=20 处相接；绘制前取几何并集，因此应得到
+        // 一个不重叠的矩形，而不是两次半透明混合出更深的交界带。
+        assert_eq!(
+            selection_fills.len(),
+            1,
+            "相接的矩形必须合并为一次合成：{selection_fills:?}"
+        );
+        let actual = selection_fills[0];
+        let expected = Rect::new(16.0, 4.5, 16.0, 31.0);
+        assert!((actual.x - expected.x).abs() < 0.01, "{actual:?}");
+        assert!((actual.y - expected.y).abs() < 0.01, "{actual:?}");
+        assert!((actual.w - expected.w).abs() < 0.01, "{actual:?}");
+        assert!((actual.h - expected.h).abs() < 0.01, "{actual:?}");
+    }
+
+    #[test]
+    fn alt_drag_rectangular_cut_typing_and_escape_follow_rectangular_ranges() {
+        let mut area = TextArea::new("a")
+            .with_text("abc\ndef\nghi")
+            .with_clipboard(Box::new(crate::text_input::MemoryClipboard::default()));
+        mount(&mut area, 240.0, 120.0);
+        focus(&mut area);
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+
+        let mut c = ctx();
+        area.event(
+            &mut c,
+            &UiEvent::MouseDown {
+                pos: Pos::new(16.0, 4.5),
+                button: MouseButton::Left,
+                modifiers: alt,
+            },
+        );
+        area.event(
+            &mut c,
+            &UiEvent::MouseMove {
+                pos: Pos::new(24.0, 51.5),
+            },
+        );
+        area.event(
+            &mut c,
+            &UiEvent::MouseUp {
+                pos: Pos::new(24.0, 51.5),
+                button: MouseButton::Left,
+                modifiers: alt,
+            },
+        );
+        assert_eq!(area.rectangular_ranges(), vec![1..2, 5..6, 9..10]);
+
+        assert!(ctrl_key(&mut area, Key::Char('x')).needs_redraw());
+        assert_eq!(area.clipboard.get().as_deref(), Some("b\ne\nh"));
+        assert_eq!(area.text(), "ac\ndf\ngi");
+        assert_eq!(area.buffer.undo_depth(), 1, "整个矩形剪切只记一步撤销");
+        assert!(area.rect_selection.is_none());
+
+        assert!(ctrl_key(&mut area, Key::Char('z')).needs_redraw());
+        assert_eq!(area.text(), "abc\ndef\nghi");
+        assert!(ctrl_key(&mut area, Key::Char('y')).needs_redraw());
+        assert_eq!(area.text(), "ac\ndf\ngi");
+
+        area.set_text("abc\ndef\nghi");
+        let mut c = ctx();
+        area.event(
+            &mut c,
+            &UiEvent::MouseDown {
+                pos: Pos::new(16.0, 4.5),
+                button: MouseButton::Left,
+                modifiers: alt,
+            },
+        );
+        area.event(
+            &mut c,
+            &UiEvent::MouseMove {
+                pos: Pos::new(24.0, 51.5),
+            },
+        );
+        assert_eq!(area.rectangular_ranges(), vec![1..2, 5..6, 9..10]);
+        area.event(&mut c, &UiEvent::Text("Z".into()));
+        assert_eq!(area.text(), "aZc\ndf\ngi");
+        assert_eq!(area.buffer.cursor(), 2);
+        assert_eq!(area.buffer.undo_depth(), 1, "替换整块矩形只记一步撤销");
+        assert!(area.rect_selection.is_none());
+
+        let mut c = ctx();
+        area.event(
+            &mut c,
+            &UiEvent::MouseDown {
+                pos: Pos::new(16.0, 4.5),
+                button: MouseButton::Left,
+                modifiers: alt,
+            },
+        );
+        area.event(
+            &mut c,
+            &UiEvent::MouseMove {
+                pos: Pos::new(24.0, 51.5),
+            },
+        );
+        let escaped = key(&mut area, Key::Escape);
+        assert!(escaped.needs_redraw());
+        assert!(area.rect_selection.is_none(), "Escape 必须退出矩形选区");
+        assert_eq!(area.buffer.selection(), None);
+        assert_eq!(area.text(), "aZc\ndf\ngi", "Escape 不修改正文");
+    }
+
+    #[test]
+    fn rectangular_copy_does_not_insert_fake_newlines_at_soft_wraps() {
+        let mut area = TextArea::new("a").with_text("abcdef").wrap(true);
+        // inner_w = 24px、每字符 8px：视觉行是 "abc" 与 "def"。
+        mount(&mut area, 40.0, 100.0);
+        assert_eq!(cell_line_texts(&area, "abcdef"), ["abc", "def"]);
+        assert!(
+            area.lines
+                .iter()
+                .all(|line| line.number.is_none() || line.number == Some(1)),
+            "两条可视行必须属于同一逻辑行"
+        );
+
+        // 选第二列（x ∈ [8,16)），两段都覆盖到。
+        area.rect_selection = Some(RectangularSelection::new(
+            Pos::new(8.0, 0.0),
+            Pos::new(16.0, area.line_h * 2.0),
+        ));
+        assert_eq!(area.rectangular_ranges(), vec![1..2, 4..5]);
+        assert_eq!(
+            area.rectangular_selected_text().as_deref(),
+            Some("be"),
+            "软换行不是硬换行，复制不得插入原文不存在的 \\n"
+        );
+
+        // 真逻辑行之间仍必须插入一个换行。
+        let mut multiline = TextArea::new("a").with_text("ab\ncd");
+        mount(&mut multiline, 240.0, 100.0);
+        multiline.rect_selection = Some(RectangularSelection::new(
+            Pos::new(0.0, 0.0),
+            Pos::new(16.0, multiline.line_h * 2.0),
+        ));
+        assert_eq!(
+            multiline.rectangular_selected_text().as_deref(),
+            Some("ab\ncd")
+        );
+    }
+
+    #[test]
+    fn rectangular_ranges_keep_both_visual_stops_at_a_bidi_run_boundary() {
+        let text = "aאבb";
+        let mut area = TextArea::new("bidi.rect").with_text(text);
+        mount(&mut area, 240.0, 100.0);
+        // 手工给出段落级视觉 run 与全部停靠点：逻辑偏移 1 与 5 都各有两个
+        // 视觉 X（离开/进入相邻 run）。按 offset 去重会丢掉其中一个。
+        area.lines = vec![VisLine {
+            start: 0,
+            end: text.len(),
+            number: Some(1),
+        }];
+        area.line_shapes = vec![Some(LineShape {
+            width: 32.0,
+            carets: vec![
+                TextCaret { offset: 0, x: 0.0 },
+                TextCaret { offset: 1, x: 8.0 },
+                TextCaret { offset: 3, x: 16.0 },
+                TextCaret { offset: 5, x: 24.0 },
+                TextCaret { offset: 6, x: 32.0 },
+            ],
+            visual_carets: vec![
+                VisualCaretStop {
+                    caret: TextCaret { offset: 0, x: 0.0 },
+                    run_index: 0,
+                },
+                VisualCaretStop {
+                    caret: TextCaret { offset: 1, x: 8.0 },
+                    run_index: 0,
+                },
+                VisualCaretStop {
+                    caret: TextCaret { offset: 1, x: 24.0 },
+                    run_index: 1,
+                },
+                VisualCaretStop {
+                    caret: TextCaret { offset: 3, x: 16.0 },
+                    run_index: 1,
+                },
+                VisualCaretStop {
+                    caret: TextCaret { offset: 5, x: 8.0 },
+                    run_index: 1,
+                },
+                VisualCaretStop {
+                    caret: TextCaret { offset: 5, x: 24.0 },
+                    run_index: 2,
+                },
+                VisualCaretStop {
+                    caret: TextCaret { offset: 6, x: 32.0 },
+                    run_index: 2,
+                },
+            ],
+            glyphs: Vec::new(),
+            direction: TextDirection::Ltr,
+            runs: vec![
+                TextRun {
+                    range: 0..1,
+                    direction: TextDirection::Ltr,
+                },
+                TextRun {
+                    range: 1..5,
+                    direction: TextDirection::Rtl,
+                },
+                TextRun {
+                    range: 5..6,
+                    direction: TextDirection::Ltr,
+                },
+            ],
+        })];
+
+        // 视觉列 [16,24) 正好覆盖 RTL run 的 "א"（逻辑 1..3）。
+        // 若按逻辑 offset 去重，会错误地把相邻的 "a" 与 "b" 也纳入。
+        area.rect_selection = Some(RectangularSelection::new(
+            Pos::new(16.0, 0.0),
+            Pos::new(24.0, 16.0),
+        ));
+        assert_eq!(
+            area.rectangular_ranges(),
+            vec![1..3],
+            "bidi run 边界的两个视觉停靠点必须都参与切片"
+        );
+        assert_eq!(area.rectangular_selected_text().as_deref(), Some("א"));
+    }
+
+    #[test]
+    fn rectangular_ranges_expand_partial_ligature_to_the_full_shaping_cluster() {
+        let text = "fix";
+        let mut area = TextArea::new("lig").with_text(text);
+        mount(&mut area, 240.0, 100.0);
+        area.lines = vec![VisLine {
+            start: 0,
+            end: text.len(),
+            number: Some(1),
+        }];
+        area.line_shapes = vec![Some(LineShape {
+            width: 24.0,
+            carets: vec![
+                TextCaret { offset: 0, x: 0.0 },
+                TextCaret { offset: 1, x: 8.0 },
+                TextCaret { offset: 2, x: 16.0 },
+                TextCaret { offset: 3, x: 24.0 },
+            ],
+            visual_carets: vec![
+                VisualCaretStop {
+                    caret: TextCaret { offset: 0, x: 0.0 },
+                    run_index: 0,
+                },
+                VisualCaretStop {
+                    caret: TextCaret { offset: 1, x: 8.0 },
+                    run_index: 0,
+                },
+                VisualCaretStop {
+                    caret: TextCaret { offset: 2, x: 16.0 },
+                    run_index: 0,
+                },
+                VisualCaretStop {
+                    caret: TextCaret { offset: 3, x: 24.0 },
+                    run_index: 0,
+                },
+            ],
+            // "fi" 连字：字形簇从 0 开始，下一簇从 2 开始。
+            glyphs: vec![
+                TextGlyph {
+                    offset: 0,
+                    face: 0,
+                    glyph: 1,
+                    x: 0.0,
+                    y: 0.0,
+                },
+                TextGlyph {
+                    offset: 2,
+                    face: 0,
+                    glyph: 2,
+                    x: 16.0,
+                    y: 0.0,
+                },
+            ],
+            direction: TextDirection::Ltr,
+            runs: vec![TextRun {
+                range: 0..3,
+                direction: TextDirection::Ltr,
+            }],
+        })];
+
+        area.rect_selection = Some(RectangularSelection::new(
+            Pos::new(8.0, 0.0),
+            Pos::new(16.0, 16.0),
+        ));
+        assert_eq!(
+            area.rectangular_ranges(),
+            vec![0..2],
+            "只命中连字的一半时必须扩到完整 shaping 簇"
+        );
+        assert_eq!(area.rectangular_selected_text().as_deref(), Some("fi"));
+    }
+
+    #[test]
+    fn alt_click_without_drag_keeps_caret_position_for_followup_typing() {
+        let mut area = TextArea::new("a").with_text("abc");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let mut c = ctx();
+        area.event(
+            &mut c,
+            &UiEvent::MouseDown {
+                pos: Pos::new(24.0, 12.0),
+                button: MouseButton::Left,
+                modifiers: alt,
+            },
+        );
+        area.event(
+            &mut c,
+            &UiEvent::MouseMove {
+                pos: Pos::new(24.0, 12.0),
+            },
+        );
+        area.event(
+            &mut c,
+            &UiEvent::MouseUp {
+                pos: Pos::new(24.0, 12.0),
+                button: MouseButton::Left,
+                modifiers: alt,
+            },
+        );
+        assert_eq!(area.buffer.cursor(), 2);
+        assert!(area.rectangular_ranges().is_empty());
+
+        area.event(&mut c, &UiEvent::Text("Z".into()));
+        assert_eq!(area.text(), "abZc");
+        assert_eq!(area.buffer.cursor(), 3);
+        assert!(area.rect_selection.is_none());
+        assert_eq!(area.buffer.undo_depth(), 1);
     }
 
     #[test]
@@ -4869,13 +7101,57 @@ mod tests {
         assert_eq!(area.x_in_line(0, 5), 8.0);
 
         area.buffer.set_cursor(0);
+        let mut saw_duplicate_boundary_affinity = false;
         for expected in [1, 5, 3, 1, 5] {
             key(&mut area, Key::Right);
             assert_eq!(area.cursor(), expected, "Right 必须按完整视觉停靠点前进");
+            let (hint_byte, hint_x) = area.visual_caret_hint.expect("导航必须保留视觉亲和性");
+            assert_eq!(hint_byte, expected);
+            assert!(
+                (area.cursor_x_in_line(0, expected) - hint_x).abs() <= 0.01,
+                "光标几何必须沿用导航选中的 Bidi 一侧"
+            );
+            if (hint_x - area.x_in_line(0, expected)).abs() > 0.01 {
+                saw_duplicate_boundary_affinity = true;
+            }
         }
+        assert!(
+            saw_duplicate_boundary_affinity,
+            "测试必须经过同一逻辑字节对应双视觉 X 的 Bidi 边界"
+        );
+        assert_eq!(area.cursor(), 5);
+        assert!(
+            (area.x_in_line(0, 5) - 8.0).abs() <= 0.01,
+            "去重表保留另一侧，用于证明 cursor_x 未被旧查表绕过"
+        );
+        assert!(
+            (area.cursor_x_in_line(0, 5) - 24.0).abs() <= 0.01,
+            "光标必须停在亲和性一侧"
+        );
+        let anchor = area.ime_anchor().expect("聚焦后应有 IME 锚点");
+        assert!(
+            (anchor.x - 32.0).abs() <= 0.01,
+            "IME 候选锚点必须与亲和 caret X 一致"
+        );
+        let mut rec = Recorder::default();
+        area.render(&mut rec);
+        assert!(
+            rec.fills
+                .iter()
+                .any(|rect| { (rect.x - 32.0).abs() <= 0.01 && (rect.w - CARET_W).abs() <= 0.01 }),
+            "实际绘制的 caret X 必须与导航 hint 一致：{:?}",
+            rec.fills
+        );
+
         for expected in [1, 3, 5, 1, 0] {
             key(&mut area, Key::Left);
             assert_eq!(area.cursor(), expected, "Left 必须逐停靠点回退");
+            let (hint_byte, hint_x) = area.visual_caret_hint.expect("Left 导航必须保留视觉亲和性");
+            assert_eq!(hint_byte, expected);
+            assert!(
+                (area.cursor_x_in_line(0, expected) - hint_x).abs() <= 0.01,
+                "Left 导航后的几何必须沿用视觉 hint"
+            );
         }
     }
 
@@ -5088,6 +7364,7 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         fills: Vec<Rect>,
+        colored_fills: Vec<(Rect, Color)>,
         texts: Vec<String>,
         origins: Vec<Pos>,
     }
@@ -5108,8 +7385,9 @@ mod tests {
         fn size(&self) -> Size {
             Size::new(400.0, 200.0)
         }
-        fn fill_rect(&mut self, r: Rect, _c: Color) {
+        fn fill_rect(&mut self, r: Rect, c: Color) {
             self.fills.push(r);
+            self.colored_fills.push((r, c));
         }
         fn stroke_rect(&mut self, r: Rect, _c: Color, _w: f32) {
             self.fills.push(r);
@@ -5148,6 +7426,81 @@ mod tests {
             rec.texts
         );
         assert_eq!(area.visual_line_count(), 2);
+    }
+
+    #[test]
+    fn focus_ring_follows_focus_visibility() {
+        #[derive(Default)]
+        struct RingRecorder {
+            strokes: usize,
+        }
+
+        impl TextMetrics for RingRecorder {
+            fn measure_text(&self, text: &str, style: &TextStyle) -> Size {
+                Mono.measure_text(text, style)
+            }
+
+            fn line_height(&self, style: &TextStyle) -> f32 {
+                Mono.line_height(style)
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        impl RenderCtx for RingRecorder {
+            fn size(&self) -> Size {
+                Size::new(240.0, 100.0)
+            }
+
+            fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {
+                self.strokes += 1;
+            }
+
+            fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+                text.chars().count() as f32 * 8.0
+            }
+
+            fn push_clip(&mut self, _rect: Rect) {}
+
+            fn pop_clip(&mut self) {}
+        }
+
+        let mut area = TextArea::new("focus.area");
+        mount(&mut area, 240.0, 100.0);
+
+        let mut c = ctx();
+        c.focus_visible = false;
+        assert_eq!(
+            area.event(&mut c, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        let mut rec = RingRecorder::default();
+        area.render(&mut rec);
+        assert_eq!(rec.strokes, 0, "指针点击聚焦不得画焦点环");
+
+        let mut c = ctx();
+        c.focus_visible = true;
+        assert_eq!(
+            area.event(&mut c, &UiEvent::Focus(true)),
+            EventResult::Redraw,
+            "同一控件再次聚焦、仅可见性变化也必须重绘"
+        );
+        let mut rec = RingRecorder::default();
+        area.render(&mut rec);
+        assert_eq!(rec.strokes, 1, "键盘/程序化聚焦必须画焦点环");
+
+        let mut c = ctx();
+        assert_eq!(
+            area.event(&mut c, &UiEvent::Focus(false)),
+            EventResult::Redraw
+        );
+        let mut rec = RingRecorder::default();
+        area.render(&mut rec);
+        assert_eq!(rec.strokes, 0, "失焦后焦点环必须消失");
     }
 
     /// 画出来的行数受可视高度约束：长文档只画可见行（虚拟化）。
@@ -5574,5 +7927,430 @@ mod tests {
             !masked.buffer.can_undo(),
             "密码模式不一致时不得恢复撤销历史"
         );
+    }
+
+    #[test]
+    fn indent_and_outdent_are_each_one_undo_step() {
+        let mut area = TextArea::new("editor").with_text("ab");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        area.buffer.set_cursor(1);
+        let depth = area.buffer.undo_depth();
+        assert!(area.indent());
+        assert_eq!(area.text(), "a   b");
+        assert_eq!(area.buffer.undo_depth(), depth + 1);
+        assert!(area.buffer.undo());
+        assert_eq!(area.text(), "ab");
+        assert_eq!(area.cursor(), 1);
+
+        // 选区覆盖整行时，Tab 缩进整条被选中的逻辑行，并只形成一个撤销步骤。
+        area.buffer.set_selection(0, 2);
+        let depth = area.buffer.undo_depth();
+        assert!(area.indent());
+        assert_eq!(area.text(), "    ab");
+        assert_eq!(area.buffer.undo_depth(), depth + 1);
+        assert_eq!(area.selection(), Some((0, 6)));
+        assert!(area.buffer.undo());
+        assert_eq!(area.text(), "ab");
+        assert_eq!(area.selection(), Some((0, 2)));
+
+        // 多行选区逐行缩进，仍只记一个撤销步骤。
+        let mut multi = TextArea::new("multi").with_text("a\nb\nc");
+        mount(&mut multi, 240.0, 100.0);
+        multi.buffer.set_selection(0, 5);
+        let depth = multi.buffer.undo_depth();
+        assert!(multi.indent());
+        assert_eq!(multi.text(), "    a\n    b\n    c");
+        assert_eq!(multi.buffer.undo_depth(), depth + 1);
+        assert!(multi.buffer.undo());
+        assert_eq!(multi.text(), "a\nb\nc");
+        assert_eq!(multi.selection(), Some((0, 5)));
+
+        // 连续退格也合并为一步。
+        let mut area = TextArea::new("outdent").with_text("    ab");
+        mount(&mut area, 240.0, 100.0);
+        area.buffer.set_cursor(4);
+        let depth = area.buffer.undo_depth();
+        assert!(area.outdent());
+        assert_eq!(area.text(), "ab");
+        assert_eq!(area.buffer.undo_depth(), depth + 1);
+        assert!(area.buffer.undo());
+        assert_eq!(area.text(), "    ab");
+        assert_eq!(area.cursor(), 4);
+
+        let mut selected = TextArea::new("outdent.multi").with_text("    a\n    b");
+        mount(&mut selected, 240.0, 100.0);
+        selected.buffer.set_selection(0, 11);
+        let depth = selected.buffer.undo_depth();
+        assert!(selected.outdent());
+        assert_eq!(selected.text(), "a\nb");
+        assert_eq!(selected.buffer.undo_depth(), depth + 1);
+        assert!(selected.buffer.undo());
+        assert_eq!(selected.text(), "    a\n    b");
+    }
+
+    #[test]
+    fn composing_preedit_blocks_editing_navigation_and_pointer() {
+        let mut area = TextArea::new("ime").with_text("abc");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        area.buffer.set_cursor(1);
+        let mut c = ctx();
+        area.event(&mut c, &UiEvent::Compose("ni".into()));
+        let revision = area.revision();
+        let depth = area.buffer.undo_depth();
+        let selection = area.selection();
+
+        for key_press in [
+            Key::Left,
+            Key::Right,
+            Key::Home,
+            Key::End,
+            Key::Backspace,
+            Key::Delete,
+            Key::Enter,
+            Key::Tab,
+        ] {
+            let mut c = ctx();
+            let result = area.event(
+                &mut c,
+                &UiEvent::Key {
+                    key: key_press,
+                    modifiers: Modifiers::default(),
+                },
+            );
+            assert_eq!(result, EventResult::Handled, "{key_press:?}");
+        }
+        assert_eq!(ctrl_key(&mut area, Key::Char('a')), EventResult::Handled);
+        assert_eq!(ctrl_key(&mut area, Key::Char('x')), EventResult::Handled);
+        assert_eq!(ctrl_key(&mut area, Key::Char('v')), EventResult::Handled);
+        let mut c = ctx();
+        let clicked = area.event(
+            &mut c,
+            &UiEvent::MouseDown {
+                pos: Pos::new(24.0, 24.0),
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert_eq!(clicked, EventResult::Handled);
+        assert!(c.focus_request.is_none());
+        assert!(c.pointer_capture.is_none());
+
+        assert_eq!(area.text(), "abc");
+        assert_eq!(area.cursor(), 1);
+        assert_eq!(area.selection(), selection);
+        assert_eq!(area.preedit(), "ni");
+        assert_eq!(area.revision(), revision);
+        assert_eq!(area.buffer.undo_depth(), depth);
+
+        let mut c = ctx();
+        assert_eq!(
+            area.event(
+                &mut c,
+                &UiEvent::Key {
+                    key: Key::Escape,
+                    modifiers: Modifiers::default(),
+                },
+            ),
+            EventResult::Redraw
+        );
+        assert!(area.preedit.is_empty());
+        assert_eq!(area.text(), "abc");
+    }
+
+    #[test]
+    fn pointer_capture_is_owned_and_released_after_programmatic_text_changes() {
+        let mut area = TextArea::new("editor").with_text("abcdef");
+        mount(&mut area, 240.0, 100.0);
+        let mut c = ctx();
+        area.event(
+            &mut c,
+            &UiEvent::MouseDown {
+                pos: Pos::new(24.0, 24.0),
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert_eq!(
+            c.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture("editor".to_string()))
+        );
+        assert!(area.capture_owned);
+
+        area.set_text("replacement");
+        assert!(!area.dragging, "程序化替换必须清掉旧拖拽态");
+        let mut c = ctx();
+        let released = area.event(
+            &mut c,
+            &UiEvent::MouseUp {
+                pos: Pos::new(1000.0, 500.0),
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert_eq!(released, EventResult::Handled);
+        assert_eq!(
+            c.pointer_capture,
+            Some(y901_ui::PointerCapture::Release),
+            "拖拽被整体替换后，MouseUp 仍须释放本控件持有的捕获"
+        );
+        assert!(!area.capture_owned);
+
+        // 未持有捕获时不能在 MouseUp 上误释放其他控件的捕获。
+        let mut c = ctx();
+        let ignored = area.event(
+            &mut c,
+            &UiEvent::MouseUp {
+                pos: Pos::new(24.0, 24.0),
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert_eq!(ignored, EventResult::Ignored);
+        assert!(c.pointer_capture.is_none());
+    }
+
+    #[test]
+    fn bubbled_mouse_down_does_not_take_focus_or_capture() {
+        let mut area = TextArea::new("editor").with_text("abc");
+        mount(&mut area, 240.0, 100.0);
+        area.buffer.set_cursor(0);
+        let mut c = ctx();
+        c.phase = EventPhase::Bubble;
+        let result = area.event(
+            &mut c,
+            &UiEvent::MouseDown {
+                pos: Pos::new(24.0, 24.0),
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert_eq!(result, EventResult::Ignored);
+        assert!(c.focus_request.is_none());
+        assert!(c.pointer_capture.is_none());
+        assert_eq!(area.cursor(), 0);
+    }
+
+    #[test]
+    fn render_rebuilds_layout_when_scale_or_font_generation_changes() {
+        struct ScaledRender {
+            scale: f32,
+            glyph_w: f32,
+            generation: FontGeneration,
+        }
+
+        impl TextMetrics for ScaledRender {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(
+                    text.chars().count() as f32 * self.glyph_w,
+                    16.0 * self.scale,
+                )
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0 * self.scale
+            }
+
+            fn scale(&self) -> f32 {
+                self.scale
+            }
+
+            fn font_generation(&self) -> FontGeneration {
+                self.generation
+            }
+        }
+
+        impl RenderCtx for ScaledRender {
+            fn size(&self) -> Size {
+                Size::new(240.0, 100.0)
+            }
+
+            fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+            fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+                text.chars().count() as f32 * self.glyph_w
+            }
+
+            fn push_clip(&mut self, _rect: Rect) {}
+
+            fn pop_clip(&mut self) {}
+        }
+
+        let metrics = ScaledRender {
+            scale: 1.0,
+            glyph_w: 8.0,
+            generation: FontGeneration::legacy(1),
+        };
+        let mut area = TextArea::new("editor").with_text("abcd");
+        mount_with(&mut area, &metrics, 240.0, 100.0);
+        assert_eq!(area.layout_scale, 1.0);
+        assert_eq!(area.line_h, 16.0);
+
+        let mut scaled = ScaledRender {
+            scale: 2.0,
+            glyph_w: 16.0,
+            generation: FontGeneration::legacy(1),
+        };
+        area.render(&mut scaled);
+        assert_eq!(area.layout_scale, 2.0);
+        assert_eq!(area.line_h, 32.0);
+
+        let mut regenerated = ScaledRender {
+            scale: 2.0,
+            glyph_w: 24.0,
+            generation: FontGeneration::legacy(2),
+        };
+        area.render(&mut regenerated);
+        assert_eq!(area.layout_generation, Some(FontGeneration::legacy(2)));
+        assert!(area.x_in_line(0, 2) >= 47.0, "新代次字宽必须进入行表");
+    }
+
+    #[test]
+    fn render_only_scale_change_updates_padding_and_text_origin() {
+        struct ScaledRender {
+            scale: f32,
+            origins: Vec<Pos>,
+        }
+
+        impl TextMetrics for ScaledRender {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(
+                    text.chars().count() as f32 * 8.0 * self.scale,
+                    16.0 * self.scale,
+                )
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0 * self.scale
+            }
+
+            fn scale(&self) -> f32 {
+                self.scale
+            }
+        }
+
+        impl RenderCtx for ScaledRender {
+            fn size(&self) -> Size {
+                Size::new(240.0, 100.0)
+            }
+
+            fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+            fn draw_text(&mut self, origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+                self.origins.push(origin);
+                text.chars().count() as f32 * 8.0 * self.scale
+            }
+
+            fn push_clip(&mut self, _rect: Rect) {}
+
+            fn pop_clip(&mut self) {}
+        }
+
+        let mut area = TextArea::new("dpi.render").with_text("abc");
+        mount_with(
+            &mut area,
+            &ScaledRender {
+                scale: 1.0,
+                origins: Vec::new(),
+            },
+            240.0,
+            100.0,
+        );
+        assert_eq!(area.ui_scale, 1.0);
+
+        // 只渲染、不重新 arrange：模拟窗口仅缩放 DPI 的场景。
+        let mut scaled = ScaledRender {
+            scale: 2.0,
+            origins: Vec::new(),
+        };
+        area.render(&mut scaled);
+        assert_eq!(area.ui_scale, 2.0, "render 必须先同步 DPI");
+        assert_eq!(area.line_h, 32.0);
+        let origin = *scaled.origins.first().expect("应绘制正文");
+        assert!(
+            (origin.x - 16.0).abs() < 0.01,
+            "正文 x 必须使用缩放后的 padding.left：{origin:?}"
+        );
+        assert!(
+            (origin.y - 8.0).abs() < 0.01,
+            "正文 y 必须使用缩放后的 padding.top：{origin:?}"
+        );
+    }
+
+    #[test]
+    fn accessibility_text_selection_updates_multiline_buffer_and_semantics() {
+        let mut area = TextArea::new("area.a11y").with_text("e\u{0301}x\nz");
+        mount(&mut area, 240.0, 120.0);
+        let mut c = ctx();
+        area.event(&mut c, &UiEvent::Focus(true));
+
+        assert!(area
+            .event(
+                &mut c,
+                &UiEvent::SetTextSelection {
+                    anchor: 0,
+                    focus: 4,
+                },
+            )
+            .needs_redraw());
+        assert_eq!(area.buffer.selection(), Some((0, 4)));
+        assert_eq!(
+            area.semantics().text_selection,
+            Some(y901_ui::TextSelectionSemantics {
+                anchor: 0,
+                focus: 4
+            })
+        );
+
+        // 越界收敛到字节末尾（6），仍必须落在合法 UTF-8 边界。
+        assert!(area
+            .event(
+                &mut c,
+                &UiEvent::SetTextSelection {
+                    anchor: 999,
+                    focus: 1,
+                },
+            )
+            .needs_redraw());
+        assert_eq!(area.buffer.selection(), Some((0, 6)));
+
+        // 字素内部偏移吸附到起点。
+        assert!(area
+            .event(
+                &mut c,
+                &UiEvent::SetTextSelection {
+                    anchor: 1,
+                    focus: 2,
+                },
+            )
+            .needs_redraw());
+        assert_eq!(area.buffer.selection(), None);
+        assert_eq!(area.buffer.cursor(), 0);
+    }
+
+    #[test]
+    fn password_text_area_ignores_accessibility_selection() {
+        let mut area = TextArea::new("area.pw").password(true).with_text("秘密");
+        mount(&mut area, 240.0, 120.0);
+        let mut c = ctx();
+        area.event(&mut c, &UiEvent::Focus(true));
+        let before = area.buffer.cursor();
+        assert_eq!(
+            area.event(
+                &mut c,
+                &UiEvent::SetTextSelection {
+                    anchor: 0,
+                    focus: 3,
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(area.buffer.cursor(), before);
+        assert!(area.semantics().text_selection.is_none());
     }
 }

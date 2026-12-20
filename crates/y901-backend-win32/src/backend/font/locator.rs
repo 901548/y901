@@ -2,9 +2,10 @@
 //!
 //! DirectWrite 在这里只负责发现系统字体、读取文件字节与 collection face index。
 //! 生成出来的 [`FontCatalog`] 仍由纯 Rust 的 `ttf-parser` 验证，并交给
-//! [`FontContext`] 原子发布；本模块不替换现有 shaping/rasterization 路径，也不
-//! 实现 fallback。
+//! [`FontContext`] 原子发布。生产路径只把请求字族与 `FontPolicy` 回退字族装入
+//! 目录，避免一次把整台机器的全部字体字节常驻内存。
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -99,25 +100,39 @@ impl DirectWriteFontLocator {
         })
     }
 
-    /// 从当前系统字体集合重新构建 catalog 并原子发布。
+    /// 只加载指定字族并原子发布 catalog（ASCII 大小写不敏感匹配）。
     ///
-    /// `GetSystemFontCollection` 使用 `check_for_updates = TRUE`，让 DirectWrite
-    /// 检查系统字体变化。构建失败、空 catalog 或发布失败时旧集合与旧 catalog
-    /// 均保持不变。
-    pub(crate) fn refresh(
+    /// 发现层仍枚举完整系统字体集合以取得最新元数据，但只有命中所选字族的
+    /// 真实 face 才会读取文件字节并进入目录。空结果或失败时旧 catalog、
+    /// revision 与资源缓存均保持不变。
+    pub(crate) fn refresh_selected(
         &mut self,
+        families: &[FontFamily],
+        context: &FontContext,
+    ) -> Result<FontContextRevision, FontLocatorError> {
+        self.refresh_filtered(Some(families), context)
+    }
+
+    fn refresh_filtered(
+        &mut self,
+        families: Option<&[FontFamily]>,
         context: &FontContext,
     ) -> Result<FontContextRevision, FontLocatorError> {
         let collection = unsafe { self.factory.system_font_collection_with_updates(true) }
             .map_err(FontLocatorError::Com)?;
-        let catalog =
-            Self::build_catalog_from(&mut self.resources, &collection, context.identity())?;
+        let catalog = Self::build_catalog_filtered(
+            &mut self.resources,
+            &collection,
+            context.identity(),
+            families,
+        )?;
         let revision = self.publish_catalog(catalog, context)?;
         self.collection = collection;
         Ok(revision)
     }
 
     /// 从当前已持有的字体集合重新构建并发布 catalog。
+    #[cfg(test)]
     pub(crate) fn rebuild(
         &mut self,
         context: &FontContext,
@@ -128,6 +143,7 @@ impl DirectWriteFontLocator {
     }
 
     /// 只构建 catalog，不发布到上下文。
+    #[cfg(test)]
     pub(crate) fn build_catalog(
         &mut self,
         context: FontContextIdentity,
@@ -153,10 +169,20 @@ impl DirectWriteFontLocator {
         Ok(revision)
     }
 
+    #[cfg(test)]
     fn build_catalog_from(
         resources: &mut HashMap<ResourceKey, CachedResource>,
         collection: &FontCollection,
         context: FontContextIdentity,
+    ) -> Result<FontCatalog, FontLocatorError> {
+        Self::build_catalog_filtered(resources, collection, context, None)
+    }
+
+    fn build_catalog_filtered(
+        resources: &mut HashMap<ResourceKey, CachedResource>,
+        collection: &FontCollection,
+        context: FontContextIdentity,
+        selected_families: Option<&[FontFamily]>,
     ) -> Result<FontCatalog, FontLocatorError> {
         let mut builder = FontCatalog::builder(context);
         let mut seen = HashSet::new();
@@ -175,6 +201,14 @@ impl DirectWriteFontLocator {
                 Err(_) => continue,
             };
             let ui_family = FontFamily::new(family_name);
+            if let Some(selected) = selected_families {
+                if !selected
+                    .iter()
+                    .any(|family| family_matches(family.as_str(), ui_family.as_str()))
+                {
+                    continue;
+                }
+            }
             let font_count = unsafe { family.font_count() };
 
             for font_index in 0..font_count {
@@ -286,6 +320,51 @@ impl DirectWriteFontLocator {
         self.collection = collection;
         Ok(revision)
     }
+
+    #[cfg(test)]
+    fn install_collection_for_test_selected(
+        &mut self,
+        collection: FontCollection,
+        families: &[FontFamily],
+        context: &FontContext,
+    ) -> Result<FontContextRevision, FontLocatorError> {
+        let catalog = Self::build_catalog_filtered(
+            &mut self.resources,
+            &collection,
+            context.identity(),
+            Some(families),
+        )?;
+        let revision = self.publish_catalog(catalog, context)?;
+        self.collection = collection;
+        Ok(revision)
+    }
+}
+
+fn family_matches(candidate: &str, requested: &str) -> bool {
+    candidate == requested || candidate.eq_ignore_ascii_case(requested)
+}
+
+thread_local! {
+    static SYSTEM_LOCATOR: RefCell<Option<DirectWriteFontLocator>> = const { RefCell::new(None) };
+}
+
+/// 在生产 UI 线程上复用 DirectWrite 定位器与已验证资源快照。
+///
+/// locator 的 COM 包装不跨线程发送；同线程的窗口、弹层与 DPI 重建共享这份
+/// 缓存，避免重复读盘。每次刷新仍会查询 DirectWrite 的最新字体集合。
+pub(crate) fn refresh_production_catalog(
+    context: &FontContext,
+    families: &[FontFamily],
+) -> Result<FontContextRevision, FontLocatorError> {
+    SYSTEM_LOCATOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(DirectWriteFontLocator::new()?);
+        }
+        slot.as_mut()
+            .expect("system locator initialized above")
+            .refresh_selected(families, context)
+    })
 }
 
 fn face_slot_for_font(
@@ -389,7 +468,8 @@ mod tests {
     use crate::test_fonts::{fixture_collection, FixtureFace};
     use windows::Win32::Graphics::DirectWrite::IDWriteFontCollection1;
     use y901_render::backend_font::{FontResolver, FontResourceSnapshot};
-    use y901_ui::FontPolicy;
+    use y901_render::MyFontEngine;
+    use y901_ui::{FontFallback, FontPolicy};
 
     fn locator_from_fixture(faces: &[FixtureFace]) -> DirectWriteFontLocator {
         let fixture = fixture_collection(faces).expect("fixture collection");
@@ -712,5 +792,158 @@ mod tests {
         let refreshed = unsafe { factory.system_font_collection_with_updates(true) }
             .expect("refreshed system collection");
         assert!(unsafe { refreshed.family_count() } > 0);
+    }
+
+    #[test]
+    fn selected_refresh_builds_exact_catalog_and_engine_face_chain() {
+        let policy = FontPolicy::with_fallback(FontFallback::new([
+            FontFamily::new("Noto Sans SC"),
+            FontFamily::new("Noto Emoji"),
+        ]));
+        let context = FontContext::with_policy(policy).expect("font context");
+        let selected = [
+            FontFamily::new("dejavu sans"),
+            FontFamily::new("Noto Sans SC"),
+        ];
+        let mut locator = locator_from_fixture(&[FixtureFace::Latin]);
+        let fixture =
+            fixture_collection(&[FixtureFace::Latin, FixtureFace::Cjk, FixtureFace::Emoji])
+                .expect("fixture collection");
+        let (fixture_factory, fixture_collection) = fixture.into_parts();
+        let revision = locator
+            .install_collection_for_test_selected(
+                wrap_collection(fixture_collection),
+                &selected,
+                &context,
+            )
+            .expect("selected catalog");
+
+        assert_eq!(context.revision(), revision);
+        let catalog = context.catalog();
+        assert_eq!(catalog.len(), 2, "unselected Emoji family must be absent");
+        assert_eq!(
+            locator.resources.len(),
+            2,
+            "only selected font files may be loaded"
+        );
+
+        let latin = catalog
+            .resolve(
+                &FontFamily::new("DejaVu Sans"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+            )
+            .expect("Latin face");
+        let cjk = catalog
+            .resolve(
+                &FontFamily::new("Noto Sans SC"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+            )
+            .expect("CJK face");
+        assert!(
+            catalog
+                .resolve(
+                    &FontFamily::new("Noto Emoji"),
+                    FontWeight::NORMAL,
+                    FontStyle::Normal,
+                )
+                .is_none(),
+            "unselected Emoji face must not leak into the catalog"
+        );
+        assert_eq!(latin.data().as_ref(), crate::test_fonts::LATIN);
+        assert_eq!(cjk.data().as_ref(), crate::test_fonts::CJK);
+        assert_eq!(latin.face_index(), 0);
+        assert_eq!(cjk.face_index(), 0);
+        assert_ne!(latin.id(), cjk.id());
+
+        let policy = context.policy();
+        let resolver = FontResolver::new(catalog.as_ref(), &policy);
+        let (resolved_latin, latin_source) = resolver
+            .resolve_with_metadata(
+                &FontFamily::new("DejaVu Sans"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                FontStretch::NORMAL,
+            )
+            .expect("resolved Latin metadata");
+        assert_eq!(latin_source, FontSource::System);
+        assert_eq!(resolved_latin.family().as_str(), "DejaVu Sans");
+        assert_eq!(resolved_latin.face_id(), latin.id());
+        let (resolved_cjk, cjk_source) = resolver
+            .resolve_with_metadata(
+                &FontFamily::new("Noto Sans SC"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                FontStretch::NORMAL,
+            )
+            .expect("resolved CJK metadata");
+        assert_eq!(cjk_source, FontSource::System);
+        assert_eq!(resolved_cjk.family().as_str(), "Noto Sans SC");
+        assert_eq!(resolved_cjk.face_id(), cjk.id());
+
+        let (cw, ch) = y901_render::cell_metrics_for(16.0);
+        let cell = y901_ui::Size::new(cw, ch);
+        let mut engine = MyFontEngine::from_font_context(
+            &context,
+            &FontFamily::new("DejaVu Sans"),
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+            16.0,
+            cell,
+        )
+        .expect("engine from selected catalog");
+        assert_eq!(engine.font_context_identity(), context.identity());
+        assert_eq!(engine.fallback_count(), 1);
+        assert_eq!(engine.face_slot(0).expect("primary face").id(), latin.id());
+        assert_eq!(engine.face_slot(1).expect("CJK fallback").id(), cjk.id());
+        assert_eq!(engine.face_for('A'), Some(0));
+        assert_eq!(engine.face_for('中'), Some(1));
+
+        let resolution = engine
+            .resolve_cluster("中")
+            .expect("CJK cluster resolution");
+        assert_eq!(resolution.render_slot(), 1);
+        assert_eq!(resolution.render_face(), cjk.id());
+        let glyph = engine.glyph('中').expect("CJK glyph");
+        assert!(glyph.width > 0 && glyph.height > 0);
+
+        let fallback = MyFontEngine::from_font_context(
+            &context,
+            &FontFamily::new("Missing Family"),
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+            16.0,
+            cell,
+        )
+        .expect("policy fallback engine");
+        assert_eq!(
+            fallback.face_slot(0).expect("policy fallback").id(),
+            cjk.id()
+        );
+        drop(fixture_factory);
+    }
+
+    #[test]
+    fn selected_refresh_rejects_empty_result_and_preserves_catalog() {
+        let context = FontContext::new().expect("font context");
+        let mut locator = locator_from_fixture(&[FixtureFace::Latin, FixtureFace::Cjk]);
+        let revision = locator.rebuild(&context).expect("initial catalog");
+        let published = context.catalog();
+        let resource_count = locator.resources.len();
+
+        let fixture = fixture_collection(&[FixtureFace::Latin]).expect("empty selection fixture");
+        let (fixture_factory, fixture_collection) = fixture.into_parts();
+        let error = locator.install_collection_for_test_selected(
+            wrap_collection(fixture_collection),
+            &[FontFamily::new("Missing Family")],
+            &context,
+        );
+
+        assert!(matches!(error, Err(FontLocatorError::NoUsableFaces)));
+        assert_eq!(context.revision(), revision);
+        assert!(Arc::ptr_eq(&published, &context.catalog()));
+        assert_eq!(locator.resources.len(), resource_count);
+        drop(fixture_factory);
     }
 }

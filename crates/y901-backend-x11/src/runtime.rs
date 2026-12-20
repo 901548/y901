@@ -10,16 +10,16 @@
 //! （见 [`crate::window::dpi_scale_with_xsettings_and_outputs`]），并用**物理**尺寸/字号建软后端；
 //! 同时把"按新缩放重建软后端"的配方交给窗口（[`crate::window::X11Window::set_rescale_factory`]）。
 //! 桌面改缩放后窗口会在下一次 `wait_events` 里自己发现并重建 —— 不需要重启应用。
-//! 多显示器时全局缩放不猜屏：按窗口位置查每显示器 DPI 用 [`crate::randr::dpi_at`]。
+//! 多显示器时启动阶段会读取 XRandR 输出列表辅助选择缩放；运行期逐窗口跨屏 DPI
+//! 切换尚未完整接线，当前刷新以 XSettings / `Xft.dpi` 为主。
 //!
-//! ## 为什么没有 GPU 路径
+//! ## 渲染路径
 //!
-//! X11 下我们没有 D3D11（也不打算手写 Vulkan/GL）。
-//! 纯 CPU 光栅化器（`y901-render::SoftBackend`）在小窗口下完全够用，
-//! 且与 Windows 的 `--force-soft` 路径是**同一份代码**——渲染结果天然一致。
-//!
-//! 光栅器现在住在 [`X11Window`] 里（`soft` 字段），`WindowBackend::relayout/render`
-//! 直接驱动它；本文件不再持有第二份软后端。
+//! 窗口内始终持有一份纯 CPU 光栅化器（`y901-render::SoftBackend`，见
+//! [`crate::window::X11Window`] 的 `soft` 字段），它在 EGL/GLES3 不可用、`Y901_FORCE_SOFT`
+//! 被设置或 GPU 提交失败时承担完整上屏；与 Windows 的软渲染路径是同一份代码。
+//! 可用时窗口优先使用可选的 EGL/GLES3 场景后端（`X11Window::gpu`），初始化或
+//! 提交失败会记录诊断并回退 CPU，因此 GPU 不是硬依赖。
 
 use y901_render::soft::SoftBackend;
 use y901_render::MyFontEngine;
@@ -35,6 +35,118 @@ use crate::window::X11Window;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+
+#[cfg(target_os = "linux")]
+type FontLocatorCache = std::rc::Rc<std::cell::RefCell<crate::font_locator::LinuxFontLocator>>;
+#[cfg(not(target_os = "linux"))]
+type FontLocatorCache = ();
+
+fn new_font_locator_cache() -> FontLocatorCache {
+    #[cfg(target_os = "linux")]
+    {
+        std::rc::Rc::new(std::cell::RefCell::new(
+            crate::font_locator::LinuxFontLocator::new(),
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        ()
+    }
+}
+
+fn platform_font_policy() -> y901_ui::FontPolicy {
+    y901_ui::FontPolicy::with_fallback(y901_ui::FontFallback::new(
+        [
+            "DejaVu Sans",
+            "Noto Sans",
+            "Noto Sans Arabic",
+            "Noto Sans Hebrew",
+            "Noto Sans Devanagari",
+            "Noto Sans Thai",
+            "Noto Sans CJK SC",
+            "Noto Sans CJK JP",
+            "Noto Sans CJK KR",
+            "Noto Sans CJK TC",
+            "Noto Sans Symbols",
+            "Noto Sans Symbols 2",
+            "Noto Emoji",
+            "Symbola",
+            "Liberation Sans",
+            "WenQuanYi Zen Hei",
+            "Droid Sans Fallback",
+        ]
+        .into_iter()
+        .map(y901_ui::FontFamily::new),
+    ))
+}
+
+fn build_self_engine(
+    context: &y901_render::backend_font::FontContext,
+    family: &str,
+    size_px: f32,
+    cell: Size,
+    refresh_catalog: bool,
+    locator_cache: &FontLocatorCache,
+) -> Result<MyFontEngine, String> {
+    let requested = y901_ui::FontFamily::new(family);
+    let policy = context.policy();
+    let mut selected = Vec::with_capacity(1 + policy.fallback().len());
+    selected.push(requested.clone());
+    selected.extend(policy.fallback().families().iter().cloned());
+
+    #[cfg(target_os = "linux")]
+    {
+        if refresh_catalog || context.catalog().is_empty() {
+            let mut locator = locator_cache.borrow_mut();
+            if let Err(error) =
+                locator.refresh_system_for_families(&selected, context, refresh_catalog)
+            {
+                eprintln!("[y901] Linux 系统字体目录刷新失败，将尝试旧字体路径：{error}");
+            }
+        }
+        match MyFontEngine::from_font_context(
+            context,
+            &requested,
+            y901_ui::FontWeight::NORMAL,
+            y901_ui::FontStyle::Normal,
+            size_px,
+            cell,
+        ) {
+            Ok(engine) => return Ok(engine),
+            Err(error) => {
+                eprintln!("[y901] Linux 字体目录无可用候选，回退旧字体路径：{error}");
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (refresh_catalog, locator_cache, &selected);
+
+    let primary = y901_render::resolve_font_path(family);
+    let mut engine = MyFontEngine::new(y901_render::load_font(&primary)?, size_px, cell)?
+        .with_font_selection(
+            requested,
+            y901_ui::FontWeight::NORMAL,
+            y901_ui::FontStyle::Normal,
+        );
+    let mut registered = 0usize;
+    for path in y901_render::platform_fallback_paths() {
+        if path == primary {
+            continue;
+        }
+        if let Ok(bytes) = y901_render::load_font(&path) {
+            if engine.push_fallback(bytes) {
+                registered += 1;
+            }
+        }
+    }
+    if registered > 0 {
+        eprintln!("[y901] 已注册 {registered} 个回退字体面（复杂文本用）");
+    }
+    engine
+        .rebind_font_context(context.identity())
+        .map_err(|error| format!("字体上下文绑定失败：{error}"))?;
+    Ok(engine)
+}
 
 #[cfg(feature = "desktop-debug")]
 fn mark_debug_ui_thread(
@@ -175,40 +287,31 @@ fn build_soft(
     dpi_scale: f32,
     font: &y901_runtime::FontConfig,
     theme: Option<y901_ui::theme::Theme>,
+    locator_cache: &FontLocatorCache,
+    rescan_fonts: bool,
 ) -> Result<SoftBackend, String> {
     let physical_font = (font.size() * dpi_scale).max(1.0);
     let (cw, ch) = y901_render::cell_metrics_for(physical_font);
     let cell = Size::new(cw, ch);
-    // **注册平台默认回退面**：主字体常常缺阿拉伯/印度语系字形，
-    // 由 `GlyphKey.face` 指向的第二个字体出图（见渲染层的回退链说明）。
-    // 找不到任何回退字体不算错误：只是复杂文本会退化成 .notdef。
-    let mut engine = MyFontEngine::new(
-        y901_render::load_font(&y901_render::resolve_font_path(font.family()))?,
+    let font_context = y901_render::backend_font::FontContext::with_policy(platform_font_policy())
+        .map_err(|error| format!("字体上下文初始化失败：{error}"))?;
+    let engine = build_self_engine(
+        &font_context,
+        font.family(),
         physical_font,
         cell,
-    )?
-    .with_font_selection(
-        y901_ui::FontFamily::new(font.family()),
-        y901_ui::FontWeight::NORMAL,
-        y901_ui::FontStyle::Normal,
-    );
-    let primary = y901_render::resolve_font_path(font.family());
-    let mut registered = 0usize;
-    for path in y901_render::platform_fallback_paths() {
-        if path == primary {
-            continue; // 主字体自己不用当回退面
-        }
-        if let Ok(bytes) = y901_render::load_font(&path) {
-            if engine.push_fallback(bytes) {
-                registered += 1;
-            }
-        }
-    }
-    if registered > 0 {
-        eprintln!("[y901] 已注册 {registered} 个回退字体面（复杂文本用）");
-    }
+        rescan_fonts,
+        locator_cache,
+    )?;
     let engine: Box<dyn y901_render::FontEngine> = Box::new(engine);
-    let mut soft = SoftBackend::new(width.max(1), height.max(1), engine, cell, theme)?;
+    let mut soft = SoftBackend::new_with_font_context(
+        width.max(1),
+        height.max(1),
+        engine,
+        cell,
+        theme,
+        font_context,
+    )?;
     // 把缩放注入软后端：`TextMetrics::scale()` 与 per-text 字号都靠它。
     soft.set_dpi_scale(dpi_scale);
     Ok(soft)
@@ -287,12 +390,15 @@ fn create_configured_window(options: &Options) -> Result<ConfiguredWindow, Strin
     // 字形引擎：Linux 上只有自研引擎（没有 DirectWrite）。
     // 字号同样要乘 `dpi_scale`：引擎按**物理像素**光栅化，逻辑字号由 UI 层消费。
     let font = options.font_ref().cloned().unwrap_or_default();
+    let locator_cache = new_font_locator_cache();
     let soft = build_soft(
         width as u32,
         height as u32,
         dpi_scale,
         &font,
         options.theme_ref().cloned(),
+        &locator_cache,
+        true,
     )?;
 
     let mut window = X11Window::create_with_attributes(
@@ -313,8 +419,9 @@ fn create_configured_window(options: &Options) -> Result<ConfiguredWindow, Strin
     {
         let popup_font = font.clone();
         let popup_theme = options.theme_ref().cloned();
+        let popup_locator = locator_cache.clone();
         window.set_soft_factory(Box::new(move |w, h, scale| {
-            build_soft(w, h, scale, &popup_font, popup_theme)
+            build_soft(w, h, scale, &popup_font, popup_theme, &popup_locator, false)
         }));
     }
 
@@ -324,11 +431,20 @@ fn create_configured_window(options: &Options) -> Result<ConfiguredWindow, Strin
         let logical = configured_size;
         let font = font.clone();
         let theme = options.theme_ref().cloned();
+        let rescale_locator = locator_cache.clone();
         window.set_rescale_factory(
             dpi_scale,
             Box::new(move |scale: f32| {
                 let (w, h) = crate::window::x11_dip_size(logical, scale)?;
-                build_soft(w as u32, h as u32, scale, &font, theme)
+                build_soft(
+                    w as u32,
+                    h as u32,
+                    scale,
+                    &font,
+                    theme,
+                    &rescale_locator,
+                    false,
+                )
             }),
         );
     }
@@ -734,6 +850,26 @@ mod options_tests {
             std::time::Duration::from_millis(550),
             "X11 Runtime 必须把 XSettings 双击间隔注入 UiTree"
         );
+    }
+}
+
+#[cfg(test)]
+mod platform_policy_tests {
+    use super::platform_font_policy;
+    use y901_ui::FontFamily;
+
+    #[test]
+    fn production_policy_is_deterministic_and_prioritizes_latin_then_cjk() {
+        let policy = platform_font_policy();
+        let families = policy.fallback().families();
+        assert!(
+            families.len() >= 12,
+            "Linux production policy must provide a broad deterministic fallback list"
+        );
+        assert_eq!(families.first(), Some(&FontFamily::new("DejaVu Sans")));
+        assert!(families.contains(&FontFamily::new("Noto Sans CJK SC")));
+        assert!(families.contains(&FontFamily::new("Noto Emoji")));
+        assert_eq!(policy, platform_font_policy());
     }
 }
 

@@ -1,7 +1,7 @@
 //! 声明式应用层。
 //!
-//! 这一层把 retained-mode 的 [`Widget`](y901_ui::Widget) /
-//! [`UiTree`](y901_ui::UiTree) 包装成更常见的 `App + Msg + Element` 结构：
+//! 这一层把 retained-mode 的 [`Widget`] / [`UiTree`] 包装成更常见的
+//! `App + Msg + Element` 结构：
 //!
 //! ```
 //! use y901::app::{button, column, text, App, AppHost, Cx, Element};
@@ -53,25 +53,36 @@
 //! # ID
 //!
 //! - 显式 [`Element::id`] 优先；
-//! - 否则 [`Element::key`] 生成 `父路径#key`；
+//! - 否则 [`Element::key`] 生成 `父路径#key`；key 中的 `%`、`#`、`/`
+//!   会转义为 `%25`、`%23`、`%2F`，因此 `key("a/0")` 与“父 key `a` 的第 0 个
+//!   子节点”不会碰撞；
 //! - 否则按树路径生成 `app`、`app/0`、`app/0/1` 这类稳定 ID。
 //!
 //! 同一棵树内的有效 ID 必须唯一。按钮与可编辑控件的命令名使用有效 ID。
 //! key 会在重建时按有效 ID 迁移控件状态；未设置 key 的列表项只按位置路径识别，
-//! 重排后会串状态，v1 不保证这种场景。
+//! 重排后会串状态，v1 不保证这种场景。key 只在同一父路径下有效：把同一 key
+//! 移到另一个父容器下会得到不同的有效 ID，不会继承旧状态。
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use y901_runtime::session::{SessionHandle, WindowId};
+use y901_runtime::task::{JoinHandle, TaskRuntime, TaskSpawner};
 use y901_ui::{
-    Align, Axis, Command, Edges, Flex, FlexItem, Json, Justify, Rect, RenderCtx, UiTree, Widget,
+    Align, Axis, Command, Edges, EventResult, Flex, FlexItem, Json, Justify, Rect, RenderCtx,
+    UiEvent, UiTree, Widget,
 };
 use y901_widgets::{
     Button, Checkbox, ComboBox, ListView, NumberInput, ProgressBar, RadioGroup, ScrollView, Slider,
     Spinner, Switch, Table, Tabs, TextArea, TextInput, TextLabel, TreeView,
 };
+
+pub use y901_runtime::task::{JoinError, TaskId};
+pub use y901_ui::signal::{Signal, Subscription};
+pub use y901_ui::state::State;
 
 mod handle;
 
@@ -110,11 +121,122 @@ pub trait App: 'static {
     /// 必须在这里同步保存业务状态、停止后台任务；不要依赖消息队列或下一次重绘。
     fn on_session_end(&mut self, _cx: &mut Cx<Self::Msg>) {}
 
+    /// 窗口失去前台活动状态（例如切到其他应用、被最小化）。
+    ///
+    /// 若界面需要反映活动状态，请在钩子内调用 [`Cx::request_redraw`] 或投递消息。
+    fn on_background(&mut self, _cx: &mut Cx<Self::Msg>) {}
+
+    /// 窗口重新进入前台活动状态。
+    fn on_foreground(&mut self, _cx: &mut Cx<Self::Msg>) {}
+
+    /// 应用/窗口被挂起（系统休眠、浏览器页面隐藏等）。
+    ///
+    /// 挂起与前后台是独立状态轴；钩子内应停止非必要的定时刷新，但不要假设
+    /// 进程一定存活，持久化仍应放在 [`App::on_session_end`] / [`App::on_shutdown`]。
+    fn on_suspend(&mut self, _cx: &mut Cx<Self::Msg>) {}
+
+    /// 应用/窗口从挂起中恢复。
+    fn on_resume(&mut self, _cx: &mut Cx<Self::Msg>) {}
+
+    /// 应用宿主即将释放时调用一次。
+    ///
+    /// 运行时在关闭获批、会话结束、强制关闭、会话 Abort 或 panic 收尾路径上
+    /// 调用；正常路径保证在最终 Tick 和命令收尾之后、后台任务被取消之前触发。
+    /// 可用它释放应用自有资源。不要在这里依赖下一次渲染或阻塞等待后台任务。
+    fn on_shutdown(&mut self, _cx: &mut Cx<Self::Msg>, _reason: ShutdownReason) {}
+
     /// 处理一条消息。
     fn update(&mut self, msg: Self::Msg, cx: &mut Cx<Self::Msg>);
 
     /// 根据当前业务状态生成界面。
     fn view(&self) -> Element<Self::Msg>;
+
+    /// 观察一条原始 UI 事件（在控件树分发**之前**调用）。
+    ///
+    /// 用途：需要窗口级快捷键、全局拖放协调或诊断的应用可以在不包裹每个控件
+    /// 的前提下看到指针/键盘/文本/滚动/焦点事件。控件树仍会照常收到同一条事件。
+    ///
+    /// 返回 [`EventResult::Handled`] 只表示"应用已处理"——它**不会**阻止控件树
+    /// 分发；需要阻止控件时应在自定义控件里消费事件。默认忽略。
+    ///
+    /// 副作用：可以调用 `cx.send` / `cx.request_redraw`；消息在本帧后续
+    /// `idle` 中处理，因此不会在事件派发中途重入重建界面。
+    fn on_event(&mut self, _event: &UiEvent, _cx: &mut Cx<Self::Msg>) -> EventResult {
+        EventResult::Ignored
+    }
+
+    /// 观察窗口级事件：移动、最小化/最大化状态、DPI 缩放变化。
+    ///
+    /// 与输入事件分开：窗口事件不参与命中测试，也不会进入 [`UiTree`] 的
+    /// 捕获/冒泡链。平台没有上报的信息不会伪造（例如 X11 无 DPI 来源时
+    /// 不会产生 [`y901_runtime::WindowEvent::ScaleChanged`]）。
+    ///
+    /// 与 [`App::on_event`] 一样，本钩子在帧内同步调用；需要改界面时请调用
+    /// [`Cx::request_redraw`] 或投递消息，让重建发生在随后的 `idle`，不要在
+    /// 这里同步操作控件树。
+    fn on_window_event(&mut self, _event: y901_runtime::WindowEvent, _cx: &mut Cx<Self::Msg>) {}
+}
+
+/// 应用宿主关闭的原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShutdownReason {
+    /// [`App::on_close_request`] 批准了关闭请求。
+    CloseApproved,
+    /// 操作系统会话结束（[`App::on_session_end`] 之后）。
+    SessionEnd,
+    /// 运行时强制关闭、会话 Abort、panic 收尾或宿主被直接丢弃。
+    ForcedOrAbort,
+}
+
+/// 应用层可用的窗口句柄。
+///
+/// 这是 [`WindowId`] + [`SessionHandle`] 的轻量封装，让业务代码不必同时记住
+/// "窗口 id 从哪来、会话句柄放哪"。它**不暴露平台窗口句柄**（HWND / XID /
+/// canvas），也不提供同步窗口操作：所有请求都入队，结果通过
+/// [`y901_runtime::session::SessionEvent`] 异步观察。
+///
+/// 单窗口 [`run_app`] 没有会话，因此 `Cx::window()` 返回 `None`；
+/// 通过 [`run_app_session`] / [`run_app_session_with_handle`] 或多窗口工厂
+/// 启动时才有值。
+#[derive(Clone, Debug)]
+pub struct Window {
+    id: WindowId,
+    session: SessionHandle,
+}
+
+impl Window {
+    /// 由会话身份构造窗口句柄。
+    pub fn new(id: WindowId, session: SessionHandle) -> Self {
+        Self { id, session }
+    }
+
+    /// 稳定的窗口 id（会话内身份，不是线程下标或平台句柄）。
+    pub fn id(&self) -> WindowId {
+        self.id
+    }
+
+    /// 共享会话句柄。
+    pub fn session(&self) -> &SessionHandle {
+        &self.session
+    }
+
+    /// 请求关闭本窗口（仍可被 `App::on_close_request` 否决）。
+    pub fn close(&self) -> Result<(), y901_runtime::session::SessionError> {
+        self.session.close(self.id)
+    }
+
+    /// 请求把本窗口带到前台。
+    pub fn focus(&self) -> Result<(), y901_runtime::session::SessionError> {
+        self.session.focus(self.id)
+    }
+
+    /// 增量更新本窗口的位置/尺寸约束/可缩放性。
+    pub fn update(
+        &self,
+        attributes: y901_runtime::WindowAttributes,
+    ) -> Result<(), y901_runtime::session::SessionError> {
+        self.session.update_window(self.id, attributes)
+    }
 }
 
 /// 应用上下文。
@@ -125,21 +247,85 @@ pub struct Cx<M> {
     messages: VecDeque<M>,
     dirty: bool,
     external: Arc<Mutex<ExternalState<M>>>,
+    invalidation: y901_ui::signal::Invalidation,
+    /// 状态失效钩子读取的唤醒器槽位（与 `external.waker` 同步）。
+    waker_slot: Arc<Mutex<Option<Arc<dyn y901_runtime::Waker>>>>,
     exit_requested: Arc<AtomicBool>,
     focus_request: Option<Option<String>>,
     theme_request: Option<y901_ui::theme::Theme>,
+    tasks: TaskSpawner,
+    window: Option<WindowContext>,
+}
+
+struct WindowContext {
+    id: WindowId,
+    session: SessionHandle,
 }
 
 impl<M> Cx<M> {
-    fn new() -> Self {
+    fn new(tasks: TaskSpawner) -> Self {
+        let external = Arc::new(Mutex::new(ExternalState::new()));
+        let invalidation = y901_ui::signal::Invalidation::new();
+        // 应用层没有 UiTree 的每帧 drain：状态一写入就唤醒事件循环，
+        // 下一次 `Host::idle` 再统一转成重建请求。钩子只在队列从空变非空
+        // 时触发，因此高频写入不会放大成高频唤醒。
+        // 只捕获唤醒器槽位，不把整个 `ExternalState<M>` 拖进闭包：后者需要
+        // `M: 'static`，而 `Cx` 本身不强制这个约束。
+        let waker_slot = Arc::new(Mutex::new(None::<Arc<dyn y901_runtime::Waker>>));
+        let slot = Arc::clone(&waker_slot);
+        invalidation.set_wake_hook(Some(std::rc::Rc::new(move || {
+            let waker = slot.lock().ok().and_then(|slot| slot.clone());
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        })));
         Self {
             messages: VecDeque::new(),
             dirty: false,
-            external: Arc::new(Mutex::new(ExternalState::new())),
+            external,
+            invalidation,
+            waker_slot,
             exit_requested: Arc::new(AtomicBool::new(false)),
             focus_request: None,
             theme_request: None,
+            tasks,
+            window: None,
         }
+    }
+
+    fn new_in_session(tasks: TaskSpawner, window_id: WindowId, session: SessionHandle) -> Self {
+        let mut cx = Self::new(tasks);
+        cx.window = Some(WindowContext {
+            id: window_id,
+            session,
+        });
+        cx
+    }
+
+    /// 当前窗口的会话身份；普通单窗口 [`run_app`] 启动时返回 `None`。
+    ///
+    /// 通过 [`run_app_session`] / [`run_app_session_with_handle`] 或多窗口工厂创建时，
+    /// 返回稳定的 [`WindowId`]。该 id 是会话内身份，不是线程下标或平台句柄。
+    pub fn window_id(&self) -> Option<WindowId> {
+        self.window.as_ref().map(|window| window.id)
+    }
+
+    /// 当前窗口所属的会话句柄；普通单窗口 [`run_app`] 启动时返回 `None`。
+    ///
+    /// 应用可用它请求打开、关闭或聚焦其他窗口，以及退出整个会话。句柄不暴露平台
+    /// 窗口句柄；跨窗口状态与焦点策略仍由应用自行协调。
+    pub fn session(&self) -> Option<&SessionHandle> {
+        self.window.as_ref().map(|window| &window.session)
+    }
+
+    /// 当前窗口的应用层句柄；普通单窗口 [`run_app`] 启动时返回 `None`。
+    ///
+    /// 与分别调用 [`Cx::window_id`] + [`Cx::session`] 等价，但把两者绑成一个
+    /// 值，便于在 `update` 里保存或传给辅助函数。
+    pub fn window(&self) -> Option<Window> {
+        self.window
+            .as_ref()
+            .map(|window| Window::new(window.id, window.session.clone()))
     }
 
     /// 获取可克隆、可发送到后台线程的消息句柄。
@@ -153,11 +339,76 @@ impl<M> Cx<M> {
         CxHandle::new(Arc::clone(&self.external))
     }
 
+    /// 提交一个异步任务到应用级任务运行时。
+    ///
+    /// future 在线程池中运行（`wasm32` 上由宿主帧循环协作驱动），不会拿到
+    /// `UiTree` 或 `Host`。任务需要更新界面时，应通过 [`Cx::handle`] 返回的
+    /// [`CxHandle`] 把消息投递回 UI 线程，由 `App::update` 统一修改状态。
+    ///
+    /// 返回的 [`JoinHandle`] 可等待结果或取消任务；丢弃句柄会让任务继续运行
+    /// （detach）。应用关闭获批或收到 `on_session_end` 时，宿主会自动关闭
+    /// 任务运行时并取消仍活跃的任务。
+    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.tasks.spawn(future)
+    }
+
+    /// 获取可克隆、可跨线程使用的任务提交句柄。
+    ///
+    /// 句柄共享应用的任务运行时：调用 [`TaskSpawner::shutdown`] 会关闭运行时的
+    /// 整个任务集，因此普通业务代码优先使用 [`Cx::spawn`] 或
+    /// [`Cx::cancel_all_tasks`]。
+    pub fn task_spawner(&self) -> TaskSpawner {
+        self.tasks.clone()
+    }
+
+    /// 取消当前全部活跃任务，但保持任务运行时可用。
+    pub fn cancel_all_tasks(&self) {
+        self.tasks.cancel_all();
+    }
+
+    /// 当前仍在运行或等待中的任务数量。
+    pub fn active_tasks(&self) -> usize {
+        self.tasks.active_tasks()
+    }
+
     /// 请求在下次 `Host::idle` 中重建界面。
     ///
     /// [`Cx::send`] 已默认调用它；只有不经过消息队列的状态变更才需要显式调用。
     pub fn request_redraw(&mut self) {
         self.dirty = true;
+    }
+
+    /// 声明一份与 owner 绑定的应用状态。
+    ///
+    /// 返回的 [`State<T>`] 在值真正变化时把 owner 推进应用层失效队列；下一次
+    /// `Host::idle` 会据此重建 view。它适合"状态由 `App` 持有、`view()` 只读"
+    /// 的场景：不需要为每次变化手写一条消息。
+    ///
+    /// 与 retained-mode 的 `UiTree::use_state` 语义一致，但 owner 只是应用层
+    /// 的标脏键，不要求对应真实控件 id。
+    pub fn use_state<T: Clone + PartialEq + 'static>(
+        &self,
+        owner: impl Into<String>,
+        initial: T,
+    ) -> State<T> {
+        State::new(owner, initial, self.invalidation.clone())
+    }
+
+    /// 新建一个可观察信号，供多个 [`State`] / 订阅者共享。
+    ///
+    /// 信号本身不绑定 owner：需要驱动 view 重建时，用
+    /// [`Signal::subscribe`] 把 owner 订阅到 [`Cx::invalidation`] 队列上。
+    pub fn signal<T: Clone + 'static>(&self, initial: T) -> Signal<T> {
+        Signal::new(initial)
+    }
+
+    /// 应用层失效队列句柄（给 [`Signal::subscribe`] / [`State::also_invalidate`] 用）。
+    pub fn invalidation(&self) -> y901_ui::signal::Invalidation {
+        self.invalidation.clone()
     }
 
     /// 请求关闭当前窗口。
@@ -221,6 +472,14 @@ impl<M> Cx<M> {
         std::mem::take(&mut self.dirty)
     }
 
+    /// 排空状态失效队列；有变化就请求重建。
+    fn drain_state_invalidation(&mut self) {
+        if !self.invalidation.is_empty() {
+            self.invalidation.clear();
+            self.dirty = true;
+        }
+    }
+
     fn take_exit_request(&self) -> bool {
         self.exit_requested.swap(false, Ordering::SeqCst)
     }
@@ -243,7 +502,10 @@ impl<M> Cx<M> {
     ) -> (bool, Option<Arc<dyn y901_runtime::Waker>>) {
         let mut external = lock_external(&self.external);
         let has_backlog = external.has_messages();
-        let previous = external.waker.replace(waker);
+        let previous = external.waker.replace(Arc::clone(&waker));
+        if let Ok(mut slot) = self.waker_slot.lock() {
+            *slot = Some(waker);
+        }
         (has_backlog, previous)
     }
 
@@ -551,7 +813,7 @@ impl<M: 'static> Element<M> {
         let id = if let Some(id) = self.id.as_deref() {
             id.to_string()
         } else if let Some(key) = self.key.as_deref() {
-            format!("{parent_path}#{key}")
+            format!("{parent_path}#{}", encode_key_component(key))
         } else if let Some(index) = slot {
             format!("{parent_path}/{index}")
         } else {
@@ -1385,6 +1647,8 @@ pub fn spacer<M: 'static>(px: f32) -> Element<M> {
     Element::custom(move |id| Box::new(Flex::row(id).flex_item(FlexItem::width(width))))
 }
 
+type SignalWakeHook = (Arc<dyn y901_runtime::Waker>, std::rc::Rc<dyn Fn()>);
+
 /// 声明式应用宿主。
 ///
 /// 它实现 [`Host`](y901_runtime::Host)，负责消息队列、命令路由与整树重建。
@@ -1392,9 +1656,20 @@ pub struct AppHost<A: App> {
     app: A,
     cx: Cx<A::Msg>,
     registry: CommandRegistry<A::Msg>,
+    tasks: TaskRuntime,
+    active: bool,
+    suspended: bool,
+    shutdown_notified: bool,
+    shutdown_reason: ShutdownReason,
+    /// 已安装到 `UiTree` 失效队列上的 Signal/State 唤醒钩子。
+    ///
+    /// 缓存 `(Waker, Rc<dyn Fn()>)`：waker 未变时每帧只做一次 `Rc::clone` 赋值，
+    /// 不重新分配闭包；waker 变化（`attach_waker` 再次注入）时重建钩子。
+    signal_wake_hook: Option<SignalWakeHook>,
 }
 
 const INIT_MESSAGE_MAX_ROUNDS: usize = 64;
+const TASK_POLL_BUDGET: usize = 256;
 
 impl<A: App> AppHost<A> {
     /// 构造应用宿主与首棵控件树。
@@ -1402,13 +1677,43 @@ impl<A: App> AppHost<A> {
     /// 先调用 `App::init`，反复处理初始化阶段投递的消息直到队列为空，再调用
     /// `App::view` 构建首帧。初始化消息超过 64 轮未清空会 panic，避免自触发
     /// 消息循环在首帧前无限运行。返回的树可直接交给运行时。
-    pub fn new(mut app: A) -> (Self, UiTree) {
-        let mut cx = Cx::new();
+    pub fn new(app: A) -> (Self, UiTree) {
+        Self::new_with_context(app, None)
+    }
+
+    /// 在应用会话的指定窗口内构造宿主与首棵控件树。
+    ///
+    /// 行为与 [`AppHost::new`] 相同，但 `Cx::window_id()` 返回 `window_id`，
+    /// `Cx::session()` 返回传入的会话句柄。通常由 [`run_app_session`] 的窗口
+    /// 工厂调用；需要自行组合 [`y901_runtime::PlatformRuntime::run_session`] 时
+    /// 也可以直接使用。
+    pub fn new_in_session(window_id: WindowId, session: SessionHandle, app: A) -> (Self, UiTree) {
+        Self::new_with_context(
+            app,
+            Some(WindowContext {
+                id: window_id,
+                session,
+            }),
+        )
+    }
+
+    fn new_with_context(mut app: A, window: Option<WindowContext>) -> (Self, UiTree) {
+        let tasks = TaskRuntime::new();
+        let mut cx = match window {
+            Some(window) => Cx::new_in_session(tasks.spawner(), window.id, window.session),
+            None => Cx::new(tasks.spawner()),
+        };
         app.init(&mut cx);
         let mut host = Self {
             app,
             cx,
             registry: CommandRegistry::default(),
+            tasks,
+            active: true,
+            suspended: false,
+            shutdown_notified: false,
+            shutdown_reason: ShutdownReason::ForcedOrAbort,
+            signal_wake_hook: None,
         };
         host.drain_init_messages();
         let _ = host.cx.take_dirty();
@@ -1433,20 +1738,30 @@ impl<A: App> AppHost<A> {
     }
 
     fn build_tree(&mut self) -> UiTree {
-        let tree = UiTree::new(self.build_root());
+        let (root, registry) = self.build_root();
+        self.registry = registry;
+        let tree = UiTree::new(root);
         Self::assert_unique_ids(&tree);
         tree
     }
 
-    fn build_root(&mut self) -> Box<dyn Widget> {
+    /// 构建新树及其命令表，但**不提交**到宿主。
+    ///
+    /// 调用方必须先完成重复 id 等结构预检，再把命令表写回 `self.registry`；
+    /// 这样预检失败（panic）时旧树与旧命令表仍然配对，不会出现“旧树 +
+    /// 新 registry”的半提交状态。
+    fn build_root(&mut self) -> (Box<dyn Widget>, CommandRegistry<A::Msg>) {
         let element = self.app.view();
         let mut registry = CommandRegistry::default();
         let root = element.into_widget("app", None, &mut registry);
-        self.registry = registry;
-        root
+        (root, registry)
     }
 
     fn pump(&mut self, tree: &mut UiTree) {
+        self.sync_signal_waker(tree);
+        if self.tasks.drive_ready(TASK_POLL_BUDGET) {
+            self.cx.wake_external();
+        }
         let batch = self.cx.take_external_batch();
         if batch.redraw {
             self.cx.request_redraw();
@@ -1460,12 +1775,25 @@ impl<A: App> AppHost<A> {
             self.app.update(msg, &mut self.cx);
         }
 
+        // `State` / `Signal` 的写入不经过消息队列，也不产生 `EventResult`；
+        // 在这里统一把失效转成"重建 view"。
+        self.cx.drain_state_invalidation();
+
         if self.cx.take_dirty() {
             let states = tree.save_widget_states();
-            let root = self.build_root();
-            let _ = tree.replace_root(root);
-            Self::assert_unique_ids(tree);
-            tree.restore_widget_states(states);
+            let (root, registry) = self.build_root();
+            // **先预检再替换**：重复 id 必须在改动旧树之前失败，否则 panic
+            // 会把正在显示的树破坏成半成品。状态在挂载后、恢复焦点前迁移，
+            // 这样控件收到 `Focus(true)` 时看到的是恢复后的内部状态。
+            let duplicates = UiTree::duplicate_ids_in(root.as_ref());
+            assert!(
+                duplicates.is_empty(),
+                "y901::app 要求树内唯一 id；发现重复 id：{}",
+                duplicates.join(", ")
+            );
+            // 预检通过才提交命令表：重复 id 触发 panic 时旧树仍与旧命令表匹配。
+            self.registry = registry;
+            let _ = tree.replace_root_with_widget_states(root, states);
             tree.invalidate_all();
         }
 
@@ -1474,6 +1802,30 @@ impl<A: App> AppHost<A> {
         }
 
         self.apply_pending_focus(tree);
+    }
+
+    /// 把当前事件循环 `Waker` 接到树的响应式失效队列上。
+    ///
+    /// Signal/State 变化只写 UI 线程本地的失效集合；没有这个钩子时，若变化
+    /// 不经过事件/消息，宿主无法从 `EventResult` 得知需要重排，只能等下一次
+    /// 轮询。钩子只在队列从空变非空时调用 `waker.wake()`。
+    fn sync_signal_waker(&mut self, tree: &mut UiTree) {
+        let Some(waker) = lock_external(&self.cx.external).waker.clone() else {
+            return;
+        };
+        let up_to_date = self
+            .signal_wake_hook
+            .as_ref()
+            .map(|(installed, _)| Arc::ptr_eq(installed, &waker))
+            .unwrap_or(false);
+        if !up_to_date {
+            let wake = Arc::clone(&waker);
+            let hook: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || wake.wake());
+            self.signal_wake_hook = Some((waker, hook));
+        }
+        if let Some((_, hook)) = &self.signal_wake_hook {
+            tree.set_wake_hook(Some(std::rc::Rc::clone(hook)));
+        }
     }
 
     fn apply_pending_focus(&mut self, tree: &mut UiTree) {
@@ -1494,6 +1846,16 @@ impl<A: App> AppHost<A> {
             duplicates.join(", ")
         );
     }
+
+    fn begin_shutdown(&mut self, reason: ShutdownReason) {
+        if self.shutdown_notified {
+            return;
+        }
+        self.shutdown_notified = true;
+        self.shutdown_reason = reason;
+        self.app.on_shutdown(&mut self.cx, reason);
+        self.tasks.shutdown();
+    }
 }
 
 impl<A: App> y901_runtime::Host for AppHost<A> {
@@ -1501,7 +1863,16 @@ impl<A: App> y901_runtime::Host for AppHost<A> {
         self.pump(tree);
     }
 
+    fn event(&mut self, _tree: &mut UiTree, ev: &UiEvent) -> EventResult {
+        self.app.on_event(ev, &mut self.cx)
+    }
+
+    fn on_window_event(&mut self, _tree: &mut UiTree, event: y901_runtime::WindowEvent) {
+        self.app.on_window_event(event, &mut self.cx);
+    }
+
     fn attach_waker(&mut self, waker: Arc<dyn y901_runtime::Waker>) {
+        self.tasks.attach_waker(Arc::clone(&waker));
         let (has_backlog, previous) = self.cx.install_waker(Arc::clone(&waker));
         drop(previous);
         if has_backlog {
@@ -1514,6 +1885,10 @@ impl<A: App> y901_runtime::Host for AppHost<A> {
         let _ = self.cx.take_exit_request();
         if !approved {
             self.pump(tree);
+        } else if !self.shutdown_notified {
+            // 只记录原因；真正的 on_shutdown/task 取消由 runtime 在最终 Tick
+            // 与命令收尾之后调用 Host::on_shutdown 时统一执行。
+            self.shutdown_reason = ShutdownReason::CloseApproved;
         }
         approved
     }
@@ -1528,6 +1903,46 @@ impl<A: App> y901_runtime::Host for AppHost<A> {
 
     fn on_session_end(&mut self, _tree: &mut UiTree, _info: y901_runtime::SessionEndInfo) {
         self.app.on_session_end(&mut self.cx);
+        if !self.shutdown_notified {
+            self.shutdown_reason = ShutdownReason::SessionEnd;
+        }
+    }
+
+    fn on_lifecycle(&mut self, tree: &mut UiTree, event: y901_runtime::LifecycleEvent) {
+        match event {
+            y901_runtime::LifecycleEvent::Activated => {
+                if !self.active {
+                    self.active = true;
+                    self.app.on_foreground(&mut self.cx);
+                }
+            }
+            y901_runtime::LifecycleEvent::Deactivated => {
+                // 失活后平台不再保证继续投递 Move/Up；先结束树内指针手势，
+                // 避免控件停在“永远按着”的状态。重复事件幂等。
+                let _ = tree.notify_pointer_capture_lost();
+                if self.active {
+                    self.active = false;
+                    self.app.on_background(&mut self.cx);
+                }
+            }
+            y901_runtime::LifecycleEvent::Suspended => {
+                let _ = tree.notify_pointer_capture_lost();
+                if !self.suspended {
+                    self.suspended = true;
+                    self.app.on_suspend(&mut self.cx);
+                }
+            }
+            y901_runtime::LifecycleEvent::Resumed => {
+                if self.suspended {
+                    self.suspended = false;
+                    self.app.on_resume(&mut self.cx);
+                }
+            }
+        }
+    }
+
+    fn on_shutdown(&mut self, _tree: &mut UiTree) {
+        self.begin_shutdown(self.shutdown_reason);
     }
 
     fn command(&mut self, tree: &mut UiTree, cmd: Command) -> bool {
@@ -1537,6 +1952,16 @@ impl<A: App> y901_runtime::Host for AppHost<A> {
         self.cx.send(msg);
         tree.invalidate_all();
         true
+    }
+}
+
+impl<A: App> Drop for AppHost<A> {
+    fn drop(&mut self) {
+        if !self.shutdown_notified && !std::thread::panicking() {
+            self.begin_shutdown(ShutdownReason::ForcedOrAbort);
+        } else {
+            self.tasks.shutdown();
+        }
     }
 }
 
@@ -1582,6 +2007,121 @@ where
             }),
         )
     }
+}
+
+/// 用当前平台运行时启动一个可动态管理窗口的声明式应用会话。
+///
+/// `initial` 是启动时的窗口列表；`make(WindowId, Options, SessionHandle)` 在对应
+/// 窗口线程内为每个窗口创建独立的 `App` 实例。每个窗口的 `Cx::window_id()` /
+/// `Cx::session()` 都指向该窗口自己的身份与共享会话句柄。应用可通过会话句柄在
+/// 运行期调用 `open` / `close` / `focus` / `quit`。
+///
+/// 与 [`run_app_many`] 相同，窗口之间不共享状态或控件树；跨窗口协调由应用自行
+/// 负责。Win32 / X11 支持运行期多窗口会话，默认后端返回 unsupported；wasm32
+/// 固定为单 page/canvas，本函数直接返回不支持错误。空 `initial` 需要主动开窗时
+/// 请使用 [`run_app_session_with_handle`]。
+pub fn run_app_session<A, F>(initial: Vec<y901_runtime::Options>, make: F) -> Result<(), String>
+where
+    A: App,
+    F: FnMut(WindowId, y901_runtime::Options, SessionHandle) -> A + Send + 'static,
+{
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (initial, make);
+        Err("run_app_session: Web 后端只支持单 canvas".to_string())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut runtime = crate::create_runtime();
+        run_app_session_on(runtime.as_mut(), initial, make)
+    }
+}
+
+/// 启动声明式应用会话，并把共享会话句柄交给启动协调回调。
+///
+/// `on_ready` 在初始窗口请求提交后同步调用一次，可用于从空窗口启动时主动
+/// `open` 一个窗口，或保存句柄做跨窗口协调。与
+/// [`y901_runtime::PlatformRuntime::run_session_with_handle`] 相同，回调内只能
+/// 同步提交请求，不能等待 `SessionEvent`，否则会与协调器自锁。
+pub fn run_app_session_with_handle<A, F, R>(
+    initial: Vec<y901_runtime::Options>,
+    make: F,
+    on_ready: R,
+) -> Result<(), String>
+where
+    A: App,
+    F: FnMut(WindowId, y901_runtime::Options, SessionHandle) -> A + Send + 'static,
+    R: FnOnce(SessionHandle) + 'static,
+{
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (initial, make, on_ready);
+        Err("run_app_session_with_handle: Web 后端只支持单 canvas".to_string())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut runtime = crate::create_runtime();
+        run_app_session_with_handle_on(runtime.as_mut(), initial, make, on_ready)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_app_session_on<R, A, F>(
+    runtime: &mut R,
+    initial: Vec<y901_runtime::Options>,
+    make: F,
+) -> Result<(), String>
+where
+    R: y901_runtime::PlatformRuntime + ?Sized,
+    A: App,
+    F: FnMut(WindowId, y901_runtime::Options, SessionHandle) -> A + Send + 'static,
+{
+    runtime.run_session(initial, app_session_factory(make))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_app_session_with_handle_on<R, A, F, C>(
+    runtime: &mut R,
+    initial: Vec<y901_runtime::Options>,
+    make: F,
+    on_ready: C,
+) -> Result<(), String>
+where
+    R: y901_runtime::PlatformRuntime + ?Sized,
+    A: App,
+    F: FnMut(WindowId, y901_runtime::Options, SessionHandle) -> A + Send + 'static,
+    C: FnOnce(SessionHandle) + 'static,
+{
+    runtime.run_session_with_handle(initial, app_session_factory(make), Box::new(on_ready))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn app_session_factory<A, F>(mut make: F) -> y901_runtime::session::SessionWindowFactory
+where
+    A: App,
+    F: FnMut(WindowId, y901_runtime::Options, SessionHandle) -> A + Send + 'static,
+{
+    Box::new(move |window_id, options, session| {
+        let app = make(window_id, options, session.clone());
+        let (host, tree) = AppHost::new_in_session(window_id, session, app);
+        (Box::new(host), tree)
+    })
+}
+
+/// 转义自动 ID 中的 key 组件，避免 `#`/`/` 破坏路径分段语义。
+fn encode_key_component(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for ch in key.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '#' => out.push_str("%23"),
+            '/' => out.push_str("%2F"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 #[derive(Default)]

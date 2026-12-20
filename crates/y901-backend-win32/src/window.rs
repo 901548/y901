@@ -210,19 +210,21 @@ use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW,
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetWindowLongPtrW, IsIconic, IsWindow, IsZoomed, LoadCursorW, MsgWaitForMultipleObjectsEx,
-    PeekMessageW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
-    CW_USEDEFAULT, ENDSESSION_CLOSEAPP, ENDSESSION_CRITICAL, ENDSESSION_LOGOFF, GWLP_USERDATA,
-    HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENS, IDC_SIZEWE, MINMAXINFO, MSG,
-    PM_REMOVE, QS_ALLINPUT, SIZE_MINIMIZED, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, WA_INACTIVE,
-    WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_DROPFILES, WM_ENDSESSION, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NULL,
-    WM_PAINT, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_MAXIMIZEBOX,
-    WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
+    GetForegroundWindow, GetWindowLongPtrW, IsIconic, IsWindow, IsZoomed, LoadCursorW,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, RegisterClassExW, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, CREATESTRUCTW,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, ENDSESSION_CLOSEAPP, ENDSESSION_CRITICAL,
+    ENDSESSION_LOGOFF, GWLP_USERDATA, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
+    IDC_SIZENS, IDC_SIZEWE, MINMAXINFO, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+    PBT_APMSUSPEND, PM_REMOVE, QS_ALLINPUT, SIZE_MAXIMIZED, SIZE_MINIMIZED, SW_MAXIMIZE,
+    SW_RESTORE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CHAR,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_GETMINMAXINFO,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_POWERBROADCAST,
+    WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
+    WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
+    WS_THICKFRAME,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, MoveWindow, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
@@ -230,8 +232,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use y901_runtime::{
-    Options, RawEvent, SessionEndGuard, SessionEndInfo, WindowAttributes, WindowPosition,
-    WindowSize,
+    LifecycleEvent, Options, RawEvent, SessionEndGuard, SessionEndInfo, WindowAttributes,
+    WindowEvent, WindowPosition, WindowSize, WindowState,
 };
 use y901_ui::tree::MAX_NATIVE_POPUP_LAYERS;
 use y901_ui::{
@@ -397,6 +399,60 @@ struct WindowShared {
     session_end_guard: Option<SessionEndGuard>,
     /// 当前窗口属性；`WM_GETMINMAXINFO` 在消息回调里直接读取。
     window_attributes: WindowAttributes,
+    /// 最近一次上报给应用的窗口状态；只在真实转换时入队。
+    reported_window_state: WindowState,
+    /// 最近一次上报的客户区左上角（屏幕坐标，物理像素）。
+    ///
+    /// `None` 表示尚未观测到；`WM_MOVE` 在窗口创建/恢复期间可能重复发送同一坐标，
+    /// 去重后应用不会收到无意义的移动事件。
+    reported_window_pos: Option<(i32, i32)>,
+    /// 平台级激活 / 挂起状态。两条轴独立，只在真实转换时入队。
+    ///
+    /// 初始值与 `AppHost` 一致：窗口创建后视为 active、未 suspended。
+    lifecycle_state: PlatformLifecycleState,
+}
+
+/// 平台生命周期状态机。
+///
+/// 把去重逻辑放在 owner 级共享状态里，而不是依赖 `AppHost` 再吞一次重复事件：
+/// 重复的 `RawEvent` 仍会污染事件队列、调试计数和 Inspector 时间线。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlatformLifecycleState {
+    active: bool,
+    suspended: bool,
+}
+
+impl PlatformLifecycleState {
+    const fn new() -> Self {
+        Self {
+            active: true,
+            suspended: false,
+        }
+    }
+
+    fn set_active(&mut self, active: bool) -> Option<LifecycleEvent> {
+        if self.active == active {
+            return None;
+        }
+        self.active = active;
+        Some(if active {
+            LifecycleEvent::Activated
+        } else {
+            LifecycleEvent::Deactivated
+        })
+    }
+
+    fn set_suspended(&mut self, suspended: bool) -> Option<LifecycleEvent> {
+        if self.suspended == suspended {
+            return None;
+        }
+        self.suspended = suspended;
+        Some(if suspended {
+            LifecycleEvent::Suspended
+        } else {
+            LifecycleEvent::Resumed
+        })
+    }
 }
 
 impl WindowShared {
@@ -419,6 +475,9 @@ impl WindowShared {
             ime: ImeState::default(),
             session_end_guard: None,
             window_attributes: WindowAttributes::default(),
+            reported_window_state: WindowState::Normal,
+            reported_window_pos: None,
+            lifecycle_state: PlatformLifecycleState::new(),
         }
     }
 }
@@ -854,6 +913,53 @@ pub(crate) fn request_pointer_capture_lost(owner: HWND) {
     });
 }
 
+/// 更新 owner 的激活状态，并在真实转换时把生命周期事件排进该窗口队列。
+pub(crate) fn set_window_active(owner: HWND, active: bool) {
+    with_shared(owner, (), |shared| {
+        if let Some(event) = shared.lifecycle_state.set_active(active) {
+            shared.queue.push(RawEvent::Lifecycle { event });
+        }
+    });
+}
+
+/// 记录窗口状态，并在真实转换时排入一条 [`WindowEvent::StateChanged`]。
+///
+/// `WM_SIZE` 在拖拽缩放期间会连续发送 `SIZE_RESTORED`；只有状态真的变化才入队，
+/// 避免应用收到成百上千条重复通知。
+fn note_window_state(owner: HWND, state: WindowState) {
+    with_shared(owner, (), |shared| {
+        if shared.reported_window_state == state {
+            return;
+        }
+        shared.reported_window_state = state;
+        shared.queue.push(RawEvent::Window {
+            event: WindowEvent::StateChanged(state),
+        });
+    });
+}
+
+/// 记录客户区左上角（屏幕坐标，物理像素），坐标变化时排入 [`WindowEvent::Moved`]。
+fn note_window_position(owner: HWND, x: i32, y: i32) {
+    with_shared(owner, (), |shared| {
+        if shared.reported_window_pos == Some((x, y)) {
+            return;
+        }
+        shared.reported_window_pos = Some((x, y));
+        shared.queue.push(RawEvent::Window {
+            event: WindowEvent::Moved { x, y },
+        });
+    });
+}
+
+/// 更新 owner 的挂起状态，并在真实转换时把生命周期事件排进该窗口队列。
+pub(crate) fn set_window_suspended(owner: HWND, suspended: bool) {
+    with_shared(owner, (), |shared| {
+        if let Some(event) = shared.lifecycle_state.set_suspended(suspended) {
+            shared.queue.push(RawEvent::Lifecycle { event });
+        }
+    });
+}
+
 pub(crate) fn clear_pointer_capture_lost_pending(owner: HWND) {
     with_shared(owner, (), |shared| {
         shared.pointer_capture_lost_epoch = None;
@@ -908,8 +1014,32 @@ pub(crate) fn bind_ime_owner(owner: HWND, source: HWND) -> u64 {
 }
 
 /// 仅当 IME 事实源仍是 `source` 时清空，避免迟到失焦消息误清新焦点。
+///
+/// 窗口级失焦不经过控件级 `Focus(false)`；若清除前仍处于组字态，这里向
+/// owner 队列补一条携带清除后新世代的空 `Compose`，让控件清掉预编辑覆盖层。
+/// 迟到旧事件仍会被 runtime 按世代丢弃。
 pub(crate) fn clear_ime_owner_if_source(owner: HWND, source: HWND) -> bool {
-    with_shared(owner, false, |shared| shared.ime.clear_source_if(source))
+    let cleared = with_shared(owner, None, |shared| {
+        let was_composing = shared.ime.is_composing();
+        shared
+            .ime
+            .clear_source_if(source)
+            .then(|| (was_composing, shared.ime.epoch()))
+    });
+    let Some((was_composing, epoch)) = cleared else {
+        return false;
+    };
+    if was_composing {
+        push(
+            owner,
+            RawEvent::Ime {
+                text: String::new(),
+                composition: true,
+                epoch,
+            },
+        );
+    }
+    true
 }
 
 /// 确认消息来源仍是当前 IME 焦点 owner，并在漏掉 WM_SETFOCUS 时按实际
@@ -1738,8 +1868,10 @@ unsafe fn refresh_client_viewport(
 /// 抽成函数是为了让 **运行期 `set_font`（DPI 变化）** 也能重建软后端的引擎 ——
 /// 旧实现只重建 D3D 的，软后端在 DPI 变化后仍用旧字号（且 `set_font` 会直接返回 Err）。
 pub(crate) fn build_soft_font_engine(
+    context: &y901_render::backend_font::FontContext,
     family: &str,
     size: f32,
+    refresh_catalog: bool,
 ) -> Result<(Box<dyn crate::backend::font::FontEngine>, y901_ui::Size), String> {
     let requested = std::env::var("Y901_FONT").ok();
     let use_self_font = forced_soft_use_self(requested.as_deref());
@@ -1752,7 +1884,7 @@ pub(crate) fn build_soft_font_engine(
         },
         requested
     );
-    build_soft_font_engine_with(family, size, use_self_font)
+    build_soft_font_engine_with(context, family, size, use_self_font, refresh_catalog)
 }
 
 fn forced_soft_use_self(requested: Option<&str>) -> bool {
@@ -1768,36 +1900,35 @@ fn forced_soft_engine_name(requested: Option<&str>) -> &'static str {
 }
 
 fn build_soft_font_engine_with(
+    context: &y901_render::backend_font::FontContext,
     family: &str,
     size: f32,
     use_self_font: bool,
+    refresh_catalog: bool,
 ) -> Result<(Box<dyn crate::backend::font::FontEngine>, y901_ui::Size), String> {
     let (cw, ch) = crate::backend::font::cell_metrics_for(size);
     let cell = y901_ui::Size::new(cw, ch);
     let engine: Box<dyn crate::backend::font::FontEngine> = if use_self_font {
-        // **注册平台默认回退面**：自研引擎的主字体常常缺阿拉伯/印度语系字形，
-        // 由 `GlyphKey.face` 指向的回退字体出图。找不到回退字体不算错误。
-        let mut self_engine = y901_render::MyFontEngine::new(
-            y901_render::load_font(&y901_render::resolve_font_path(family)).unwrap_or_default(),
+        let built = crate::backend::font::build_self_font_engine(
+            context,
+            family,
             size,
             cell,
-        )
-        .map_err(|e| format!("MyFontEngine init failed: {e}"))?
-        .with_font_selection(
-            y901_ui::FontFamily::new(family),
-            y901_ui::FontWeight::NORMAL,
-            y901_ui::FontStyle::Normal,
+            refresh_catalog,
         );
-        let primary = y901_render::resolve_font_path(family);
-        for path in y901_render::platform_fallback_paths() {
-            if path == primary {
-                continue;
+        match built {
+            Ok(built) => {
+                eprintln!(
+                    "[y901] forced-soft 自研引擎：来源 {}，回退面 {}",
+                    built.source.name(),
+                    built.engine.fallback_count()
+                );
+                Box::new(built.engine)
             }
-            if let Ok(bytes) = y901_render::load_font(&path) {
-                self_engine.push_fallback(bytes);
+            Err(error) => {
+                return Err(format!("MyFontEngine init failed: {error}"));
             }
         }
-        Box::new(self_engine)
     } else {
         Box::new(crate::backend::font::TextEngine::new(family, size, cw, ch)?)
     };
@@ -1846,33 +1977,83 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_SIZE => {
             let w = (lparam as u32) & 0xFFFF;
             let h = ((lparam as u32) >> 16) & 0xFFFF;
+            // 先上报状态：最小化/最大化与客户区尺寸是两条独立信息，
+            // 0×0 占位尺寸不能进入 viewport，但状态转换必须让应用看见。
+            note_window_state(
+                hwnd,
+                if wparam as u32 == SIZE_MINIMIZED {
+                    WindowState::Minimized
+                } else if wparam as u32 == SIZE_MAXIMIZED {
+                    WindowState::Maximized
+                } else {
+                    WindowState::Normal
+                },
+            );
             // 最小化时系统会发 `WM_SIZE(SIZE_MINIMIZED, 0, 0)`。这不是可渲染
             // 客户区，不能推进 viewport，更不能制造一个永远重试的 0×0 resize。
             // 恢复时系统还会再发一次真实的 `SIZE_RESTORED/MAXIMIZED`。
             if wparam as u32 == SIZE_MINIMIZED || w == 0 || h == 0 {
+                if wparam as u32 == SIZE_MINIMIZED {
+                    // 最小化意味着窗口离开前台；真正的激活恢复仍等 WM_ACTIVATE，
+                    // 不在 SIZE_RESTORED 里猜测状态。
+                    set_window_active(hwnd, false);
+                }
                 return 0;
             }
             with_shared(hwnd, (), |shared| shared.size = (w, h));
             push(hwnd, RawEvent::Resize { w, h });
             0
         }
+        WM_MOVE => {
+            // `lParam` 是客户区左上角的屏幕坐标（有符号 16 位）。
+            let x = (lparam as u32 & 0xFFFF) as i16 as i32;
+            let y = ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32;
+            note_window_position(hwnd, x, y);
+            0
+        }
         WM_ACTIVATE => {
-            if (wparam as u32 & 0xFFFF) == WA_INACTIVE {
+            let activation = (wparam as u32) & 0xFFFF;
+            if activation == WA_INACTIVE {
                 let next_active = lparam as HWND;
                 if !crate::popup_surface::is_popup_owned_by(hwnd, next_active) {
+                    set_window_active(hwnd, false);
                     request_native_popup_dismiss(hwnd);
                     request_pointer_capture_lost(hwnd);
                 }
+            } else {
+                set_window_active(hwnd, true);
             }
             0
         }
         // 线程整体离开前台时，即使 active window 已经是原生弹层，主窗口也
         // 可能收不到 `WM_ACTIVATE(WA_INACTIVE)`；这里补上应用级失活通知。
-        WM_ACTIVATEAPP if wparam == 0 => {
-            request_native_popup_dismiss(hwnd);
-            request_pointer_capture_lost(hwnd);
+        WM_ACTIVATEAPP => {
+            if wparam == 0 {
+                set_window_active(hwnd, false);
+                request_native_popup_dismiss(hwnd);
+                request_pointer_capture_lost(hwnd);
+            } else {
+                // 同进程可能有多个顶层窗口：只有前台窗口属于本 owner
+                //（窗口自身或它拥有的原生弹层）时才恢复激活，不能把所有
+                // 收到 WM_ACTIVATEAPP(TRUE) 的窗口都误报为 active。
+                let foreground = unsafe { GetForegroundWindow() };
+                if foreground == hwnd || crate::popup_surface::is_popup_owned_by(hwnd, foreground) {
+                    set_window_active(hwnd, true);
+                }
+            }
             0
         }
+        WM_POWERBROADCAST => match wparam as u32 {
+            PBT_APMSUSPEND => {
+                set_window_suspended(hwnd, true);
+                1
+            }
+            PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                set_window_suspended(hwnd, false);
+                1
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        },
         WM_SETFOCUS => {
             let _ = bind_ime_owner(hwnd, hwnd);
             0
@@ -2715,7 +2896,7 @@ pub struct Window {
     /// 必须在 `ShowWindow` **之前**建立（`accesskit_windows` 的硬约束），
     /// 所以它在 `create_inner` 里紧跟建窗之后创建。
     #[cfg(feature = "a11y")]
-    a11y: Option<y901_a11y::platform::windows_uia::WindowsUia>,
+    a11y: std::cell::RefCell<Option<y901_a11y::platform::windows_uia::WindowsUia>>,
     /// **最近一次推给 UIA 的 id 映射**（feature `a11y`）。
     ///
     /// 动作是**异步**到达的：那一刻的树可能已经变了，而用户操作的永远是
@@ -2991,13 +3172,16 @@ impl Window {
                 forced_soft_engine_name(std::env::var("Y901_FONT").ok().as_deref());
             let mut soft = if force_soft {
                 Some({
-                    let (engine, cell) = build_soft_font_engine(font.family(), font.size())?;
-                    let mut soft = y901_render::soft::SoftBackend::new(
+                    let font_context = crate::backend::font::new_font_context()?;
+                    let (engine, cell) =
+                        build_soft_font_engine(&font_context, font.family(), font.size(), true)?;
+                    let mut soft = y901_render::soft::SoftBackend::new_with_font_context(
                         viewport.0,
                         viewport.1,
                         engine,
                         cell,
                         Some(theme),
+                        font_context,
                     )
                     .map_err(|e| format!("soft backend init failed: {e}"))?;
                     // 软渲染同样需要真实 DPI（Windows fallback 也会走这里）。
@@ -3134,7 +3318,7 @@ impl Window {
                 #[cfg(feature = "desktop-debug")]
                 inspector_overlay: None,
                 #[cfg(feature = "a11y")]
-                a11y,
+                a11y: std::cell::RefCell::new(a11y),
                 #[cfg(feature = "a11y")]
                 a11y_node_ids: y901_a11y::platform::NodeIdMap::default(),
                 #[cfg(feature = "a11y")]
@@ -3832,9 +4016,15 @@ impl Window {
             // 都直接返回 `Err("渲染后端尚未就绪")`，DPI 变化后字号不再更新。
             None => match self.soft.as_mut() {
                 Some(soft) => {
-                    let (engine, cell) =
-                        build_soft_font_engine(physical.family(), physical.size())?;
-                    if context_changed {
+                    let revision_before = soft.font_context().revision();
+                    let (engine, cell) = build_soft_font_engine(
+                        soft.font_context(),
+                        physical.family(),
+                        physical.size(),
+                        context_changed,
+                    )?;
+                    let catalog_changed = soft.font_context().revision() != revision_before;
+                    if context_changed && !catalog_changed {
                         soft.set_font(engine, cell);
                     } else {
                         soft.set_font_for_scale(engine, cell);
@@ -3909,6 +4099,14 @@ impl Window {
         let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
         match self.apply_dpi(scale) {
             Ok(()) => {
+                // 字体/后端已按新 scale 提交，此时才对外声明缩放变化；
+                // 失败回滚路径不能上报，否则应用会按错误的 DPI 缓存布局。
+                push(
+                    self.hwnd,
+                    RawEvent::Window {
+                        event: WindowEvent::ScaleChanged(scale),
+                    },
+                );
                 // 重建后字形图集为空 → 必须整窗重排 + 重绘。
                 self.resize(tree);
                 tree.invalidate_all();
@@ -5289,7 +5487,8 @@ impl Window {
     /// 框架内部焦点变化时取消系统 IME 组合。
     ///
     /// 这条路径处理的是**同一个顶层 HWND** 内的控件切换。窗口级失焦仍走
-    /// `WM_KILLFOCUS` + `clear_ime_owner_if_source`，两者不能互相替代。
+    /// `WM_KILLFOCUS` + `clear_ime_owner_if_source`（并补发空 `Compose`），
+    /// 两者不能互相替代。
     ///
     /// 不是每次控件切焦都需要 `SetFocus(NULL)`/恢复：按钮→按钮这类非文本切换
     /// 只需清框架状态并推进世代。只有旧焦点是文本类角色、取消前仍有组字，
@@ -5477,7 +5676,39 @@ impl Window {
 
     /// 销毁并收口生命周期；返回结果区分“已收口”和“身份已不属于本对象”。
     fn destroy_hwnd(&self, context: &str) -> Result<DestroyHwndOutcome, String> {
-        destroy_window_hwnd(self.hwnd, &self.lifecycle, context)
+        // Keep the UIA bridge alive across `DestroyWindow`: a failed destroy
+        // leaves the HWND alive and must not silently lose accessibility.
+        // AccessKit's subclass proc marks the window destroyed synchronously
+        // on `WM_NCDESTROY`, so shutting down after a successful destroy is a
+        // no-op for its uninstall path.
+        #[cfg(feature = "a11y")]
+        {
+            let bridge = self.a11y.borrow_mut().take();
+            match destroy_window_hwnd(self.hwnd, &self.lifecycle, context) {
+                Ok(outcome) => {
+                    if let Some(bridge) = bridge {
+                        // The HWND-identity fallback can finalize a handle that
+                        // never delivered `WM_NCDESTROY` to our subclass. Guard
+                        // the cleanup so it cannot panic after the destroy
+                        // itself already succeeded.
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            bridge.shutdown();
+                        }));
+                    }
+                    Ok(outcome)
+                }
+                Err(error) => {
+                    if let Some(bridge) = bridge {
+                        *self.a11y.borrow_mut() = Some(bridge);
+                    }
+                    Err(error)
+                }
+            }
+        }
+        #[cfg(not(feature = "a11y"))]
+        {
+            destroy_window_hwnd(self.hwnd, &self.lifecycle, context)
+        }
     }
 }
 
@@ -5811,6 +6042,33 @@ mod lifecycle_lookup_tests {
             "旧生命周期仍须收口，避免后续对象再尝试"
         );
         assert!(!with_table(|map| map.contains_key(&fake)));
+    }
+}
+
+#[cfg(test)]
+mod platform_lifecycle_tests {
+    use super::PlatformLifecycleState;
+    use y901_runtime::LifecycleEvent;
+
+    #[test]
+    fn active_axis_emits_only_on_transitions() {
+        let mut state = PlatformLifecycleState::new();
+        assert_eq!(state.set_active(true), None, "初始已激活，不重复上报");
+        assert_eq!(state.set_active(false), Some(LifecycleEvent::Deactivated));
+        assert_eq!(state.set_active(false), None, "重复失活必须去重");
+        assert_eq!(state.set_active(true), Some(LifecycleEvent::Activated));
+        assert_eq!(state.set_active(true), None, "重复激活必须去重");
+    }
+
+    #[test]
+    fn suspended_axis_is_independent_from_active_axis() {
+        let mut state = PlatformLifecycleState::new();
+        assert_eq!(state.set_active(false), Some(LifecycleEvent::Deactivated));
+        assert_eq!(state.set_suspended(true), Some(LifecycleEvent::Suspended));
+        assert_eq!(state.set_suspended(true), None);
+        assert_eq!(state.set_active(true), Some(LifecycleEvent::Activated));
+        assert_eq!(state.set_suspended(false), Some(LifecycleEvent::Resumed));
+        assert_eq!(state.set_suspended(false), None);
     }
 }
 
@@ -8545,7 +8803,7 @@ impl y901_runtime::window::WindowBackend for Window {
     /// 空闲时也把无障碍树推一次（见 trait 里 `refresh_a11y` 的说明）。
     fn refresh_a11y(&mut self, tree: &mut UiTree) {
         #[cfg(feature = "a11y")]
-        if self.a11y.is_some() {
+        if self.a11y.borrow().is_some() {
             self.pump_a11y(tree);
         }
         #[cfg(not(feature = "a11y"))]
@@ -8750,7 +9008,7 @@ impl Window {
             .filter(|entry| entry.surface.a11y_active())
             .map(|entry| entry.id().to_string())
             .collect();
-        if self.a11y.is_none() && active_popup_ids.is_empty() {
+        if self.a11y.borrow().is_none() && active_popup_ids.is_empty() {
             return;
         }
 
@@ -8779,7 +9037,7 @@ impl Window {
         let (main_root, _) = y901_a11y::split_root_popup_subtrees(snapshot, &committed_popup_ids);
 
         let mut main_actions = Vec::new();
-        if let Some(bridge) = self.a11y.as_mut() {
+        if let Some(bridge) = self.a11y.borrow_mut().as_mut() {
             let (mut update, node_ids) = y901_a11y::to_tree_update_with_map(main_root);
             // 根节点（窗口）也要有名字：读屏器进入应用时先念它。
             // 名字来源就是窗口标题，固定且不拼接控件内容。
@@ -9153,12 +9411,13 @@ mod window_attribute_tests {
         GetClientRect, GetWindowRect, IsIconic, IsZoomed, SendMessageW, SetWindowLongPtrW,
         SetWindowPos, ShowWindow, GWL_STYLE, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-        WM_GETMINMAXINFO, WM_SIZE,
+        WM_GETMINMAXINFO, WM_MOVE, WM_SIZE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         MINMAXINFO, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
         WS_THICKFRAME, WS_VISIBLE,
     };
+    use y901_runtime::{LifecycleEvent, RawEvent, WindowEvent, WindowState};
     use y901_runtime::{Options, WindowPosition};
 
     fn client_size(hwnd: windows_sys::Win32::Foundation::HWND) -> (i32, i32) {
@@ -9673,13 +9932,143 @@ mod window_attribute_tests {
             original_size,
             "最小化 WM_SIZE(0,0) 不得覆盖最近一次真实客户区"
         );
+        let queued =
+            window.with_live_shared(Vec::new(), |shared| std::mem::take(&mut shared.queue));
         assert!(
-            window.with_live_shared(true, |shared| shared.queue.is_empty()),
-            "最小化占位尺寸不得进入 Resize 事件队列"
+            !queued
+                .iter()
+                .any(|event| matches!(event, RawEvent::Resize { .. })),
+            "最小化占位尺寸不得进入 Resize 事件队列：{queued:?}"
+        );
+        assert_eq!(
+            queued
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    RawEvent::Lifecycle {
+                        event: LifecycleEvent::Deactivated
+                    }
+                ))
+                .count(),
+            1,
+            "最小化必须发出且只发出一次 Deactivated：{queued:?}"
         );
         assert!(window.pump(), "窗口应保持存活");
         assert_eq!(window.viewport, original_viewport, "pump 不得采用 0×0");
         assert_eq!(window.pending_backend_resize, None, "不得产生待重试 resize");
+    }
+
+    #[test]
+    fn window_state_and_move_events_are_reported_once_per_transition() {
+        let options = Options::new("window events", 320, 200);
+        let window = Window::create_forced_soft(&options).expect("forced-soft window");
+        let hwnd = window.hwnd();
+        window.with_live_shared((), |shared| shared.queue.clear());
+
+        // 同一个状态重复到达（拖动缩放期间 SIZE_RESTORED 会连续发送）
+        // 不得放大成多条事件。
+        let size_lparam = |w: u32, h: u32| ((h << 16) | w) as isize;
+        unsafe {
+            SendMessageW(hwnd, WM_SIZE, 0, size_lparam(320, 200));
+            SendMessageW(hwnd, WM_SIZE, 0, size_lparam(330, 210));
+        }
+        let queued =
+            window.with_live_shared(Vec::new(), |shared| std::mem::take(&mut shared.queue));
+        assert_eq!(
+            queued
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    RawEvent::Window {
+                        event: WindowEvent::StateChanged(WindowState::Normal)
+                    }
+                ))
+                .count(),
+            0,
+            "窗口创建后已是 Normal，重复 SIZE_RESTORED 不得再上报：{queued:?}"
+        );
+
+        unsafe {
+            SendMessageW(hwnd, WM_SIZE, SIZE_MINIMIZED as usize, 0);
+        }
+        let queued =
+            window.with_live_shared(Vec::new(), |shared| std::mem::take(&mut shared.queue));
+        assert_eq!(
+            queued
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    RawEvent::Window {
+                        event: WindowEvent::StateChanged(WindowState::Minimized)
+                    }
+                ))
+                .count(),
+            1,
+            "最小化必须恰好上报一次 StateChanged(Minimized)：{queued:?}"
+        );
+        assert!(
+            !queued
+                .iter()
+                .any(|event| matches!(event, RawEvent::Resize { .. })),
+            "0×0 占位尺寸仍不得产生 Resize：{queued:?}"
+        );
+
+        // 恢复：状态回到 Normal，并保留真实客户区尺寸。
+        unsafe {
+            SendMessageW(hwnd, WM_SIZE, 0, size_lparam(320, 200));
+        }
+        let queued =
+            window.with_live_shared(Vec::new(), |shared| std::mem::take(&mut shared.queue));
+        assert_eq!(
+            queued
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    RawEvent::Window {
+                        event: WindowEvent::StateChanged(WindowState::Normal)
+                    }
+                ))
+                .count(),
+            1,
+            "恢复必须上报一次 StateChanged(Normal)：{queued:?}"
+        );
+
+        // 同一坐标重复 WM_MOVE 只上报一次；坐标变化才再上报。
+        let lparam = |x: i16, y: i16| ((y as u16 as u32) << 16 | (x as u16 as u32)) as isize;
+        unsafe {
+            SendMessageW(hwnd, WM_MOVE, 0, lparam(40, 50));
+            SendMessageW(hwnd, WM_MOVE, 0, lparam(40, 50));
+        }
+        let queued =
+            window.with_live_shared(Vec::new(), |shared| std::mem::take(&mut shared.queue));
+        assert_eq!(
+            queued
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    RawEvent::Window {
+                        event: WindowEvent::Moved { x: 40, y: 50 }
+                    }
+                ))
+                .count(),
+            1,
+            "重复 WM_MOVE 必须去重：{queued:?}"
+        );
+
+        unsafe {
+            SendMessageW(hwnd, WM_MOVE, 0, lparam(-7, 12));
+        }
+        let queued =
+            window.with_live_shared(Vec::new(), |shared| std::mem::take(&mut shared.queue));
+        assert!(
+            queued.iter().any(|event| matches!(
+                event,
+                RawEvent::Window {
+                    event: WindowEvent::Moved { x: -7, y: 12 }
+                }
+            )),
+            "负坐标必须按有符号值解码：{queued:?}"
+        );
     }
 
     #[test]
@@ -9911,6 +10300,45 @@ mod apply_dpi_transaction_tests {
             "成功后必须清掉 pending DPI"
         );
         assert!((window.dpi_scale - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn set_font_bumps_context_revision_once_and_scale_rebuild_preserves_it() {
+        let options = Options::new("font revision", 320, 200);
+        let mut window = Window::create_forced_soft(&options).expect("forced-soft window");
+        let font = options.font_ref().cloned().unwrap_or_default();
+
+        let before = window
+            .soft
+            .as_ref()
+            .expect("forced-soft 必须有 soft 后端")
+            .font_context()
+            .revision();
+        window.set_font(&font).expect("运行期 set_font 应成功");
+        let after_set = window
+            .soft
+            .as_ref()
+            .expect("forced-soft 必须有 soft 后端")
+            .font_context()
+            .revision();
+        assert_eq!(
+            after_set.get(),
+            before.get() + 1,
+            "一次生产 set_font 只能让 FontContextRevision 前进一次"
+        );
+
+        let new_scale = window.dpi_scale + 0.25;
+        window.apply_dpi(new_scale).expect("DPI 重建应成功");
+        let after_scale = window
+            .soft
+            .as_ref()
+            .expect("forced-soft 必须有 soft 后端")
+            .font_context()
+            .revision();
+        assert_eq!(
+            after_scale, after_set,
+            "DPI/scale 重建不得递增 FontContextRevision"
+        );
     }
 }
 
@@ -10492,10 +10920,15 @@ mod soft_font_engine_tests {
 #[cfg(test)]
 mod ime_focus_cycle_tests {
     use super::{
-        ime_event_epoch_is_current, needs_ime_focus_cycle, role_is_ime_text,
-        should_skip_ime_focus_change,
+        clear_ime_owner_if_source, ime_event_epoch_is_current, needs_ime_focus_cycle,
+        role_is_ime_text, should_skip_ime_focus_change, test_drop_shared, test_seed_shared,
+        with_shared, RawEvent,
     };
     use y901_ui::Role;
+
+    fn fake_hwnd(value: isize) -> *mut core::ffi::c_void {
+        value as *mut core::ffi::c_void
+    }
 
     #[test]
     fn skip_only_when_focus_is_unchanged_and_no_restore_is_pending() {
@@ -10551,5 +10984,94 @@ mod ime_focus_cycle_tests {
             "窗口失效时 epoch==0 也不得放行"
         );
         assert!(!ime_event_epoch_is_current(7, false, 7));
+    }
+
+    #[test]
+    fn window_focus_loss_clears_source_and_pushes_empty_compose() {
+        let owner = fake_hwnd(0x701A_0001);
+        test_seed_shared(owner as isize);
+        let before = with_shared(owner, 0, |shared| {
+            let epoch = shared.ime.bind_source(owner);
+            shared.ime.composing.extend_from_slice(&[0x4E2D]);
+            shared.ime.active = true;
+            epoch
+        });
+
+        assert!(clear_ime_owner_if_source(owner, owner));
+
+        let (epoch, queue) = with_shared(owner, (0, Vec::new()), |shared| {
+            (shared.ime.epoch(), std::mem::take(&mut shared.queue))
+        });
+        assert!(epoch > before, "清除来源必须推进世代");
+        assert!(
+            with_shared(owner, false, |shared| shared.ime.source_hwnd().is_none()),
+            "窗口级失焦必须清空事实源"
+        );
+        assert!(
+            with_shared(owner, true, |shared| !shared.ime.is_composing()),
+            "清除后不得仍处于组字态"
+        );
+        assert_eq!(queue.len(), 1, "组字态失焦应恰好补发一条空 Compose");
+        match &queue[0] {
+            RawEvent::Ime {
+                text,
+                composition,
+                epoch: event_epoch,
+            } => {
+                assert!(text.is_empty(), "补发事件必须是空串，不能走 Text 提交");
+                assert!(*composition, "补发事件必须是 Compose 而非 Text");
+                assert_eq!(*event_epoch, epoch, "必须携带清除后的新世代");
+            }
+            other => panic!("意外的补发事件：{other:?}"),
+        }
+
+        test_drop_shared(owner as isize);
+    }
+
+    #[test]
+    fn window_focus_loss_without_composition_emits_nothing() {
+        let owner = fake_hwnd(0x701A_0002);
+        test_seed_shared(owner as isize);
+        let before = with_shared(owner, 0, |shared| shared.ime.bind_source(owner));
+
+        assert!(clear_ime_owner_if_source(owner, owner));
+
+        let (epoch, queue) = with_shared(owner, (0, Vec::new()), |shared| {
+            (shared.ime.epoch(), std::mem::take(&mut shared.queue))
+        });
+        assert!(epoch > before);
+        assert!(
+            queue.is_empty(),
+            "无组字时不得为失焦制造额外的 Compose 重绘"
+        );
+
+        test_drop_shared(owner as isize);
+    }
+
+    #[test]
+    fn stale_focus_loss_cannot_clear_new_ime_source() {
+        let owner = fake_hwnd(0x701A_0003);
+        let popup = fake_hwnd(0x701A_0004);
+        test_seed_shared(owner as isize);
+        let before = with_shared(owner, 0, |shared| {
+            let epoch = shared.ime.bind_source(popup);
+            shared.ime.composing.extend_from_slice(&[0x4E2D]);
+            shared.ime.active = true;
+            epoch
+        });
+
+        assert!(!clear_ime_owner_if_source(owner, owner));
+
+        let (epoch, queue) = with_shared(owner, (0, Vec::new()), |shared| {
+            (shared.ime.epoch(), std::mem::take(&mut shared.queue))
+        });
+        assert_eq!(epoch, before, "迟到的失焦不得推进当前来源世代");
+        assert!(queue.is_empty(), "迟到的失焦不得投递空 Compose");
+        assert_eq!(
+            with_shared(owner, None, |shared| shared.ime.source_hwnd()),
+            Some(popup)
+        );
+
+        test_drop_shared(owner as isize);
     }
 }

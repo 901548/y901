@@ -5,8 +5,6 @@
 //!
 //! 本模块只属于可选的 `y901-extras` 扩展；通用 GUI 内核见 `y901-core`。
 
-#![deny(missing_docs)]
-
 /// 默认样式的固定下标。为什么要有它：空格/空白单元格占绝大多数，如果每次都去 `intern` 一遍，样式表会在启动时就被撑大。
 pub const STYLE_DEFAULT: u16 = 0;
 

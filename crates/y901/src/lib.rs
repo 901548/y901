@@ -5,7 +5,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! y901 = "0.14.0"
+//! y901 = "0.15.0"
 //! ```
 //!
 //! ```no_run
@@ -62,7 +62,7 @@ pub use y901_core as core;
 /// `terminal`（或兼容别名 `extras`）feature：
 ///
 /// ```toml
-/// y901 = { version = "0.14.0", features = ["terminal"] }
+/// y901 = { version = "0.15.0", features = ["terminal"] }
 /// ```
 #[cfg(feature = "terminal")]
 pub use y901_extras as terminal;
@@ -80,7 +80,7 @@ pub use y901_ui as ui;
 /// 通用基础控件。
 pub use y901_widgets as widgets;
 
-/// 声明式应用层：用 [`App`]、[`Element`] 与消息构建普通应用。
+// 模块自带 `//!` 文档；不要额外加 `///`，否则 intra-doc 链接会按 crate 根作用域解析。
 pub mod app;
 
 /// 当前目标平台的**具体后端实现**（浏览器 / wasm32）。
@@ -105,6 +105,12 @@ pub use y901_backend_x11 as backend;
 /// `.run(...)` / `.run_session(...)` 返回。需要在创建阶段立即处理错误时用
 /// [`try_create_runtime`]。
 pub use y901_shell::create_runtime;
+
+/// 查询当前平台的系统主题偏好（深色 / 高对比度）。
+///
+/// 与 [`ui::theme::Theme::resolve`] 组合即可得到具体主题；探测规则见
+/// `y901_shell::system_theme` 的文档。
+pub use y901_shell::system_theme;
 
 /// 尝试创建**当前平台**的运行时，并在创建阶段返回初始化错误。
 ///
@@ -140,9 +146,9 @@ pub mod prelude {
     pub use crate::widgets::{
         Accordion, AccordionMode, AccordionSection, Badge, Button, Checkbox, ComboBox,
         CommandPalette, Date, DatePicker, DockLayout, DockSide, DockState, Form, FormField, Image,
-        ProgressBar, RadioGroup, ScrollView, Slider, Spinner, StatusBar, StatusBarItem,
-        StatusBarSide, Switch, Table, Tabs, TextArea, TextInput, TextLabel, Toast, ToastAction,
-        ToastKind, ToastQueue, Tooltip, VerticalList,
+        ProgressBar, RadioGroup, ScrollView, SearchField, Slider, Spinner, StatusBar,
+        StatusBarItem, StatusBarSide, Switch, Table, Tabs, TextArea, TextInput, TextLabel, Toast,
+        ToastAction, ToastKind, ToastQueue, Tooltip, VerticalList,
     };
 }
 

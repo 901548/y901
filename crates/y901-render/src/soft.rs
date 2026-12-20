@@ -21,7 +21,7 @@ use y901_ui::{
     ShapedLineMetrics, Size, TextDirection, TextMetrics, TextRun, TextStyle,
 };
 
-use crate::backend_font::FontContext;
+use crate::backend_font::{FaceSlotError, FontContext};
 use crate::font::{FontEngine, GlyphCoverage};
 
 /// 每个字体配置最多输出的缺字诊断行数。
@@ -187,7 +187,7 @@ pub struct SoftBackend {
     shaped_layouts: std::sync::Mutex<Vec<Option<std::sync::Arc<CachedShapedLayout>>>>,
 }
 
-use crate::font::glyph_top;
+use crate::font::{glyph_top, strike_through_y};
 
 /// 采样 L0 位图到缩小后的目标像素，使用像素中心映射并夹紧边界。
 ///
@@ -799,10 +799,6 @@ impl SoftBackend {
     }
 
     /// 创建软后端（同时创建 DirectWrite 字形引擎）。
-    ///
-    /// # Safety
-    ///
-    /// `hwnd` 必须是调用线程拥有的有效窗口。
     pub fn new(
         width: u32,
         height: u32,
@@ -810,13 +806,54 @@ impl SoftBackend {
         cell: Size,
         theme: Option<Theme>,
     ) -> Result<Self, String> {
-        let _ = Size::new(0.0, 0.0);
-        // `width * height` 用 usize：u32 相乘在 >2^32 像素时会溢出。
-        let px_count = (width.max(1) as usize) * (height.max(1) as usize);
         let font_context =
             FontContext::new().map_err(|error| format!("字体上下文初始化失败：{error}"))?;
         font.rebind_font_context(font_context.identity())
             .map_err(|error| format!("字体上下文绑定失败：{error}"))?;
+        Self::from_font_context_parts(width, height, font, cell, theme, font_context)
+    }
+
+    /// 使用调用方已经构造并发布字体目录的 [`FontContext`] 创建软后端。
+    ///
+    /// 引擎已有的上下文身份必须与 `font_context` 一致；旧引擎没有上下文
+    /// 身份（`None`）时会按既有兼容路径绑定一次。这里不会悄悄改绑已经属于
+    /// 其他上下文的引擎，否则其 `ResolvedFaceId` 会与目录身份脱节。
+    #[doc(hidden)]
+    pub fn new_with_font_context(
+        width: u32,
+        height: u32,
+        mut font: Box<dyn FontEngine>,
+        cell: Size,
+        theme: Option<Theme>,
+        font_context: FontContext,
+    ) -> Result<Self, String> {
+        match font.font_context_identity() {
+            Some(identity) if identity != font_context.identity() => {
+                return Err(format!(
+                    "字体引擎上下文不匹配：engine={:?}, backend={:?}",
+                    identity,
+                    font_context.identity()
+                ));
+            }
+            Some(_) => {}
+            None => {
+                font.rebind_font_context(font_context.identity())
+                    .map_err(|error| format!("字体上下文绑定失败：{error}"))?;
+            }
+        }
+        Self::from_font_context_parts(width, height, font, cell, theme, font_context)
+    }
+
+    fn from_font_context_parts(
+        width: u32,
+        height: u32,
+        font: Box<dyn FontEngine>,
+        cell: Size,
+        theme: Option<Theme>,
+        font_context: FontContext,
+    ) -> Result<Self, String> {
+        // `width * height` 用 usize：u32 相乘在 >2^32 像素时会溢出。
+        let px_count = (width.max(1) as usize) * (height.max(1) as usize);
         Ok(Self {
             width: width.max(1),
             height: height.max(1),
@@ -854,38 +891,11 @@ impl SoftBackend {
         mut font: Box<dyn FontEngine>,
         cell: Size,
     ) -> Result<Self, String> {
-        let (w, h) = (width.max(1), height.max(1));
         let font_context =
             FontContext::new().map_err(|error| format!("字体上下文初始化失败：{error}"))?;
         font.rebind_font_context(font_context.identity())
             .map_err(|error| format!("字体上下文绑定失败：{error}"))?;
-        Ok(Self {
-            width: w,
-            height: h,
-            buf: vec![0; (w * h) as usize],
-            state: crate::render_state::RenderState::new(Theme::DARK),
-            textures: std::collections::HashMap::new(),
-            mips: std::collections::HashMap::new(),
-            next_texture: 0,
-            text: font,
-            cell,
-            font_revision: 0,
-            font_context,
-            clear_color: Color::rgba(0.02, 0.02, 0.03, 1.0),
-            dpi_scale: 1.0,
-            proportional_text: false,
-            text_simd: text_simd_supported(),
-            grad_lut: Vec::new(),
-            text_lut: [0; 256],
-            text_lut_key: [u32::MAX; 5],
-            coverage_cache: BTreeMap::new(),
-            missing_glyph_counts: BTreeMap::new(),
-            missing_glyph_log_count: 0,
-            missing_glyph_log_capped: false,
-            substituted_glyph_counts: BTreeMap::new(),
-            #[cfg(feature = "shaping")]
-            shaped_layouts: std::sync::Mutex::new((0..SHAPED_LAYOUT_SLOTS).map(|_| None).collect()),
-        })
+        Self::from_font_context_parts(width, height, font, cell, None, font_context)
     }
 
     /// 取某个像素（`0xAARRGGBB`）。越界返回 `None`。
@@ -951,6 +961,30 @@ impl SoftBackend {
                 eprintln!("[y901] 字体引擎上下文轮换失败：{error}");
             }
         }
+        self.clear_font_caches();
+    }
+
+    /// 安装一个已绑定到本后端上下文的字体引擎；不递增 `FontContextRevision`。
+    ///
+    /// 与 [`Self::set_font`] 的区别：`set_font` 表示字体环境变化并负责递增上下文
+    /// revision；本入口供显式字体注册表在自行原子发布 `FontCatalog`（或显式
+    /// `bump_revision`）后提交引擎，避免同一次更新被重复递增 revision。
+    /// 引擎绑定失败时保留旧引擎与旧缓存。
+    #[doc(hidden)]
+    pub fn install_font_engine(
+        &mut self,
+        mut engine: Box<dyn FontEngine>,
+        cell: Size,
+    ) -> Result<(), FaceSlotError> {
+        engine.rebind_font_context(self.font_context.identity())?;
+        self.text = engine;
+        self.cell = cell;
+        self.font_revision = self.font_revision.wrapping_add(1);
+        self.clear_font_caches();
+        Ok(())
+    }
+
+    fn clear_font_caches(&mut self) {
         self.coverage_cache.clear();
         self.missing_glyph_counts.clear();
         self.missing_glyph_log_count = 0;
@@ -1064,11 +1098,6 @@ impl SoftBackend {
         h
     }
 
-    /// 把帧缓冲贴到窗口客户区（GDI `StretchDIBits`）。
-    ///
-    /// 返回：`true` = 成功提交。
-    /// # Safety
-    #[inline]
     /// 叠代复合变换：从最内层开始得到屏幕坐标。
     /// 变换栈的**缩放乘积**（不含平移）。
     ///
@@ -1159,6 +1188,111 @@ impl SoftBackend {
                 for pixel in dst {
                     *pixel = blend(*pixel, px);
                 }
+            }
+        }
+    }
+
+    /// 在设备坐标中绘制线性渐变（调用方已完成变换映射）。
+    fn fill_gradient_rect_dir_device(
+        &mut self,
+        rect: Rect,
+        from: Color,
+        to: Color,
+        dir: (f32, f32),
+    ) {
+        let area = self.clip_rect(rect);
+        if area.w <= 0.0 || area.h <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let Some((gx, gy, bias)) = gradient_projection(rect, dir) else {
+            self.fill_rect_device(rect, from);
+            return;
+        };
+        let (r0, g0, b0, a0) = (from.r, from.g, from.b, from.a);
+        let (dr, dg, db, da) = (to.r - r0, to.g - g0, to.b - b0, to.a - a0);
+        let y0 = area.y.floor() as i32;
+        let y1 = area.bottom().ceil() as i32;
+        let x0 = area.x.floor() as i32;
+        let x1 = area.right().ceil() as i32;
+        let opacity = self.state.current_opacity();
+        let opaque = a0 >= 1.0 && da == 0.0 && opacity >= 1.0;
+
+        let px_at = |tt: f32, opaque: bool| -> Px {
+            let r = (r0 + dr * tt).clamp(0.0, 1.0);
+            let g = (g0 + dg * tt).clamp(0.0, 1.0);
+            let b = (b0 + db * tt).clamp(0.0, 1.0);
+            if opaque {
+                (255u32 << 24)
+                    | ((r * 255.0 + 0.5) as u32) << 16
+                    | ((g * 255.0 + 0.5) as u32) << 8
+                    | (b * 255.0 + 0.5) as u32
+            } else {
+                pack(Color::rgba(r, g, b, a0 + da * tt), 1.0, opacity)
+            }
+        };
+
+        if gy.abs() < 1e-9 {
+            let mut lut = std::mem::take(&mut self.grad_lut);
+            lut.clear();
+            lut.reserve((x1 - x0).max(0) as usize);
+            for x in x0..x1 {
+                let tt = (gx * (x as f32 + 0.5 - rect.x) + bias).clamp(0.0, 1.0);
+                lut.push(px_at(tt, opaque));
+            }
+            for y in y0..y1 {
+                let row = (y as u32 * self.width) as usize;
+                let start = row + x0 as usize;
+                let end = start + lut.len();
+                if opaque {
+                    if let Some(dst) = self.buf.get_mut(start..end) {
+                        dst.copy_from_slice(&lut);
+                    }
+                } else if let Some(dst) = self.buf.get_mut(start..end) {
+                    for (d, s) in dst.iter_mut().zip(lut.iter()) {
+                        *d = blend(*d, *s);
+                    }
+                }
+            }
+            self.grad_lut = lut;
+            return;
+        }
+
+        if gx.abs() < 1e-9 {
+            let width = (x1 - x0).max(0) as usize;
+            for y in y0..y1 {
+                let tt = (gy * (y as f32 + 0.5 - rect.y) + bias).clamp(0.0, 1.0);
+                let px = px_at(tt, opaque);
+                let row = (y as u32 * self.width) as usize;
+                let start = row + x0 as usize;
+                let end = start + width;
+                if opaque {
+                    if let Some(dst) = self.buf.get_mut(start..end) {
+                        dst.fill(px);
+                    }
+                } else if let Some(dst) = self.buf.get_mut(start..end) {
+                    for d in dst {
+                        *d = blend(*d, px);
+                    }
+                }
+            }
+            return;
+        }
+
+        for y in y0..y1 {
+            let row = (y as u32 * self.width) as usize;
+            let ly = y as f32 + 0.5 - rect.y;
+            let mut tt = gx * (x0 as f32 + 0.5 - rect.x) + gy * ly + bias;
+            for x in x0..x1 {
+                let px = px_at(tt.clamp(0.0, 1.0), opaque);
+                let i = row + x as usize;
+                if let Some(dst) = self.buf.get_mut(i) {
+                    if opaque {
+                        *dst = px;
+                    } else {
+                        *dst = blend(*dst, px);
+                    }
+                }
+                tt += gx;
             }
         }
     }
@@ -1403,6 +1537,12 @@ impl TextMetrics for SoftBackend {
             px,
             0,
         )
+    }
+
+    fn line_font_metrics(&self, text: &str, style: &TextStyle) -> FontMetrics {
+        let px = self.physical_px(style);
+        let primary = self.font_metrics(style);
+        crate::font::line_font_metrics_for_engine(self.text.as_ref(), text, primary, px)
     }
 }
 
@@ -1661,11 +1801,14 @@ impl SoftBackend {
         direction: TextDirection,
     ) -> Option<crate::text::ShapedLayoutReport> {
         if self.text.font_context_identity().is_some() {
-            return crate::text::layout::shape_text_by_cluster_with_direction_and_resolution(
+            return crate::text::layout::shape_text_by_cluster_with_direction_and_resolution_at(
                 text,
                 px,
                 direction,
-                |cluster| self.text.resolve_cluster(cluster),
+                |range, _cluster| {
+                    self.text
+                        .resolve_cluster_in_text_directional(text, direction, range)
+                },
                 |face| self.text.shaping_face(face),
             );
         }
@@ -1693,11 +1836,14 @@ impl SoftBackend {
         runs: &[crate::text::ShapingRun],
     ) -> Option<crate::text::ShapedRunsReport> {
         if self.text.font_context_identity().is_some() {
-            return crate::text::shape_text_by_cluster_with_runs_and_resolution(
+            return crate::text::shape_text_by_cluster_with_runs_and_resolution_at(
                 text,
                 px,
                 runs,
-                |cluster| self.text.resolve_cluster(cluster),
+                |range, _cluster| {
+                    self.text
+                        .resolve_cluster_in_text_with_runs(text, runs, range)
+                },
                 |face| self.text.shaping_face(face),
             );
         }
@@ -1826,16 +1972,37 @@ impl SoftBackend {
         let ascent = crate::font::ascent_at_size(self.text.ascent(), self.text.size_px(), px_final);
         self.observe_text_coverage(text);
         let width = layout.layout.width;
+        let box_w = width.max(cell_w);
 
         if style.bg.a > 0.0 {
             // 背景按**行盒**刷（含 haw 的整行高度），与 cell 路径一致。
             // 背景总是从行首原点开始铺（RTL 也一样：origin.x 已是行左边界）。
             let bg_x = origin.x;
             // 设备坐标（`origin` 已在入口映射过）→ 用 `fill_rect_device`，别再映射一次。
-            self.fill_rect_device(
-                Rect::new(bg_x, origin.y, width.max(cell_w), cell_h),
-                style.bg,
-            );
+            self.fill_rect_device(Rect::new(bg_x, origin.y, box_w, cell_h), style.bg);
+        }
+        if style.underline {
+            let decoration_w = layout.layout.decoration_width(text);
+            if decoration_w > 0.0 {
+                self.fill_rect_device(
+                    Rect::new(origin.x, origin.y + cell_h - 2.0, decoration_w, 1.0),
+                    style.fg,
+                );
+            }
+        }
+        if style.strike_through {
+            let decoration_w = layout.layout.decoration_width(text);
+            if decoration_w > 0.0 {
+                self.fill_rect_device(
+                    Rect::new(
+                        origin.x,
+                        origin.y + strike_through_y(cell_h),
+                        decoration_w,
+                        1.0,
+                    ),
+                    style.fg,
+                );
+            }
         }
 
         let atlas_size = self.text.atlas_size() as usize;
@@ -1911,9 +2078,11 @@ impl SoftBackend {
         // 裁剪在整个函数里不变：提到字符循环外，避免每个像素都去查一次裁剪栈。
         let clip = glyph_clip(self.state.current_clip());
         self.ensure_text_lut(style.fg, opacity);
+        let visible_end = text.trim_end().len();
         let mut pen_x = origin.x;
         let start = pen_x;
-        for ch in text.chars() {
+        for (byte, ch) in text.char_indices() {
+            let visible = byte < visible_end;
             // **推进宽度**：比例字体用真实字宽，否则按格宽。
             let adv = self.advance_of(ch, px_final, cell_w);
             if style.bg.a > 0.0 {
@@ -1967,9 +2136,15 @@ impl SoftBackend {
                     }
                 }
             }
-            if style.underline {
+            if style.underline && visible {
                 self.fill_rect_device(
                     Rect::new(pen_x, origin.y + cell_h - 2.0, adv, 1.0),
+                    style.fg,
+                );
+            }
+            if style.strike_through && visible {
+                self.fill_rect_device(
+                    Rect::new(pen_x, origin.y + strike_through_y(cell_h), adv, 1.0),
                     style.fg,
                 );
             }
@@ -1993,6 +2168,7 @@ impl RenderCtx for SoftBackend {
     fn begin_frame(&mut self) {
         self.text.begin_frame();
         let _ = self.text.take_dirty();
+        self.state.clear_frame_stacks();
     }
 
     fn size(&self) -> Size {
@@ -2287,6 +2463,9 @@ impl RenderCtx for SoftBackend {
     }
 
     fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
+        if !width.is_finite() || width <= 0.0 || rect.is_empty() {
+            return;
+        }
         let w = width.max(1.0);
         self.fill_rect(Rect::new(rect.x, rect.y, rect.w, w), color);
         self.fill_rect(Rect::new(rect.x, rect.bottom() - w, rect.w, w), color);
@@ -2331,7 +2510,9 @@ impl RenderCtx for SoftBackend {
         // 表项就是用**同一个 `pack`** 对 256 个覆盖率算出来的，所以逐位等价。
         let opacity = self.state.current_opacity();
         self.ensure_text_lut(style.fg, opacity);
-        for ch in text.chars() {
+        let visible_end = text.trim_end().len();
+        for (byte, ch) in text.char_indices() {
+            let visible = byte < visible_end;
             // 格数只有一个来源（`width_of_char`）。**span = 0 时仍绘制字形、pen 不推进** ——
             // 组合字符（如 U+0301）必须画在前一个字上面才能显示重音。
             let span = self.text.cell_span(ch) as f32;
@@ -2439,9 +2620,20 @@ impl RenderCtx for SoftBackend {
                             }
                             // 下划线在**推进之前**画（与通用路径同序）：画在"当前字符"的
                             // x 上，先推进就会整体右移一格。
-                            if style.underline {
+                            if style.underline && visible {
                                 self.fill_rect_device(
                                     Rect::new(pen_x, origin.y + self.cell.h - 2.0, adv, 1.0),
+                                    style.fg,
+                                );
+                            }
+                            if style.strike_through && visible {
+                                self.fill_rect_device(
+                                    Rect::new(
+                                        pen_x,
+                                        origin.y + strike_through_y(self.cell.h),
+                                        adv,
+                                        1.0,
+                                    ),
                                     style.fg,
                                 );
                             }
@@ -2514,9 +2706,15 @@ impl RenderCtx for SoftBackend {
                     }
                 }
             }
-            if style.underline {
+            if style.underline && visible {
                 self.fill_rect_device(
                     Rect::new(pen_x, origin.y + self.cell.h - 2.0, adv, 1.0),
+                    style.fg,
+                );
+            }
+            if style.strike_through && visible {
+                self.fill_rect_device(
+                    Rect::new(pen_x, origin.y + strike_through_y(self.cell.h), adv, 1.0),
                     style.fg,
                 );
             }
@@ -2620,7 +2818,7 @@ impl RenderCtx for SoftBackend {
         let radius = radius * self.map_scale();
         let r = radius.clamp(0.0, rect.w.min(rect.h) * 0.5);
         if r <= 0.5 {
-            self.fill_rect(rect, color);
+            self.fill_rect_device(rect, color);
             return;
         }
         let area = self.clip_rect(rect);
@@ -2698,119 +2896,7 @@ impl RenderCtx for SoftBackend {
 
     fn fill_gradient_rect_dir(&mut self, rect: Rect, from: Color, to: Color, dir: (f32, f32)) {
         let rect = self.map_rect(rect);
-        let area = self.clip_rect(rect);
-        if area.w <= 0.0 || area.h <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
-            return;
-        }
-        let (dx, dy) = dir;
-        let len = (dx * dx + dy * dy).sqrt();
-        if len < 1e-6 {
-            self.fill_rect(rect, from);
-            return;
-        }
-        let (ux, uy) = (dx / len, dy / len);
-        // 递增式 t：每行一次乘法，每像素一次加法。
-        // 之前每像素两次除法 + 一次构造 Color，1280x800 要 14.5ms；
-        // 改成递增后降到毫秒级。
-        let step_x = ux / rect.w;
-        let inv_w = 1.0 / rect.w;
-        let inv_h = 1.0 / rect.h;
-        let (r0, g0, b0, a0) = (from.r, from.g, from.b, from.a);
-        let (dr, dg, db, da) = (to.r - r0, to.g - g0, to.b - b0, to.a - a0);
-        let y0 = area.y.floor() as i32;
-        let y1 = area.bottom().ceil() as i32;
-        let x0 = area.x.floor() as i32;
-        let x1 = area.right().ceil() as i32;
-        let opacity = self.state.current_opacity();
-        let opaque = a0 >= 1.0 && da == 0.0 && opacity >= 1.0;
-
-        // 像素颜色只由 `t` 决定；**单独一个函数**保证快路与通用路逐位一致。
-        let px_at = |tt: f32, opaque: bool| -> Px {
-            let r = (r0 + dr * tt).clamp(0.0, 1.0);
-            let g = (g0 + dg * tt).clamp(0.0, 1.0);
-            let b = (b0 + db * tt).clamp(0.0, 1.0);
-            if opaque {
-                // 不透明渐变是常见情况：直接写，省掉混合的三次除法
-                (255u32 << 24)
-                    | ((r * 255.0 + 0.5) as u32) << 16
-                    | ((g * 255.0 + 0.5) as u32) << 8
-                    | (b * 255.0 + 0.5) as u32
-            } else {
-                pack(Color::rgba(r, g, b, a0 + da * tt), 1.0, opacity)
-            }
-        };
-
-        // ---- **轴对齐快路** ----
-        //
-        // 垂直渐变（`ux == 0`）每一行的颜色**完全相同**，水平渐变（`uy == 0`）每一列相同。
-        // 主题背景几乎都是这种形状，而旧实现照样逐像素算 lerp + 三次 clamp ——
-        // 1280×800 整屏要 4.2 ms，是同尺寸 `fill_rect` 的 45 倍。
-        if ux.abs() < 1e-6 {
-            let width = (x1 - x0).max(0) as usize;
-            for y in y0..y1 {
-                let ly = (y as f32 + 0.5 - rect.y) * inv_h;
-                let tt = (ly * uy).clamp(0.0, 1.0);
-                let px = px_at(tt, opaque);
-                let row = (y as u32 * self.width) as usize;
-                let start = row + x0 as usize;
-                let end = start + width;
-                if opaque {
-                    if let Some(dst) = self.buf.get_mut(start..end) {
-                        dst.fill(px);
-                    }
-                } else if let Some(dst) = self.buf.get_mut(start..end) {
-                    for d in dst {
-                        *d = blend(*d, px);
-                    }
-                }
-            }
-            return;
-        }
-        if uy.abs() < 1e-6 {
-            // 每一列一个颜色：**算一遍**，再按行铺（行数远多于列数时省掉大量浮点运算）
-            let mut lut = std::mem::take(&mut self.grad_lut);
-            lut.clear();
-            lut.reserve((x1 - x0).max(0) as usize);
-            for x in x0..x1 {
-                let tt = (((x as f32 + 0.5 - rect.x) * inv_w) * ux).clamp(0.0, 1.0);
-                lut.push(px_at(tt, opaque));
-            }
-            for y in y0..y1 {
-                let row = (y as u32 * self.width) as usize;
-                let start = row + x0 as usize;
-                let end = start + lut.len();
-                if opaque {
-                    if let Some(dst) = self.buf.get_mut(start..end) {
-                        dst.copy_from_slice(&lut);
-                    }
-                } else if let Some(dst) = self.buf.get_mut(start..end) {
-                    for (d, s) in dst.iter_mut().zip(lut.iter()) {
-                        *d = blend(*d, *s);
-                    }
-                }
-            }
-            self.grad_lut = lut;
-            return;
-        }
-
-        // ---- 通用（斜向）路径 ----
-        for y in y0..y1 {
-            let row = (y as u32 * self.width) as usize;
-            let ly = (y as f32 + 0.5 - rect.y) * inv_h;
-            let mut t = ((x0 as f32 + 0.5 - rect.x) * inv_w) * ux + ly * uy;
-            for x in x0..x1 {
-                let px = px_at(t.clamp(0.0, 1.0), opaque);
-                let i = row + x as usize;
-                if let Some(dst) = self.buf.get_mut(i) {
-                    if opaque {
-                        *dst = px;
-                    } else {
-                        *dst = blend(*dst, px);
-                    }
-                }
-                t += step_x;
-            }
-        }
+        self.fill_gradient_rect_dir_device(rect, from, to, dir);
     }
 
     fn fill_gradient_round_rect(
@@ -2831,7 +2917,7 @@ impl RenderCtx for SoftBackend {
         let radius = radius * self.map_scale();
         let r = radius.clamp(0.0, rect.w.min(rect.h) * 0.5);
         if r <= 0.5 {
-            self.fill_gradient_rect_dir(rect, from, to, dir);
+            self.fill_gradient_rect_dir_device(rect, from, to, dir);
             return;
         }
         let area = self.clip_rect(rect);
@@ -2841,18 +2927,11 @@ impl RenderCtx for SoftBackend {
         let cx = rect.x + rect.w * 0.5;
         let cy = rect.y + rect.h * 0.5;
         let (hw, hh) = (rect.w * 0.5, rect.h * 0.5);
-        let (dx, dy) = dir;
-        let len = (dx * dx + dy * dy).sqrt();
-        let (ux, uy) = if len < 1e-6 {
-            (0.0, 1.0)
-        } else {
-            (dx / len, dy / len)
-        };
+        let projection = gradient_projection(rect, dir);
         let soft = 1.0;
         for y in area.y.floor() as i32..area.bottom().ceil() as i32 {
             let row = (y as u32 * self.width) as usize;
             let py = y as f32 + 0.5;
-            let ly = (py - rect.y) / rect.h;
             for x in area.x.floor() as i32..area.right().ceil() as i32 {
                 let px_pos = x as f32 + 0.5;
                 let d = round_sdf(px_pos, py, cx, cy, hw, hh, r);
@@ -2860,8 +2939,12 @@ impl RenderCtx for SoftBackend {
                 if cov <= 0.0 {
                     continue;
                 }
-                let lx = (px_pos - rect.x) / rect.w;
-                let t = (lx * ux + ly * uy).clamp(0.0, 1.0);
+                let t = match projection {
+                    Some((gx, gy, bias)) => {
+                        (gx * (px_pos - rect.x) + gy * (py - rect.y) + bias).clamp(0.0, 1.0)
+                    }
+                    None => 0.0,
+                };
                 let c = Color::rgba(
                     from.r + (to.r - from.r) * t,
                     from.g + (to.g - from.g) * t,
@@ -2941,6 +3024,33 @@ fn box_levels_rgba(base: &[u8], w: u32, h: u32, levels: usize) -> Vec<(u32, u32,
         ch = nh;
     }
     out
+}
+
+/// 把方向向量投影到矩形范围并归一化到 `0..=1`，与 GPU 的
+/// `GpuInstance::gradient_rect` 使用同一套数学定义。
+fn gradient_projection(rect: Rect, dir: (f32, f32)) -> Option<(f32, f32, f32)> {
+    if !rect.w.is_finite()
+        || !rect.h.is_finite()
+        || rect.w <= 0.0
+        || rect.h <= 0.0
+        || !dir.0.is_finite()
+        || !dir.1.is_finite()
+    {
+        return None;
+    }
+    let len2 = dir.0 * dir.0 + dir.1 * dir.1;
+    if len2 <= f32::EPSILON {
+        return None;
+    }
+    let tx = rect.w * dir.0 / len2;
+    let ty = rect.h * dir.1 / len2;
+    let t_min = 0.0f32.min(tx).min(ty).min(tx + ty);
+    let t_max = 0.0f32.max(tx).max(ty).max(tx + ty);
+    let span = t_max - t_min;
+    if span <= f32::EPSILON {
+        return None;
+    }
+    Some((dir.0 / (len2 * span), dir.1 / (len2 * span), -t_min / span))
 }
 
 #[cfg(all(test, feature = "shaping"))]
@@ -3156,6 +3266,73 @@ mod shaped_text_tests {
             partial_width < whole_width - 0.01,
             "回退必须按 run 绘制，不能重新把完整文本交给 Auto Bidi"
         );
+    }
+
+    #[test]
+    fn shaped_decorations_do_not_paint_whitespace_only_lines() {
+        let style = TextStyle::fg(y901_ui::Color::rgba(1.0, 1.0, 1.0, 1.0))
+            .underline()
+            .strike_through();
+        let mut whitespace = fixture_backend(240, 48);
+        let width = whitespace.draw_text(y901_ui::Pos::new(2.0, 4.0), "   ", &style);
+        assert!(width > 0.0, "空格仍有推进宽度：{width}");
+        assert_eq!(ink_count(&whitespace), 0, "纯空白行不得绘制下划线或删除线");
+
+        let mut visible = fixture_backend(240, 48);
+        let width = visible.draw_text(y901_ui::Pos::new(2.0, 4.0), "abc", &style);
+        assert!(width > 0.0);
+        assert!(ink_count(&visible) > 0, "可见文本必须绘制装饰线");
+    }
+
+    fn rightmost_ink_x(b: &SoftBackend, y: u32) -> Option<u32> {
+        let width = b.width() as usize;
+        let row = &b.pixels()[y as usize * width * 4..(y as usize + 1) * width * 4];
+        row.chunks_exact(4)
+            .rposition(|pixel| pixel[0] > 8)
+            .map(|x| x as u32)
+    }
+
+    #[test]
+    fn trailing_whitespace_does_not_extend_cell_decorations() {
+        let style = TextStyle::fg(y901_ui::Color::rgba(1.0, 1.0, 1.0, 1.0))
+            .underline()
+            .strike_through();
+        let mut plain = fixture_backend(240, 48);
+        let plain_width = plain.draw_text(y901_ui::Pos::new(2.0, 4.0), "abc", &style);
+        let mut padded = fixture_backend(240, 48);
+        let padded_width = padded.draw_text(y901_ui::Pos::new(2.0, 4.0), "abc   ", &style);
+        assert!(
+            padded_width > plain_width + 1.0,
+            "尾随空格仍占推进宽度：{padded_width} vs {plain_width}"
+        );
+        for y in [12, 18] {
+            let plain_x = rightmost_ink_x(&plain, y);
+            let padded_x = rightmost_ink_x(&padded, y);
+            assert!(plain_x.is_some(), "可见行必须绘制装饰线 (y={y})");
+            assert_eq!(plain_x, padded_x, "尾随空格不得延长装饰线 (y={y})");
+        }
+    }
+
+    #[test]
+    fn shaped_decoration_width_excludes_trailing_whitespace() {
+        let b = fixture_backend(240, 48);
+        let text = "e\u{0301}   ";
+        assert!(crate::text::needs_shaping(text));
+        let layout = b.cached_shaped_layout(text, 16.0).expect("layout");
+        let padded = layout.layout.decoration_width(text);
+        let trimmed = layout.layout.caret_x("e\u{0301}".len());
+        assert!(trimmed > 0.0, "可见前缀宽度必须为正");
+        assert!(
+            (trimmed - padded).abs() < 0.01,
+            "装饰线宽度必须止于最后一个可见 grapheme：{padded} vs {trimmed}"
+        );
+        assert!(
+            padded < layout.layout.width - 1.0,
+            "尾随空格不得计入装饰线宽度：{} vs {}",
+            padded,
+            layout.layout.width
+        );
+        assert_eq!(layout.layout.decoration_width("   "), 0.0);
     }
 
     #[test]
@@ -4247,6 +4424,8 @@ mod sized_text_tests {
 
 #[cfg(test)]
 mod font_context_tests {
+    use std::sync::Arc;
+
     use super::*;
     use y901_ui::{Size, TextStyle};
 
@@ -4350,6 +4529,62 @@ mod font_context_tests {
             metrics.natural_line_height(),
             metrics.ascent() + metrics.descent() + metrics.line_gap()
         );
+    }
+
+    #[test]
+    fn line_font_metrics_aggregate_fallback_faces_and_keep_primary_line_gap() {
+        let (cw, ch) = crate::cell_metrics_for(15.0);
+        let mut engine =
+            crate::MyFontEngine::new(crate::test_fonts::latin(), 15.0, Size::new(cw, ch))
+                .expect("engine");
+        assert!(engine.push_fallback(crate::test_fonts::cjk()));
+        let backend =
+            SoftBackend::new_headless(128, 64, Box::new(engine), Size::new(cw, ch)).expect("soft");
+        let style = TextStyle::default();
+        let primary = backend.font_metrics(&style);
+        let cjk = crate::backend_font::FaceSlot::from_bytes(
+            crate::backend_font::FontContextIdentity::from_nonzero(2).expect("context"),
+            crate::test_fonts::cjk(),
+            0,
+            crate::backend_font::VariationKey::empty(),
+        )
+        .expect("CJK face")
+        .metrics()
+        .to_logical_px(15.0);
+
+        let latin_only = backend.line_font_metrics("Abc", &style);
+        assert_eq!(
+            latin_only, primary,
+            "primary-only line keeps primary metrics"
+        );
+
+        let mixed = backend.line_font_metrics("A中", &style);
+        assert_eq!(mixed.ascent(), primary.ascent().max(cjk.ascent()));
+        assert_eq!(mixed.descent(), primary.descent().max(cjk.descent()));
+        assert_eq!(
+            mixed.line_gap(),
+            primary.line_gap(),
+            "line gap always comes from the primary face"
+        );
+        assert_eq!(mixed.units_per_em(), primary.units_per_em());
+        assert_eq!(mixed.size_px(), 15.0);
+        assert!(
+            mixed.ascent() > primary.ascent(),
+            "the CJK fallback face must raise the line ascent"
+        );
+
+        let layout_engine = y901_ui::ProportionalEngine::new(&backend).with_typography_geometry();
+        let layout = layout_engine.layout_shared("A中", &style, 0.0);
+        assert_eq!(layout.lines.len(), 1);
+        assert_eq!(
+            layout.lines[0].height,
+            mixed.natural_line_height(),
+            "Typography line height must use max ascent/descent plus primary line gap"
+        );
+        assert_eq!(layout.lines[0].baseline, mixed.ascent());
+        let repeat = layout_engine.layout_shared("A中", &style, 0.0);
+        assert_eq!(repeat.lines[0].height, layout.lines[0].height);
+        assert_eq!(repeat.lines[0].baseline, layout.lines[0].baseline);
     }
 
     /// 在内存中改写 fixture 的 `hhea.lineGap`，证明非零 line_gap 从 FaceSlot
@@ -4458,6 +4693,110 @@ mod font_context_tests {
             "legacy 引擎必须保持零 line_gap 的既有行为"
         );
     }
+
+    #[test]
+    fn new_with_font_context_preserves_catalog_and_rejects_foreign_engine() {
+        use crate::backend_font::{FaceSlot, FontCatalog, FontContext, VariationKey};
+        use y901_ui::{FontFallback, FontFamily, FontPolicy, FontWeight};
+
+        let (cw, ch) = crate::cell_metrics_for(15.0);
+        let cell = Size::new(cw, ch);
+        let policy =
+            FontPolicy::with_fallback(FontFallback::new([FontFamily::new("Noto Sans SC")]));
+        let context = FontContext::with_policy(policy).expect("font context");
+        let mut builder = FontCatalog::builder(context.identity());
+        let latin = Arc::new(
+            FaceSlot::from_bytes(
+                context.identity(),
+                crate::test_fonts::latin(),
+                0,
+                VariationKey::empty(),
+            )
+            .expect("latin slot"),
+        );
+        let cjk = Arc::new(
+            FaceSlot::from_bytes(
+                context.identity(),
+                crate::test_fonts::cjk(),
+                0,
+                VariationKey::empty(),
+            )
+            .expect("CJK slot"),
+        );
+        builder
+            .add_face(
+                FontFamily::new("DejaVu Sans"),
+                FontWeight::NORMAL,
+                y901_ui::FontStyle::Normal,
+                Arc::clone(&latin),
+            )
+            .expect("latin entry");
+        builder
+            .add_face(
+                FontFamily::new("Noto Sans SC"),
+                FontWeight::NORMAL,
+                y901_ui::FontStyle::Normal,
+                Arc::clone(&cjk),
+            )
+            .expect("CJK entry");
+        let revision = context
+            .replace_catalog(builder.build())
+            .expect("publish fixture catalog");
+        let catalog = context.catalog();
+        let identity = context.identity();
+
+        let foreign_engine = crate::MyFontEngine::from_font_context(
+            &context,
+            &FontFamily::new("DejaVu Sans"),
+            FontWeight::NORMAL,
+            y901_ui::FontStyle::Normal,
+            15.0,
+            cell,
+        )
+        .expect("foreign engine");
+        let target_context = FontContext::new().expect("target context");
+        let target_identity = target_context.identity();
+        let error = SoftBackend::new_with_font_context(
+            64,
+            32,
+            Box::new(foreign_engine),
+            cell,
+            None,
+            target_context,
+        )
+        .err()
+        .expect("foreign engine context must be rejected");
+        assert!(error.contains("上下文不匹配"), "{error}");
+
+        let engine = crate::MyFontEngine::from_font_context(
+            &context,
+            &FontFamily::new("DejaVu Sans"),
+            FontWeight::NORMAL,
+            y901_ui::FontStyle::Normal,
+            15.0,
+            cell,
+        )
+        .expect("matching engine");
+        let backend =
+            SoftBackend::new_with_font_context(64, 32, Box::new(engine), cell, None, context)
+                .expect("soft backend");
+        assert_eq!(backend.font_context().identity(), identity);
+        assert_ne!(identity, target_identity);
+        assert_eq!(backend.font_context().revision(), revision);
+        assert_eq!(backend.font_context().catalog(), catalog);
+        assert_eq!(
+            backend.font_engine().font_context_identity(),
+            Some(identity)
+        );
+        assert_eq!(
+            backend
+                .font_engine()
+                .resolve_cluster("中")
+                .expect("CJK cluster")
+                .render_face(),
+            cjk.id()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4541,6 +4880,278 @@ mod clear_rects_tests {
             backend.pixel(5, 10).map(|px| px & 0x00FF_FFFF),
             Some(0x00FF_00FF),
             "矩形下边界外不应被清"
+        );
+    }
+}
+
+#[cfg(test)]
+mod render_contract_tests {
+    use y901_ui::image::ImageStyle;
+    use y901_ui::{Color, Pos, Rect, RenderCtx, Size, TextStyle};
+
+    use super::SoftBackend;
+
+    const BLACK: u32 = 0xFF00_0000;
+    const WHITE: u32 = 0xFFFF_FFFF;
+    const RED: u32 = 0xFFFF_0000;
+    const GREEN: u32 = 0xFF00_FF00;
+    const BLUE: u32 = 0xFF00_00FF;
+
+    fn backend(width: u32, height: u32) -> SoftBackend {
+        let (cw, ch) = crate::cell_metrics_for(15.0);
+        let engine = crate::MyFontEngine::new(crate::test_fonts::latin(), 15.0, Size::new(cw, ch))
+            .expect("fixture latin font");
+        SoftBackend::new_headless(width, height, Box::new(engine), Size::new(cw, ch))
+            .expect("headless soft backend")
+    }
+
+    fn black_background(width: u32, height: u32) -> SoftBackend {
+        let mut backend = backend(width, height);
+        backend.clear();
+        backend.fill_rect(
+            Rect::new(0.0, 0.0, width as f32, height as f32),
+            Color::rgb(0.0, 0.0, 0.0),
+        );
+        backend
+    }
+
+    #[test]
+    fn clip_chain_intersects_and_pops_lifo() {
+        let mut backend = black_background(16, 16);
+        backend.push_clip(Rect::new(2.0, 2.0, 8.0, 8.0));
+        backend.push_clip(Rect::new(6.0, 4.0, 8.0, 8.0));
+        backend.fill_rect(Rect::new(0.0, 0.0, 16.0, 16.0), Color::rgb(1.0, 0.0, 0.0));
+
+        assert_eq!(backend.pixel(6, 4), Some(RED));
+        assert_eq!(backend.pixel(9, 7), Some(RED));
+        assert_eq!(backend.pixel(5, 4), Some(BLACK));
+        assert_eq!(backend.pixel(10, 4), Some(BLACK));
+        assert_eq!(backend.pixel(6, 10), Some(BLACK));
+        assert_eq!(backend.pixel(6, 3), Some(BLACK));
+
+        backend.pop_clip();
+        backend.fill_rect(Rect::new(0.0, 0.0, 16.0, 16.0), Color::rgb(0.0, 1.0, 0.0));
+        assert_eq!(backend.pixel(2, 2), Some(GREEN));
+        assert_eq!(backend.pixel(5, 4), Some(GREEN));
+        assert_eq!(backend.pixel(10, 2), Some(BLACK));
+    }
+
+    #[test]
+    fn transforms_scale_about_origin_while_clip_stays_device_space() {
+        let mut backend = black_background(24, 24);
+        backend.push_transform(Pos::new(8.0, 8.0), 2.0);
+        backend.fill_rect(Rect::new(6.0, 7.0, 2.0, 2.0), Color::rgb(1.0, 0.0, 0.0));
+        backend.pop_transform();
+        assert_eq!(backend.pixel(4, 6), Some(RED));
+        assert_eq!(backend.pixel(7, 9), Some(RED));
+        assert_eq!(backend.pixel(3, 6), Some(BLACK));
+        assert_eq!(backend.pixel(8, 6), Some(BLACK));
+        assert_eq!(backend.pixel(4, 10), Some(BLACK));
+
+        let mut clipped = black_background(24, 24);
+        clipped.push_transform(Pos::new(0.0, 0.0), 2.0);
+        clipped.push_clip(Rect::new(0.0, 0.0, 4.0, 4.0));
+        clipped.fill_rect(Rect::new(0.0, 0.0, 10.0, 10.0), Color::rgb(0.0, 1.0, 0.0));
+        assert_eq!(clipped.pixel(3, 3), Some(GREEN));
+        assert_eq!(
+            clipped.pixel(4, 4),
+            Some(BLACK),
+            "clip 是设备像素坐标，不跟随 transform 缩放"
+        );
+    }
+
+    #[test]
+    fn strokes_clamp_to_one_pixel_and_reject_invalid_widths() {
+        let mut backend = black_background(16, 16);
+        backend.stroke_rect(
+            Rect::new(2.0, 2.0, 8.0, 6.0),
+            Color::rgb(1.0, 0.0, 0.0),
+            0.25,
+        );
+        assert_eq!(backend.pixel(2, 2), Some(RED));
+        assert_eq!(backend.pixel(9, 2), Some(RED));
+        assert_eq!(backend.pixel(2, 7), Some(RED));
+        assert_eq!(backend.pixel(9, 7), Some(RED));
+        assert_eq!(backend.pixel(3, 3), Some(BLACK));
+        assert_eq!(backend.pixel(8, 6), Some(BLACK));
+
+        backend.stroke_rect(Rect::new(10.0, 2.0, 4.0, 4.0), Color::WHITE, f32::NAN);
+        backend.stroke_rect(Rect::new(0.0, 0.0, 4.0, 4.0), Color::WHITE, 0.0);
+        backend.stroke_rect(Rect::new(0.0, 0.0, 4.0, 4.0), Color::WHITE, -1.0);
+        assert_eq!(backend.pixel(10, 2), Some(BLACK));
+        assert_eq!(backend.pixel(0, 0), Some(BLACK));
+    }
+
+    #[test]
+    fn straight_alpha_and_nested_opacity_match_hand_computed_pixels() {
+        let mut translucent = backend(8, 8);
+        translucent.fill_rect(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::rgba(1.0, 0.0, 0.0, 0.5),
+        );
+        assert_eq!(translucent.pixel(0, 0), Some(0x80FF_0000));
+        translucent.fill_rect(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::rgba(0.0, 0.0, 1.0, 0.5),
+        );
+        assert_eq!(translucent.pixel(0, 0), Some(0xC055_00AA));
+
+        let mut nested = black_background(8, 8);
+        nested.push_opacity(0.5);
+        nested.push_opacity(0.5);
+        nested.fill_rect(Rect::new(0.0, 0.0, 8.0, 8.0), Color::rgb(1.0, 1.0, 1.0));
+        assert_eq!(nested.pixel(0, 0), Some(0xFF40_4040));
+    }
+
+    #[test]
+    fn clipped_gradient_keeps_original_basis_and_round_fill_uses_sdf() {
+        let mut gradient = black_background(16, 8);
+        gradient.push_clip(Rect::new(4.0, 0.0, 4.0, 4.0));
+        gradient.fill_gradient_rect_dir(
+            Rect::new(0.0, 0.0, 8.0, 4.0),
+            Color::rgb(0.0, 0.0, 0.0),
+            Color::rgb(1.0, 1.0, 1.0),
+            (1.0, 0.0),
+        );
+        assert_eq!(
+            gradient.pixel(4, 0),
+            Some(0xFF8F_8F8F),
+            "裁剪后 t 仍按原 8px 宽归一化，而不是按可见 4px 重算"
+        );
+        assert_eq!(gradient.pixel(7, 0), Some(0xFFEF_EFEF));
+        assert_eq!(gradient.pixel(3, 0), Some(BLACK));
+        assert_eq!(gradient.pixel(4, 4), Some(BLACK));
+
+        let mut rounded = black_background(8, 8);
+        rounded.fill_gradient_round_rect(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::rgb(0.0, 0.0, 0.0),
+            Color::rgb(1.0, 1.0, 1.0),
+            (1.0, 0.0),
+            4.0,
+        );
+        assert_eq!(rounded.pixel(0, 0), Some(BLACK));
+        assert_eq!(rounded.pixel(4, 4), Some(0xFF8F_8F8F));
+        assert_ne!(
+            rounded.pixel(4, 0),
+            Some(BLACK),
+            "圆角边界必须保留抗锯齿覆盖率"
+        );
+
+        let mut solid = black_background(8, 8);
+        solid.fill_round_rect(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::rgb(1.0, 0.0, 0.0),
+            4.0,
+        );
+        assert_eq!(solid.pixel(4, 4), Some(RED));
+        assert_eq!(solid.pixel(0, 0), Some(BLACK));
+    }
+
+    #[test]
+    fn images_preserve_texels_and_apply_tint_and_clip() {
+        let mut backend = black_background(8, 4);
+        let texels = [
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let texture = backend.upload_texture(2, 2, &texels);
+        assert!(texture.is_valid());
+        backend.draw_image(
+            Rect::new(0.0, 0.0, 2.0, 2.0),
+            texture,
+            ImageStyle::default(),
+        );
+        assert_eq!(backend.pixel(0, 0), Some(RED));
+        assert_eq!(backend.pixel(1, 0), Some(GREEN));
+        assert_eq!(backend.pixel(0, 1), Some(BLUE));
+        assert_eq!(backend.pixel(1, 1), Some(WHITE));
+
+        backend.draw_image(
+            Rect::new(2.0, 0.0, 2.0, 2.0),
+            texture,
+            ImageStyle {
+                tint: Some(Color::rgb(1.0, 0.0, 0.0)),
+                ..ImageStyle::default()
+            },
+        );
+        assert_eq!(backend.pixel(2, 0), Some(RED));
+        assert_eq!(backend.pixel(3, 0), Some(BLACK));
+        assert_eq!(backend.pixel(2, 1), Some(BLACK));
+        assert_eq!(backend.pixel(3, 1), Some(RED));
+
+        backend.draw_image(
+            Rect::new(4.0, 0.0, 2.0, 2.0),
+            texture,
+            ImageStyle {
+                clip: Some(Rect::new(4.0, 0.0, 1.0, 1.0)),
+                ..ImageStyle::default()
+            },
+        );
+        assert_eq!(backend.pixel(4, 0), Some(RED));
+        assert_eq!(backend.pixel(5, 0), Some(BLACK));
+        assert_eq!(backend.pixel(4, 1), Some(BLACK));
+
+        assert!(!backend.upload_texture(0, 1, &[]).is_valid());
+        assert!(!backend
+            .upload_texture(u32::MAX, u32::MAX, &[0; 4])
+            .is_valid());
+    }
+
+    #[test]
+    fn begin_frame_resets_stacks_and_discards_font_dirty() {
+        let mut backend = black_background(32, 32);
+        backend.push_clip(Rect::new(0.0, 0.0, 2.0, 2.0));
+        backend.push_transform(Pos::new(0.0, 0.0), 0.5);
+        backend.push_opacity(0.25);
+        let style = TextStyle::fg(Color::WHITE).size(16.0);
+        let width = backend.draw_text(Pos::new(2.0, 2.0), "A", &style);
+        assert!(width > 0.0);
+        assert!(backend.font_pending_dirty() > 0, "首次光栅化应产生图集脏区");
+
+        RenderCtx::begin_frame(&mut backend);
+        assert_eq!(backend.font_frame(), 1);
+        assert_eq!(backend.font_pending_dirty(), 0);
+        backend.fill_rect(Rect::new(0.0, 0.0, 32.0, 32.0), Color::rgb(1.0, 1.0, 1.0));
+        assert_eq!(backend.pixel(0, 0), Some(WHITE));
+        assert_eq!(backend.pixel(31, 31), Some(WHITE));
+    }
+
+    #[test]
+    fn text_rasterization_is_deterministic_and_respects_clip() {
+        let style = TextStyle::fg(Color::WHITE).size(16.0);
+
+        let mut reference_a = black_background(48, 24);
+        let width_a = reference_a.draw_text(Pos::new(1.0, 2.0), "WW", &style);
+        let mut reference_b = black_background(48, 24);
+        let width_b = reference_b.draw_text(Pos::new(1.0, 2.0), "WW", &style);
+        assert!(width_a > 0.0);
+        assert_eq!(width_a, width_b);
+        assert_eq!(
+            reference_a.pixels(),
+            reference_b.pixels(),
+            "固定字体 fixture 的光栅结果必须可复现"
+        );
+
+        let mut clipped = black_background(48, 24);
+        clipped.push_clip(Rect::new(0.0, 0.0, 12.0, 24.0));
+        let width_clipped = clipped.draw_text(Pos::new(1.0, 2.0), "WW", &style);
+        assert_eq!(width_clipped, width_a, "裁剪不改变文本推进宽度");
+
+        let row_bytes = 48 * 4;
+        for y in 0..24usize {
+            let row = &reference_a.pixels()[y * row_bytes..(y + 1) * row_bytes];
+            let clipped_row = &clipped.pixels()[y * row_bytes..(y + 1) * row_bytes];
+            assert_eq!(&clipped_row[..12 * 4], &row[..12 * 4]);
+            assert!(
+                clipped_row[12 * 4..]
+                    .chunks_exact(4)
+                    .all(|px| px == [0, 0, 0, 255]),
+                "裁剪区外不得出现墨迹 (y={y})"
+            );
+        }
+        assert!(
+            clipped.pixels().chunks_exact(4).any(|px| px[0] > 8),
+            "裁剪区内必须有实际字形墨迹"
         );
     }
 }

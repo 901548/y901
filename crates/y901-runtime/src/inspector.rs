@@ -459,9 +459,19 @@ impl Inspector {
                     changed = true;
                     kept.push(raw);
                 }
+                // 生命周期是宿主协议的一部分，不是给 Inspector 的交互输入；
+                // 开着面板时也必须透传，否则窗口失活/挂起通知会被审计层吞掉。
+                RawEvent::Lifecycle { .. } => kept.push(raw),
+                RawEvent::Window { .. } => kept.push(raw),
                 RawEvent::Resize { .. } => kept.push(raw),
                 RawEvent::SetCursor { .. } => kept.push(raw),
                 RawEvent::MouseDown {
+                    x,
+                    y,
+                    button: crate::MouseButton::Left,
+                    ..
+                }
+                | RawEvent::PointerDown {
                     x,
                     y,
                     button: crate::MouseButton::Left,

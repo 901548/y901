@@ -157,6 +157,14 @@ fn shape_impl(
     let mut glyphs = Vec::with_capacity(infos.len());
     let mut pen = 0.0f32;
     for (info, pos) in infos.iter().zip(positions.iter()) {
+        // U+00AD SOFT HYPHEN 只在“恰好断行”时由排版层补画 `-`。字体本身
+        // 可能给它一个可见连字符轮廓与推进；若把它交给绘制层，行中间会多出
+        // 一条连字符，而且测量宽度与真实画面不一致。这里在 shaping 边界直接
+        // 丢弃该簇的字形：源文本与 cluster 偏移保持不变，caret 会自然落到
+        // 下一个字形起点（零宽）。
+        if cluster_is_soft_hyphen(text, info.cluster as usize) {
+            continue;
+        }
         let advance = pos.x_advance as f32 * scale;
         let x = pen + pos.x_offset as f32 * scale;
         let y = screen_y_offset(pos.y_offset, scale);
@@ -176,6 +184,16 @@ fn shape_impl(
         width: pen,
         glyphs,
     })
+}
+
+/// 该 shaping cluster 是否属于 U+00AD SOFT HYPHEN。
+///
+/// rustybuzz 的 cluster 偏移在 `MonotoneGraphemes` 下是字素簇起点；U+00AD 的
+/// Grapheme_Cluster_Break 为 Control，因此总是独立簇。这里仍用前缀判断而不是
+/// 相等，避免某些 shaper 把后续 default-ignorable 并进同一簇。
+fn cluster_is_soft_hyphen(text: &str, cluster: usize) -> bool {
+    text.get(cluster..)
+        .is_some_and(|rest| rest.starts_with('\u{00AD}'))
 }
 
 /// 把字体坐标（Y 向上）的 `y_offset` 转为屏幕坐标（Y 向下）。
@@ -238,6 +256,37 @@ mod tests {
         let font = test_font();
         let run = shape_run(&font, "", 16.0, 0).expect("空串也应成功");
         assert!(run.is_empty());
+        assert_eq!(run.width, 0.0);
+    }
+
+    /// U+00AD 在行中不可见、不推进；只有排版层在真实断行点补画 `-`。
+    ///
+    /// 字体可能给 soft hyphen 一个可见连字符轮廓，所以这里必须在 shaping
+    /// 边界就把它剔除，而不是依赖绘制层“碰巧不画”。
+    #[test]
+    fn soft_hyphen_is_invisible_and_zero_advance_in_shaping() {
+        let font = test_font();
+        let run = shape_run(&font, "ab\u{00AD}cd", 16.0, 0).expect("shaping 成功");
+        assert_eq!(run.glyphs.len(), 4, "U+00AD 不得产生字形：{:?}", run.glyphs);
+        assert!(
+            run.glyphs.iter().all(|glyph| glyph.cluster != 2),
+            "soft hyphen 的簇偏移不应出现在字形表：{:?}",
+            run.glyphs
+        );
+        let visible = shape_run(&font, "abcd", 16.0, 0).expect("无 soft hyphen");
+        assert!(
+            (run.width - visible.width).abs() < 0.01,
+            "soft hyphen 不得改变行宽：{} vs {}",
+            run.width,
+            visible.width
+        );
+    }
+
+    #[test]
+    fn lone_soft_hyphen_shapes_to_empty_run() {
+        let font = test_font();
+        let run = shape_run(&font, "\u{00AD}", 16.0, 0).expect("shaping 成功");
+        assert!(run.glyphs.is_empty(), "soft hyphen 不得产生字形");
         assert_eq!(run.width, 0.0);
     }
 

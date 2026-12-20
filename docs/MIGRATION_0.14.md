@@ -390,7 +390,7 @@ pwsh -NoProfile -File scripts/check-consumer.ps1 -Version 0.14.0
 
 ```powershell
 pwsh -NoProfile -File scripts/check-consumer.ps1 `
-  -PathRoot F:\Y901 -WorkDir F:\Y901\target-consumer-matrix -Offline
+  -PathRoot $env:Y901_ROOT -WorkDir $env:Y901_CONSUMER_TARGET -Offline
 ```
 
 ## 10. SemVer 审计与发布顺序

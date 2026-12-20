@@ -36,6 +36,9 @@ pub struct Switch {
     anim_from: f32,
     rect: Rect,
     item: FlexItem,
+    hovered: bool,
+    pressed: bool,
+    scale: f32,
 }
 
 impl Switch {
@@ -51,6 +54,9 @@ impl Switch {
             anim_from: 0.0,
             rect: Rect::ZERO,
             item: FlexItem::default(),
+            hovered: false,
+            pressed: false,
+            scale: 1.0,
         }
     }
 
@@ -167,16 +173,18 @@ impl Widget for Switch {
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
         let s = m.scale();
+        self.scale = s;
         c.constrain(Size::new(TRACK_W * s, TRACK_H * s))
     }
 
     fn arrange(
         &mut self,
         rect: Rect,
-        _m: &dyn TextMetrics,
+        m: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
+        self.scale = m.scale();
     }
 
     fn flex(&self) -> FlexItem {
@@ -187,16 +195,61 @@ impl Widget for Switch {
         self.rect
     }
 
+    fn pointer_capture_lost(&mut self) {
+        self.pressed = false;
+    }
+
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         if self.disabled {
             return EventResult::Ignored;
         }
         match event {
-            UiEvent::MouseUp { pos, .. } if self.rect.contains(*pos) => {
+            UiEvent::MouseDown {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } if self.rect.contains(*pos) => {
                 ctx.request_focus(self.id.clone());
-                // 滑块过渡：走框架动画系统（EventCtx::start_animation →
-                // UiTree::animate → 每帧快照 → render 里 ctx.animation(key)）。
-                self.toggle_with_animation(ctx);
+                self.hovered = true;
+                self.pressed = true;
+                ctx.set_pointer_capture(self.id.clone());
+                EventResult::Redraw
+            }
+            UiEvent::MouseMove { pos } => {
+                let hovered = self.rect.contains(*pos);
+                if hovered == self.hovered {
+                    EventResult::Ignored
+                } else {
+                    self.hovered = hovered;
+                    EventResult::Redraw
+                }
+            }
+            UiEvent::MouseLeave => {
+                let was_active = self.hovered || self.pressed;
+                self.hovered = false;
+                if self.pressed {
+                    self.pressed = false;
+                    ctx.release_pointer_capture();
+                }
+                if was_active {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            UiEvent::MouseUp { pos, button, .. } => {
+                if !self.pressed {
+                    return EventResult::Ignored;
+                }
+                self.pressed = false;
+                ctx.release_pointer_capture();
+                let inside = self.rect.contains(*pos);
+                self.hovered = inside;
+                if *button == y901_ui::MouseButton::Left && inside {
+                    // 滑块过渡：走框架动画系统（EventCtx::start_animation →
+                    // UiTree::animate → 每帧快照 → render 里 ctx.animation(key)）。
+                    self.toggle_with_animation(ctx);
+                }
                 EventResult::Redraw
             }
             UiEvent::Key { key, .. } | UiEvent::KeyRepeat { key, .. }
@@ -265,9 +318,10 @@ impl Widget for Switch {
         ctx.fill_round_rect(track, track_color, radius);
 
         // 滑块：直径 = 高 - 2*pad（按 rect 实际尺寸算，自动适应 DPI）
-        let d = (self.rect.h - 2.0 * PAD).max(2.0);
-        let travel = (self.rect.w - 2.0 * PAD - d).max(0.0);
-        let kx = self.rect.x + PAD + d * 0.5 + travel * t;
+        let pad = PAD * self.scale;
+        let d = (self.rect.h - 2.0 * pad).max(2.0);
+        let travel = (self.rect.w - 2.0 * pad - d).max(0.0);
+        let kx = self.rect.x + pad + d * 0.5 + travel * t;
         let knob_color = if self.disabled { disabled_knob } else { knob };
         ctx.fill_round_rect(
             Rect::new(
@@ -337,6 +391,14 @@ mod tests {
         // 外部点击：不变
         sw.event(
             &mut ctx,
+            &UiEvent::MouseDown {
+                pos: y901_ui::Pos::new(200.0, 200.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        sw.event(
+            &mut ctx,
             &UiEvent::MouseUp {
                 pos: y901_ui::Pos::new(200.0, 200.0),
                 button: y901_ui::MouseButton::Left,
@@ -345,6 +407,16 @@ mod tests {
         );
         assert!(!sw.checked());
         // 内部点击：切换 + 回调
+        sw.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos: y901_ui::Pos::new(20.0, 12.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert!(!sw.checked(), "按下不得提前切换");
+        assert!(ctx.commands.is_empty());
         sw.event(
             &mut ctx,
             &UiEvent::MouseUp {
@@ -420,6 +492,14 @@ mod tests {
         let mut mouse_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
         sw.event(
             &mut mouse_ctx,
+            &UiEvent::MouseDown {
+                pos: y901_ui::Pos::new(20.0, 12.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        sw.event(
+            &mut mouse_ctx,
             &UiEvent::MouseUp {
                 pos: y901_ui::Pos::new(20.0, 12.0),
                 button: y901_ui::MouseButton::Left,
@@ -475,5 +555,114 @@ mod tests {
         assert!(sw.checked());
         assert_eq!(changes.get(), 3);
         assert_eq!(a11y_ctx.commands.len(), 1);
+    }
+
+    #[test]
+    fn switch_release_outside_and_capture_loss_cancel_toggle() {
+        let mut sw = Switch::new("s", false);
+        let mut cache = LayoutCache::new();
+        sw.arrange(Rect::new(0.0, 0.0, 44.0, 24.0), &Metrics, &mut cache);
+
+        let mut down_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            sw.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: y901_ui::Pos::new(20.0, 12.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(sw.pressed);
+        assert_eq!(
+            down_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture("s".to_string()))
+        );
+        let mut up_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            sw.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: y901_ui::Pos::new(120.0, 12.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(!sw.checked(), "拖出后松手不得切换");
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+
+        let mut down_again = EventCtx::new(None, Size::new(200.0, 100.0));
+        sw.event(
+            &mut down_again,
+            &UiEvent::MouseDown {
+                pos: y901_ui::Pos::new(20.0, 12.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        sw.pointer_capture_lost();
+        assert!(!sw.pressed);
+        let mut orphan_up = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            sw.event(
+                &mut orphan_up,
+                &UiEvent::MouseUp {
+                    pos: y901_ui::Pos::new(20.0, 12.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(!sw.checked());
+        assert!(orphan_up.commands.is_empty());
+    }
+
+    #[test]
+    fn disabled_switch_ignores_pointer_keyboard_and_toggle_action() {
+        let mut sw = Switch::new("s", false).disabled(true);
+        let mut cache = LayoutCache::new();
+        sw.arrange(Rect::new(0.0, 0.0, 44.0, 24.0), &Metrics, &mut cache);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+
+        for event in [
+            UiEvent::MouseDown {
+                pos: y901_ui::Pos::new(20.0, 12.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+            UiEvent::MouseUp {
+                pos: y901_ui::Pos::new(20.0, 12.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+            UiEvent::MouseMove {
+                pos: y901_ui::Pos::new(20.0, 12.0),
+            },
+            UiEvent::MouseLeave,
+            UiEvent::Key {
+                key: y901_ui::Key::Char(' '),
+                modifiers: Default::default(),
+            },
+            UiEvent::Action {
+                name: "toggle".to_string(),
+                args: y901_ui::Json::obj(),
+            },
+        ] {
+            assert_eq!(sw.event(&mut ctx, &event), EventResult::Ignored);
+        }
+        assert!(!sw.checked());
+        assert!(ctx.pointer_capture.is_none());
+        assert!(ctx.focus_request.is_none());
+        assert!(ctx.commands.is_empty());
+        assert!(sw.is_disabled());
+        assert!(sw.semantics().disabled);
     }
 }

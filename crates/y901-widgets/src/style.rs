@@ -7,7 +7,46 @@
 //! 3. **不引入业务语义**：这里只有颜色/圆角/描边这些**绘制参数**，
 //!    框架不认识"按钮长什么样才算对"，只负责把参数交给渲染。
 
-use y901_ui::{Color, Role, State, Theme};
+use y901_ui::{Color, Rect, RenderCtx, Role, State, Theme};
+
+/// 按主题焦点环令牌绘制焦点描边。
+///
+/// 宽度、颜色与间距都来自 `ThemeTokens::focus_ring`（高对比主题更宽、颜色不同），
+/// 并按 `ctx.scale()` 换算到物理像素；`radius` 与控件本身的圆角一致。
+/// 只应在键盘/程序化聚焦（`:focus-visible`）时调用；指针点击聚焦不应出现焦点环。
+///
+/// 环画在控件**内侧**：`offset` 是环与控件边缘的间距，向内收缩可以保证父级的
+/// 滚动视口/格子裁剪不会把焦点环切掉（向外扩会被裁）。
+pub(crate) fn paint_focus_ring(ctx: &mut dyn RenderCtx, rect: Rect, radius: f32) {
+    let ring = ctx.theme().tokens().focus_ring;
+    let scale = ctx.scale();
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let width = ring.width * scale;
+    if !width.is_finite() || width <= 0.0 || rect.is_empty() {
+        return;
+    }
+    let offset = if ring.offset.is_finite() {
+        (ring.offset * scale).max(0.0)
+    } else {
+        0.0
+    };
+    let inset = Rect::new(
+        rect.x + offset,
+        rect.y + offset,
+        rect.w - offset * 2.0,
+        rect.h - offset * 2.0,
+    );
+    if inset.is_empty() {
+        // 控件比环间距还小：退回贴边画，至少让焦点可见。
+        ctx.stroke_round_rect(rect, ring.color, width, radius);
+        return;
+    }
+    ctx.stroke_round_rect(inset, ring.color, width, (radius - offset).max(0.0));
+}
 
 /// 单个控件的可选样式覆盖。所有字段都是"可选/零值即不覆盖"。
 ///
@@ -192,5 +231,189 @@ impl WidgetStyle {
             let w = self.focus_border_width.max(1.0);
             ctx.stroke_round_rect(rect, color, w, self.radius);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use y901_ui::theme::ThemeTokens;
+    use y901_ui::{Pos, Size, TextMetrics, TextStyle, Theme};
+
+    #[derive(Clone, Copy)]
+    struct Stroke {
+        rect: Rect,
+        color: Color,
+        width: f32,
+        radius: f32,
+    }
+
+    struct RingRecorder {
+        theme: Theme,
+        scale: f32,
+        strokes: Vec<Stroke>,
+    }
+
+    impl RingRecorder {
+        fn new(theme: Theme) -> Self {
+            Self {
+                theme,
+                scale: 1.0,
+                strokes: Vec::new(),
+            }
+        }
+    }
+
+    impl TextMetrics for RingRecorder {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            self.scale
+        }
+    }
+
+    impl RenderCtx for RingRecorder {
+        fn size(&self) -> Size {
+            Size::new(200.0, 80.0)
+        }
+
+        fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+        fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
+            self.strokes.push(Stroke {
+                rect,
+                color,
+                width,
+                radius: 0.0,
+            });
+        }
+
+        fn stroke_round_rect(&mut self, rect: Rect, color: Color, width: f32, radius: f32) {
+            self.strokes.push(Stroke {
+                rect,
+                color,
+                width,
+                radius,
+            });
+        }
+
+        fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+            text.chars().count() as f32 * 8.0
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+
+        fn theme(&self) -> &Theme {
+            &self.theme
+        }
+    }
+
+    #[test]
+    fn focus_ring_uses_default_tokens_and_insets_by_offset() {
+        let mut ctx = RingRecorder::new(Theme::DARK);
+        let rect = Rect::new(10.0, 10.0, 100.0, 40.0);
+        paint_focus_ring(&mut ctx, rect, 4.0);
+
+        let ring = ThemeTokens::DEFAULT.focus_ring;
+        assert_eq!(ctx.strokes.len(), 1);
+        let stroke = ctx.strokes[0];
+        assert_eq!(stroke.color, ring.color);
+        assert_eq!(stroke.width, ring.width);
+        assert_eq!(
+            stroke.rect,
+            Rect::new(
+                rect.x + ring.offset,
+                rect.y + ring.offset,
+                rect.w - ring.offset * 2.0,
+                rect.h - ring.offset * 2.0,
+            ),
+            "焦点环必须按 offset 向内收缩，避免被父级裁剪"
+        );
+        assert_eq!(
+            stroke.radius,
+            (4.0 - ring.offset).max(0.0),
+            "内缩后圆角应扣掉 offset"
+        );
+    }
+
+    #[test]
+    fn focus_ring_follows_high_contrast_tokens() {
+        let mut ctx = RingRecorder::new(Theme::HIGH_CONTRAST);
+        let rect = Rect::new(0.0, 0.0, 80.0, 24.0);
+        paint_focus_ring(&mut ctx, rect, 0.0);
+
+        let ring = ThemeTokens::HIGH_CONTRAST.focus_ring;
+        assert_eq!(ctx.strokes.len(), 1);
+        assert_eq!(ctx.strokes[0].color, ring.color);
+        assert_eq!(ctx.strokes[0].width, ring.width);
+        assert!(
+            ctx.strokes[0].width > ThemeTokens::DEFAULT.focus_ring.width,
+            "高对比焦点环必须更宽"
+        );
+    }
+
+    #[test]
+    fn focus_ring_scales_with_dpi() {
+        let mut ctx = RingRecorder::new(Theme::DARK);
+        ctx.scale = 2.0;
+        let rect = Rect::new(10.0, 10.0, 100.0, 40.0);
+        paint_focus_ring(&mut ctx, rect, 6.0);
+
+        let ring = ThemeTokens::DEFAULT.focus_ring;
+        assert_eq!(ctx.strokes.len(), 1);
+        assert_eq!(ctx.strokes[0].width, ring.width * 2.0);
+        assert_eq!(
+            ctx.strokes[0].rect,
+            Rect::new(
+                rect.x + ring.offset * 2.0,
+                rect.y + ring.offset * 2.0,
+                rect.w - ring.offset * 4.0,
+                rect.h - ring.offset * 4.0,
+            )
+        );
+        assert_eq!(ctx.strokes[0].radius, 6.0 - ring.offset * 2.0);
+    }
+
+    #[test]
+    fn focus_ring_honours_custom_tokens() {
+        let ring = y901_ui::theme::FocusRing {
+            width: 5.0,
+            offset: 1.0,
+            color: Color::WHITE,
+        };
+        let theme = Theme::DARK.with_tokens(ThemeTokens {
+            focus_ring: ring,
+            ..ThemeTokens::DEFAULT
+        });
+        let mut ctx = RingRecorder::new(theme);
+        paint_focus_ring(&mut ctx, Rect::new(0.0, 0.0, 50.0, 20.0), 2.0);
+
+        assert_eq!(ctx.strokes.len(), 1);
+        assert_eq!(ctx.strokes[0].color, Color::WHITE);
+        assert_eq!(ctx.strokes[0].width, 5.0);
+        assert_eq!(ctx.strokes[0].rect, Rect::new(1.0, 1.0, 48.0, 18.0));
+    }
+
+    #[test]
+    fn focus_ring_skips_empty_rects_and_falls_back_when_too_small() {
+        let mut ctx = RingRecorder::new(Theme::DARK);
+        paint_focus_ring(&mut ctx, Rect::ZERO, 0.0);
+        assert!(ctx.strokes.is_empty(), "空矩形不应画焦点环");
+
+        let tiny = Rect::new(0.0, 0.0, 2.0, 2.0);
+        paint_focus_ring(&mut ctx, tiny, 0.0);
+        assert_eq!(ctx.strokes.len(), 1);
+        assert_eq!(
+            ctx.strokes[0].rect, tiny,
+            "控件小于环间距时应退回贴边，保证焦点仍可见"
+        );
     }
 }

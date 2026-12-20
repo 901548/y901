@@ -6,7 +6,7 @@
 //! 1. **框架契约不变**：IME 产生的事件最终变成 `RawEvent::Ime { text, composition }`，
 //!    这两者在 `y901-runtime` / `Widgets`（`TextInput.preedit`）里早已支持（Web 端就是这么接的），
 //!    因此不需要改 `Widget` / `RenderCtx` / `EventCtx` / `runtime`。
-//! 2. **可降级**：IBus 未运行、DBus 不可达时返回 [`NoIme`]，按键一律放行，
+//! 2. **可降级**：IBus 未运行、DBus 不可达时返回 [`crate::ime::NoIme`]，按键一律放行，
 //!    **行为与"没有 IME"完全一致**（不崩溃、不吞键、不改变英文输入）。
 //! 3. **线程模型**：D-Bus 是异步的，但主循环是同步阻塞的（`wait_events`）。
 //!    因此 IME 客户端内部用**独立线程 + `mpsc`** 收集信号，主循环只做非阻塞的 `try_recv`
@@ -43,8 +43,12 @@ pub trait ImeClient: Send {
     /// 是否真的接上了输入法（`NoIme` 恒为 false）。
     fn available(&self) -> bool;
 
-    /// 把按键交给输入法；返回 [`KeyOutcome::Consumed`] 时调用方不得再发 `KeyDown`。
-    fn filter_key(&mut self, keyval: u32, keycode: u32, state: u32) -> KeyOutcome;
+    /// 把按键交给输入法；返回 [`KeyOutcome::Consumed`] 时调用方不得再发
+    /// `KeyDown`/`KeyUp`。
+    ///
+    /// `pressed` 必须如实反映 X11 的 KeyPress/KeyRelease：IBus 引擎靠释放
+    /// 事件跟踪修饰键与切换键，只发按下会让状态卡住。
+    fn filter_key(&mut self, keyval: u32, keycode: u32, state: u32, pressed: bool) -> KeyOutcome;
 
     /// 告知输入法候选窗应该出现在哪里（输入框光标位置，屏幕坐标）。
     fn set_cursor_location(&mut self, x: i32, y: i32, w: i32, h: i32);
@@ -77,7 +81,13 @@ impl ImeClient for NoIme {
         false
     }
 
-    fn filter_key(&mut self, _keyval: u32, _keycode: u32, _state: u32) -> KeyOutcome {
+    fn filter_key(
+        &mut self,
+        _keyval: u32,
+        _keycode: u32,
+        _state: u32,
+        _pressed: bool,
+    ) -> KeyOutcome {
         KeyOutcome::Forward
     }
 
@@ -118,7 +128,8 @@ mod tests {
         let mut ime = NoIme;
         assert!(!ime.available());
         for kv in [0x61u32, 0x0d, 0x20, 0x1008ff] {
-            assert_eq!(ime.filter_key(kv, 0, 0), KeyOutcome::Forward);
+            assert_eq!(ime.filter_key(kv, 0, 0, true), KeyOutcome::Forward);
+            assert_eq!(ime.filter_key(kv, 0, 0, false), KeyOutcome::Forward);
         }
         assert!(ime.take_events().is_empty());
     }

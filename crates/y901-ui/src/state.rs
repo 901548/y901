@@ -19,7 +19,7 @@
 //! 两个 `State` 重名不是命名惰性：主题的是“控件外观态”，这个是“组件数据态”，
 //! 概念上就应该分开。
 
-use crate::signal::{Invalidation, Signal};
+use crate::signal::{Invalidation, Signal, Subscription};
 
 /// 一个绑定到某个控件 id 的可变状态。
 ///
@@ -28,6 +28,7 @@ use crate::signal::{Invalidation, Signal};
 pub struct State<T> {
     signal: Signal<T>,
     owner: String,
+    _owner_subscription: Subscription,
 }
 
 impl<T: Clone + PartialEq + 'static> State<T> {
@@ -43,13 +44,22 @@ impl<T: Clone + PartialEq + 'static> State<T> {
     pub fn new(owner: impl Into<String>, initial: T, queue: Invalidation) -> Self {
         let signal = Signal::new(initial);
         let owner = owner.into();
-        signal.subscribe(owner.clone(), queue);
-        Self { signal, owner }
+        let owner_subscription = signal.subscribe_guard(owner.clone(), queue);
+        Self {
+            signal,
+            owner,
+            _owner_subscription: owner_subscription,
+        }
     }
 
     /// 归属的控件 id。
     pub fn owner(&self) -> &str {
         &self.owner
+    }
+
+    /// 当前状态 revision；每次真实写入递增。
+    pub fn revision(&self) -> u64 {
+        self.signal.revision()
     }
 
     /// 读取当前值（拷贝）。
@@ -71,8 +81,10 @@ impl<T: Clone + PartialEq + 'static> State<T> {
     }
 
     /// 变更时让另一个控件也标脏（例：父容器需要重排）。
-    pub fn also_invalidate(&self, other: impl Into<String>, queue: Invalidation) {
-        self.signal.subscribe(other, queue);
+    ///
+    /// 返回可取消的订阅句柄；丢弃句柄即停止联动。
+    pub fn also_invalidate(&self, other: impl Into<String>, queue: Invalidation) -> Subscription {
+        self.signal.subscribe_guard(other, queue)
     }
 }
 
@@ -85,5 +97,37 @@ where
             .field("owner", &self.owner)
             .field("value", &self.get())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_updates_its_owner_and_cancelable_secondary_subscription() {
+        let queue = Invalidation::new();
+        let state = State::new("field", 1u32, queue.clone());
+        let secondary = state.also_invalidate("form", queue.clone());
+
+        assert!(state.set(2));
+        let mut ids = queue.drain();
+        ids.sort();
+        assert_eq!(ids, vec!["field".to_string(), "form".to_string()]);
+
+        secondary.cancel();
+        assert!(state.set(3));
+        assert_eq!(queue.drain(), vec!["field".to_string()]);
+    }
+
+    #[test]
+    fn dropping_state_removes_owner_subscription() {
+        let queue = Invalidation::new();
+        let state = State::new("field", 0u32, queue.clone());
+        let signal_clone = state.signal.clone();
+        drop(state);
+        assert_eq!(signal_clone.subscriber_count(), 0);
+        assert!(signal_clone.set(1));
+        assert!(queue.is_empty());
     }
 }

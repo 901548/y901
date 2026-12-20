@@ -1,6 +1,6 @@
 # Y901 项目分块设计
 
-> 状态：现行架构约定（2026-12-14 框架收口）
+> 状态：现行架构约定（2026-12-14 框架收口；2026-12-19 同步 0.15 候选模块与门禁）
 >
 > 本文定义 Y901 的**逻辑块**、依赖方向、公开契约与演进规则。
 > 物理 crate 名保持稳定；逻辑块用于决定“代码应该放哪、谁能依赖谁、改哪里不会污染别处”。
@@ -86,8 +86,8 @@ y901 --features terminal --> y901-extras --> y901-ui / y901-core
 | 数据与视觉原语 | `geometry`、`color`、`state`、`theme`、`text`、`image`、`json` | 几何、颜色、主题、字体样式、图片描述、稳定 JSON |
 | 树模型 | `widget`、`tree`、`invalidate`、`query` | Widget trait、树挂载、焦点、浮层、快照、失效与查询 |
 | 布局 | `layout`、`grid`、`wrap` | 约束、Flex/Grid/Stack 布局、缓存、折行 |
-| 交互 | `event`、`command`、`signal`、`animation` | 事件路由、命令、响应式 Signal、动画推进 |
-| 文本与基础设施 | `cluster`、`fasthash` | 文本集群、内部快速哈希 |
+| 交互 | `event`、`command`、`signal`、`animation`、`timer`、`shortcut` | 事件路由、命令、响应式 Signal、动画、定时器与快捷键 |
+| 文本与基础设施 | `cluster`、`text_layout`、`proportional`、`text_bidi`、`typography`、`fasthash` | 文本集群、比例/等宽布局策略、Bidi、Typography 配置/几何与内部快速哈希 |
 
 边界规则：
 
@@ -124,8 +124,8 @@ y901 --features terminal --> y901-extras --> y901-ui / y901-core
 
 | 子块 | 主要模块 | 职责 |
 |---|---|---|
-| 字形管线 | `font`、`font_engine`、`font_fallback`、`atlas`、`mip`、`sdf` | 字体加载、回退、字形光栅化、图集、LOD、SDF |
-| 文本布局 | `text` | shaping、方向、集群与测量 |
+| 字形管线 | `font`、`backend_font`、`font_engine`、`font_fallback`、`atlas`、`atlas_pressure`、`mip`、`sdf` | 字体资源/face identity、字形加载与回退、光栅化、图集压力、LOD、SDF |
+| 文本布局 | `text` | shaping、Bidi、诊断、私有 multi-fragment mapping、集群与测量 |
 | CPU 光栅 | `soft`、`supersample` | 软后端、渐变/圆角/文本绘制、超采样 |
 | GPU 场景 | `gpu` | 平台无关实例流与绘制描述 |
 | 渲染状态 | `render_state` | 图集/纹理/帧级共享状态 |
@@ -136,6 +136,10 @@ y901 --features terminal --> y901-extras --> y901-ui / y901-core
 - B2 不依赖 runtime、widgets 或平台后端。
 - GPU 场景只做平台无关录制；真正的设备对象由 B6 创建和持有。
 - 字体与图片解码保持纯 Rust，不得引入 C/C++ 构建依赖。
+- `font_engine/fallback.rs` 提供私有 fallback resolver 并接入 shaped Soft/Win32
+  路径；`text/mapping.rs` 是 shaped 布局内部私有校验，不是公开 API。Win32
+  `DirectWriteFontLocator` 与 Linux/X11 `LinuxFontLocator` 已接入各自自研引擎
+  生产构造路径（请求字族加策略回退字族，失败回退旧路径）。
 
 ## 8. B5：运行期块的内部块
 
@@ -143,8 +147,9 @@ y901 --features terminal --> y901-extras --> y901-ui / y901-core
 |---|---|---|
 | 宿主契约 | `lib.rs` 的 `Host` / `PlatformRuntime` / `EventSource` / `Presenter` | 平台后端实现的最小协议 |
 | 事件翻译 | `RawEvent` + `translate` | 平台原始事件 → `UiEvent` |
-| 窗口与图形句柄 | `window`、`gfx` | 平台无关窗口句柄与 surface 描述 |
-| 帧与诊断 | `render_stats`、`profile` | 帧分段、计数器、性能采样 |
+| 窗口、会话与图形句柄 | `window`、`session`、`gfx` | 平台无关窗口句柄、多窗口会话与 surface 描述 |
+| 异步任务 | `task` | `TaskRuntime`、取消、唤醒与消息边界 |
+| 帧与诊断 | `render_stats`、`profile`、`diagnostic`、`inspector`、`debug` | 帧分段、计数器、统一诊断与 `desktop-debug` 探针 |
 
 边界规则：
 
@@ -184,6 +189,9 @@ y901 --features terminal --> y901-extras --> y901-ui / y901-core
 - `y901` 负责稳定出口：prelude、模块别名、feature 门控与文档入口；
 - 门面只导出有意公开的 API，不把后端的平台类型或可选扩展类型无条件带出；
 - 用户应用默认只依赖 `y901`；需要更细粒度时才直接依赖子 crate。
+- 默认 feature 保持为空。`shaping`、`a11y`、`terminal`、`devtools`、`webgl`、
+  `web-editable-mirror` 等由门面转发到 shell/后端；平台条件依赖由 Cargo target
+  条件隔离。完整 feature 图见 [FEATURES.md](FEATURES.md)。
 
 ## 12. 新代码应该放哪
 
@@ -249,7 +257,7 @@ y901 --features terminal --> y901-extras --> y901-ui / y901-core
 ### 16.1 文件所有权规则
 
 1. **热点单写者**：同一轮并行中，`crates/y901-ui/src/tree.rs` 只能有一个主写者；
-   `crates/y901-widgets/src/widget.rs` 同理。
+   `crates/y901-ui/src/widget.rs` 同理。
 2. **跨块改动先定契约**：B1 公开类型/事件语义的改动，由 UI 内核席先落契约与测试，
    其他席位再接线；禁止平台或组件反向定义 B1 语义。
 3. **平台互不修改**：Win32 与 X11 的主责人各自修自己的后端；共享 `y901-runtime`
@@ -282,7 +290,9 @@ y901 --features terminal --> y901-extras --> y901-ui / y901-core
 - 每个代理的“已通过”只信可复现命令与输出，不信口头结论；
 - 平台专属测试不能在 Windows 伪装通过：X11 必须 WSL/Xvfb，Web 必须 wasm/浏览器，
   GPU 用例必须确认真实设备而非 SKIP；
-- 当前 `main` 发布门禁见 `.github/workflows/ci.yml`：fmt/check/clippy、零 C 守卫、
-  版本/架构/文档/打包和 wasm32；Linux/X11、GPU、真人读屏与旧像素矩阵需要时另行
-  重建环境，并明确区分 `v0.14.0` 历史证据与当前结论；
+- 当前发布门禁见 `.github/workflows/ci.yml`：Windows 的 fmt/check/clippy、单元/
+  集成/golden/鲁棒性测试、shaping/a11y、零 C 守卫、rustdoc、bench smoke 与质量
+  脚本；Linux/X11 的 check/clippy/测试/no-C；WASM 的 target 编译、feature 矩阵、
+  feature graph 与 release 体积预算；以及 `deny` 作业。真实设备/GPU、真人读屏、
+  浏览器 e2e 与旧像素矩阵仍需单独环境验证，并明确区分 `v0.14.0` 历史证据与当前；
 - 未经明确授权，集成负责人不得 commit、tag、publish 或 bump 版本。

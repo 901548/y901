@@ -43,6 +43,13 @@ pub(crate) fn event_trace_metadata(ev: &UiEvent) -> Option<(String, String)> {
                 trace_modifiers(*mods)
             ),
         )),
+        UiEvent::Scroll { delta, pos, source } => Some((
+            "scroll".into(),
+            format!(
+                "dx={:.2} dy={:.2} at {:.1},{:.1} source={source:?}",
+                delta.x, delta.y, pos.x, pos.y
+            ),
+        )),
         UiEvent::MouseDown { pos, button, .. } => Some((
             "mouse_down".into(),
             format!("{button:?} at {:.1},{:.1}", pos.x, pos.y),
@@ -51,12 +58,77 @@ pub(crate) fn event_trace_metadata(ev: &UiEvent) -> Option<(String, String)> {
             "mouse_up".into(),
             format!("{button:?} at {:.1},{:.1}", pos.x, pos.y),
         )),
+        UiEvent::PointerDown {
+            pointer,
+            kind,
+            pos,
+            button,
+            ..
+        } => Some((
+            "pointer_down".into(),
+            format!(
+                "{kind:?}#{} {button:?} at {:.1},{:.1}",
+                pointer.raw(),
+                pos.x,
+                pos.y
+            ),
+        )),
+        UiEvent::PointerUp {
+            pointer,
+            kind,
+            pos,
+            button,
+            ..
+        } => Some((
+            "pointer_up".into(),
+            format!(
+                "{kind:?}#{} {button:?} at {:.1},{:.1}",
+                pointer.raw(),
+                pos.x,
+                pos.y
+            ),
+        )),
+        UiEvent::PointerCancel { pointer, kind, pos } => Some((
+            "pointer_cancel".into(),
+            format!("{kind:?}#{} at {:.1},{:.1}", pointer.raw(), pos.x, pos.y),
+        )),
         UiEvent::MouseEnter => Some(("mouse_enter".into(), String::new())),
         UiEvent::MouseLeave => Some(("mouse_leave".into(), String::new())),
         UiEvent::Focus(on) => Some(("focus".into(), format!("on={on}"))),
         UiEvent::Resize => Some(("resize".into(), String::new())),
         UiEvent::Action { name, args } => Some((name.clone(), args_shape(args))),
-        UiEvent::MouseMove { .. } | UiEvent::Tick => None,
+        UiEvent::DragStart { payload, pos } => Some((
+            "drag_start".into(),
+            format!("kind={} at {:.1},{:.1}", payload.kind, pos.x, pos.y),
+        )),
+        UiEvent::DragMove { payload, pos } => Some((
+            "drag_move".into(),
+            format!("kind={} at {:.1},{:.1}", payload.kind, pos.x, pos.y),
+        )),
+        UiEvent::DragEnter { payload, pos } => Some((
+            "drag_enter".into(),
+            format!("kind={} at {:.1},{:.1}", payload.kind, pos.x, pos.y),
+        )),
+        UiEvent::DragOver { payload, pos } => Some((
+            "drag_over".into(),
+            format!("kind={} at {:.1},{:.1}", payload.kind, pos.x, pos.y),
+        )),
+        UiEvent::DragLeave { payload } => {
+            Some(("drag_leave".into(), format!("kind={}", payload.kind)))
+        }
+        UiEvent::Drop { payload, pos } => Some((
+            "drop".into(),
+            format!("kind={} at {:.1},{:.1}", payload.kind, pos.x, pos.y),
+        )),
+        UiEvent::DragEnd { payload, dropped } => Some((
+            "drag_end".into(),
+            format!("kind={} dropped={dropped}", payload.kind),
+        )),
+        UiEvent::SetTextSelection { anchor, focus } => Some((
+            "set_text_selection".into(),
+            format!("anchor={anchor} focus={focus}"),
+        )),
+        UiEvent::MouseMove { .. } | UiEvent::PointerMove { .. } | UiEvent::Tick => None,
     }
 }
 

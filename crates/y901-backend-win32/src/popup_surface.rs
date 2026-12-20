@@ -20,13 +20,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetWindowLongPtrW,
     IsWindow, LoadCursorW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, CS_HREDRAW,
     CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, IDC_ARROW, MA_ACTIVATE, MA_NOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETOBJECT, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WA_INACTIVE,
+    WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_GETOBJECT, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSCHAR,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_NCDESTROY, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETFOCUS, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use y901_runtime::{FontConfig, RawEvent};
@@ -668,22 +670,45 @@ unsafe extern "system" fn popup_wndproc(
                 if let Some(owner) = owner_for_window(hwnd) {
                     let next_active = lparam as HWND;
                     if !deactivation_target_is_internal(owner, next_active) {
+                        crate::window::set_window_active(owner, false);
                         crate::window::request_native_popup_dismiss(owner);
                         crate::window::request_pointer_capture_lost(owner);
+                    } else {
+                        crate::window::set_window_active(owner, true);
                     }
                 }
+            } else if let Some(owner) = owner_for_window(hwnd) {
+                crate::window::set_window_active(owner, true);
             }
             0
         }
         // `WM_ACTIVATEAPP(FALSE)` 是线程整体离开前台时最可靠的通知；主窗口
         // 与弹层都接收，避免 active window 已经是弹层时主窗口漏掉失焦。
-        WM_ACTIVATEAPP if wparam == 0 => {
-            if let Some(owner) = owner_for_window(hwnd) {
-                crate::window::request_native_popup_dismiss(owner);
-                crate::window::request_pointer_capture_lost(owner);
+        WM_ACTIVATEAPP => {
+            if wparam == 0 {
+                if let Some(owner) = owner_for_window(hwnd) {
+                    crate::window::set_window_active(owner, false);
+                    crate::window::request_native_popup_dismiss(owner);
+                    crate::window::request_pointer_capture_lost(owner);
+                }
             }
             0
         }
+        WM_POWERBROADCAST => match wparam as u32 {
+            PBT_APMSUSPEND => {
+                if let Some(owner) = owner_for_window(hwnd) {
+                    crate::window::set_window_suspended(owner, true);
+                }
+                1
+            }
+            PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                if let Some(owner) = owner_for_window(hwnd) {
+                    crate::window::set_window_suspended(owner, false);
+                }
+                1
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        },
         WM_SETFOCUS => {
             if let Some(owner) = owner_for_window(hwnd) {
                 let _ = bind_popup_ime_source(hwnd, owner);
@@ -955,10 +980,22 @@ impl NativePopupSurface {
 
         let built = (|| -> Result<Self, String> {
             if soft_mode {
-                let (engine, cell) =
-                    crate::window::build_soft_font_engine(font.family(), font.size())?;
-                let mut soft = y901_render::soft::SoftBackend::new(w, h, engine, cell, Some(theme))
-                    .map_err(|e| format!("popup soft backend init failed: {e}"))?;
+                let font_context = crate::backend::font::new_font_context()?;
+                let (engine, cell) = crate::window::build_soft_font_engine(
+                    &font_context,
+                    font.family(),
+                    font.size(),
+                    true,
+                )?;
+                let mut soft = y901_render::soft::SoftBackend::new_with_font_context(
+                    w,
+                    h,
+                    engine,
+                    cell,
+                    Some(theme),
+                    font_context,
+                )
+                .map_err(|e| format!("popup soft backend init failed: {e}"))?;
                 soft.set_dpi_scale(dpi_scale);
                 Ok(Self {
                     hwnd,
@@ -1128,12 +1165,16 @@ impl NativePopupSurface {
         let physical_size = (self.base_font_size * scale).max(1.0);
         if let Some(d3d) = self.d3d.as_mut() {
             let font = y901_runtime::FontConfig::new(self.font_family.clone(), physical_size);
-            d3d.set_font(&font)?;
+            d3d.set_font_for_scale(&font)?;
             d3d.set_dpi_scale(scale);
         } else if let Some(soft) = self.soft.as_mut() {
-            let (engine, cell) =
-                crate::window::build_soft_font_engine(&self.font_family, physical_size)?;
-            soft.set_font(engine, cell);
+            let (engine, cell) = crate::window::build_soft_font_engine(
+                soft.font_context(),
+                &self.font_family,
+                physical_size,
+                false,
+            )?;
+            soft.set_font_for_scale(engine, cell);
             soft.set_dpi_scale(scale);
         } else {
             return Err("native popup has no renderer".into());

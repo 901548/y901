@@ -1,9 +1,9 @@
 # A5: Unicode shaping acceptance matrix
 
-> 状态：A5 验收矩阵已实现并通过验证。本轮只补齐固定字体 fixture、正式验收
-> 测试，以及 ZWNJ 等 default ignorable 产生的 grapheme 内部合法 UTF-8
-> anchor 支持；mapping 仍为 private module，没有接入生产 font fallback，
-> 也没有新增稳定公共 API。
+> 状态：A5 验收矩阵已实现并通过验证；后续 P2.5/P2.6 又补充了 TTC/partial
+> coverage fixtures 与私有 fallback resolver，但本记录仍以 A5 的 shaping
+> 验收范围为准。`text/mapping.rs` 始终是 private module，由 shaped 布局内部
+> 校验调用，**不是公开 API**；完整生产 fallback 的跨平台验收仍未完成。
 >
 > 代码入口：
 > - `crates/y901-render/src/text/layout/acceptance.rs`
@@ -39,10 +39,15 @@ UTF-8 source range、glyph ownership、grapheme association 一直到 UI 几何�
 
 所有验收测试通过 `include_bytes!` 加载 `crates/y901-render/testdata/fonts/`
 中的固定字体，不安装、不查询宿主机字体。`test_fonts.rs` 的 fixture 测试
-校验 `SHA256SUMS` 覆盖全部 9 个字体 payload，并验证新增字体的 cmap 覆盖
+校验 `SHA256SUMS` 覆盖全部 14 个字体 payload，并验证新增字体的 cmap 覆盖
 预期字符。来源、版本、版权、生成方式与许可证记录在
 `testdata/fonts/README.md`；Noto 子集使用 `LICENSE-OFL-1.1.txt`，DejaVu
-使用 `LICENSE-DejaVu.txt`。
+系列使用 `LICENSE-DejaVu.txt`。
+
+基础矩阵使用 8 个 fallback slot face 加 `DejaVuSansMono.ttf`（替换/缓存
+测试）共 9 个基础 payload；P2.5/P2.6 又加入双 face 的 `DejaVu-test.ttc`
+以及四个 deterministic partial-coverage / sequence-negative 子集，因此当前
+`SHA256SUMS` 共 14 个字体 payload，另有许可证、README 与校验清单。
 
 | Fallback slot | Fixture | 用途 |
 |---|---|---|
@@ -55,9 +60,11 @@ UTF-8 source range、glyph ownership、grapheme association 一直到 UI 几何�
 | 6 | `NotoSansTC-test.ttf` | 繁体中文 |
 | 7 | `NotoEmojiSequences-test.ttf` | ZWJ family 与 keycap 序列 |
 
-新增的 5 个 Noto 子集均固定为仓库内二进制，SHA-256 记录在
+Noto 子集与派生部分覆盖子集均固定为仓库内二进制，SHA-256 记录在
 `SHA256SUMS`；CSS subset URL 只作为生成来源记录，实际可复现边界是已提交
-的字体文件与校验和。
+的字体文件、README 中记录的命令与校验和。`DejaVu-test.ttc` 的 face 0/1
+覆盖 `DejaVuSans.ttf` / `DejaVuSansMono.ttf`；CFF 轮廓的 OTC fixture 仍未
+提交，不能把 TTC 结果外推为 CFF OTC 已验收。
 
 ## 3. Renderer 验收矩阵
 
@@ -239,10 +246,12 @@ grapheme 边界，会错误拒绝这种真实 shaping 输出。修复后：
   `(0, 4.4453125, run 1)`，任意 `byte_at_x` 采样都不会返回 `2`，整体选区
   `0..4` 保持连续。
 
-## 6. 验证记录
+## 6. 验证记录（A5 阶段历史快照）
 
-所有命令使用 `--locked`、`CARGO_INCREMENTAL=0` 与独立 target
-`F:\901548\Codexdata\targets\y901-a2-dev`：
+下表记录 A5 阶段当时的验证结果，不是 0.15.0 候选版本的最终全量结果；
+后续新增测试/修复后，以 `RELEASE_NOTES_v0.15.0.md` 与 CI 输出为准。所有命令
+使用 `--locked`、`CARGO_INCREMENTAL=0` 与独立 target 目录（示例中记为
+`<独立 target 目录>`）：
 
 | 检查 | 结果 |
 |---|---|
@@ -265,7 +274,10 @@ grapheme 边界，会错误拒绝这种真实 shaping 输出。修复后：
 
 ## 7. 后续边界
 
-A5 完成不代表生产字体系统完成。生产 `FontCatalog`、平台 FontLocator、自动
-fallback resolver、多 face metrics、TTC/OTC runtime 验证，以及复杂脚本
-上下文安全切面仍属于 P2；本轮没有修改 mapping 的 private 边界，也没有把
-`text/mapping.rs` 接入新的生产 fallback 路径。
+A5 完成不代表生产字体系统完成。当前后续阶段已经实现 `FontCatalog`、
+私有 fallback resolver、TTC face 1 验证、私有平台 locator，并把 Win32
+DirectWrite 与 Linux fontdb locator 接入各自自研引擎生产构造路径；但 CFF OTC
+验证、完整 deterministic fallback、跨平台复杂脚本上下文安全切面、多 face
+metrics 的生产验收以及真实设备上的 shaped/fallback 路径仍属于后续工作。
+`text/mapping.rs` 的 private 边界没有改变，也没有把它暴露为公共 API 或宣称
+完整生产 fallback 已交付。

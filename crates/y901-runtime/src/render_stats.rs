@@ -5,7 +5,8 @@
 //! 6 887 µs（见 `docs/PERFORMANCE.md`），说明帧时间由 Present/合成器主导 ——
 //! 不分阶段的帧级数字是噪声。本模块提供**阶段化**的容器。
 //!
-//! 设计要点（与 `docs/RENDER_STATS_DESIGN_2026-11-25.md` 一致）：
+//! 设计要点（历史设计记录归档在 `v0.14.0` 标签；当前行为以本模块与
+//! `docs/PERFORMANCE.md` 为准）：
 //!
 //! 1. **三态**：[`Stage`] 是 `Measured` / `Unavailable(原因)` / `NotApplicable`，
 //!    不存在"0 表示没测到"这种表达。

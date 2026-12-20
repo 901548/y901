@@ -71,6 +71,12 @@ pub struct Tabs {
     label: String,
     /// 禁用后不响应切换输入；已有过渡仍由 `Tick` 推进。
     disabled: bool,
+    /// 当前悬停的标签下标。
+    hovered: Option<usize>,
+    /// 当前按下的标签下标（指针捕获期间）。
+    pressed: Option<usize>,
+    /// 最近一次布局的 DPI 缩放；无障碍虚拟页签几何与真实布局同源。
+    cached_scale: f32,
 }
 
 impl Tabs {
@@ -99,6 +105,9 @@ impl Tabs {
             content_height: None,
             label: String::new(),
             disabled: false,
+            hovered: None,
+            pressed: None,
+            cached_scale: 1.0,
         }
     }
 
@@ -311,10 +320,11 @@ impl Widget for Tabs {
     fn arrange(
         &mut self,
         rect: Rect,
-        _m: &dyn TextMetrics,
+        m: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
+        self.cached_scale = m.scale();
     }
 
     fn rect(&self) -> Rect {
@@ -345,6 +355,10 @@ impl Widget for Tabs {
         self.anim.is_some()
     }
 
+    fn pointer_capture_lost(&mut self) {
+        self.pressed = None;
+    }
+
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         if matches!(event, UiEvent::Tick) {
             return if self.advance() {
@@ -357,7 +371,11 @@ impl Widget for Tabs {
             return EventResult::Ignored;
         }
         match event {
-            UiEvent::MouseDown { pos, .. } => {
+            UiEvent::MouseDown {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } => {
                 let bar = self.bar_rect(ctx.scale());
                 if !bar.contains(*pos) {
                     return EventResult::Ignored;
@@ -365,14 +383,61 @@ impl Widget for Tabs {
                 ctx.request_focus(self.id.clone());
                 for i in 0..self.items.len() {
                     if self.tab_rect(i, ctx.scale()).contains(*pos) {
-                        return if self.select_from_input(ctx, i) {
-                            EventResult::Redraw
-                        } else {
-                            EventResult::Ignored
-                        };
+                        self.pressed = Some(i);
+                        self.hovered = Some(i);
+                        ctx.set_pointer_capture(self.id.clone());
+                        return EventResult::Redraw;
                     }
                 }
                 EventResult::Ignored
+            }
+            UiEvent::MouseMove { pos } => {
+                let hovered = if self.bar_rect(ctx.scale()).contains(*pos) {
+                    (0..self.items.len()).find(|i| self.tab_rect(*i, ctx.scale()).contains(*pos))
+                } else {
+                    None
+                };
+                if hovered == self.hovered {
+                    EventResult::Ignored
+                } else {
+                    self.hovered = hovered;
+                    EventResult::Redraw
+                }
+            }
+            UiEvent::MouseLeave => {
+                let was_hovered = self.hovered.take().is_some();
+                let was_pressed = self.pressed.take().is_some();
+                if was_pressed {
+                    ctx.release_pointer_capture();
+                }
+                if was_hovered || was_pressed {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            UiEvent::MouseUp { pos, button, .. } => {
+                let Some(index) = self.pressed.take() else {
+                    return EventResult::Ignored;
+                };
+                ctx.release_pointer_capture();
+                let scale = ctx.scale();
+                let bar = self.bar_rect(scale);
+                let released_on = if *button == y901_ui::MouseButton::Left && bar.contains(*pos) {
+                    (0..self.items.len()).find(|i| self.tab_rect(*i, scale).contains(*pos))
+                } else {
+                    None
+                };
+                self.hovered = released_on;
+                if released_on == Some(index) {
+                    if self.select_from_input(ctx, index) {
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Ignored
+                    }
+                } else {
+                    EventResult::Redraw
+                }
             }
             UiEvent::Focus(focused) => {
                 self.focused = *focused;
@@ -441,6 +506,8 @@ impl Widget for Tabs {
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
         let bar = self.bar_rect(ctx.scale());
+        let hover_style = ctx.theme().style(Role::BUTTON, State::Hovered);
+        let press_style = ctx.theme().style(Role::BUTTON, State::Pressed);
         let (selected_style, normal_style) = if self.disabled {
             let normal = ctx.theme().style(y901_ui::Role::BUTTON, State::Disabled);
             let selected = normal.blend_toward(
@@ -463,8 +530,16 @@ impl Widget for Tabs {
         for i in 0..n {
             let r = self.tab_rect(i, ctx.scale());
             let active = i == self.selected();
-            let s = if active { selected_style } else { normal_style };
-            if active {
+            let s = if active {
+                selected_style
+            } else if !self.disabled && self.pressed == Some(i) {
+                press_style
+            } else if !self.disabled && self.hovered == Some(i) {
+                hover_style
+            } else {
+                normal_style
+            };
+            if active || (!self.disabled && (self.hovered == Some(i) || self.pressed == Some(i))) {
                 ctx.fill_rect(r, s.bg);
             }
             let ts = TextStyle::fg(s.fg);
@@ -501,7 +576,7 @@ impl Widget for Tabs {
         if content.w > 0.0 && content.h > 0.0 {
             ctx.push_clip(content);
             let eased = 1.0 - p; // p=0 → 完全透明
-            let dx = SLIDE_PX * eased;
+            let dx = SLIDE_PX * ctx.scale() * eased;
             ctx.push_transform(Pos::new(content.x - dx, content.y), 1.0);
             // 同上：painter 拿到的一定是有效下标（`selection()` 可能被应用写成越界值）
             let active = self.selected();
@@ -542,7 +617,7 @@ impl Widget for Tabs {
     /// 缺口：此前 `Tabs` **一个标签都不导出**，语义里只有一个容器 ——
     /// 读屏器无法列出"有几个页签、当前在第几个"，而这正是标签栏的全部意义。
     fn a11y_virtual_children(&self) -> Vec<y901_ui::NodeInfo> {
-        let scale = 1.0;
+        let scale = self.cached_scale;
         (0..self.items.len())
             .map(|i| {
                 let r = self.tab_rect(i, scale);
@@ -648,9 +723,23 @@ mod tests {
             ),
             EventResult::Redraw
         );
+        assert_eq!(selected.get(), 0, "按下不得提前切换标签页");
+        assert!(mouse_ctx.commands.is_empty());
+        let mut mouse_up_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            tabs.event(
+                &mut mouse_up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(250.0, 10.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
         assert_eq!(selected.get(), 2);
         assert_eq!(*changes.borrow(), vec![2]);
-        assert_index_command(&mouse_ctx, 2);
+        assert_index_command(&mouse_up_ctx, 2);
 
         let mut same_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
         assert_eq!(
@@ -662,10 +751,22 @@ mod tests {
                     modifiers: Modifiers::default(),
                 }
             ),
+            EventResult::Redraw
+        );
+        let mut same_up_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            tabs.event(
+                &mut same_up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(250.0, 10.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
             EventResult::Ignored,
             "同值重选不改变状态"
         );
-        assert!(same_ctx.commands.is_empty());
+        assert!(same_up_ctx.commands.is_empty());
         assert_eq!(*changes.borrow(), vec![2]);
 
         let mut key_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
@@ -722,5 +823,138 @@ mod tests {
         assert!(!tabs.select(1), "同值程序化选择不重复通知");
         assert_eq!(*changes.borrow(), vec![1]);
         assert!(!tabs.select(99), "越界程序化选择被忽略");
+    }
+
+    #[test]
+    fn tab_drag_out_and_capture_loss_cancel_selection() {
+        let (mut tabs, selected, changes) = build();
+        let mut down_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            tabs.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(250.0, 10.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            down_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture("tabs".to_string()))
+        );
+        let mut up_outside = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            tabs.event(
+                &mut up_outside,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(250.0, 80.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(selected.get(), 0, "拖出标签栏后松手不得切换");
+        assert!(up_outside.commands.is_empty());
+        assert_eq!(
+            up_outside.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+
+        let mut down_again = EventCtx::new(None, Size::new(300.0, 100.0));
+        tabs.event(
+            &mut down_again,
+            &UiEvent::MouseDown {
+                pos: Pos::new(250.0, 10.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        tabs.pointer_capture_lost();
+        assert_eq!(tabs.pressed, None);
+        let mut orphan_up = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            tabs.event(
+                &mut orphan_up,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(250.0, 10.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(selected.get(), 0);
+        assert!(changes.borrow().is_empty());
+    }
+
+    #[test]
+    fn virtual_tabs_use_arranged_dpi_scale() {
+        struct Metrics(f32);
+        impl TextMetrics for Metrics {
+            fn measure_text(&self, text: &str, _s: &y901_ui::TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 7.0 * self.0, 14.0 * self.0)
+            }
+            fn line_height(&self, _s: &y901_ui::TextStyle) -> f32 {
+                14.0 * self.0
+            }
+            fn scale(&self) -> f32 {
+                self.0
+            }
+        }
+
+        let (mut tabs, _, _) = build();
+        let mut cache = y901_ui::layout::LayoutCache::new();
+        let metrics = Metrics(2.0);
+        tabs.arrange(Rect::new(0.0, 0.0, 600.0, 200.0), &metrics, &mut cache);
+        let children = tabs.a11y_virtual_children();
+        assert_eq!(children.len(), 3);
+        let expected = tabs.tab_rect(2, 2.0);
+        assert_eq!(children[2].rect, expected);
+        assert!(children[1].rect.x > children[0].rect.x);
+        assert!((children[1].rect.h - children[0].rect.h).abs() < 0.01);
+    }
+
+    #[test]
+    fn disabled_tabs_ignore_pointer_keyboard_and_selection_action() {
+        let (tabs, selected, changes) = build();
+        let mut tabs = tabs.disabled(true);
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+
+        for event in [
+            UiEvent::MouseDown {
+                pos: Pos::new(250.0, 10.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            UiEvent::MouseUp {
+                pos: Pos::new(250.0, 10.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            UiEvent::MouseMove {
+                pos: Pos::new(250.0, 10.0),
+            },
+            UiEvent::MouseLeave,
+            UiEvent::Key {
+                key: Key::Right,
+                modifiers: Modifiers::default(),
+            },
+            UiEvent::Action {
+                name: "select".to_string(),
+                args: y901_ui::Json::obj().set("index", 2),
+            },
+        ] {
+            assert_eq!(tabs.event(&mut ctx, &event), EventResult::Ignored);
+        }
+        assert_eq!(selected.get(), 0);
+        assert!(changes.borrow().is_empty());
+        assert!(ctx.pointer_capture.is_none());
+        assert!(ctx.focus_request.is_none());
+        assert!(ctx.commands.is_empty());
+        assert!(tabs.is_disabled());
+        assert!(tabs.semantics().disabled);
     }
 }

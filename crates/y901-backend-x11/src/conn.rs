@@ -1044,7 +1044,7 @@ impl Connection {
     /// 抓取键盘事件（`GrabKeyboard`，opcode 31）。
     ///
     /// 原生弹层使用独立连接；抓取成功后按键先到弹层窗口，再由
-    /// [`crate::popup_surface`] 交回主窗口做 keymap / IME / repeat 处理。
+    /// 弹层表面模块（私有 `popup_surface`）交回主窗口做 keymap / IME / repeat 处理。
     /// `AlreadyGrabbed` 等状态与指针抓取一样可降级，不销毁弹层。
     pub fn grab_keyboard(&mut self, grab_window: u32) -> Result<KeyboardGrabStatus, String> {
         const POINTER_MODE_ASYNC: u8 = 1;

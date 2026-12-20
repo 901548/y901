@@ -1,0 +1,110 @@
+# Changelog
+
+All notable changes to Y901 are documented here. Versions use workspace-wide
+SemVer; breaking changes in `0.x` bump the minor version and include a migration
+guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
+
+## [Unreleased] — 0.15.0 release candidate
+
+> **Status:** workspace version is `0.15.0`, but it has not been published to
+> crates.io. The latest published release is `0.14.0`.
+
+### Added
+
+- **Experimental declarative application layer v1** (`y901::app`): `App`, `Cx`,
+  `CxHandle`, `Element`, `AppHost`, `run_app`, `run_app_many`,
+  `run_app_session`, background handles, lifecycle hooks, commands, task
+  spawning, controlled form elements and multi-window session integration.
+  This API is experimental and does not promise 1.0 stability.
+- **Font identity and resolution contracts** in `y901-render::backend_font`:
+  `FontContext`, `FontContextIdentity`, `FontContextRevision`,
+  `FontResourceId`, `FontResourceSnapshot`, `ResolvedFaceId`, `FaceSlot`,
+  `FontStretch`, `FontCatalog`, `FontResolver`, `FontPolicy`, and
+  `ResolvedFont`-oriented face plumbing. Shaping and rasterization can share the
+  same resource bytes and collection face index.
+- **Platform font discovery**: DirectWrite (`DirectWriteFontLocator`) and Linux
+  fontdb (`LinuxFontLocator`) locators are wired into the Win32 and X11
+  self-engine construction paths with selected-family catalogs and legacy path
+  fallback; `Y901_FONT=legacy` and default non-shaping D3D stay on DirectWrite
+  `TextEngine`.
+- **Shaping diagnostics and private mapping**: bounded missing-glyph diagnostics,
+  `ShapedLayoutReport`, shaped-run/caret reports, A2/A3 multi-fragment mapping
+  validation and A5 Unicode acceptance fixtures. `text/mapping.rs` remains a
+  private module used internally by shaped layout construction.
+- **Unicode and typography support**: `y901-ui::typography` configuration and
+  geometry types, proportional line-box geometry, Bidi/nested-direction shaped
+  runs, explicit font fallback resolver in `y901-render::font_engine::fallback`,
+  and deterministic test fonts covering Latin, Arabic, Devanagari, CJK, emoji,
+  Bidi, TTC face 1 and partial-coverage contexts.
+- **Widget and UI capabilities**: `Select`, `VirtualizedList`, `SearchField`,
+  `VirtualizedTable`, `DataGrid`, `NumberInputState`, virtual scroll windows,
+  selection/change commands, table state persistence, persistent list scroll
+  offsets, `Signal::batch`/`Subscription`, `TextBuffer` transactions, focus
+  scopes, pointer identities/kinds, unified `ScrollDelta`, theme tokens and
+  `SystemTheme`, `TextSelectionSemantics`/`UiEvent::SetTextSelection`, and
+  `UiTree::replace_root_with_widget_states`.
+- **Runtime and platform work**: `TaskRuntime`/`TaskSpawner`/`JoinHandle`,
+  multi-window session handles, lifecycle events, host-requested window exit,
+  system theme snapshots, Win32 D3D11 dirty-region improvements and device-loss
+  recovery, X11 DPI/AT-SPI refinements, Web explicit font registry with
+  collection face indices, WebGL2 presentation and experimental editable ARIA
+  mirror.
+- **Engineering infrastructure**: integration, golden, robustness and
+  cross-crate tests; dependency-free micro-benchmark harness; Windows/Linux/WASM
+  CI plus cargo-deny; feature-graph guard; release checklist/workflow and
+  expanded documentation.
+
+### Changed
+
+- Workspace version and all internal path dependency constraints moved from
+  `0.14.0` to `0.15.0`; workspace MSRV remains Rust `1.92`.
+- `shaping` now forwards from `y901` through `y901-shell` to render and all three
+  backends (`y901-backend-win32`, `y901-backend-x11`, `y901-backend-web`).
+- `y901` forwards `webgl` and `web-editable-mirror` to the shell; platform
+  backends remain target-gated and default features remain empty.
+- Web release builds now enforce per-bundle wasm size budgets and reject
+  `-Profile release -DevTools`; CI exercises the full release bundle matrix.
+- Layout cache freshness is metric-aware and intrinsic measurement no longer
+  pollutes parent caches. Stale commands are discarded across root replacement.
+- Repository scope was pruned to framework-only; archived demos, probe scripts
+  and full historical evidence remain available at Git tag `v0.14.0`.
+- `TextBuffer::insert_str` and `Invalidation::also_invalidate` now return values
+  (`bool` and `Subscription` respectively); `UiEvent` gained pointer/scroll
+  variants and public context/theme types gained fields. See
+  [docs/MIGRATION_0.15.md](docs/MIGRATION_0.15.md).
+
+### Fixed
+
+- Win32 D3D11 avoids repeated full-instance draws for dirty regions.
+- Web frame loop stops after an approved window close.
+- X11 AT-SPI bounds, X11 DPI refresh, Win32 destroy ordering and sensitive-field
+  accessibility details received targeted hardenings.
+- Typography fixtures, golden contracts and persistence behavior are covered by
+  deterministic tests with no dependency on host-installed fonts.
+
+### Security
+
+- `deny.toml` checks all features and records the six accepted maintenance
+  advisories with rationale in [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md);
+  this is an auditable policy, not a claim that no advisories exist upstream.
+- New Linux-only `fontdb 0.24` dependency is pure Rust, uses no default features
+  and is documented in the dependency policy.
+
+### Not included in 0.15.0
+
+- Real-platform validation of production font discovery, system-font refresh
+  and complete deterministic fallback.
+- CFF OTC runtime validation or complete color-glyph support.
+- Web ARIA text-selection mirroring (the native AccessKit path maps selection;
+  the Web hidden-input proxy keeps its own selection instead of mirroring it).
+- Win32 file dialogs/native notifications/live theme listener; X11 full XKB and
+  GPU retry; native Wayland and macOS backends.
+- Real-hardware GPU, browser, IME and screen-reader acceptance.
+
+## [0.14.0] — 2026-12-14
+
+Framework-only release of the 12-crate workspace with retained-mode UI,
+CellGrid and proportional text paths, Win32/D3D11, X11/EGL-GLES3, Web/WebGL2,
+optional terminal and accessibility bridges. See
+[docs/RELEASE_NOTES_v0.14.0.md](docs/RELEASE_NOTES_v0.14.0.md) and
+[docs/MIGRATION_0.14.md](docs/MIGRATION_0.14.md).

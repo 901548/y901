@@ -12,7 +12,8 @@
 //! ```
 #![deny(missing_docs)]
 use y901_ui::{
-    Command, DroppedFile, EventResult, Key, Modifiers, MouseButton, Size, UiEvent, UiTree,
+    Command, DroppedFile, EventResult, Key, Modifiers, MouseButton, PointerId, PointerKind, Size,
+    UiEvent, UiTree,
 };
 
 /// 渲染后端抽象（跨平台 v3 阶段 1）。
@@ -44,6 +45,9 @@ pub mod runtime;
 
 /// 事件循环需要的最小窗口抽象（原 y901-backend-common::window）。
 pub mod window;
+
+// 模块自带 `//!` 文档；不要额外加 `///`，否则 intra-doc 链接会按 crate 根作用域解析。
+pub mod task;
 
 pub use window::{WindowAttributes, WindowPosition, WindowSize};
 
@@ -156,6 +160,60 @@ impl std::fmt::Debug for SessionEndGuard {
     }
 }
 
+/// 应用窗口/进程生命周期变化（平台无关）。
+///
+/// 由后端把平台事件（窗口激活、最小化、系统挂起、浏览器 hidden/visible 等）
+/// 翻译成 `RawEvent::Lifecycle` 后交给 runtime。`Activated` / `Deactivated`
+/// 与 `Suspended` / `Resumed` 是两条独立的状态轴：窗口可以失活但仍未挂起，
+/// 也可以在前台运行时被系统挂起后恢复。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LifecycleEvent {
+    /// 窗口进入前台并成为活动窗口。
+    Activated,
+    /// 窗口失去前台活动状态。
+    Deactivated,
+    /// 应用/窗口被挂起（系统休眠、浏览器页面隐藏等）。
+    Suspended,
+    /// 应用/窗口从挂起中恢复。
+    Resumed,
+}
+
+/// 窗口状态：由平台在尺寸/可见性变化时上报。
+///
+/// 它描述的是**操作系统层面的窗口状态**，不是控件可见性。应用通过
+/// [`Host::on_window_event`] 观察；`UiTree` 只关心可渲染客户区，不保存这个状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowState {
+    /// 普通可见窗口（含从最小化恢复）。
+    Normal,
+    /// 最小化（客户区不可渲染）。
+    Minimized,
+    /// 最大化。
+    Maximized,
+}
+
+/// 窗口级事件（非输入事件）。
+///
+/// 与 [`RawEvent`] 的输入事件分开：它们不影响命中测试，但应用需要据此
+/// 保存布局、暂停动画或更新标题栏状态。平台未上报的信息不会伪造。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WindowEvent {
+    /// 客户区左上角移动（屏幕坐标，物理像素）。
+    ///
+    /// 平台只提供客户区原点（Win32 `WM_MOVE`、X11 `TranslateCoordinates`），
+    /// 因此这里不声称是外框坐标；需要外框时请自行加上边框/标题栏尺寸。
+    Moved {
+        /// 屏幕坐标 X（物理像素）。
+        x: i32,
+        /// 屏幕坐标 Y（物理像素）。
+        y: i32,
+    },
+    /// 窗口状态变化。
+    StateChanged(WindowState),
+    /// 设备像素比/DPI 缩放变化（`1.0` = 96 DPI）。
+    ScaleChanged(f32),
+}
+
 /// 应用层契约：平台运行时只负责窗口与事件，业务判断（命令、策略、快照去向）都由 Host 决定。
 pub trait Host {
     /// 每帧空闲：抽事件队列、驱动 Tick、推送订阅。
@@ -210,6 +268,27 @@ pub trait Host {
     /// 再执行最终 Tick 与命令收尾，然后退出事件循环。应用应在这里保存状态、停止后台
     /// 任务；不要假设窗口还能再渲染一帧。默认空实现。
     fn on_session_end(&mut self, _tree: &mut UiTree, _info: SessionEndInfo) {}
+
+    /// 应用窗口/进程生命周期变化。
+    ///
+    /// runtime 在收到 [`RawEvent::Lifecycle`] 时调用；同一帧内仍会按正常顺序执行
+    /// 命令、[`Host::idle`] 和动画。默认空实现。
+    fn on_lifecycle(&mut self, _tree: &mut UiTree, _event: LifecycleEvent) {}
+
+    /// 窗口级事件：移动、状态变化、DPI/缩放变化。
+    ///
+    /// 与 [`Host::on_lifecycle`] 分开：激活/挂起描述应用生命周期，本钩子描述
+    /// 窗口几何与显示状态。默认空实现。实现方不得在这里同步重建控件树；
+    /// 需要界面变化时设置标记，由后续 [`Host::idle`] 统一处理。
+    fn on_window_event(&mut self, _tree: &mut UiTree, _event: WindowEvent) {}
+
+    /// 事件循环终止前的最终宿主收尾（正常关闭、会话结束、强制关闭、会话 Abort
+    /// 以及 panic 恢复路径都会尝试恰好调用一次）。
+    ///
+    /// 与 [`Host::on_session_end`] 不同，本方法不携带平台原因，保证在最终 Tick
+    /// 与命令收尾之后调用，用于释放宿主拥有的资源（后台任务、缓存、连接等）。
+    /// 实现不应再派发 UI 事件或依赖下一次渲染。默认空实现。
+    fn on_shutdown(&mut self, _tree: &mut UiTree) {}
 
     /// 应用请求切换主题（`Host` 表达意图，平台层执行）。
     ///
@@ -310,8 +389,9 @@ pub trait PlatformRuntime {
     /// - 并行实现会等待所有已启动窗口结束；正常关闭或错误返回后释放各自资源。
     /// - 每个窗口的事件只交给自己的 `Host`/`UiTree`，命令也只回派给该窗口的 Host；
     ///   关闭一个窗口不会消费或丢弃其他窗口的待处理事件。
-    /// - `make(i)` 的 `i` 是窗口唯一身份。实现不得让 Host 初始化或命令归属依赖
-    ///   与 `i` 无关的线程调度顺序。
+    /// - `make(i)` 的 `i` 是启动列表中的固定索引，用于创建与错误定位，不是跨运行期
+    ///   稳定的窗口身份。需要运行期稳定身份和动态增删窗口时使用 `run_session`；
+    ///   实现不得让 Host 初始化或命令归属依赖与 `i` 无关的线程调度顺序。
     ///
     /// **不提供**跨窗口广播或按目标投递 API，也**不承诺**跨窗口 focus/label 命名
     /// 或共享状态同步；需要这些语义的应用必须自行实现协调层并定义顺序。当前运行时
@@ -481,7 +561,10 @@ pub struct Options {
     /// 主题（`None` = [`y901_ui::theme::DARK_THEME`]）。
     ///
     /// 主题是**渲染属性**，由后端持有；`UiTree` 不保存主题（树不关心颜色）。
-    /// 若将来需要"运行时切主题"，再引入 `set_theme`——当前只支持启动时注入。
+    /// 启动时可直接注入具体主题（例如用 `y901::system_theme()` +
+    /// `Theme::resolve(ThemeMode::System, ..)` 解析系统偏好）；运行期切换通过
+    /// [`Host::take_theme_request`] 约定的请求通道完成（`y901::app::Cx::set_theme`
+    /// 会写入该请求，平台层在帧末应用）。
     theme: Option<y901_ui::theme::Theme>,
     /// 字体（`None` = NSimSun / 16px）。
     font: Option<FontConfig>,
@@ -805,6 +888,60 @@ pub enum RawEvent {
         /// 抬起时的修饰键。
         mods: Modifiers,
     },
+    /// 规范化指针按下（鼠标/触摸/手写笔统一事件族）。
+    PointerDown {
+        /// 平台分配的指针身份。
+        pointer: PointerId,
+        /// 指针设备类型。
+        kind: PointerKind,
+        /// 按下位置 X（客户区逻辑像素）。
+        x: f32,
+        /// 按下位置 Y。
+        y: f32,
+        /// 按下的键；触摸按主键处理。
+        button: MouseButton,
+        /// 按下时的修饰键。
+        mods: Modifiers,
+    },
+    /// 规范化指针移动。
+    PointerMove {
+        /// 平台分配的指针身份。
+        pointer: PointerId,
+        /// 指针设备类型。
+        kind: PointerKind,
+        /// 当前位置 X（客户区逻辑像素）。
+        x: f32,
+        /// 当前位置 Y。
+        y: f32,
+    },
+    /// 规范化指针抬起。
+    PointerUp {
+        /// 平台分配的指针身份。
+        pointer: PointerId,
+        /// 指针设备类型。
+        kind: PointerKind,
+        /// 抬起位置 X（客户区逻辑像素）。
+        x: f32,
+        /// 抬起位置 Y。
+        y: f32,
+        /// 抬起的键。
+        button: MouseButton,
+        /// 抬起时的修饰键。
+        mods: Modifiers,
+    },
+    /// 规范化指针取消（系统手势、设备断开等）。
+    ///
+    /// 不同于抬起：框架不会把它当点击完成，也不会给传统控件合成 `MouseUp`。
+    PointerCancel {
+        /// 平台分配的指针身份。
+        pointer: PointerId,
+        /// 指针设备类型。
+        kind: PointerKind,
+        /// 取消时的最后已知位置 X（客户区逻辑像素）。
+        x: f32,
+        /// 取消时的最后已知位置 Y。
+        y: f32,
+    },
     /// 滚轮；带修饰键，因为 Ctrl+滚轮常用来缩放。
     Wheel {
         /// 松手位置的 X（客户区坐标）。
@@ -897,6 +1034,21 @@ pub enum RawEvent {
         /// 会话结束原因。
         info: SessionEndInfo,
     },
+    /// 窗口/应用生命周期变化（激活、失活、挂起、恢复）。
+    ///
+    /// 该事件不经过 [`translate`]，由 runtime 直接交给 [`Host::on_lifecycle`]。
+    Lifecycle {
+        /// 生命周期变化。
+        event: LifecycleEvent,
+    },
+    /// 窗口几何/状态变化。
+    ///
+    /// 该事件不经过 [`translate`]，由 runtime 直接交给
+    /// [`Host::on_window_event`]。
+    Window {
+        /// 窗口级事件。
+        event: WindowEvent,
+    },
 }
 
 /// 纯函数翻译：平台事件 → 框架事件。可单测，不碰窗口。
@@ -914,6 +1066,54 @@ pub fn translate(raw: &RawEvent, viewport: Size) -> Option<UiEvent> {
             pos: y901_ui::Pos::new(*x, *y),
             button: *button,
             modifiers: *mods,
+        }),
+        RawEvent::PointerDown {
+            pointer,
+            kind,
+            x,
+            y,
+            button,
+            mods,
+        } => Some(UiEvent::PointerDown {
+            pointer: *pointer,
+            kind: *kind,
+            pos: y901_ui::Pos::new(*x, *y),
+            button: *button,
+            modifiers: *mods,
+        }),
+        RawEvent::PointerMove {
+            pointer,
+            kind,
+            x,
+            y,
+        } => Some(UiEvent::PointerMove {
+            pointer: *pointer,
+            kind: *kind,
+            pos: y901_ui::Pos::new(*x, *y),
+        }),
+        RawEvent::PointerUp {
+            pointer,
+            kind,
+            x,
+            y,
+            button,
+            mods,
+        } => Some(UiEvent::PointerUp {
+            pointer: *pointer,
+            kind: *kind,
+            pos: y901_ui::Pos::new(*x, *y),
+            button: *button,
+            modifiers: *mods,
+        }),
+        RawEvent::PointerCancel {
+            pointer,
+            kind,
+            x,
+            y,
+        } => Some(UiEvent::PointerCancel {
+            pointer: *pointer,
+            kind: *kind,
+            pos: y901_ui::Pos::new(*x, *y),
         }),
         RawEvent::FileDrop { paths, files, x, y } => Some(UiEvent::FileDrop {
             paths: paths.clone(),
@@ -966,6 +1166,8 @@ pub fn translate(raw: &RawEvent, viewport: Size) -> Option<UiEvent> {
         RawEvent::SetCursor { .. } => None,
         RawEvent::Close => None,
         RawEvent::SessionEnd { .. } => None,
+        RawEvent::Lifecycle { .. } => None,
+        RawEvent::Window { .. } => None,
     }
 }
 
@@ -1002,6 +1204,93 @@ mod tests {
     fn char_becomes_text() {
         let ev = translate(&RawEvent::Char { c: 'A' }, Size::new(1.0, 1.0)).unwrap();
         assert!(matches!(ev, UiEvent::Text(t) if t == "A"));
+    }
+
+    #[test]
+    fn pointer_events_translate_with_identity_and_kind() {
+        let pointer = PointerId::new(7);
+        let down = translate(
+            &RawEvent::PointerDown {
+                pointer,
+                kind: PointerKind::Pen,
+                x: 3.0,
+                y: 4.0,
+                button: MouseButton::Left,
+                mods: Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                },
+            },
+            Size::new(100.0, 100.0),
+        )
+        .expect("pointer down");
+        match down {
+            UiEvent::PointerDown {
+                pointer: p,
+                kind,
+                pos,
+                button,
+                modifiers,
+            } => {
+                assert_eq!(p, pointer);
+                assert_eq!(kind, PointerKind::Pen);
+                assert_eq!(pos.x, 3.0);
+                assert_eq!(pos.y, 4.0);
+                assert_eq!(button, MouseButton::Left);
+                assert!(modifiers.shift);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let moved = translate(
+            &RawEvent::PointerMove {
+                pointer,
+                kind: PointerKind::Touch,
+                x: 5.0,
+                y: 6.0,
+            },
+            Size::new(100.0, 100.0),
+        )
+        .expect("pointer move");
+        assert!(matches!(
+            moved,
+            UiEvent::PointerMove { pointer: p, kind: PointerKind::Touch, pos }
+                if p == pointer && pos.x == 5.0 && pos.y == 6.0
+        ));
+
+        let up = translate(
+            &RawEvent::PointerUp {
+                pointer,
+                kind: PointerKind::Touch,
+                x: 7.0,
+                y: 8.0,
+                button: MouseButton::Left,
+                mods: Modifiers::default(),
+            },
+            Size::new(100.0, 100.0),
+        )
+        .expect("pointer up");
+        assert!(matches!(
+            up,
+            UiEvent::PointerUp { pointer: p, kind: PointerKind::Touch, pos, .. }
+                if p == pointer && pos.x == 7.0 && pos.y == 8.0
+        ));
+
+        let cancel = translate(
+            &RawEvent::PointerCancel {
+                pointer,
+                kind: PointerKind::Touch,
+                x: 9.0,
+                y: 10.0,
+            },
+            Size::new(100.0, 100.0),
+        )
+        .expect("pointer cancel");
+        assert!(matches!(
+            cancel,
+            UiEvent::PointerCancel { pointer: p, kind: PointerKind::Touch, pos }
+                if p == pointer && pos.x == 9.0 && pos.y == 10.0
+        ));
     }
 
     #[test]

@@ -52,7 +52,16 @@ pub struct ComboBox {
     style: Option<crate::style::WidgetStyle>,
     /// **DPI 缩放**（`measure` 里唯一写入点；未 measure 时 1.0 = 兜底）。
     scale: f32,
+    focused: bool,
+    hovered: bool,
+    pressed: bool,
 }
+
+/// 下拉选择控件的语义别名。
+///
+/// 与 [`ComboBox`] 完全等价：保留同一套展开、键盘导航、无障碍语义与
+/// popup 生命周期契约，便于按控件用途书写代码。
+pub type Select = ComboBox;
 
 impl ComboBox {
     /// 创建下拉框。
@@ -72,6 +81,9 @@ impl ComboBox {
             item: FlexItem::default(),
             style: None,
             scale: 1.0,
+            focused: false,
+            hovered: false,
+            pressed: false,
         }
     }
 
@@ -179,8 +191,10 @@ impl ComboBox {
             open: self.open.clone(),
             // 初始高亮 = 当前选中项（没有则 0）
             highlight: self.selected.unwrap_or(0),
-            width: self.box_rect().w.max(LIST_MIN_W),
+            width: self.box_rect().w.max(LIST_MIN_W * self.scale),
+            scale: self.scale,
             rect: Rect::ZERO,
+            pressed: None,
         };
         ctx.request_popup(Box::new(move || Box::new(list)), self.box_rect());
     }
@@ -271,10 +285,11 @@ impl Widget for ComboBox {
     fn arrange(
         &mut self,
         rect: Rect,
-        _m: &dyn TextMetrics,
+        m: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
+        self.scale = m.scale();
     }
 
     fn flex(&self) -> FlexItem {
@@ -291,17 +306,29 @@ impl Widget for ComboBox {
         self.rect
     }
 
+    fn pointer_capture_lost(&mut self) {
+        self.pressed = false;
+    }
+
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         if self.disabled {
             return EventResult::Ignored;
         }
+        let focus_changed = match event {
+            UiEvent::Focus(focused) if self.focused != *focused => {
+                self.focused = *focused;
+                if !*focused && self.pressed {
+                    self.pressed = false;
+                    ctx.release_pointer_capture();
+                }
+                true
+            }
+            _ => false,
+        };
         // 先吸收 popup 的选中结果。**焦点恢复必须包含在内**：浮层关闭时
         // `close_popup` 会把焦点还给 ComboBox，这是最常见、也最及时的时机；
         // 只靠 Tick 会让选中值多等一帧，键盘用户会先看到旧值。
-        if matches!(
-            event,
-            UiEvent::Focus(true) | UiEvent::MouseUp { .. } | UiEvent::Tick
-        ) {
+        if matches!(event, UiEvent::Focus(true) | UiEvent::Tick) {
             let changed = self.absorb_shared();
             self.emit_pending_command(ctx);
             if changed {
@@ -337,10 +364,65 @@ impl Widget for ComboBox {
                 }
                 EventResult::Ignored
             }
-            UiEvent::MouseUp { pos, .. } if self.box_rect().contains(*pos) => {
+            UiEvent::Focus(_) => {
+                if focus_changed {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            UiEvent::MouseDown {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } if self.box_rect().contains(*pos) => {
                 ctx.request_focus(self.id.clone());
-                self.open_list(ctx);
+                self.hovered = true;
+                self.pressed = true;
+                ctx.set_pointer_capture(self.id.clone());
                 EventResult::Redraw
+            }
+            UiEvent::MouseMove { pos } => {
+                let hovered = self.box_rect().contains(*pos);
+                if hovered == self.hovered {
+                    EventResult::Ignored
+                } else {
+                    self.hovered = hovered;
+                    EventResult::Redraw
+                }
+            }
+            UiEvent::MouseLeave => {
+                let was_active = self.hovered || self.pressed;
+                self.hovered = false;
+                if self.pressed {
+                    self.pressed = false;
+                    ctx.release_pointer_capture();
+                }
+                if was_active {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            UiEvent::MouseUp { pos, button, .. } => {
+                let was_pressed = self.pressed;
+                self.pressed = false;
+                let inside = self.box_rect().contains(*pos);
+                self.hovered = inside;
+                if was_pressed {
+                    ctx.release_pointer_capture();
+                }
+                let changed = self.absorb_shared();
+                self.emit_pending_command(ctx);
+                if was_pressed && *button == y901_ui::MouseButton::Left && inside {
+                    ctx.request_focus(self.id.clone());
+                    self.open_list(ctx);
+                    EventResult::Redraw
+                } else if changed || was_pressed {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
             }
             UiEvent::Action { name, .. }
                 if name == "click" || name == "select" || name == "expand" =>
@@ -371,6 +453,12 @@ impl Widget for ComboBox {
                 Role::TEXT_INPUT,
                 if self.disabled {
                     State::Disabled
+                } else if self.pressed {
+                    State::Pressed
+                } else if self.focused {
+                    State::Focused
+                } else if self.hovered {
+                    State::Hovered
                 } else {
                     State::Normal
                 },
@@ -422,7 +510,7 @@ impl Widget for ComboBox {
         let tri = 8.0 * self.scale;
         crate::triangle::draw_triangle(
             ctx,
-            b.right() - 10.0 - tri * 0.5,
+            b.right() - 10.0 * self.scale - tri * 0.5,
             b.y + (b.h - tri) * 0.5,
             tri,
             true,
@@ -461,6 +549,8 @@ struct ComboList {
     highlight: usize,
     width: f32,
     rect: Rect,
+    pressed: Option<usize>,
+    scale: f32,
 }
 
 impl ComboList {
@@ -468,9 +558,9 @@ impl ComboList {
     fn item_rect(&self, i: usize) -> Rect {
         Rect::new(
             self.rect.x,
-            self.rect.y + LIST_PAD + i as f32 * ITEM_H,
+            self.rect.y + (LIST_PAD + i as f32 * ITEM_H) * self.scale,
             self.rect.w,
-            ITEM_H,
+            ITEM_H * self.scale,
         )
     }
 }
@@ -490,27 +580,33 @@ impl Widget for ComboList {
 
     fn measure(
         &mut self,
-        _m: &dyn TextMetrics,
+        m: &dyn TextMetrics,
         _c: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
+        self.scale = m.scale();
         Size::new(
             self.width,
-            self.items.len() as f32 * ITEM_H + LIST_PAD * 2.0,
+            (self.items.len() as f32 * ITEM_H + LIST_PAD * 2.0) * self.scale,
         )
     }
 
     fn arrange(
         &mut self,
         rect: Rect,
-        _m: &dyn TextMetrics,
+        m: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
+        self.scale = m.scale();
     }
 
     fn rect(&self) -> Rect {
         self.rect
+    }
+
+    fn pointer_capture_lost(&mut self) {
+        self.pressed = None;
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
@@ -566,18 +662,39 @@ impl Widget for ComboList {
                 _ => return EventResult::Ignored,
             }
         }
-        let UiEvent::MouseUp { pos, .. } = event else {
-            return EventResult::Ignored;
-        };
-        for i in 0..self.items.len() {
-            if self.item_rect(i).contains(*pos) {
-                self.shared.set(Some(i));
-                self.open.set(false);
-                ctx.request_close_popup(self.id.clone());
-                return EventResult::Redraw;
+        match event {
+            UiEvent::MouseDown {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } => {
+                if let Some(index) =
+                    (0..self.items.len()).find(|i| self.item_rect(*i).contains(*pos))
+                {
+                    self.pressed = Some(index);
+                    self.highlight = index;
+                    ctx.set_pointer_capture(self.id.clone());
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
             }
+            UiEvent::MouseUp { pos, button, .. } => {
+                let Some(index) = self.pressed.take() else {
+                    return EventResult::Ignored;
+                };
+                ctx.release_pointer_capture();
+                if *button == y901_ui::MouseButton::Left && self.item_rect(index).contains(*pos) {
+                    self.shared.set(Some(index));
+                    self.open.set(false);
+                    ctx.request_close_popup(self.id.clone());
+                    EventResult::Redraw
+                } else {
+                    EventResult::Redraw
+                }
+            }
+            _ => EventResult::Ignored,
         }
-        EventResult::Ignored
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
@@ -595,8 +712,9 @@ impl Widget for ComboList {
                 theme.style(Role::LIST_ITEM, State::Pressed).bg,
             )
         };
-        ctx.fill_round_rect(self.rect, bg, 6.0);
-        ctx.stroke_round_rect(self.rect, border, 1.0, 6.0);
+        let radius = 6.0 * self.scale;
+        ctx.fill_round_rect(self.rect, bg, radius);
+        ctx.stroke_round_rect(self.rect, border, 1.0, radius);
         for i in 0..self.items.len() {
             let r = self.item_rect(i);
             if self.selected == Some(i) {
@@ -611,7 +729,7 @@ impl Widget for ComboList {
             }
             let s = TextStyle::fg(text_fg);
             let ly = r.y + (r.h - ctx.line_height(&s)) * 0.5;
-            ctx.draw_text(Pos::new(r.x + 10.0, ly), &self.items[i], &s);
+            ctx.draw_text(Pos::new(r.x + 10.0 * self.scale, ly), &self.items[i], &s);
         }
     }
 
@@ -714,6 +832,25 @@ mod tests {
         cb.arrange(Rect::new(0.0, 0.0, 200.0, BOX_H), &Metrics, &mut cache);
         let mut ctx = EventCtx::new(None, Size::new(400.0, 400.0));
         assert!(ctx.popup_requests.is_empty());
+        let down = cb.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos: Pos::new(20.0, 10.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert_eq!(down, EventResult::Redraw);
+        assert!(
+            ctx.popup_requests.is_empty(),
+            "按下闭合框只进入 pressed，不应立即弹出列表"
+        );
+        assert_eq!(ctx.focus_request.as_deref(), Some("c"));
+        assert_eq!(
+            ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture("c".to_string())),
+            "按下后应捕获指针，松开或拖出才提交/取消"
+        );
         let r = cb.event(
             &mut ctx,
             &UiEvent::MouseUp {
@@ -723,6 +860,11 @@ mod tests {
             },
         );
         assert_eq!(r, EventResult::Redraw);
+        assert_eq!(
+            ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release),
+            "松开后应释放指针捕获"
+        );
         assert_eq!(ctx.popup_requests.len(), 1, "点击闭合框应请求弹出列表");
         assert!(ctx.popup_requests[0].anchor.w > 0.0);
     }
@@ -839,6 +981,8 @@ mod tests {
             highlight: selected.unwrap_or(0),
             width: 200.0,
             rect: Rect::ZERO,
+            pressed: None,
+            scale: 1.0,
         };
         let mut cache = y901_ui::layout::LayoutCache::new();
         list.arrange(
@@ -1124,6 +1268,11 @@ mod tests {
         ));
         tree.layout(Size::new(400.0, 300.0), &Metrics);
         let box_rect = tree.rect_of("c").expect("ComboBox 已布局");
+        let _ = tree.dispatch(&UiEvent::MouseDown {
+            pos: Pos::new(box_rect.x + 4.0, box_rect.y + 4.0),
+            button: MouseButton::Left,
+            modifiers: Default::default(),
+        });
         let _ = tree.dispatch(&UiEvent::MouseUp {
             pos: Pos::new(box_rect.x + 4.0, box_rect.y + 4.0),
             button: MouseButton::Left,
@@ -1158,5 +1307,45 @@ mod tests {
                 if name == "priority" && args.to_string().contains("\"index\":1")),
             "命令应携带鼠标选中项：{commands:?}"
         );
+    }
+
+    #[test]
+    fn disabled_combo_box_ignores_pointer_keyboard_and_expand_actions() {
+        let mut cb = ComboBox::new("c", vec!["a", "b"]).disabled(true);
+        let mut cache = LayoutCache::new();
+        cb.arrange(Rect::new(0.0, 0.0, 200.0, BOX_H), &Metrics, &mut cache);
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 400.0));
+
+        for event in [
+            UiEvent::MouseDown {
+                pos: Pos::new(20.0, 10.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+            UiEvent::MouseUp {
+                pos: Pos::new(20.0, 10.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+            UiEvent::MouseMove {
+                pos: Pos::new(20.0, 10.0),
+            },
+            UiEvent::MouseLeave,
+            key(y901_ui::Key::Enter),
+            key(y901_ui::Key::Down),
+            UiEvent::Action {
+                name: "expand".to_string(),
+                args: y901_ui::Json::Null,
+            },
+        ] {
+            assert_eq!(cb.event(&mut ctx, &event), EventResult::Ignored);
+        }
+        assert_eq!(cb.selected_index(), None);
+        assert!(ctx.popup_requests.is_empty());
+        assert!(ctx.pointer_capture.is_none());
+        assert!(ctx.focus_request.is_none());
+        assert!(ctx.commands.is_empty());
+        assert!(cb.is_disabled());
+        assert!(cb.semantics().disabled);
     }
 }

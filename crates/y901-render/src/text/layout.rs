@@ -184,6 +184,32 @@ impl ShapedLayout {
         }
         best
     }
+
+    /// 装饰线（下划线/删除线）应覆盖的宽度。
+    ///
+    /// 行尾空白不参与装饰：整行只有空白时返回 `0`；否则返回最后一个
+    /// 非空白 grapheme 边界处的 X。视觉顺序非单调的行（RTL/混合 bidi）
+    /// 无法用"从行首起的单一宽度"表达可见跨度，此时保守返回整行宽度。
+    ///
+    /// 三个 shaped 后端（软渲染、GPU、Win32）必须共用这一判定，否则同一行
+    /// 文本会在不同后端得到不同长度的横线。
+    pub fn decoration_width(&self, text: &str) -> f32 {
+        let trimmed = text.trim_end();
+        if trimmed.is_empty() {
+            return 0.0;
+        }
+        if trimmed.len() == text.len() {
+            return self.width;
+        }
+        let monotonic = self
+            .carets
+            .windows(2)
+            .all(|pair| pair[1].x >= pair[0].x - 0.01);
+        if !monotonic {
+            return self.width;
+        }
+        self.caret_x(trimmed.len()).clamp(0.0, self.width)
+    }
 }
 
 /// 一个已定位、可直接绘制的字形。
@@ -359,11 +385,20 @@ fn shaping_items(
     .unwrap_or_default()
 }
 
-#[cfg(feature = "shaping")]
+#[cfg(all(test, feature = "shaping"))]
 fn shaping_items_with_choice_result(
     text: &str,
     base: usize,
     choose_cluster: &impl Fn(&str) -> Option<ClusterFaceChoice>,
+) -> Result<Vec<ShapingItem>, std::ops::Range<usize>> {
+    shaping_items_with_choice_range_result(text, base, &|_, cluster| choose_cluster(cluster))
+}
+
+#[cfg(feature = "shaping")]
+fn shaping_items_with_choice_range_result(
+    text: &str,
+    base: usize,
+    choose_cluster: &impl Fn(std::ops::Range<usize>, &str) -> Option<ClusterFaceChoice>,
 ) -> Result<Vec<ShapingItem>, std::ops::Range<usize>> {
     let chars: Vec<(usize, usize, Script)> = text
         .char_indices()
@@ -408,8 +443,9 @@ fn shaping_items_with_choice_result(
             last_char += 1;
         }
 
-        let choice = choose_cluster(&text[range.clone()])
-            .ok_or_else(|| base + range.start..base + range.end)?;
+        let start = base + range.start;
+        let end = base + range.end;
+        let choice = choose_cluster(start..end, &text[range.clone()]).ok_or_else(|| start..end)?;
         let face = choice.face;
         let script = if is_specific_script(chars[first_char].2) {
             chars[first_char].2
@@ -419,8 +455,6 @@ fn shaping_items_with_choice_result(
                 .find(|script| is_specific_script(*script))
                 .unwrap_or(resolved[first_char])
         };
-        let start = base + range.start;
-        let end = base + range.end;
         let planned = PlannedCluster {
             range: start..end,
             resolution: choice.resolution,
@@ -752,12 +786,35 @@ pub fn shape_text_by_cluster_with_direction_and_resolution<'a>(
     resolve_cluster: impl Fn(&str) -> Option<ClusterResolution>,
     face_for: impl Fn(u16) -> Option<ShapingFace<'a>>,
 ) -> Option<ShapedLayoutReport> {
-    let build = shape_text_with_cluster_choice(
+    shape_text_by_cluster_with_direction_and_resolution_at(
         text,
         px,
         direction,
-        &|cluster| {
-            let resolution = resolve_cluster(cluster)?;
+        |_, cluster| resolve_cluster(cluster),
+        face_for,
+    )
+}
+
+/// 使用显式覆盖解析结果与全局字节范围完成整行 shaping。
+///
+/// 与 [`shape_text_by_cluster_with_direction_and_resolution`] 相同，但解析闭包
+/// 同时接收 cluster 在完整 `text` 中的字节范围，供 fallback resolver 查看
+/// Arabic joining / Indic 上下文；闭包仍必须按 grapheme cluster 返回单一 face。
+#[cfg(feature = "shaping")]
+#[doc(hidden)]
+pub fn shape_text_by_cluster_with_direction_and_resolution_at<'a>(
+    text: &str,
+    px: f32,
+    direction: TextDirection,
+    resolve_cluster: impl Fn(std::ops::Range<usize>, &str) -> Option<ClusterResolution>,
+    face_for: impl Fn(u16) -> Option<ShapingFace<'a>>,
+) -> Option<ShapedLayoutReport> {
+    let build = shape_text_with_cluster_choice_range(
+        text,
+        px,
+        direction,
+        &|range, cluster| {
+            let resolution = resolve_cluster(range, cluster)?;
             Some(ClusterFaceChoice {
                 face: resolution.render_slot(),
                 resolution: Some(resolution),
@@ -765,17 +822,22 @@ pub fn shape_text_by_cluster_with_direction_and_resolution<'a>(
         },
         face_for,
     )?;
+    Some(layout_report(build))
+}
+
+#[cfg(feature = "shaping")]
+fn layout_report(build: ShapedLayoutBuild) -> ShapedLayoutReport {
     let ownership_completeness =
         project_ownership_completeness(build.mapping.ownership_accounting_completeness);
     let association_completeness =
         project_association_completeness(build.mapping.association_completeness);
-    Some(ShapedLayoutReport {
+    ShapedLayoutReport {
         layout: build.layout,
         diagnostics: build.diagnostics.diagnostics,
         diagnostics_dropped: build.diagnostics.dropped,
         ownership_completeness,
         association_completeness,
-    })
+    }
 }
 
 /// 使用调用方已解析的视觉 run 与 fallback face 完成整行 shaping。
@@ -824,13 +886,32 @@ pub fn shape_text_by_cluster_with_runs_and_resolution<'a>(
     resolve_cluster: impl Fn(&str) -> Option<ClusterResolution>,
     face_for: impl Fn(u16) -> Option<ShapingFace<'a>>,
 ) -> Option<ShapedRunsReport> {
-    let build = shape_text_with_cluster_choice_and_runs(
+    shape_text_by_cluster_with_runs_and_resolution_at(
+        text,
+        px,
+        runs,
+        |_, cluster| resolve_cluster(cluster),
+        face_for,
+    )
+}
+
+/// 使用调用方视觉 run、全局字节范围与显式覆盖解析完成整行 shaping。
+#[cfg(feature = "shaping")]
+#[doc(hidden)]
+pub fn shape_text_by_cluster_with_runs_and_resolution_at<'a>(
+    text: &str,
+    px: f32,
+    runs: &[ShapingRun],
+    resolve_cluster: impl Fn(std::ops::Range<usize>, &str) -> Option<ClusterResolution>,
+    face_for: impl Fn(u16) -> Option<ShapingFace<'a>>,
+) -> Option<ShapedRunsReport> {
+    let build = shape_text_with_cluster_choice_and_runs_range(
         text,
         px,
         runs,
         true,
-        &|cluster| {
-            let resolution = resolve_cluster(cluster)?;
+        &|range, cluster| {
+            let resolution = resolve_cluster(range, cluster)?;
             Some(ClusterFaceChoice {
                 face: resolution.render_slot(),
                 resolution: Some(resolution),
@@ -838,18 +919,23 @@ pub fn shape_text_by_cluster_with_runs_and_resolution<'a>(
         },
         face_for,
     )?;
+    Some(runs_report(build))
+}
+
+#[cfg(feature = "shaping")]
+fn runs_report(build: ShapedLayoutBuild) -> ShapedRunsReport {
     let ownership_completeness =
         project_ownership_completeness(build.mapping.ownership_accounting_completeness);
     let association_completeness =
         project_association_completeness(build.mapping.association_completeness);
-    Some(ShapedRunsReport {
+    ShapedRunsReport {
         layout: build.layout,
         diagnostics: build.diagnostics.diagnostics,
         diagnostics_dropped: build.diagnostics.dropped,
         ownership_completeness,
         association_completeness,
         visual_carets: build.visual_carets,
-    })
+    }
 }
 
 #[cfg(feature = "shaping")]
@@ -976,10 +1062,10 @@ fn item_diagnostic(
 }
 
 #[cfg(feature = "shaping")]
-fn prepared_fragment_glyph<'a>(
-    fragment: &'a PreparedFragment,
+fn prepared_fragment_glyph(
+    fragment: &PreparedFragment,
     glyph_index: u32,
-) -> Option<(&'a ShapingItem, &'a ShapedGlyph)> {
+) -> Option<(&ShapingItem, &ShapedGlyph)> {
     let mut offset = 0u32;
     for prepared in &fragment.items {
         let count = u32::try_from(prepared.run.glyphs.len()).ok()?;
@@ -1078,6 +1164,23 @@ fn shape_text_with_cluster_choice<'a>(
     choose_cluster: &impl Fn(&str) -> Option<ClusterFaceChoice>,
     face_for: impl Fn(u16) -> Option<ShapingFace<'a>>,
 ) -> Option<ShapedLayoutBuild> {
+    shape_text_with_cluster_choice_range(
+        text,
+        px,
+        direction,
+        &|_, cluster| choose_cluster(cluster),
+        face_for,
+    )
+}
+
+#[cfg(feature = "shaping")]
+fn shape_text_with_cluster_choice_range<'a>(
+    text: &str,
+    px: f32,
+    direction: TextDirection,
+    choose_cluster: &impl Fn(std::ops::Range<usize>, &str) -> Option<ClusterFaceChoice>,
+    face_for: impl Fn(u16) -> Option<ShapingFace<'a>>,
+) -> Option<ShapedLayoutBuild> {
     let runs = super::visual_runs_with_base(text, direction)
         .into_iter()
         .map(|visual| ShapingRun {
@@ -1085,7 +1188,7 @@ fn shape_text_with_cluster_choice<'a>(
             rtl: visual.rtl,
         })
         .collect::<Vec<_>>();
-    shape_text_with_cluster_choice_and_runs(text, px, &runs, false, choose_cluster, face_for)
+    shape_text_with_cluster_choice_and_runs_range(text, px, &runs, false, choose_cluster, face_for)
 }
 
 #[cfg(feature = "shaping")]
@@ -1109,12 +1212,51 @@ fn shape_text_with_cluster_choice_and_runs<'a>(
 }
 
 #[cfg(feature = "shaping")]
+fn shape_text_with_cluster_choice_and_runs_range<'a>(
+    text: &str,
+    px: f32,
+    runs: &[ShapingRun],
+    collect_visual_carets: bool,
+    choose_cluster: &impl Fn(std::ops::Range<usize>, &str) -> Option<ClusterFaceChoice>,
+    face_for: impl Fn(u16) -> Option<ShapingFace<'a>>,
+) -> Option<ShapedLayoutBuild> {
+    try_shape_text_with_cluster_choice_and_runs_range(
+        text,
+        px,
+        runs,
+        collect_visual_carets,
+        choose_cluster,
+        face_for,
+    )
+    .ok()
+}
+
+#[cfg(feature = "shaping")]
 fn try_shape_text_with_cluster_choice_and_runs<'a>(
     text: &str,
     px: f32,
     runs: &[ShapingRun],
     collect_visual_carets: bool,
     choose_cluster: &impl Fn(&str) -> Option<ClusterFaceChoice>,
+    face_for: impl Fn(u16) -> Option<ShapingFace<'a>>,
+) -> Result<ShapedLayoutBuild, MissingGlyphDiagnosticSink> {
+    try_shape_text_with_cluster_choice_and_runs_range(
+        text,
+        px,
+        runs,
+        collect_visual_carets,
+        &|_, cluster| choose_cluster(cluster),
+        face_for,
+    )
+}
+
+#[cfg(feature = "shaping")]
+fn try_shape_text_with_cluster_choice_and_runs_range<'a>(
+    text: &str,
+    px: f32,
+    runs: &[ShapingRun],
+    collect_visual_carets: bool,
+    choose_cluster: &impl Fn(std::ops::Range<usize>, &str) -> Option<ClusterFaceChoice>,
     face_for: impl Fn(u16) -> Option<ShapingFace<'a>>,
 ) -> Result<ShapedLayoutBuild, MissingGlyphDiagnosticSink> {
     let mut diagnostics = MissingGlyphDiagnosticSink::default();
@@ -1140,7 +1282,8 @@ fn try_shape_text_with_cluster_choice_and_runs<'a>(
             return Err(diagnostics);
         };
         let items =
-            match shaping_items_with_choice_result(slice, visual.range.start, choose_cluster) {
+            match shaping_items_with_choice_range_result(slice, visual.range.start, choose_cluster)
+            {
                 Ok(items) => items,
                 Err(range) => {
                     diagnostics.push(fragment_diagnostic(
@@ -3327,6 +3470,9 @@ mod tests {
         let engine = fixture_engine();
         let primary = engine.face_slot(0).expect("primary").id().clone();
         let resolution = full_resolution(&primary);
+        fn one_range(range: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
+            vec![range]
+        }
         let make_item =
             |range: std::ops::Range<usize>, clusters: Vec<std::ops::Range<usize>>| ShapingItem {
                 range,
@@ -3343,9 +3489,9 @@ mod tests {
 
         let cases = [
             ("ab", 0..2, vec![0..1, 1..2], 2),
-            ("e\u{0301}", 0..3, vec![0..3], 3),
-            ("é", 0..2, vec![0..2], 1),
-            ("ab", 1..2, vec![1..2], 0),
+            ("e\u{0301}", 0..3, one_range(0..3), 3),
+            ("é", 0..2, one_range(0..2), 1),
+            ("ab", 1..2, one_range(1..2), 0),
         ];
         for (text, range, cluster_ranges, bad_cluster) in cases {
             let item = make_item(range, cluster_ranges);
@@ -3899,5 +4045,38 @@ mod tests {
         ] {
             assert_eq!(project_association_completeness(mapping), projected);
         }
+    }
+
+    #[test]
+    fn decoration_width_excludes_trailing_whitespace_in_ltr() {
+        let layout = ShapedLayout {
+            glyphs: Vec::new(),
+            width: 48.0,
+            carets: vec![
+                CaretStop { byte: 0, x: 0.0 },
+                CaretStop { byte: 3, x: 24.0 },
+                CaretStop { byte: 6, x: 48.0 },
+            ],
+        };
+        assert_eq!(layout.decoration_width("abc   "), 24.0);
+        assert_eq!(layout.decoration_width("abc"), 48.0);
+        assert_eq!(layout.decoration_width("   "), 0.0);
+        assert_eq!(layout.decoration_width(""), 0.0);
+    }
+
+    #[test]
+    fn decoration_width_keeps_full_span_for_non_monotonic_bidi_layout() {
+        let layout = ShapedLayout {
+            glyphs: Vec::new(),
+            width: 32.0,
+            carets: vec![
+                CaretStop { byte: 0, x: 32.0 },
+                CaretStop { byte: 2, x: 16.0 },
+                CaretStop { byte: 4, x: 0.0 },
+            ],
+        };
+        assert_eq!(layout.decoration_width("مرحبا "), 32.0);
+        assert_eq!(layout.decoration_width("مرحبا"), 32.0);
+        assert_eq!(layout.decoration_width("   "), 0.0);
     }
 }

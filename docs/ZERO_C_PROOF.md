@@ -1,13 +1,18 @@
 # 零 C/C++ 依赖 · 达标证明（Y901 单仓）
 
-> 日期：2026-11-20（v0.2.5）　范围：`F:\Y901`
+> 日期：2026-11-20（v0.2.5）　范围：Y901 仓库自身
 > 历史计划与完整审计记录保存在 Git 标签 `v0.14.0`；该证明只覆盖 Y901 自身。
+>
+> **历史基线说明**：本文的数字、探针和实测记录是 `v0.2.5` 的历史证据，不是
+> `0.15.0` 的逐项重跑结果。当前守卫仍由
+> `crates/y901-shell/tests/no_c_deps.rs` 扫描全部 workspace 依赖图；当前依赖数
+> 会随 `Cargo.lock` 与可选 feature 变化，不应把下文历史计数当作固定值。
 
 ## 1. 达标结论
 
 | 验收级别 | 结论 | 证据 |
 |---|---|---|
-| A1 依赖级 | ✅ | 守卫覆盖所有 workspace crates 与 target 条件的依赖图；0 违规（§2）；`-sys` 为平台绑定 |
+| A1 依赖级 | ✅ | 守卫覆盖所有 workspace crates 与 target 条件的依赖图；无 C/C++ build script 或未白名单 `-sys`；白名单平台绑定（如 `windows-sys`）不编译 C 源码（§2） |
 | A2 构建级 | ✅ Windows / ⚠️ Linux | **Windows 已实测**：本机无 Win10/11 SDK、`link.exe`/`cl.exe` 不在 PATH、`vswhere` 空，clean-env + rust-lld 构建 exit 0，链接命令行无 VS/SDK 路径（§3b）。**Linux 相反**：去掉 `cc` 后无法产出可运行二进制（§3c） |
 | A3 运行级 | ⚠️ 默认需 VC 运行库 | 默认产物导入 `VCRUNTIME140.dll` + `api-ms-win-crt-*`；`+crt-static` 产物零 CRT 导入（§3b 第 4 步）。要"解压即用"就用静态 CRT |
 
@@ -37,8 +42,11 @@
 
 ## 3. 依赖审计结果（本仓）
 
-- 守卫按 workspace 全成员、全部 target 查询 78 个 crate；当前无未授权的 C build 依赖。
-- `-sys` 绑定包含 Windows API bindings、WASM `js-sys` 以及平台条件 crate；它们不因此需要编译 C 源码。
+- 守卫按 workspace 全成员、全部 target 查询（v0.2.5 实测时为 78 个 crate；
+  当前数量由测试动态统计）；当前无未授权的 C build 依赖。
+- `-sys` 绑定包含 Windows API bindings 等白名单平台 crate；它们不因此需要编译
+  C 源码。这里的“零 C”指**不编译 C/C++ 源码**，不是“没有任何 `-sys` 名字的
+  依赖”，也不是“运行时不依赖系统库”。
 - X11 代码使用 libc ABI 调用系统服务；GNU Linux 链接仍依赖系统运行时/链接环境。
 - 关键判定：
   - `flate2` 用 `miniz_oxide`，未启用 zlib 特性 → 无 `libz-sys`；
@@ -85,7 +93,7 @@
 cargo test -p y901-shell --test no_c_deps -- --nocapture
 
 # Windows 侧等价探针（历史脚本保存在 Git 标签 v0.14.0）
-$env:PATH = "$env:USERPROFILE\.cargo\bin;C:\Windows\System32;C:\Windows"
+$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:SystemRoot\System32;$env:SystemRoot"
 $env:LIB = $null; $env:INCLUDE = $null; $env:VCINSTALLDIR = $null
 $env:RUSTFLAGS = "-C linker=rust-lld"
 cargo build --release --workspace --offline --target-dir target\clean-probe

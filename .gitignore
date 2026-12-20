@@ -1,7 +1,7 @@
 # Rust
 target/
 target-dead-code/
-# 平台/子代理隔离构建目录（仍然只写 F:\Y901\target*）
+# 平台/子代理隔离构建目录（独立 target 不应入库）
 target-*/
 **/*.rs.bk
 

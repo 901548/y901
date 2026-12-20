@@ -27,11 +27,13 @@ Add the single entry crate:
 ```toml
 # Cargo.toml
 [dependencies]
-y901 = "0.14.0"
+y901 = "0.15.0"
 ```
 
 > Working inside this repository instead? Use a path dependency:
 > `y901 = { path = "crates/y901" }`.
+> `0.15.0` is the current release candidate; `0.14.0` remains the latest published
+> crates.io release until `0.15.0` is published.
 
 ## 3. Write `src/main.rs`
 

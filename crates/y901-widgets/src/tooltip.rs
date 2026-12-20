@@ -109,7 +109,7 @@ impl Widget for Tooltip {
 /// 包裹一个子控件，悬停后弹出提示。
 pub struct TooltipHost {
     id: String,
-    child: Box<dyn Widget>,
+    children: Vec<Box<dyn Widget>>,
     text: String,
     delay: Duration,
     hover_started: Option<Instant>,
@@ -124,7 +124,7 @@ impl TooltipHost {
         let id = id.into();
         Self {
             id,
-            child,
+            children: vec![child],
             text: text.into(),
             delay: Duration::from_millis(DEFAULT_DELAY_MS),
             hover_started: None,
@@ -152,7 +152,10 @@ impl TooltipHost {
 
     /// 子控件矩形（作为浮层锚点）。
     fn anchor(&self) -> Rect {
-        self.child.rect()
+        self.children
+            .first()
+            .map(|child| child.rect())
+            .unwrap_or(Rect::ZERO)
     }
 
     /// 挂载提示浮层；已打开时返回 false（幂等）。
@@ -191,12 +194,17 @@ impl Widget for TooltipHost {
     }
 
     fn children(&self) -> &[Box<dyn Widget>] {
-        std::slice::from_ref(&self.child)
+        &self.children
     }
 
     fn children_mut(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
-        // 单子节点用不了 Vec 语义；树会走只读 `children()` 建索引。
+        // 外部不得改动 TooltipHost 的单子节点结构；框架遍历走
+        // `children_mut_for_traversal()`，仍可访问内部子控件。
         None
+    }
+
+    fn children_mut_for_traversal(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
+        Some(&mut self.children)
     }
 
     fn wants_tick(&self) -> bool {
@@ -210,7 +218,10 @@ impl Widget for TooltipHost {
         c: Constraints,
         cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        let size = cache.measure(self.child.as_mut(), m, c);
+        let size = match self.children.first_mut() {
+            Some(child) => cache.measure(child.as_mut(), m, c),
+            None => Size::ZERO,
+        };
         c.constrain(size)
     }
 
@@ -221,7 +232,9 @@ impl Widget for TooltipHost {
         cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
-        self.child.arrange(rect, m, cache);
+        for child in &mut self.children {
+            child.arrange(rect, m, cache);
+        }
     }
 
     fn rect(&self) -> Rect {
@@ -430,11 +443,81 @@ mod tests {
             &mut cache,
         );
         assert_eq!(
-            host.child.children()[0].rect().w,
+            host.children[0].children()[0].rect().w,
             80.0,
             "TooltipHost 的查询不得覆盖被包裹 Flex 的正式 measured 快照"
         );
         assert_eq!(measured.get(), 2, "arrange 不得触发额外 measure");
+    }
+
+    #[test]
+    fn wrapped_child_participates_in_tree_render_and_unmount() {
+        struct TraversalProbe {
+            rect: Rect,
+            unmounted: Rc<Cell<u32>>,
+        }
+
+        impl Widget for TraversalProbe {
+            fn id(&self) -> &str {
+                "wrapped"
+            }
+
+            fn measure(
+                &mut self,
+                _m: &dyn TextMetrics,
+                c: Constraints,
+                _cache: &mut LayoutCache,
+            ) -> Size {
+                c.constrain(Size::new(40.0, 20.0))
+            }
+
+            fn arrange(&mut self, rect: Rect, _m: &dyn TextMetrics, _cache: &mut LayoutCache) {
+                self.rect = rect;
+            }
+
+            fn rect(&self) -> Rect {
+                self.rect
+            }
+
+            fn event(&mut self, _c: &mut EventCtx, _e: &UiEvent) -> EventResult {
+                EventResult::Ignored
+            }
+
+            fn render(&mut self, ctx: &mut dyn RenderCtx) {
+                ctx.fill_rect(self.rect, y901_ui::Color::WHITE);
+            }
+
+            fn on_unmount(&mut self) {
+                self.unmounted.set(self.unmounted.get() + 1);
+            }
+
+            fn semantics(&self) -> Semantics {
+                Semantics::default()
+            }
+        }
+
+        let unmounted = Rc::new(Cell::new(0));
+        let mut tree = UiTree::new(Box::new(TooltipHost::new(
+            "host",
+            Box::new(TraversalProbe {
+                rect: Rect::ZERO,
+                unmounted: Rc::clone(&unmounted),
+            }),
+            "提示",
+        )));
+        let mut soft = soft();
+        tree.layout(Size::new(W as f32, H as f32), &soft);
+        tree.invalidate_all();
+        tree.render(&mut soft);
+
+        assert_eq!(
+            soft.pixel(10, 10),
+            Some(0xFFFF_FFFF),
+            "被包裹子控件必须进入树级渲染路径"
+        );
+
+        drop(tree);
+        assert_eq!(unmounted.get(), 1, "被包裹子控件必须收到树级 on_unmount");
     }
 
     #[test]

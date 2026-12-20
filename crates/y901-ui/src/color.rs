@@ -9,7 +9,7 @@ pub struct Color {
     pub g: f32,
     /// 蓝通道。
     pub b: f32,
-    /// 不透明度；0 = 完全透明。渲染走预乘 alpha，混合时按覆盖率叠加。
+    /// 不透明度；0 = 完全透明。渲染后端按各自通道格式合成，透明度与覆盖度相乘叠加。
     pub a: f32,
 }
 
@@ -92,6 +92,8 @@ pub struct TextStyle {
     pub italic: bool,
     /// 下划线。
     pub underline: bool,
+    /// 删除线。
+    pub strike_through: bool,
     /// **字号**（逻辑像素）。
     ///
     /// `None` = 用引擎默认字号（`FontConfig.size`）—— **默认路径与加这个字段之前逐像素一致**。
@@ -108,6 +110,7 @@ impl Default for TextStyle {
             bold: false,
             italic: false,
             underline: false,
+            strike_through: false,
             size: None,
         }
     }
@@ -123,6 +126,7 @@ impl TextStyle {
             bold: false,
             italic: false,
             underline: false,
+            strike_through: false,
         }
     }
 
@@ -132,7 +136,6 @@ impl TextStyle {
         self
     }
 
-    /// 打开粗体。
     /// 设置本段文字的**字号**（逻辑像素）。
     ///
     /// 传入后度量与绘制都按该字号走（两个后端已同源实现）。
@@ -150,6 +153,12 @@ impl TextStyle {
     /// 打开下划线。
     pub fn underline(mut self) -> Self {
         self.underline = true;
+        self
+    }
+
+    /// 打开删除线。
+    pub fn strike_through(mut self) -> Self {
+        self.strike_through = true;
         self
     }
 }

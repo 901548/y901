@@ -18,7 +18,7 @@
 //! 3. **`Meta`（⌘/Win）在 DOM 层折叠成 ctrl**：框架没有 meta 位，
 //!    而 macOS 的 Cmd+A/C/V/Z 必须走与 Ctrl 相同的组件协议。
 
-use y901_ui::{Key, Modifiers, MouseButton, Shortcut, UiEvent};
+use y901_ui::{Key, Modifiers, MouseButton, PointerId, PointerKind, Shortcut, UiEvent};
 
 /// `KeyboardEvent.code` + `KeyboardEvent.key` → [`Key`]。
 ///
@@ -65,6 +65,26 @@ pub fn button_from_dom(button: i16) -> Option<MouseButton> {
         1 => Some(MouseButton::Middle),
         2 => Some(MouseButton::Right),
         _ => None,
+    }
+}
+
+/// `PointerEvent.pointerId` → [`PointerId`]。
+///
+/// DOM 的 `pointerId` 由浏览器分配且可能为 0；框架把 0 保留给传统鼠标主指针
+/// [`PointerId::MOUSE`]，因此整体加一避开它。同一根手指的 down/move/up/cancel
+/// 经过同一映射得到相同身份。
+pub fn pointer_id_from_dom(id: i32) -> PointerId {
+    PointerId::new(u64::from(id as u32) + 1)
+}
+
+/// `PointerEvent.pointerType` → [`PointerKind`]。
+///
+/// 未知类型（包括空串）按鼠标处理：比丢掉事件更安全，传统控件路径仍然可用。
+pub fn pointer_kind_from_dom(pointer_type: &str) -> PointerKind {
+    match pointer_type {
+        "touch" => PointerKind::Touch,
+        "pen" => PointerKind::Pen,
+        _ => PointerKind::Mouse,
     }
 }
 
@@ -698,6 +718,25 @@ mod tests {
         assert_eq!(button_from_dom(3), None);
         assert_eq!(button_from_dom(4), None);
         assert_eq!(button_from_dom(-1), None);
+    }
+
+    // ---- pointer identity / kind ----
+
+    #[test]
+    fn dom_pointer_ids_never_collide_with_legacy_mouse_pointer() {
+        assert_ne!(pointer_id_from_dom(0), PointerId::MOUSE);
+        assert_ne!(pointer_id_from_dom(1), PointerId::MOUSE);
+        assert_eq!(pointer_id_from_dom(5), pointer_id_from_dom(5));
+        assert_ne!(pointer_id_from_dom(5), pointer_id_from_dom(6));
+    }
+
+    #[test]
+    fn pointer_kind_maps_touch_and_pen_and_defaults_to_mouse() {
+        assert_eq!(pointer_kind_from_dom("touch"), PointerKind::Touch);
+        assert_eq!(pointer_kind_from_dom("pen"), PointerKind::Pen);
+        assert_eq!(pointer_kind_from_dom("mouse"), PointerKind::Mouse);
+        assert_eq!(pointer_kind_from_dom(""), PointerKind::Mouse);
+        assert_eq!(pointer_kind_from_dom("unknown"), PointerKind::Mouse);
     }
 
     // ---- mods_from_event ----

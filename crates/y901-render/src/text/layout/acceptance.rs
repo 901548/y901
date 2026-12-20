@@ -62,6 +62,36 @@ fn shape_build(engine: &MyFontEngine, text: &str, direction: TextDirection) -> S
     .expect("mapping-validated shaping")
 }
 
+fn shape_build_in_text(
+    engine: &MyFontEngine,
+    text: &str,
+    direction: TextDirection,
+) -> ShapedLayoutBuild {
+    shape_text_with_cluster_choice_range(
+        text,
+        16.0,
+        direction,
+        &|range, _cluster| {
+            let resolution = engine.resolve_cluster_in_text_directional(text, direction, range)?;
+            Some(ClusterFaceChoice {
+                face: resolution.render_slot(),
+                resolution: Some(resolution),
+            })
+        },
+        |face| FontEngine::shaping_face(engine, face),
+    )
+    .expect("context-aware mapping-validated shaping")
+}
+
+fn engine_with(primary: Vec<u8>, fallbacks: impl IntoIterator<Item = Vec<u8>>) -> MyFontEngine {
+    let mut engine =
+        MyFontEngine::new(primary, 16.0, Size::new(8.0, 16.0)).expect("primary engine");
+    for fallback in fallbacks {
+        assert!(engine.push_fallback(fallback), "fallback fixture");
+    }
+    engine
+}
+
 fn raw_run(
     font_data: &[u8],
     face_index: u32,
@@ -398,10 +428,16 @@ fn assert_backend_matches_build(backend: &SoftBackend, build: &ShapedLayoutBuild
     assert!(line_box.height > 0.0);
     assert!(line_box.baseline > 0.0);
     assert!(line_box.baseline <= line_box.height);
+    let line_metrics = backend.line_font_metrics(text, &style);
     assert_close(
         line_box.baseline,
-        backend.baseline_offset(&style),
-        "baseline offset",
+        line_metrics.ascent(),
+        "multi-face baseline offset",
+    );
+    assert_close(
+        line_box.height,
+        line_metrics.ascent() + line_metrics.descent() + line_metrics.line_gap(),
+        "multi-face natural line height",
     );
     assert_close(laid.size.w, line_box.width, "laid out width");
     assert_close(laid.size.h, line_box.height, "laid out height");
@@ -865,10 +901,11 @@ fn cjk_matrix_uses_script_faces_and_keeps_wrapping_lossless() {
             line.width
         );
         assert_eq!(line.direction, TextDirection::Ltr);
+        let line_metrics = backend.line_font_metrics(slice, &style);
         assert_close(
             line.baseline,
-            line.top + backend.baseline_offset(&style),
-            "wrapped baseline",
+            line.top + line_metrics.ascent(),
+            "wrapped multi-face baseline",
         );
         cursor = line.end;
     }
@@ -1135,4 +1172,204 @@ fn empty_text_keeps_complete_empty_mapping_and_zero_width_caret() {
     assert!(build.mapping.fragments.is_empty());
     assert!(build.layout.glyphs.is_empty());
     assert_carets_close(&caret_pairs(&build.layout), &[(0, 0.0)]);
+}
+
+#[test]
+fn fallback_context_keeps_arabic_and_indic_segments_on_one_face() {
+    let arabic = engine_with(
+        crate::test_fonts::arabic_meem(),
+        [crate::test_fonts::latin()],
+    );
+    let lone_meem = arabic.resolve_cluster("\u{0645}").expect("lone meem");
+    assert_eq!(
+        lone_meem.render_slot(),
+        0,
+        "primary still covers meem alone"
+    );
+
+    let arabic_text = "مرحبا";
+    let arabic_build = shape_build_in_text(&arabic, arabic_text, TextDirection::Auto);
+    assert_build_contract(
+        &arabic_build,
+        arabic_text,
+        GraphemeAssociationCompleteness::Complete,
+    );
+    assert_no_diagnostics(&arabic_build);
+    assert_eq!(
+        arabic_build
+            .mapping
+            .fragments
+            .iter()
+            .map(|fragment| (fragment.range.clone(), fragment.rtl))
+            .collect::<Vec<_>>(),
+        vec![(0..10, true)]
+    );
+    assert!(
+        arabic_build
+            .layout
+            .glyphs
+            .iter()
+            .all(|glyph| glyph.face == 1 && glyph.glyph != 0),
+        "whole Arabic joining segment must stay on the fallback face: {:?}",
+        arabic_build.layout.glyphs
+    );
+
+    let indic = engine_with(
+        crate::test_fonts::devanagari_ka(),
+        [crate::test_fonts::devanagari()],
+    );
+    let lone_ka = indic.resolve_cluster("क").expect("lone ka");
+    assert_eq!(lone_ka.render_slot(), 0, "primary still covers ka alone");
+
+    let indic_text = "कष";
+    let indic_build = shape_build_in_text(&indic, indic_text, TextDirection::Auto);
+    assert_build_contract(
+        &indic_build,
+        indic_text,
+        GraphemeAssociationCompleteness::Complete,
+    );
+    assert_no_diagnostics(&indic_build);
+    assert!(
+        indic_build
+            .layout
+            .glyphs
+            .iter()
+            .all(|glyph| glyph.face == 1 && glyph.glyph != 0),
+        "Indic context must not split across faces: {:?}",
+        indic_build.layout.glyphs
+    );
+
+    let vowel_text = "कि";
+    let vowel_build = shape_build_in_text(&indic, vowel_text, TextDirection::Auto);
+    assert_build_contract(
+        &vowel_build,
+        vowel_text,
+        GraphemeAssociationCompleteness::Complete,
+    );
+    assert_no_diagnostics(&vowel_build);
+    assert_eq!(
+        vowel_build
+            .mapping
+            .graphemes
+            .iter()
+            .map(|grapheme| grapheme.range.clone())
+            .collect::<Vec<_>>(),
+        vec![0..6]
+    );
+    assert!(vowel_build
+        .layout
+        .glyphs
+        .iter()
+        .all(|glyph| glyph.face == 1 && glyph.glyph != 0));
+}
+
+#[test]
+fn context_unsafe_reports_diagnostic_and_never_switches_face_mid_context() {
+    let engine = engine_with(
+        crate::test_fonts::arabic_meem(),
+        [crate::test_fonts::arabic_ra()],
+    );
+    let primary = engine.face_slot(0).expect("primary").id().clone();
+    let fallback = engine.face_slot(1).expect("fallback").id().clone();
+    let lone_ra = engine.resolve_cluster("\u{0631}").expect("lone ra");
+    assert_eq!(lone_ra.render_slot(), 1, "fallback alone fully covers ra");
+    assert_eq!(
+        lone_ra.coverage(),
+        &crate::font::ClusterCoverage::FullyCovered {
+            face: fallback.clone(),
+        }
+    );
+
+    let text = "مر";
+    let build = shape_build_in_text(&engine, text, TextDirection::Auto);
+    assert_build_contract(&build, text, GraphemeAssociationCompleteness::Complete);
+    assert!(
+        build.layout.glyphs.iter().all(|glyph| glyph.face == 0),
+        "context-unsafe segment must keep the selected slot: {:?}",
+        build.layout.glyphs
+    );
+    assert_eq!(build.diagnostics.diagnostics.len(), 1);
+    assert_eq!(build.diagnostics.dropped, 0);
+    let diagnostic = &build.diagnostics.diagnostics[0];
+    assert_eq!(diagnostic.source_range.as_range(), 2..4);
+    assert_eq!(diagnostic.fragment_id, Some(FragmentId(0)));
+    assert_eq!(
+        diagnostic.reason,
+        MissingGlyphReason::ComplexScriptContextUnsafe
+    );
+    assert_eq!(diagnostic.primary_face.as_ref(), Some(&primary));
+    assert_eq!(diagnostic.selected_face.as_ref(), Some(&primary));
+    assert_eq!(diagnostic.candidate_faces, vec![fallback]);
+    let notdefs = build
+        .layout
+        .glyphs
+        .iter()
+        .filter(|glyph| glyph.glyph == 0)
+        .count();
+    assert_eq!(notdefs, 1, "only the ra cluster should render .notdef");
+    assert_eq!(diagnostic.notdef_count, notdefs);
+}
+
+#[test]
+fn sequence_unsupported_is_reported_and_sequence_fallback_beats_cmap_only_face() {
+    let mut engine = engine_with(
+        crate::test_fonts::latin(),
+        [crate::test_fonts::emoji_family_no_zwj()],
+    );
+    let family = "👨‍👩‍👧‍👦";
+    let unsupported = shape_build_in_text(&engine, family, TextDirection::Auto);
+    assert_build_contract(
+        &unsupported,
+        family,
+        GraphemeAssociationCompleteness::Complete,
+    );
+    assert!(
+        unsupported
+            .layout
+            .glyphs
+            .iter()
+            .all(|glyph| glyph.face == 1),
+        "cmap-only family face must still be selected deterministically"
+    );
+    assert_eq!(unsupported.diagnostics.diagnostics.len(), 1);
+    let diagnostic = &unsupported.diagnostics.diagnostics[0];
+    assert_eq!(diagnostic.source_range.as_range(), 0..family.len());
+    assert_eq!(diagnostic.reason, MissingGlyphReason::PartialSequence);
+    assert_eq!(
+        diagnostic.selected_face,
+        engine.face_slot(1).map(|slot| slot.id().clone())
+    );
+    let actual_notdefs = unsupported
+        .layout
+        .glyphs
+        .iter()
+        .filter(|glyph| glyph.glyph == 0)
+        .count();
+    assert_eq!(
+        actual_notdefs, 0,
+        "the cmap-only face has non-zero glyphs but no sequence substitution"
+    );
+    assert_eq!(diagnostic.notdef_count, actual_notdefs);
+    assert!(
+        unsupported.layout.glyphs.len() > 1,
+        "without ZWJ substitution the four emoji shape as independent glyphs"
+    );
+
+    assert!(engine.push_fallback(crate::test_fonts::emoji_sequences()));
+    let supported = shape_build_in_text(&engine, family, TextDirection::Auto);
+    assert_build_contract(
+        &supported,
+        family,
+        GraphemeAssociationCompleteness::Complete,
+    );
+    assert_no_diagnostics(&supported);
+    assert!(
+        supported
+            .layout
+            .glyphs
+            .iter()
+            .all(|glyph| glyph.face == 2 && glyph.glyph != 0),
+        "sequence-capable later face must win over cmap-only earlier face: {:?}",
+        supported.layout.glyphs
+    );
 }
