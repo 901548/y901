@@ -2,8 +2,9 @@
 
 ## 当前版本
 
-- Workspace 版本：`0.15.0`（**未发布 release candidate**）。
-- crates.io 最新已发布：`0.14.0`（12/12 crate）；`0.15.0` 的发布说明、迁移指南
+- Workspace 版本：`0.15.0`（**已发布到 crates.io，12/12 crate**）。
+- crates.io 最新已发布：`0.15.0`（12/12 crate，2026-12-20）；上一版为 `0.14.0`。
+  `0.15.0` 的发布说明、迁移指南
   和发布清单在 [RELEASE_NOTES_v0.15.0.md](RELEASE_NOTES_v0.15.0.md)、
   [MIGRATION_0.15.md](MIGRATION_0.15.md) 与 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。
 - 默认 feature 全部为空；可选能力通过显式 feature 开启，详见

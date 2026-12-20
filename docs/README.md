@@ -1,7 +1,6 @@
 # Y901 文档索引
 
-> 当前工作树版本为 `0.15.0`（未发布 release candidate）；crates.io 最新已发布
-> 版本为 `0.14.0`。发布状态见 [STATUS.md](STATUS.md)，平台边界见
+> 当前工作树版本为 `0.15.0`（已发布到 crates.io）。发布状态见 [STATUS.md](STATUS.md)，平台边界见
 > [PLATFORMS.md](PLATFORMS.md)。本索引中的相对链接由
 > `scripts/check-doc-links.ps1` 校验。
 
@@ -47,7 +46,7 @@
 - [WASM.md](WASM.md)：Web 后端能力、字体注册、DOM 输入与限制。
 - [CRATES_IO.md](CRATES_IO.md)：crate 发布顺序、门禁与常见失败。
 - [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)：发布前完整检查清单与签核表。
-- [RELEASE_NOTES_v0.15.0.md](RELEASE_NOTES_v0.15.0.md)：0.15.0 release candidate 说明。
+- [RELEASE_NOTES_v0.15.0.md](RELEASE_NOTES_v0.15.0.md)：0.15.0 发布说明。
 - [MIGRATION_0.15.md](MIGRATION_0.15.md)：0.14 → 0.15 迁移说明。
 - [CHANGELOG.md](../CHANGELOG.md)：累计变更记录。
 

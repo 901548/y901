@@ -1,7 +1,6 @@
 # 窗口与会话指南
 
-> 事实基线：workspace `0.15.0` 为**未发布 release candidate**，crates.io 最新已发布
-> 版本为 `0.14.0`；`y901::app` 是实验性 v1。平台能力与验证边界见
+> 事实基线：workspace `0.15.0` 为**已发布**（crates.io `0.15.0`）；`y901::app` 是实验性 v1。平台能力与验证边界见
 > [PLATFORMS.md](PLATFORMS.md) 与 [STATUS.md](STATUS.md)。
 
 本文说明窗口参数、单/多窗口入口、会话生命周期、DPI、全屏、弹层与关闭语义。运行时

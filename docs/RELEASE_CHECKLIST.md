@@ -153,16 +153,16 @@ cargo doc --locked --workspace --no-deps
 
 ## 11. 签核记录
 
-本轮候选签核日期：2026-12-19（Windows 11 x86_64，Rust `1.92.0`，独立
-外部 target 目录；未创建 tag、未执行 crates.io 发布）。
+本轮发布签核日期：2026-12-20（Windows 11 x86_64，Rust `1.92.0`，独立
+外部 target 目录；已创建 annotated tag `v0.15.0` 并发布 12/12 crate）。
 
 | 项目 | 结果 | 证据/命令 | 备注 |
 |---|---|---|---|
-| 版本与 Git 基线 | PASS | `check-version-consistency.ps1` exit 0（12 crate + 模板锁文件）；`check-semver-bump.ps1` exit 0；`git diff --check` 与 `git diff --cached --check` exit 0 | `0.15.0` 为未发布候选；`main` 工作区未修改 |
+| 版本与 Git 基线 | PASS | `check-version-consistency.ps1` exit 0（12 crate + 模板锁文件）；`check-semver-bump.ps1` exit 0；`git diff --check` exit 0 | annotated tag `v0.15.0` 指向 `76313244`；`main` 与 `origin/main` 一致 |
 | API/SemVer/MSRV | PASS WITH CAVEATS | `cargo semver-checks --workspace --all-features --baseline-rev v0.14.0` exit 0；Rust `1.92.0`，`rust-version = "1.92"` 一致 | 0.14→0.15 为 0.x breaking-allowed minor，semver-checks 跳过 253 项检查；迁移项见 `MIGRATION_0.15.md` |
 | 单元/集成/golden/鲁棒性 | PASS | `cargo test --workspace --lib`：2238 passed / 0 failed / 4 ignored；`--doc`：13 passed；集成 8、golden 6、字体鲁棒 4、UI 鲁棒 2、no-C 1；shaping/a11y/UIA feature 测试全部通过 | 未执行真实设备/浏览器/读屏器手工验收 |
 | clippy / rustdoc / feature graph | PASS | Windows 与 Linux target `clippy --all-targets -- -D warnings` exit 0；`RUSTDOCFLAGS=-D warnings cargo doc` exit 0；feature 组合与 wasm32 编译矩阵 exit 0；`check-feature-graph.ps1` 102 checks/12 crates；`check-doc-links.ps1` exit 0 | Linux target 为编译/静态检查；Linux 运行时未在本机执行 |
 | 依赖与许可证（cargo-deny） | PASS | `cargo deny --offline --all-features check` exit 0（advisories/bans/licenses/sources ok）；`cargo audit --no-fetch --stale` exit 0，0 vulnerability、6 条已记录 unmaintained warning | 与 `deny.toml` 的 6 条 ignore 及 `DEPENDENCIES.md` 一一对应；离线 advisory DB |
-| 打包与发布产物 | PASS | `check-packaging.ps1` 12/12 crate 可打包；模板 native/wasm `--locked` 检查通过；下游消费者 path 编译矩阵 5/5 通过；3 个 workflow YAML 解析通过；字体 SHA256SUMS 14/14 | 未创建 annotated tag，未上传 crates.io |
-| Web 预算 | NOT VERIFIED | wasm32 workspace 与 Web feature 矩阵编译通过；本机未安装匹配版本 `wasm-bindgen-cli` | 未重跑 `web-build.ps1 -Profile release`；基线记录见 `PERFORMANCE.md` |
+| 打包与发布产物 | PASS | `check-packaging.ps1` 12/12 crate 可打包；`publish-crates.ps1` 按依赖序上传 12/12；crates.io API 复核 12/12 为 `0.15.0` 且未 yank；registry 消费者 4/4 检查通过 | annotated tag `v0.15.0` 已创建并推送；docs.rs 构建成功 |
+| Web 预算 | PASS | `web-build.ps1 -Profile release -A11y -Shaping -WebGl` exit 0；4 个 bundle 为 1,325,110 / 1,619,034 / 2,005,987 / 1,391,921 B，均低于预算 | 基线记录见 `PERFORMANCE.md` |
 | 真实平台/读屏器验收 | NOT VERIFIED | 未运行真实 GPU/D3D11/EGL/WebGL2、X11、浏览器/IME、Windows Narrator/UIA、Linux Orca/AT-SPI 手工测试 | 编译与单测结果不能替代真实平台验收 |

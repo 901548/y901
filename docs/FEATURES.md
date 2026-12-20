@@ -1,7 +1,6 @@
 # Feature 矩阵与依赖边界
 
-> 当前事实基线：workspace 版本为 `0.15.0`（**未发布 release candidate**），
-> crates.io 最新已发布版本仍是 `0.14.0`。本文描述当前工作树的 feature 合同；
+> 当前事实基线：workspace 版本为 `0.15.0`（**已发布**，crates.io `0.15.0`）。本文描述当前工作树的 feature 合同；
 > 发布状态见 [STATUS.md](STATUS.md)，API 稳定性规则见
 > [API_STABILITY.md](API_STABILITY.md)。
 

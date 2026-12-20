@@ -32,7 +32,7 @@ y901 = "0.15.0"
 
 > Working inside this repository instead? Use a path dependency:
 > `y901 = { path = "crates/y901" }`.
-> `0.15.0` is the current release candidate; `0.14.0` remains the latest published
+> `0.15.0` is the current release; `0.14.0` was the previous published
 > crates.io release until `0.15.0` is published.
 
 ## 3. Write `src/main.rs`

@@ -1,7 +1,6 @@
 # 文本编辑指南（TEXT EDITING）
 
-> 事实基线：workspace `0.15.0` 为**未发布 release candidate**，crates.io 最新已发布
-> 版本为 `0.14.0`。本文描述当前源码的文本编辑、光标、选区、撤销与 IME 契约；
+> 事实基线：workspace `0.15.0` 为**已发布**（crates.io `0.15.0`）。本文描述当前源码的文本编辑、光标、选区、撤销与 IME 契约；
 > 文本 shaping 与字体见 [TEXT_PIPELINE.md](TEXT_PIPELINE.md)，国际化见
 > [I18N.md](I18N.md)，平台验收边界见 [PLATFORMS.md](PLATFORMS.md)。
 

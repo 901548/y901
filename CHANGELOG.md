@@ -4,10 +4,10 @@ All notable changes to Y901 are documented here. Versions use workspace-wide
 SemVer; breaking changes in `0.x` bump the minor version and include a migration
 guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
 
-## [Unreleased] — 0.15.0 release candidate
+## [0.15.0] — 2026-12-20
 
-> **Status:** workspace version is `0.15.0`, but it has not been published to
-> crates.io. The latest published release is `0.14.0`.
+> **Status:** published to crates.io (12/12 crates). Annotated tag `v0.15.0`
+> points at `76313244`; docs.rs builds succeeded. Previous release: `0.14.0`.
 
 ### Added
 

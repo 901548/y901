@@ -10,12 +10,12 @@ Win32/D3D11, X11/EGL-GLES3 and Web/WebGL2 backends.
 [中文说明](https://github.com/901548/y901/blob/main/README.zh-CN.md) ·
 [Quick start](https://github.com/901548/y901/blob/main/docs/QUICKSTART.md) ·
 [Platform support](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) ·
-[v0.15.0 release candidate notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.15.0.md)
+[v0.15.0 release notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.15.0.md)
 
 ## Status
 
-`0.15.0` is the current **unreleased release candidate** in this worktree; `0.14.0`
-remains the latest published release on crates.io. The framework is experimental (0.x),
+`0.15.0` is the current release and the latest published version on crates.io
+(`0.14.0` was the previous release). The framework is experimental (0.x),
 but the repository, packaging metadata and public entry points are kept in a
 release-ready state.
 
@@ -33,7 +33,7 @@ full support matrix.
 
 ```toml
 [dependencies]
-y901 = "0.15.0" # unreleased release candidate; latest published is 0.14.0
+y901 = "0.15.0" # latest published release
 ```
 
 `y901` is the single entry point. Optional capabilities are explicit features:
@@ -44,8 +44,8 @@ y901 = { version = "0.15.0", features = ["a11y"] }    # AccessKit bridge (opt-in
 y901 = { version = "0.15.0", features = ["terminal"] } # optional terminal extension
 ```
 
-Until `0.15.0` is published, use a path or git dependency when testing this worktree,
-or pin `0.14.0` for the last published release. Web-only experimental features
+For unreleased changes in this worktree, use a path or git dependency; pin
+`0.15.0` for the latest published release. Web-only experimental features
 `webgl` and `web-editable-mirror` are forwarded through the facade as explicit opt-ins.
 
 The default dependency graph contains no terminal widget, VT parser, PTY or process
@@ -95,8 +95,8 @@ for native and Web build steps.
 
 - Retained-mode widgets with layout, focus, keyboard navigation, overlays, native popups
   and AccessKit semantics.
-- Experimental v1 declarative application layer (`y901::app`), included in the
-  `0.15.0` candidate but not present in published `0.14.0`; API stability is not yet
+- Experimental v1 declarative application layer (`y901::app`), new in the
+  published `0.15.0` and absent from `0.14.0`; API stability is not yet
   promised at 1.0 level.
 - One backend-neutral rendering and text pipeline shared by Win32, X11 and Web.
 - Compatibility `CellGridEngine` for monospace/terminal-style layouts.
@@ -200,7 +200,7 @@ still a separate manual verification step.
 - [docs/CRATES_IO.md](https://github.com/901548/y901/blob/main/docs/CRATES_IO.md) — release process
 - [docs/STATUS.md](https://github.com/901548/y901/blob/main/docs/STATUS.md) — current repository status
 - [docs/TROUBLESHOOTING.md](https://github.com/901548/y901/blob/main/docs/TROUBLESHOOTING.md) — common failures and fixes
-- [docs/RELEASE_NOTES_v0.15.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.15.0.md) — 0.15.0 release candidate notes
+- [docs/RELEASE_NOTES_v0.15.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.15.0.md) — 0.15.0 release notes
 - [docs/MIGRATION_0.15.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.15.md) — 0.14 → 0.15 migration
 - [CHANGELOG.md](https://github.com/901548/y901/blob/main/CHANGELOG.md) — change history
 - [docs/RELEASE_NOTES_v0.14.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md)

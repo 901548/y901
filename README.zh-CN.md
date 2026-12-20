@@ -8,11 +8,10 @@
 纯 Rust、零 C 依赖的跨平台**通用 GUI 框架**，自带 Win32/D3D11、X11/EGL-GLES3
 和 Web/WebGL2 后端。框架采用 retained-mode 控件、统一渲染管线和后端无关的文本模型：
 
-- 当前工作树版本为 `0.15.0`（未发布 release candidate）；crates.io 最新已发布版本
-  仍为 `0.14.0`。
+- 当前版本为 `0.15.0`，已发布到 crates.io；上一版为 `0.14.0`。
 - `CellGridEngine` 保留 `0.5em × 1em` 单元格兼容路径。
 - 可选 `shaping` feature 启用比例排版、rustybuzz shaping、Unicode bidi 和字素簇光标。
-- 实验性声明式应用层 `y901::app` 已随 `0.15.0` 候选版本提供，但尚未承诺 1.0
+- 实验性声明式应用层 `y901::app` 已随 `0.15.0` 提供，但尚未承诺 1.0
   级别的 API 稳定性。
 - 终端能力只是 `y901-extras` 中的可选扩展，不在默认依赖图中。
 
@@ -20,7 +19,7 @@
 
 ```toml
 [dependencies]
-y901 = "0.15.0" # 未发布 release candidate；crates.io 最新为 0.14.0
+y901 = "0.15.0" # crates.io 最新发布版本
 ```
 
 可选能力：

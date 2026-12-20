@@ -1,8 +1,7 @@
 # API 稳定性与版本策略
 
-> 当前事实基线：workspace 版本为 `0.15.0`，它是**未发布 release candidate**；
-> crates.io 最新已发布版本仍是 `0.14.0`。本文描述当前候选工作树的 API 分级、
-> 兼容责任与变更规则，不代表 `0.15.0` 已经发布。发布状态以
+> 当前事实基线：workspace 版本为 `0.15.0`，它是**已发布版本**（crates.io `0.15.0`，上一版 `0.14.0`）。本文描述当前版本的 API 分级、
+> 兼容责任与变更规则。发布状态以
 > [STATUS.md](STATUS.md) 为准。
 
 Y901 目前处于 `0.x` 阶段。本文的目标不是宣称 API 已经达到 1.0 稳定，而是把
@@ -11,7 +10,7 @@ Y901 目前处于 `0.x` 阶段。本文的目标不是宣称 API 已经达到 1.
 
 ## 1. 版本与工程基线
 
-- **版本**：workspace 统一版本为 `0.15.0`（未发布 release candidate）；
+- **版本**：workspace 统一版本为 `0.15.0`（已发布到 crates.io）；
   crates.io 最新已发布版本为 `0.14.0`。
 - **MSRV**：Rust `1.92`（仓库工具链固定为 `1.92.0`），edition `2021`。
 - **平台范围**：Windows T1、Linux X11 T2、Web/wasm32 T3；macOS 与原生 Wayland
@@ -62,8 +61,9 @@ Level 2 的扩展规则另见 [FRAMEWORK_GUIDE.md](FRAMEWORK_GUIDE.md)；Level 1
 Y901 采用 Rust/Cargo 生态的 `0.x` SemVer 约定：
 
 - **minor 版本**（如 `0.14` → `0.15`）可以包含破坏性 API 变更，但必须在发布说明/
-  迁移文档中明确列出旧入口、新入口与行为差异；`0.15.0` 是未发布候选版本，
-  不能把候选改动描述为已在 crates.io 发布。
+  迁移文档中明确列出旧入口、新入口与行为差异；`0.15.0` 已在 crates.io 发布，
+  其变更以 [RELEASE_NOTES_v0.15.0.md](RELEASE_NOTES_v0.15.0.md) 与
+  [MIGRATION_0.15.md](MIGRATION_0.15.md) 为准。
 - **patch 版本**只应包含兼容修复、安全修复或文档修正，不应破坏公开 API、默认
   feature 或既定行为，也不应抬高 MSRV。
 - **版本号不可复用**：发布后的版本内容不可原地更改；候选阶段发现问题应继续在
@@ -99,7 +99,7 @@ Y901 采用 Rust/Cargo 生态的 `0.x` SemVer 约定：
 
 | 公开面 | 级别 | 状态 | 说明 |
 |---|---|---|---|
-| `y901::app`（`App`、`Cx`、`Element`、`AppHost` 及 `run_app*` 入口） | Level 1 | **Experimental** | 实验性声明式应用层。v1 能力已实现（消息、命令、任务、多窗口会话等），但**不承诺 1.0 API 稳定性**；首次随 `0.15.0` release candidate 提供，不在已发布的 `0.14.0` 中。部分 v1.3/v1.4 控件子集在 [APP_LAYER.md](APP_LAYER.md) 中另有实验性说明。 |
+| `y901::app`（`App`、`Cx`、`Element`、`AppHost` 及 `run_app*` 入口） | Level 1 | **Experimental** | 实验性声明式应用层。v1 能力已实现（消息、命令、任务、多窗口会话等），但**不承诺 1.0 API 稳定性**；首次随已发布的 `0.15.0` 提供，不在 `0.14.0` 中。部分 v1.3/v1.4 控件子集在 [APP_LAYER.md](APP_LAYER.md) 中另有实验性说明。 |
 | `y901::prelude`、`create_runtime` / `try_create_runtime`、`system_theme`、`Host` / `Options` / `WindowAttributes` | Level 1 | Stable（0.x 策略） | 应用启动与平台抽象入口保持兼容；平台支持边界仍以 [PLATFORMS.md](PLATFORMS.md) 为准。`system_theme` 是快照探测，无实时监听。 |
 | `y901::widgets` 公开控件 | Level 1 | Stable（0.x 策略） | 通用控件行为矩阵是 Level 2 自定义控件的参考实现；`y901-widgets/shaping` 仅用于集成测试，不是生产运行时转发入口（见 [FEATURES.md](FEATURES.md)）。 |
 | `y901_ui::widget::Widget`、`MountCtx`、`EventCtx`、`RenderCtx`、`Semantics`、`TextSelectionSemantics`、`UiEvent::SetTextSelection` 等 | Level 2 | Stable（0.x 策略） | 自定义控件扩展契约。新增 trait 方法必须有默认实现，不得把可选方法变成必需方法；`UiEvent` 新变体属于 0.x 扩展，匹配方必须保留通配分支；`#[doc(hidden)] pub` 仍受兼容性约束。 |

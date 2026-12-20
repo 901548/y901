@@ -1,7 +1,6 @@
 # 后端开发与集成指南
 
-> 事实基线：workspace 版本为 `0.15.0`（**未发布 release candidate**），crates.io
-> 最新已发布版本为 `0.14.0`；`y901::app` 是实验性声明式应用层 v1。平台状态以
+> 事实基线：workspace 版本为 `0.15.0`（**已发布**，crates.io `0.15.0`）；`y901::app` 是实验性声明式应用层 v1。平台状态以
 > [PLATFORMS.md](PLATFORMS.md) 与 [STATUS.md](STATUS.md) 为准。本文描述当前源码
 > 的后端契约与平台差异，不代表已做过真机、GPU、输入法或读屏器验收。
 

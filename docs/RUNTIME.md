@@ -1,7 +1,6 @@
 # 运行时权威指南
 
-> 事实基线：workspace `0.15.0` 为**未发布 release candidate**，最新已发布版本为
-> `0.14.0`；`y901::app` 为实验性声明式应用层 v1。本文与
+> 事实基线：workspace `0.15.0` 为**已发布**（crates.io `0.15.0`）；`y901::app` 为实验性声明式应用层 v1。本文与
 > [design/runtime-architecture.md](design/runtime-architecture.md) 保持一致，并按
 > 当前 `y901-runtime` 与 `y901::app` 源码核对；两者冲突时以源码与平台状态文档
 > [PLATFORMS.md](PLATFORMS.md) 为准。本文不表示已完成真实设备验收。

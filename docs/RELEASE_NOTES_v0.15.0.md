@@ -1,10 +1,10 @@
-# Y901 v0.15.0（Release Candidate）
+# Y901 v0.15.0
 
-> **发布状态：未发布。** 当前工作树版本为 `0.15.0`，但尚未上传 crates.io、
-> 尚未创建 `v0.15.0` tag，也尚未触发 docs.rs 构建。最新已发布版本仍是
-> `0.14.0`。本文记录 release candidate 的内容与验证边界，不代表正式发布完成。
+> **发布状态：已发布。** 12 个 crate 已按依赖顺序上传 crates.io（`0.15.0`，
+> 均未被 yank），GitHub annotated tag `v0.15.0` 指向 `76313244`，docs.rs
+> 构建成功。上一已发布版本为 `0.14.0`。发布后的验证边界见文末。
 
-候选日期：2026-12-19。
+发布日期：2026-12-20。
 
 ## 发布内容
 
@@ -129,14 +129,22 @@
 | 字体 fixture `SHA256SUMS` 校验 | 14/14 匹配 |
 | GitHub Actions YAML 语法检查 | 3/3 通过 |
 
-未执行项：
+发布后验证：
 
-- 本机未安装匹配版本的 `wasm-bindgen-cli`，因此未重跑
-  `scripts/web-build.ps1 -Profile release` 的 4 个 release bundle 体积门禁；
-  历史/当前基线记录见 [PERFORMANCE.md](PERFORMANCE.md)，本项标记为
-  **NOT VERIFIED**。
-- 未运行 Demo、真实 GPU/浏览器/X11/IME/读屏器手工验收，也未创建发布 tag
-  或执行 crates.io 发布。
+- `scripts/publish-crates.ps1` 按依赖顺序发布 12/12 crate，全部返回
+  `Uploaded ... to registry crates-io`。
+- crates.io API 复核：12 个 crate 的 `max_version` 均为 `0.15.0`，均未被 yank。
+- 独立消费者（registry 模式，非 path）编译通过：prelude + `create_runtime`、
+  `shaping`、`a11y`、`terminal` 共 4 项检查 exit 0。
+- `scripts/web-build.ps1 -Profile release -A11y -Shaping -WebGl` 在发布前已通过，
+  4 个 bundle 分别为 1,325,110 / 1,619,034 / 2,005,987 / 1,391,921 B，均在预算内。
+- docs.rs 已为 12 个 crate 构建 `0.15.0` 文档；抽查 `y901::create_runtime`、
+  `y901_render::SoftBackend`、`y901_ui::Theme`、`y901_runtime::task::TaskRuntime`
+  均可访问。
+
+仍未验证项：
+
+- 未运行 Demo、真实 GPU/浏览器/X11/IME/读屏器手工验收。
 
 完整检查项与签核表见 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。
 

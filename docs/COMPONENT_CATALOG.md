@@ -1,6 +1,6 @@
 # 组件目录与质量线
 
-> 本文是 0.15.0 release candidate 的公开控件目录。源码与
+> 本文是 0.15.0 的公开控件目录。源码与
 > `crates/y901-widgets/src/lib.rs` 是最终事实来源。
 > 下表中的“示例”列指历史组件画廊或 `v0.14.0` 归档页面；当前工作树只保留
 > 最小示例 `crates/y901/examples/hello.rs` 与三个 Web 页面（见 §6）。

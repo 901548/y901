@@ -16,8 +16,8 @@ cargo run --manifest-path templates/y901-app/Cargo.toml
 y901 = "0.15.0"
 ```
 
-`0.15.0` 是当前工作树的未发布 release candidate；crates.io 最新已发布版本仍为
-`0.14.0`。在本地工作树中验证时请使用 path/git 依赖。
+`0.15.0` 已发布到 crates.io（上一版 `0.14.0`）。验证尚未发布的工作树改动时，
+请使用 path/git 依赖。
 
 常用 feature：
 
@@ -32,7 +32,7 @@ y901 = { version = "0.15.0", features = ["shaping", "a11y"] }
 但在 1.0 前不承诺完整 API 稳定性；完整行为、状态迁移规则和限制见
 [APP_LAYER.md](APP_LAYER.md) 与 [API_STABILITY.md](API_STABILITY.md)。
 
-本节示例对应当前工作树源码；已发布的 `0.14.0` 不包含 `y901::app` API。
+本节示例对应当前源码；`y901::app` 自 `0.15.0` 起提供，`0.14.0` 不包含该 API。
 
 ```rust
 use y901::app::{button, column, run_app, text, App, Cx, Element};

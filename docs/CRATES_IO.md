@@ -5,8 +5,8 @@ Y901 workspace 当前包含 12 个发布 crate。所有 crate 共享 workspace �
 
 ## 当前版本状态
 
-- Workspace：`0.15.0`（**release candidate，尚未发布到 crates.io**）。
-- crates.io 最新已发布：`0.14.0`（12/12 crate）。
+- Workspace：`0.15.0`（**已于 2026-12-20 发布到 crates.io，12/12 crate**）。
+- crates.io 最新已发布：`0.15.0`（12/12 crate）；上一版为 `0.14.0`。
 - 0.15.0 的变更见 [CHANGELOG.md](../CHANGELOG.md)、
   [RELEASE_NOTES_v0.15.0.md](RELEASE_NOTES_v0.15.0.md) 与
   [MIGRATION_0.15.md](MIGRATION_0.15.md)。
