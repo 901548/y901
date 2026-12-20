@@ -19,7 +19,7 @@ categories = ["gui"]
 web-time = "1"
 # 布局原语（区间集）放在 core：它是纯数据，且不依赖本 crate（无循环）。
 # 代价：ui 因此间接引入 core 的依赖 `unicode-width`。
-y901-core = { path = "../y901-core", version = "0.14.0" }
+y901-core = { path = "../y901-core", version = "0.15.0" }
 # 文本管线的三个纯 Rust Unicode 依赖：
 # - unicode-bidi：段落 P2/P3 方向判定；
 # - unicode-linebreak：UAX #14 断行机会；
@@ -34,3 +34,6 @@ unicode-segmentation = "1.14"
 # ui → render → ui 的环：crates.io 首次发布时无论先发哪个都会因"对方还不存在"失败
 # （cargo 打包/发布时会解析 dev-dependencies）。需要真像素回读的用例放在
 # `crates/y901-render/tests/ui_*.rs`（那里两边都可用）。
+
+[package.metadata.docs.rs]
+all-features = true

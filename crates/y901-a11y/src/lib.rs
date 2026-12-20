@@ -45,8 +45,8 @@ pub use accesskit;
 use std::collections::{HashMap, HashSet};
 
 use accesskit::{
-    Action, ActionData, ActionRequest, HasPopup, Node, NodeId, Role, SortDirection, Toggled,
-    TreeInfo, TreeUpdate,
+    Action, ActionData, ActionRequest, HasPopup, Node, NodeId, Role, SortDirection, TextPosition,
+    TextSelection, Toggled, TreeInfo, TreeUpdate,
 };
 use aria::SENSITIVE_VALUE_PLACEHOLDER;
 pub use aria::{aria_role, to_aria_tree, AriaNode};
@@ -130,28 +130,71 @@ pub fn dispatch_action_request(
     map: &NodeIdMap,
     request: &ActionRequest,
 ) -> A11yActionOutcome {
-    let Some(y901_id) = map.y901_of(request.target_node) else {
-        return A11yActionOutcome::NodeGone;
+    // 文本控件的 `SetTextSelection` 可以指向真实控件节点，也可以指向它
+    // 合成的 `TextRun` 子节点；两者都必须反查到同一个 Y901 控件。
+    let (y901_id, target_is_text_run) = match map.y901_of(request.target_node) {
+        Some(id) => (id, false),
+        None => match map.text_run_record(request.target_node) {
+            Some(record) => (record.owner.as_str(), true),
+            None => return A11yActionOutcome::NodeGone,
+        },
     };
     let Some(focus_target) = tree.a11y_focus_target(y901_id) else {
         return A11yActionOutcome::NodeGone;
     };
+    if target_is_text_run && request.action != Action::SetTextSelection {
+        // 合成 TextRun 只承载文本语义；其他动作必须发给真实控件，
+        // 不能把 Click/Focus 等误派发到拥有者身上。
+        return A11yActionOutcome::Unsupported;
+    }
+
+    if request.action == Action::SetTextSelection {
+        // 位置必须指向同一控件的 TextRun；字符索引不能直接当字节偏移用。
+        let Some(ActionData::SetTextSelection(selection)) = request.data.as_ref() else {
+            return A11yActionOutcome::Unsupported;
+        };
+        let Some(anchor_run) = map.text_run_record(selection.anchor.node) else {
+            return A11yActionOutcome::Unsupported;
+        };
+        let Some(focus_run) = map.text_run_record(selection.focus.node) else {
+            return A11yActionOutcome::Unsupported;
+        };
+        if anchor_run.owner != y901_id || focus_run.owner != y901_id {
+            return A11yActionOutcome::Unsupported;
+        }
+        let event = UiEvent::SetTextSelection {
+            anchor: character_index_to_byte(
+                &anchor_run.character_lengths,
+                selection.anchor.character_index,
+            ),
+            focus: character_index_to_byte(
+                &focus_run.character_lengths,
+                selection.focus.character_index,
+            ),
+        };
+        return if tree.dispatch_to(y901_id, &event).is_handled() {
+            A11yActionOutcome::Applied
+        } else {
+            A11yActionOutcome::Ignored
+        };
+    }
 
     // 虚拟节点（表格行/菜单项/下拉选项…）必须保留 `click`：它们的父容器
     // 会把 click 翻译成带 index 的 `select` / `select_row` / `open`。只有
     // 真实控件才用本帧记录的默认激活动作替代 AccessKit 的泛化 Click。
-    let dispatch = if request.action == Action::Click && focus_target == y901_id {
-        map.primary_action_of(y901_id)
-            .map(|name| {
-                A11yDispatch::Event(UiEvent::Action {
-                    name: name.to_string(),
-                    args: y901_ui::json::Json::obj(),
+    let dispatch =
+        if request.action == Action::Click && focus_target == y901_id && !target_is_text_run {
+            map.primary_action_of(y901_id)
+                .map(|name| {
+                    A11yDispatch::Event(UiEvent::Action {
+                        name: name.to_string(),
+                        args: y901_ui::json::Json::obj(),
+                    })
                 })
-            })
-            .or_else(|| route_action(request.action, request.data.as_ref()))
-    } else {
-        route_action(request.action, request.data.as_ref())
-    };
+                .or_else(|| route_action(request.action, request.data.as_ref()))
+        } else {
+            route_action(request.action, request.data.as_ref())
+        };
 
     match dispatch {
         Some(A11yDispatch::Focus) => match tree.set_focus(Some(focus_target)) {
@@ -550,6 +593,63 @@ impl IdAllocator {
     }
 }
 
+/// 一个文本控件对应的合成 `TextRun` 计划。
+#[derive(Clone, Debug)]
+struct TextRunPlan {
+    run_id: NodeId,
+    /// 每个可选字符的 UTF-8 字节长度；总和必须等于 `Semantics::value` 的字节数。
+    character_lengths: Vec<u8>,
+}
+
+/// 为文本值生成 AccessKit `character_lengths`。
+///
+/// 优先按字素簇分组（读屏器的光标/选区以字素为单位移动）；只有病态地超过
+/// 255 字节的单个簇才退回逐 `char` 拆分 —— AccessKit 的每项长度是 `u8`，
+/// 但必须与 `value` 的字节总数严格对齐。
+fn text_run_character_lengths(text: &str) -> Vec<u8> {
+    let boundaries = y901_ui::cluster_boundaries(text);
+    let mut lengths = Vec::with_capacity(boundaries.len().saturating_sub(1));
+    for pair in boundaries.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        let cluster_len = end.saturating_sub(start);
+        if cluster_len <= u8::MAX as usize {
+            lengths.push(cluster_len as u8);
+        } else {
+            for ch in text[start..end].chars() {
+                lengths.push(ch.len_utf8() as u8);
+            }
+        }
+    }
+    lengths
+}
+
+/// UTF-8 字节偏移 → `character_lengths` 下标（向下吸附）。
+///
+/// 越界收敛到文本末尾；落在字符内部时返回该字符的起始下标，绝不产生
+/// 会把 UTF-8 切坏的中间值。
+fn byte_to_character_index(lengths: &[u8], byte: usize) -> usize {
+    let mut remaining = byte;
+    for (index, &len) in lengths.iter().enumerate() {
+        let len = len as usize;
+        if remaining < len {
+            return index;
+        }
+        remaining -= len;
+    }
+    lengths.len()
+}
+
+/// `character_lengths` 下标 → UTF-8 字节偏移。
+///
+/// 下标越界收敛到文本末尾；这是平台动作回派时唯一的索引换算入口。
+fn character_index_to_byte(lengths: &[u8], index: usize) -> usize {
+    lengths
+        .iter()
+        .take(index.min(lengths.len()))
+        .map(|&len| len as usize)
+        .sum()
+}
+
 /// 预分配：给每个**已暴露**节点分配稳定的 `NodeId`（前序遍历，顺序确定）。
 ///
 /// 跳过规则与 [`convert`] 一致（`exposed_to_ai == false` 整棵子树跳过）。
@@ -558,6 +658,7 @@ fn collect_ids(
     alloc: &mut IdAllocator,
     out: &mut HashMap<String, NodeId>,
     primary_actions: &mut HashMap<String, String>,
+    text_runs: &mut HashMap<String, TextRunPlan>,
 ) {
     if !info.semantics.exposed_to_ai {
         return;
@@ -567,8 +668,21 @@ fn collect_ids(
     if let Some(action) = primary_action_for(&info.semantics) {
         primary_actions.insert(info.id.clone(), action.to_string());
     }
+    if info.semantics.text_selection.is_some() && !info.semantics.sensitive {
+        // `\0` 不是合法 Y901 id 字符，避免与业务节点 id 发生可预测的碰撞。
+        let run_key = format!("{}\u{0}text-run", info.id);
+        let run_id = alloc.allocate(&run_key);
+        let character_lengths = text_run_character_lengths(&info.semantics.value);
+        text_runs.insert(
+            info.id.clone(),
+            TextRunPlan {
+                run_id,
+                character_lengths,
+            },
+        );
+    }
     for child in &info.children {
-        collect_ids(child, alloc, out, primary_actions);
+        collect_ids(child, alloc, out, primary_actions, text_runs);
     }
 }
 
@@ -596,6 +710,7 @@ fn convert(
     info: &NodeInfo,
     parent: Option<NodeId>,
     ids: &HashMap<String, NodeId>,
+    text_runs: &HashMap<String, TextRunPlan>,
     out: &mut Vec<(NodeId, Node)>,
 ) -> Option<NodeId> {
     if !info.semantics.exposed_to_ai {
@@ -651,6 +766,21 @@ fn convert(
         node.set_controls(controlled);
     }
 
+    let labelled_by = resolve_relation_ids(&sem.labelled_by, ids);
+    if !labelled_by.is_empty() {
+        node.set_labelled_by(labelled_by);
+    }
+    // `labelled_by` is stable metadata ("Password", "Token") and stays useful
+    // for screen readers even on sensitive fields. `described_by` can point at
+    // hint/error nodes that mirror user input, so it follows the same masking
+    // rule as `description` and is dropped for sensitive nodes.
+    if !sem.sensitive {
+        let described_by = resolve_relation_ids(&sem.described_by, ids);
+        if !described_by.is_empty() {
+            node.set_described_by(described_by);
+        }
+    }
+
     // 几何：AccessKit 的 bounds 用 f64，坐标系与平台约定一致（逻辑像素）。
     let r = info.rect;
     if r.w > 0.0 && r.h > 0.0 {
@@ -665,16 +795,71 @@ fn convert(
     // 子节点：先递归收集（`out` 的写入顺序不影响 TreeUpdate 的正确性）。
     let mut child_ids = Vec::new();
     for child in &info.children {
-        if let Some(child_id) = convert(child, Some(self_id), ids, out) {
+        if let Some(child_id) = convert(child, Some(self_id), ids, text_runs, out) {
             child_ids.push(child_id);
         }
     }
+
+    // 文本选区：AccessKit 的 `TextSelection` 必须指向 `Role::TextRun` 子节点，
+    // 而不是文本控件本身。合成的 run 不进入 Y901 语义树/外部工具网关，
+    // 只存在于这一帧的 AccessKit 输出里。
+    if let Some(plan) = text_runs.get(&info.id) {
+        let mut run = Node::new(Role::TextRun);
+        run.set_value(sem.value.clone());
+        run.set_character_lengths(plan.character_lengths.clone());
+        if r.w > 0.0 && r.h > 0.0 {
+            run.set_bounds(accesskit::Rect {
+                x0: r.x as f64,
+                y0: r.y as f64,
+                x1: (r.x + r.w) as f64,
+                y1: (r.y + r.h) as f64,
+            });
+        }
+        if let Some(selection) = sem.text_selection {
+            let anchor = byte_to_character_index(&plan.character_lengths, selection.anchor);
+            let focus = byte_to_character_index(&plan.character_lengths, selection.focus);
+            node.set_text_selection(TextSelection {
+                anchor: TextPosition {
+                    node: plan.run_id,
+                    character_index: anchor,
+                },
+                focus: TextPosition {
+                    node: plan.run_id,
+                    character_index: focus,
+                },
+            });
+            // UIA/AT-SPI 只有在节点声明支持时才会暴露可写文本动作。
+            node.add_action(Action::SetTextSelection);
+        }
+        child_ids.push(plan.run_id);
+        out.push((plan.run_id, run));
+    }
+
     if !child_ids.is_empty() {
         node.set_children(child_ids);
     }
     let _ = parent;
     out.push((self_id, node));
     Some(self_id)
+}
+
+/// Resolve semantic relation ids to pre-allocated AccessKit ids.
+///
+/// Dangling references are dropped (a platform adapter must never receive an
+/// id that is not part of the same `TreeUpdate`), and duplicates are removed
+/// while preserving the declaration order.
+fn resolve_relation_ids(raw: &[String], ids: &HashMap<String, NodeId>) -> Vec<NodeId> {
+    let mut resolved = Vec::new();
+    let mut seen = HashSet::new();
+    for target in raw {
+        let Some(id) = ids.get(target).copied() else {
+            continue;
+        };
+        if seen.insert(id) {
+            resolved.push(id);
+        }
+    }
+    resolved
 }
 
 /// 把整棵树（[`y901_ui::UiTree::snapshot`]）转成一次完整的 AccessKit `TreeUpdate`。
@@ -700,6 +885,7 @@ pub fn to_tree_update_with_map(root: NodeInfo) -> (TreeUpdate, NodeIdMap) {
     let mut out = Vec::new();
     let mut id_map = HashMap::new();
     let mut primary_actions = HashMap::new();
+    let mut text_runs = HashMap::new();
     let mut alloc = IdAllocator::default();
 
     // **第一遍：预分配所有已暴露节点的 `NodeId`**（前序，顺序确定）。
@@ -707,10 +893,16 @@ pub fn to_tree_update_with_map(root: NodeInfo) -> (TreeUpdate, NodeIdMap) {
     // 为什么要两遍：`active_descendant`（ARIA 等价物）可以指向**后序**才遍历到的节点
     // （表格容器 → 自己的单元格）。一遍遍历时那个 id 还没分配，只能当"悬空"丢弃 ——
     // 实测就是这么失败的（`忽略悬空的 active_descendant=tb#r0c0`）。
-    collect_ids(&root, &mut alloc, &mut id_map, &mut primary_actions);
+    collect_ids(
+        &root,
+        &mut alloc,
+        &mut id_map,
+        &mut primary_actions,
+        &mut text_runs,
+    );
 
     // **第二遍：构造节点**，id 全部查表。
-    let root_id = convert(&root, None, &id_map, &mut out);
+    let root_id = convert(&root, None, &id_map, &text_runs, &mut out);
 
     // 找焦点：优先语义树里 focused 的节点。
     let focused = find_focused(&root, &id_map);
@@ -748,6 +940,9 @@ pub fn to_tree_update_with_map(root: NodeInfo) -> (TreeUpdate, NodeIdMap) {
     let mut node_ids: NodeIdMap = id_map.into();
     for (id, action) in primary_actions {
         node_ids.insert_primary_action(id, action);
+    }
+    for (owner, plan) in text_runs {
+        node_ids.insert_text_run(owner, plan.run_id, plan.character_lengths);
     }
     (update, node_ids)
 }
@@ -849,6 +1044,81 @@ mod tests {
             combo.controls(),
             &[calendar_id],
             "只保留真实存在且去重后的控制目标"
+        );
+    }
+
+    #[test]
+    fn labelled_by_and_described_by_reach_accesskit() {
+        let mut root = node("root", "window");
+        let mut field = node("field", "text_input");
+        field.semantics = field
+            .semantics
+            .labelled_by("label")
+            .labelled_by("missing")
+            .labelled_by("label")
+            .described_by("hint")
+            .described_by("also-missing");
+        root.children.push(node("label", "text"));
+        root.children.push(field);
+        root.children.push(node("hint", "text"));
+
+        let update = to_tree_update(root);
+        let id_of = |role: Role| {
+            update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == role)
+                .map(|(id, _)| *id)
+                .expect("role present")
+        };
+        let label_id = id_of(Role::Label);
+        let hint_id = update
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Label)
+            .map(|(id, _)| *id)
+            .find(|id| *id != label_id)
+            .expect("second label");
+        let field = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::TextInput)
+            .map(|(_, n)| n)
+            .expect("text input");
+        assert_eq!(field.labelled_by(), &[label_id]);
+        assert_eq!(field.described_by(), &[hint_id]);
+    }
+
+    #[test]
+    fn sensitive_nodes_drop_described_by_but_keep_labelled_by() {
+        let mut root = node("root", "window");
+        let mut field = node("field", "text_input");
+        field.semantics = field
+            .semantics
+            .labelled_by("label")
+            .described_by("hint")
+            .sensitive(true);
+        root.children.push(node("label", "text"));
+        root.children.push(field);
+        root.children.push(node("hint", "text"));
+
+        let (update, map) = to_tree_update_with_map(root);
+        let field = update
+            .nodes
+            .iter()
+            .find(|(id, _)| Some(*id) == map.accesskit_of("field"))
+            .map(|(_, n)| n)
+            .expect("sensitive field");
+        let label_id = map.accesskit_of("label").expect("label id");
+
+        assert_eq!(
+            field.labelled_by(),
+            &[label_id],
+            "stable field labels must remain available to screen readers"
+        );
+        assert!(
+            field.described_by().is_empty(),
+            "sensitive nodes must not expose described_by relationships"
         );
     }
 
@@ -2054,5 +2324,286 @@ mod tests {
             .expect("空密码框节点");
         assert_eq!(input.value(), Some(""));
         assert!(!format!("{update:?}").contains(SENSITIVE_VALUE_PLACEHOLDER));
+    }
+
+    type RecordedSelections = std::rc::Rc<std::cell::RefCell<Vec<(usize, usize)>>>;
+
+    struct TextSelectionProbe {
+        rect: Rect,
+        selections: RecordedSelections,
+    }
+
+    impl y901_ui::Widget for TextSelectionProbe {
+        fn id(&self) -> &str {
+            "editor"
+        }
+
+        fn role(&self) -> UiRole {
+            UiRole("text_input")
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn y901_ui::TextMetrics,
+            constraints: y901_ui::Constraints,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) -> y901_ui::Size {
+            constraints.constrain(y901_ui::Size::new(20.0, 10.0))
+        }
+
+        fn arrange(
+            &mut self,
+            rect: Rect,
+            _metrics: &dyn y901_ui::TextMetrics,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, _ctx: &mut y901_ui::EventCtx, event: &UiEvent) -> y901_ui::EventResult {
+            if let UiEvent::SetTextSelection { anchor, focus } = event {
+                self.selections.borrow_mut().push((*anchor, *focus));
+                y901_ui::EventResult::Handled
+            } else {
+                y901_ui::EventResult::Ignored
+            }
+        }
+
+        fn render(&mut self, _ctx: &mut dyn y901_ui::RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            // "e" + U+0301 是一个字素（3 字节），"x" 是第二个（1 字节）。
+            Semantics::default()
+                .exposed(true)
+                .value("e\u{0301}x")
+                .text_selection(0, 3)
+        }
+    }
+
+    fn text_selection_tree() -> (UiTree, NodeIdMap, RecordedSelections) {
+        let selections = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let tree = UiTree::new(Box::new(TextSelectionProbe {
+            rect: Rect::ZERO,
+            selections: std::rc::Rc::clone(&selections),
+        }));
+        let (_, map) = to_tree_update_with_map(tree.snapshot());
+        (tree, map, selections)
+    }
+
+    #[test]
+    fn text_selection_exports_a_text_run_and_round_trips_byte_offsets() {
+        let (mut tree, map, selections) = text_selection_tree();
+        let (update, _) = to_tree_update_with_map(tree.snapshot());
+        let owner = map.accesskit_of("editor").expect("文本控件节点");
+        let owner_node = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == owner)
+            .map(|(_, n)| n)
+            .expect("文本控件节点必须存在");
+        assert_eq!(owner_node.role(), Role::TextInput);
+        assert!(
+            owner_node.supports_action(Action::SetTextSelection),
+            "文本控件必须声明可设置选区"
+        );
+
+        let selection = owner_node.text_selection().expect("必须导出选区");
+        assert_eq!(
+            selection.anchor.node, selection.focus.node,
+            "单 run 文本控件的锚点与焦点必须指向同一个 TextRun"
+        );
+        assert_ne!(selection.anchor.node, owner);
+        assert_eq!(selection.anchor.character_index, 0);
+        assert_eq!(
+            selection.focus.character_index, 1,
+            "字节 3 是第二个字素的起点"
+        );
+
+        let run = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == selection.anchor.node)
+            .map(|(_, n)| n)
+            .expect("TextRun 子节点必须存在");
+        assert_eq!(run.role(), Role::TextRun);
+        assert_eq!(run.value(), Some("e\u{0301}x"));
+        assert_eq!(
+            run.character_lengths(),
+            &[3u8, 1],
+            "character_lengths 必须按字素报告 UTF-8 字节长度"
+        );
+        assert_eq!(
+            run.character_lengths()
+                .iter()
+                .map(|&n| n as usize)
+                .sum::<usize>(),
+            "e\u{0301}x".len(),
+            "长度总和必须等于 value 的字节数"
+        );
+
+        // 平台把 anchor=0 / focus=1（字符索引）发回来 → 控件收到字节 0 / 3。
+        let request = ActionRequest {
+            action: Action::SetTextSelection,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: owner,
+            data: Some(ActionData::SetTextSelection(TextSelection {
+                anchor: TextPosition {
+                    node: selection.anchor.node,
+                    character_index: 0,
+                },
+                focus: TextPosition {
+                    node: selection.anchor.node,
+                    character_index: 1,
+                },
+            })),
+        };
+        assert_eq!(
+            dispatch_action_request(&mut tree, &map, &request),
+            A11yActionOutcome::Applied
+        );
+        assert_eq!(&*selections.borrow(), &[(0, 3)]);
+
+        // 平台也可能直接把 TextRun 当作动作目标；仍应回派给拥有的控件。
+        let request = ActionRequest {
+            action: Action::SetTextSelection,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: selection.anchor.node,
+            data: Some(ActionData::SetTextSelection(TextSelection {
+                anchor: TextPosition {
+                    node: selection.anchor.node,
+                    character_index: 2,
+                },
+                focus: TextPosition {
+                    node: selection.anchor.node,
+                    character_index: 2,
+                },
+            })),
+        };
+        assert_eq!(
+            dispatch_action_request(&mut tree, &map, &request),
+            A11yActionOutcome::Applied
+        );
+        assert_eq!(&*selections.borrow(), &[(0, 3), (4, 4)]);
+    }
+
+    #[test]
+    fn sensitive_text_selection_is_not_exported() {
+        let mut root = node("root", "window");
+        let mut password = node("pw", "text_input");
+        password.semantics = password
+            .semantics
+            .value("correct horse")
+            .sensitive(true)
+            .text_selection(1, 3);
+        root.children.push(password);
+
+        let (update, map) = to_tree_update_with_map(root);
+        assert!(
+            !update.nodes.iter().any(|(_, n)| n.role() == Role::TextRun),
+            "敏感文本不得生成 TextRun"
+        );
+        let password = update
+            .nodes
+            .iter()
+            .find(|(id, _)| Some(*id) == map.accesskit_of("pw"))
+            .map(|(_, n)| n)
+            .expect("密码节点");
+        assert!(password.text_selection().is_none());
+        assert!(!password.supports_action(Action::SetTextSelection));
+        let dump = format!("{update:?}");
+        assert!(!dump.contains("correct horse"));
+        assert!(!dump.contains("text_selection: Some"));
+    }
+
+    #[test]
+    fn text_run_ids_and_selection_are_stable_across_rebuilds() {
+        let (tree, map, _) = text_selection_tree();
+        let owner = map.accesskit_of("editor").unwrap();
+        let first = to_tree_update(tree.snapshot());
+        let second = to_tree_update(tree.snapshot());
+
+        fn selection_of(update: &TreeUpdate, owner: NodeId) -> TextSelection {
+            update
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == owner)
+                .and_then(|(_, n)| n.text_selection().copied())
+                .expect("文本控件必须导出选区")
+        }
+
+        let a = selection_of(&first, owner);
+        let b = selection_of(&second, owner);
+        assert_eq!(a, b, "每帧重建不能让读屏器缓存的 TextRun/选区失效");
+        assert_eq!(a.anchor.node, b.focus.node);
+    }
+
+    #[test]
+    fn empty_text_input_exports_an_empty_text_run() {
+        let mut root = node("root", "window");
+        let mut input = node("input", "text_input");
+        input.semantics = input.semantics.value("").text_selection(0, 0);
+        root.children.push(input);
+
+        let (update, map) = to_tree_update_with_map(root);
+        let owner = map.accesskit_of("input").unwrap();
+        let owner_node = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == owner)
+            .map(|(_, n)| n)
+            .unwrap();
+        let selection = owner_node.text_selection().expect("空文本也要有光标位置");
+        let run = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == selection.anchor.node)
+            .map(|(_, n)| n)
+            .expect("空文本 TextRun");
+        assert_eq!(run.role(), Role::TextRun);
+        assert_eq!(run.value(), Some(""));
+        assert!(run.character_lengths().is_empty());
+    }
+
+    #[test]
+    fn malformed_text_selection_actions_fail_closed() {
+        let (mut tree, map, selections) = text_selection_tree();
+        let owner = map.accesskit_of("editor").unwrap();
+
+        let request = ActionRequest {
+            action: Action::SetTextSelection,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: owner,
+            data: None,
+        };
+        assert_eq!(
+            dispatch_action_request(&mut tree, &map, &request),
+            A11yActionOutcome::Unsupported
+        );
+
+        let request = ActionRequest {
+            action: Action::SetTextSelection,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: owner,
+            data: Some(ActionData::SetTextSelection(TextSelection {
+                anchor: TextPosition {
+                    node: owner,
+                    character_index: 0,
+                },
+                focus: TextPosition {
+                    node: owner,
+                    character_index: 1,
+                },
+            })),
+        };
+        assert_eq!(
+            dispatch_action_request(&mut tree, &map, &request),
+            A11yActionOutcome::Unsupported,
+            "位置必须指向 TextRun，而不是控件节点"
+        );
+        assert!(selections.borrow().is_empty());
     }
 }

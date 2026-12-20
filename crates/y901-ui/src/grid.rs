@@ -1,14 +1,24 @@
 //! Grid 布局：按列/行轨道分配空间。
 //!
-//! ## 定位方式：**顺序排布**（不做 `grid_cell(col, row)`）
+//! ## 定位方式：自动流 + 显式 `place` / `span`
 //!
-//! 第一版按"从左到右、从上到下、满列换行"排布子控件。
-//! 显式定位需要跨单元格（span）与空洞语义，那会把算法从"按索引算矩形"变成
-//! "占位矩阵 + 冲突检测"。顺序排布能覆盖绝大多数表单/图片墙场景。
+//! 未显式定位的子控件按树序从左到右、从上到下填入第一个可用格；
+//! `place(id, col, row)` 显式指定单元格区间，`span(id, cols, rows)` 只声明
+//! 自动流项的跨格尺寸。显式定位与自动流共用一张占用表，冲突在 `place`
+//! 时立即返回 `Err`。
 //!
-//! ## Auto 轨道：按子控件内容尺寸自适应（不是返回 0）
+//! ## 隐式行
 //!
-//! `Auto` 取该轨道内子控件测得尺寸的最大值。`measure` 本来就要量子控件，没有额外成本。
+//! 声明的行轨道用完后，自动流会在底部追加隐式行（`GridTrack::Auto`），
+//! 不会回退到 `(0,0)` 与其他子控件重叠。列数由构造时的列轨道固定，
+//! 不生成隐式列。
+//!
+//! ## 轨道
+//!
+//! - `Fixed`：固定像素长度；
+//! - `Fraction`：按权重瓜分剩余空间；
+//! - `Auto`：取轨道内子控件的内容尺寸；
+//! - `MinMax`：内容自适应但夹在 `[min, max]` 内（`max` 可为 `f32::INFINITY`）。
 
 use y901_core::interval::IntervalSet;
 
@@ -31,6 +41,23 @@ fn sanitize_tracks(tracks: Vec<GridTrack>) -> Vec<GridTrack> {
         .map(|t| match t {
             GridTrack::Fixed(v) if !v.is_finite() || v < 0.0 => GridTrack::Fixed(0.0),
             GridTrack::Fraction(f) if !f.is_finite() || f < 0.0 => GridTrack::Fraction(0.0),
+            GridTrack::MinMax { min, max } => {
+                let min = if min.is_finite() && min > 0.0 {
+                    min
+                } else {
+                    0.0
+                };
+                let max = if max.is_nan() || max < min {
+                    min
+                } else if max == f32::INFINITY {
+                    f32::INFINITY
+                } else if !max.is_finite() {
+                    min
+                } else {
+                    max
+                };
+                GridTrack::MinMax { min, max }
+            }
             other => other,
         })
         .collect()
@@ -45,6 +72,16 @@ pub enum GridTrack {
     Fraction(f32),
     /// 按该轨道内子控件的内容尺寸自适应
     Auto,
+    /// 内容自适应但限制在 `[min, max]`（像素；`max` 可为 `f32::INFINITY`）。
+    ///
+    /// 单格内容会被夹到 `[min, max]`；跨格约束与 `Fixed` 一样仍可把轨道
+    /// 撑到超过 `max`，避免跨格内容被硬上限裁掉。
+    MinMax {
+        /// 轨道下限（非 NaN、非负）。
+        min: f32,
+        /// 轨道上限；`f32::INFINITY` 表示无上限。
+        max: f32,
+    },
 }
 
 impl GridTrack {
@@ -111,14 +148,14 @@ pub struct Grid {
     /// 与 `placements` **互斥**：`place` 定"在哪"，`span` 只定"多大"，
     /// 位置由自动流找。两者都没调 = 自动流 1×1。
     auto_spans: HashMap<String, (u32, u32)>,
-    /// 已经警告过"放不下退化 1×1"的 id。
+    /// 已经警告过"列数超过整个网格"（防御性路径）的 id。
     ///
     /// 为什么去重：布局每帧都跑，不去重的话一个错误布局会刷屏。
     warned_span_ids: HashSet<String>,
     /// 每个子控件**实际生效**的跨格尺寸（与 `children` 下标对齐）。
     ///
-    /// 为什么不直接读 `auto_spans`：声明了 2×1 但放不下时会**退化为 1×1**，
-    /// 渲染必须用退化后的尺寸，否则会画出一个不存在的跨格区。
+    /// 为什么不直接读 `auto_spans`：声明宽度超过列数时会防御性退化为 1×1，
+    /// 渲染必须用实际生效的尺寸，否则会画出一个不存在的跨格区。
     auto_effective: Vec<(u32, u32)>,
     /// 自动落位缓存（与 `children` 下标对齐）。
     ///
@@ -153,6 +190,18 @@ pub struct Grid {
     cells_dirty: bool,
     /// 本次 measure 是否发现子项高度依赖宽度，供父容器继续传播。
     width_dependent_height: bool,
+    /// 最近一次 measure/arrange 的 DPI 缩放。
+    ///
+    /// `child_rects()` 是纯几何查询，拿不到 `TextMetrics`；绝对定位的
+    /// `Px` 偏移与 margin 必须和 `measure`/`arrange` 用同一个 scale，
+    /// 否则高 DPI 下绝对定位会漂移。
+    scale: f32,
+    /// `arrange` 为绝对定位子项回填的高度（与 `children` 下标对齐）。
+    ///
+    /// `child_rects()` 是纯几何查询，拿不到 `TextMetrics`；若不缓存回填结果，
+    /// 公开几何会与真实 `arrange` 结果不一致（文本高度按宽度换行后变高）。
+    /// `measure` 会清空它：宽度变了，旧回填值不再可信。
+    absolute_heights: Vec<Option<f32>>,
 }
 
 impl Grid {
@@ -199,6 +248,8 @@ impl Grid {
             clip_cursor: std::cell::Cell::new(0),
             child_clip_rects: Vec::new(),
             width_dependent_height: false,
+            scale: 1.0,
+            absolute_heights: Vec::new(),
         }
     }
 
@@ -259,7 +310,7 @@ impl Grid {
     /// **直接返回**，不再重复 O(n·rows) 的找空格。
     fn ensure_cells(&mut self) {
         let cols = self.cols.len().max(1);
-        let rows = self.rows.len().max(1);
+        let declared_rows = self.rows.len().max(1);
         if !self.cells_dirty
             && self.auto_cache.len() == self.children.len()
             && self.auto_effective.len() == self.children.len()
@@ -269,14 +320,25 @@ impl Grid {
         self.cells_dirty = false;
         self.placement_revision = self.placement_revision.wrapping_add(1);
 
+        // 行数可以增长：声明的行用完后，自动流会在底部追加隐式行。
+        // 列数由声明固定，不生成隐式列。
+        let mut rows = declared_rows;
         // **扁平占用位图**：`rows × cols` 的 bool 放在一个 Vec 里。
         // 旧实现 `vec![vec![false; cols]; rows]` 是 rows+1 次分配（100×100 网格 = 101 次），
         // 每次重排都付一遍。扁平版只有 1 次分配，缓存局部性也更好。
         let mut taken = vec![false; rows * cols];
-        for (r, set) in self.occupancy.iter().enumerate().take(rows) {
-            for (a, b) in set.spans() {
-                let from = (a as usize).min(cols);
-                let to = (b as usize).min(cols);
+        if self.index_dirty || self.id_index.len() != self.children.len() {
+            self.rebuild_index();
+        }
+        // 绝对定位子项脱离网格流：即使它被误 `place` 过，也不占格。
+        // （`place` 的冲突检测仍按显式区间走，但几何上以 absolute 为准。）
+        for (id, span) in &self.placements {
+            if self.is_absolute_id(id) {
+                continue;
+            }
+            for r in span.row_start as usize..(span.row_end as usize).min(rows) {
+                let from = (span.col_start as usize).min(cols);
+                let to = (span.col_end as usize).min(cols);
                 if from < to {
                     let base = r * cols;
                     taken[base + from..base + to].fill(true);
@@ -303,13 +365,26 @@ impl Grid {
         let mut to_warn: Vec<String> = Vec::new();
 
         for child in &self.children {
+            if child.flex().absolute.is_some() {
+                // 绝对定位不参与自动流：位置由 `child_rects` 按内容盒解析。
+                out.push((0, 0));
+                effective.push((1, 1));
+                continue;
+            }
             if self.placements.contains_key(child.id()) {
                 out.push((0, 0));
                 effective.push((1, 1));
                 continue;
             }
             let (w, h) = self.auto_spans.get(child.id()).copied().unwrap_or((1, 1));
-            let (w, h) = (w.max(1) as usize, h.max(1) as usize);
+            let (mut w, mut h) = (w.max(1) as usize, h.max(1) as usize);
+            if w > cols {
+                // 列数固定，比整个网格还宽的跨格无法满足：防御性退化为 1×1。
+                // `span()` 已在入口拒绝这种输入，这里兜住内部直接写表的情况。
+                to_warn.push(child.id().to_string());
+                w = 1;
+                h = 1;
+            }
 
             let mut placed = None;
             if w == 1 && h == 1 {
@@ -328,6 +403,16 @@ impl Grid {
                     }
                     r += 1;
                 }
+                if placed.is_none() {
+                    // 声明的行全满：追加一条隐式行（`Auto` 轨道由
+                    // `effective_row_tracks` 补齐），而不是回退 (0,0) 造成重叠。
+                    let r = rows;
+                    rows += 1;
+                    taken.resize(rows * cols, false);
+                    cursor.push(0);
+                    taken[r * cols] = true;
+                    placed = Some((0, r));
+                }
                 // 维护 `first_row`（只前进，不回退）
                 if placed.is_some() {
                     while first_row < rows && cursor[first_row] >= cols {
@@ -335,14 +420,25 @@ impl Grid {
                     }
                 }
             } else {
-                // 跨格：找"连续 w 列 × h 行全空"的起点（行优先）
-                'search: for r in 0..=rows.saturating_sub(h) {
+                // 跨格：从 (0,0) 起按行优先找第一个"连续 w 列 × h 行全空"
+                // 的起点。超出当前 `rows` 的行视为空，命中后按需追加隐式行。
+                let search_rows = rows;
+                'search: for r in 0..search_rows {
                     for c in 0..=cols.saturating_sub(w) {
                         let free = (r..r + h).all(|row| {
+                            if row >= rows {
+                                return true;
+                            }
                             let base = row * cols;
                             !taken[base + c..base + c + w].iter().any(|x| *x)
                         });
                         if free {
+                            let needed = r + h;
+                            if needed > rows {
+                                rows = needed;
+                                taken.resize(rows * cols, false);
+                                cursor.resize(rows, 0);
+                            }
                             for row in r..r + h {
                                 let base = row * cols;
                                 taken[base + c..base + c + w].fill(true);
@@ -353,22 +449,16 @@ impl Grid {
                     }
                 }
                 if placed.is_none() {
-                    // 放不下：退化 1×1（不动态加行），并警告一次
-                    to_warn.push(child.id().to_string());
-                    let mut r = first_row;
-                    while r < rows {
-                        let mut c = cursor[r];
-                        while c < cols && taken[r * cols + c] {
-                            c += 1;
-                        }
-                        cursor[r] = c;
-                        if c < cols {
-                            taken[r * cols + c] = true;
-                            placed = Some((c, r));
-                            break;
-                        }
-                        r += 1;
+                    // 现有起点都排不下：在底部追加 `h` 条隐式行，从第一列开始放置。
+                    let r = rows;
+                    rows += h;
+                    taken.resize(rows * cols, false);
+                    cursor.resize(rows, 0);
+                    for row in r..r + h {
+                        let base = row * cols;
+                        taken[base..base + w].fill(true);
                     }
+                    placed = Some((0, r));
                 }
             }
             let got_span = placed.is_some() && (w > 1 || h > 1);
@@ -382,9 +472,7 @@ impl Grid {
 
         for id in to_warn {
             if self.warned_span_ids.insert(id.clone()) {
-                eprintln!(
-                    "[y901] Grid::span 放不下：{id} 需要的连续格子在声明的行列内不存在，已退化为 1×1"
-                );
+                eprintln!("[y901] Grid::span 放不下：{id} 的列跨度超过网格列数，已退化为 1×1");
             }
         }
 
@@ -392,10 +480,60 @@ impl Grid {
         self.auto_effective = effective;
     }
 
+    /// 当前生效的行数：声明行数、显式定位终点、自动落位（含隐式行）的最大值。
+    fn row_count(&self) -> usize {
+        let mut rows = self.rows.len().max(1);
+        for (id, span) in &self.placements {
+            if self.is_absolute_id(id) {
+                // 绝对定位不占行。
+                continue;
+            }
+            rows = rows.max(span.row_end as usize);
+        }
+        if self.auto_cache.len() == self.children.len() {
+            for (i, &(_, row)) in self.auto_cache.iter().enumerate() {
+                let h = self
+                    .auto_effective
+                    .get(i)
+                    .map(|&(_, h)| h.max(1) as usize)
+                    .unwrap_or(1);
+                rows = rows.max(row + h);
+            }
+        }
+        rows
+    }
+
+    /// 子控件 `id` 是否是绝对定位项。
+    ///
+    /// 索引可能未建或已失效（`child_rects` 允许在 measure 前调用），
+    /// 因此这里不信任 `id_index`，直接按 id 扫描；`placements` 通常很少，
+    /// 这个 O(n) 扫描不会进入每帧的热路径。
+    fn is_absolute_id(&self, id: &str) -> bool {
+        self.children
+            .iter()
+            .find(|child| child.id() == id)
+            .is_some_and(|child| child.flex().absolute.is_some())
+    }
+
+    /// 生成与 `row_count()` 对齐的行轨道。
+    ///
+    /// 声明行不足时补 `Auto`（隐式行）；声明为空时首行保持"单条弹性轨道"
+    /// 的既有语义（`Fraction(1.0)`），后续隐式行仍为 `Auto`。
+    fn effective_row_tracks(&self, count: usize) -> Vec<GridTrack> {
+        let mut tracks = self.rows.clone();
+        if tracks.is_empty() {
+            tracks.push(GridTrack::Fraction(1.0));
+        }
+        while tracks.len() < count {
+            tracks.push(GridTrack::Auto);
+        }
+        tracks
+    }
+
     /// 子控件实际占用的网格区间。
     ///
     /// 显式 `place` 优先；自动流使用 `ensure_cells` 解析出的**生效跨格**，
-    /// 因而声明了跨格但放不下、已退化为 1×1 的子项不会继续按错误区间测量。
+    /// 因而列跨度超过网格、被防御性退化为 1×1 的子项不会继续按错误区间测量。
     fn effective_span(&self, index: usize) -> GridSpan {
         if let Some(span) = self
             .children
@@ -445,6 +583,14 @@ impl Grid {
         let mut content = vec![0.0f32; cols];
         let mut span_constraints = Vec::new();
         for i in 0..spans.len() {
+            if self
+                .children
+                .get(i)
+                .is_some_and(|child| child.flex().absolute.is_some())
+            {
+                // 绝对定位不贡献轨道内容尺寸。
+                continue;
+            }
             let span = spans.get(i).copied().unwrap_or(GridSpan {
                 col_start: (i % cols) as u32,
                 col_end: (i % cols) as u32 + 1,
@@ -480,6 +626,10 @@ impl Grid {
         children
             .iter_mut()
             .map(|child| {
+                if child.flex().absolute.is_some() {
+                    // 绝对定位不参与 Auto 轨道压缩。
+                    return 0.0;
+                }
                 // 包装整个 min-content 查询，连第三方 override 内部对后代的
                 // cache.measure 也落在 query 表，而不是正式布局缓存。
                 let width = cache
@@ -533,7 +683,12 @@ impl Grid {
         min_spans: &[(usize, usize, f32)],
     ) -> Vec<f32> {
         let max_widths = self.resolve_column_tracks(inner_w, max_content, max_spans);
-        if !inner_w.is_finite() || !self.cols.iter().any(|t| matches!(t, GridTrack::Auto)) {
+        if !inner_w.is_finite()
+            || !self
+                .cols
+                .iter()
+                .any(|t| matches!(t, GridTrack::Auto | GridTrack::MinMax { .. }))
+        {
             return max_widths;
         }
         let gaps = self.gap.0 * (max_widths.len().saturating_sub(1)) as f32;
@@ -569,7 +724,7 @@ impl Grid {
         let mut widths = max_widths;
         let mut shrinkable = vec![0.0f32; widths.len()];
         for (i, track) in self.cols.iter().enumerate() {
-            if i >= widths.len() || !matches!(track, GridTrack::Auto) {
+            if i >= widths.len() || !matches!(track, GridTrack::Auto | GridTrack::MinMax { .. }) {
                 continue;
             }
             let floor = min_widths.get(i).copied().unwrap_or(0.0).max(0.0);
@@ -612,6 +767,10 @@ impl Grid {
 
         for (i, child) in children.iter_mut().enumerate() {
             let item = child.flex();
+            if item.absolute.is_some() {
+                // 绝对定位不参与行内容高度。
+                continue;
+            }
             let span = spans.get(i).copied().unwrap_or(GridSpan {
                 col_start: 0,
                 col_end: 1,
@@ -754,6 +913,16 @@ impl Grid {
                     out[i] = content_of(i).max(0.0);
                     used += out[i];
                 }
+                GridTrack::MinMax { min, max } => {
+                    let min = min.max(0.0);
+                    let value = content_of(i).max(min).max(0.0);
+                    out[i] = if max.is_finite() {
+                        value.min(max.max(min))
+                    } else {
+                        value
+                    };
+                    used += out[i];
+                }
                 GridTrack::Fraction(f) => {
                     if fill_fraction && available.is_finite() {
                         weight += f.max(0.0);
@@ -830,16 +999,30 @@ impl Grid {
 
         // 约束按"终点 b"分桶，便于一遍扫描
         let mut by_end: Vec<Vec<(usize, f32)>> = vec![Vec::new(); m + 1];
-        // 固定轨道自身也是约束：长度 >= v
+        // 固定轨道与 MinMax 下限自身也是约束：长度 >= v / min
         for (j, t) in tracks.iter().enumerate() {
-            if let GridTrack::Fixed(v) = t {
-                if j < m {
-                    by_end[j + 1].push((j, v.max(0.0)));
-                }
+            if j >= m {
+                continue;
+            }
+            match t {
+                GridTrack::Fixed(v) => by_end[j + 1].push((j, v.max(0.0))),
+                GridTrack::MinMax { min, .. } => by_end[j + 1].push((j, min.max(0.0))),
+                _ => {}
             }
         }
         for &(a, b, d) in spans {
             if a < b && b <= m {
+                // 单格 MinMax 的内容约束不得超过上限（跨格约束仍可撑开）。
+                let d = if b == a + 1 {
+                    match tracks.get(a) {
+                        Some(GridTrack::MinMax { min, max }) if max.is_finite() => {
+                            d.min(max.max(min.max(0.0)))
+                        }
+                        _ => d,
+                    }
+                } else {
+                    d
+                };
                 let extra = gap * (b - a - 1) as f32;
                 // 与固定轨道的下界取 max
                 by_end[b].push((a, d + extra));
@@ -886,6 +1069,9 @@ impl Grid {
         let rowp = Self::prefixes(&self.row_heights);
         (0..self.children.len())
             .map(|i| {
+                if self.children[i].flex().absolute.is_some() {
+                    return self.absolute_child_rect(i);
+                }
                 if let Some(span) = self.placements.get(self.children[i].id()) {
                     return self.rect_for_span_ps(*span, &colp, &rowp);
                 }
@@ -919,6 +1105,32 @@ impl Grid {
                 Rect::new(x, y, w, h)
             })
             .collect()
+    }
+
+    /// 绝对定位子项的矩形：相对**网格内容盒**（去掉 padding）定位。
+    ///
+    /// 与 Flex 共用 [`crate::layout::absolute_frame`]，保证 `left/right/top/bottom`、
+    /// 拉伸、margin、min/max 与 aspect-ratio 的语义一致。
+    fn absolute_child_rect(&self, index: usize) -> Rect {
+        let item = self.children[index].flex();
+        let content = self.rect.inset(self.padding);
+        let size = self
+            .child_sizes
+            .get(index)
+            .copied()
+            .filter(|size| size.w.is_finite() && size.h.is_finite())
+            // 尚未 measure：从零尺寸起步，避免把"没量过"误当成"填满容器"。
+            // 显式 `Px` / `Percent` 尺寸仍由 `resolve_absolute_size` 解析。
+            .unwrap_or(Size::ZERO);
+        let size = crate::layout::resolve_absolute_size(item, content.size(), size, self.scale);
+        let backfilled = self
+            .absolute_heights
+            .get(index)
+            .copied()
+            .flatten()
+            .filter(|_| matches!(item.height, crate::Dimension::Auto))
+            .filter(|_| item.aspect_ratio.is_none());
+        crate::layout::absolute_frame(item, size, content, self.scale, backfilled)
     }
 
     /// 没有 `measure` 结果时，按 rect 直接推算轨道（`arrange` 的兜底）。
@@ -955,18 +1167,13 @@ impl Grid {
     }
 
     fn fallback_tracks(&mut self, rect: Rect) {
-        let cols = self.cols.len().max(1);
         let inner_w = (rect.w - self.padding.left - self.padding.right).max(0.0);
         self.col_widths = Self::resolve_tracks(&self.cols, inner_w, self.gap.0, |_| 0.0);
-        let rows = self
-            .children
-            .len()
-            .div_ceil(cols)
-            .max(self.rows.len())
-            .max(1);
+        let rows = self.row_count();
+        let row_tracks = self.effective_row_tracks(rows);
         let inner_h = (rect.h - self.padding.top - self.padding.bottom).max(0.0);
         self.row_heights =
-            Self::resolve_tracks(&self.rows, inner_h, self.gap.1, |_| inner_h / rows as f32);
+            Self::resolve_tracks(&row_tracks, inner_h, self.gap.1, |_| inner_h / rows as f32);
     }
 
     /// 用已有列/行内容直接计算最终宽度下的内容高度，不重测整棵子树。
@@ -983,14 +1190,8 @@ impl Grid {
             return None;
         }
 
-        let cols = self.cols.len().max(1);
         let inner_w = (width.max(0.0) - self.padding.horizontal()).max(0.0);
-        let rows = self
-            .children
-            .len()
-            .div_ceil(cols)
-            .max(self.rows.len())
-            .max(1);
+        let rows = self.row_count();
         let spans: Vec<GridSpan> = (0..self.children.len())
             .map(|i| self.effective_span(i))
             .collect();
@@ -1030,8 +1231,9 @@ impl Grid {
             metrics,
             cache,
         );
+        let row_tracks = self.effective_row_tracks(rows);
         let rh =
-            Self::resolve_row_tracks_intrinsic(&self.rows, &row_content, row_spans, self.gap.1);
+            Self::resolve_row_tracks_intrinsic(&row_tracks, &row_content, row_spans, self.gap.1);
         let height = rh.iter().sum::<f32>()
             + self.gap.1 * rh.len().saturating_sub(1) as f32
             + self.padding.vertical();
@@ -1246,15 +1448,18 @@ impl Grid {
     /// 声明**自动流子控件**的跨格尺寸（不指定位置）。
     ///
     /// 输入：`id`、列数、行数。
-    /// 输出：`Ok` = 已记录；`Err` = 未知 id / 零尺寸 / 超出声明的行列数。
+    /// 输出：`Ok` = 已记录；`Err` = 未知 id / 零尺寸 / 列数超过声明的列数。
     /// 副作用：成功时 bump `layout_version`（与 `place` 一致）。
+    ///
+    /// 列数由声明的列轨道固定，超过列数会返回 `OutOfBounds`；行数不受声明
+    /// 行数限制——自动流会在底部创建隐式行（`Auto` 轨道）容纳跨行内容。
     ///
     /// 与 `place` 的关系：`place` 定"在哪"，`span` 只定"多大"，
     /// 两者**互斥**。对同一个 id 先 `place` 后 `span`：**以 `place` 为准**并警告一次（不报错，
     /// 因为这是"多写了一句"而不是"请求无法满足"）。
     ///
-    /// 放不下时的行为（布局阶段，无法返回 `Err`）：**退化为 1×1 并警告一次**。
-    /// 不动态加行——那会让声明式布局的结果不可预测。
+    /// 现有行里没有足够连续空位时会**追加隐式行**，不会退化为 1×1，也不会
+    /// 回退到 `(0,0)` 与其他子控件重叠。
     pub fn span(
         &mut self,
         id: impl Into<String>,
@@ -1277,19 +1482,11 @@ impl Grid {
             });
         }
         let col_limit = self.cols.len().max(1) as u32;
-        let row_limit = self.rows.len().max(1) as u32;
         if cols > col_limit {
             return Err(PlacementError::OutOfBounds {
                 axis: "cols",
                 end: cols,
                 limit: col_limit,
-            });
-        }
-        if rows > row_limit {
-            return Err(PlacementError::OutOfBounds {
-                axis: "rows",
-                end: rows,
-                limit: row_limit,
             });
         }
         if self.index_dirty || self.id_index.len() != self.children.len() {
@@ -1427,15 +1624,14 @@ impl Widget for Grid {
         cache: &mut LayoutCache,
     ) -> Size {
         let cols = self.cols.len().max(1);
+        self.scale = metrics.scale();
+        // 宽度可能变化：绝对定位的宽度相关高度回填必须重算。
+        self.absolute_heights.clear();
         // 先算一次自动落位并缓存：`cell_of` 后续被 O(n) 次调用，不能每次重算。
         self.ensure_cells();
         let inner_w = (constraints.max.w - self.padding.left - self.padding.right).max(0.0);
-        let rows = self
-            .children
-            .len()
-            .div_ceil(cols)
-            .max(self.rows.len())
-            .max(1);
+        let inner_h_max = (constraints.max.h - self.padding.top - self.padding.bottom).max(0.0);
+        let rows = self.row_count();
 
         // 先解析实际区间，再算每个子项的可用宽度：显式跨格与自动跨格走同一条路径。
         let spans: Vec<GridSpan> = (0..self.children.len())
@@ -1457,6 +1653,15 @@ impl Widget for Grid {
                     // 作为测量上限，否则长文本会在列宽解析前就被平均宽折行，
                     // Auto 永远长不到内容需要的宽度。
                     Some(GridTrack::Auto) => inner_w.max(0.0),
+                    // MinMax：有上限时按上限测量（轨道最终不会超过 max），
+                    // 无上限时与 Auto 一样看到完整内容宽。
+                    Some(GridTrack::MinMax { min, max }) => {
+                        if max.is_finite() {
+                            max.max(*min).max(0.0)
+                        } else {
+                            inner_w.max(0.0)
+                        }
+                    }
                     _ => (inner_w - self.gap.0 * (cols - 1) as f32) / cols as f32,
                 }
             })
@@ -1464,12 +1669,19 @@ impl Widget for Grid {
 
         let mut child_sizes = Vec::with_capacity(self.children.len());
         for (child, cell_w) in self.children.iter_mut().zip(widths) {
+            // 绝对定位项不参与轨道，测量上界是**整个内容盒**而不是单格宽
+            // （与 Flex 的绝对定位测量一致）。
+            let max = if child.flex().absolute.is_some() {
+                Size::new(inner_w.max(0.0), inner_h_max.max(0.0))
+            } else {
+                Size::new(cell_w.max(0.0), constraints.max.h.max(0.0))
+            };
             let size = cache.measure(
                 child.as_mut(),
                 metrics,
                 Constraints {
                     min: Size::ZERO,
-                    max: Size::new(cell_w.max(0.0), constraints.max.h.max(0.0)),
+                    max,
                     ..Default::default()
                 },
             );
@@ -1482,7 +1694,10 @@ impl Widget for Grid {
             + self.gap.0 * (provisional.len().saturating_sub(1)) as f32;
         let needs_min = inner_w.is_finite()
             && provisional_total > inner_w + 0.01
-            && self.cols.iter().any(|t| matches!(t, GridTrack::Auto));
+            && self
+                .cols
+                .iter()
+                .any(|t| matches!(t, GridTrack::Auto | GridTrack::MinMax { .. }));
         let child_min_widths = if needs_min {
             Self::measure_child_min_widths(&mut self.children, metrics, cache)
         } else {
@@ -1516,8 +1731,9 @@ impl Widget for Grid {
             metrics,
             cache,
         );
+        let row_tracks = self.effective_row_tracks(rows);
         self.row_heights =
-            Self::resolve_row_tracks(&self.rows, &row_content, row_spans, inner_h, self.gap.1);
+            Self::resolve_row_tracks(&row_tracks, &row_content, row_spans, inner_h, self.gap.1);
 
         let total_w = self.col_widths.iter().sum::<f32>()
             + self.gap.0 * (self.col_widths.len().saturating_sub(1)) as f32
@@ -1554,6 +1770,7 @@ impl Widget for Grid {
         let row_content = std::mem::take(&mut self.row_content);
         let child_sizes = std::mem::take(&mut self.child_sizes);
         let child_min_widths = std::mem::take(&mut self.child_min_widths);
+        let absolute_heights = std::mem::take(&mut self.absolute_heights);
         let width_dependent_height = self.width_dependent_height;
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1566,6 +1783,7 @@ impl Widget for Grid {
         self.row_content = row_content;
         self.child_sizes = child_sizes;
         self.child_min_widths = child_min_widths;
+        self.absolute_heights = absolute_heights;
         self.width_dependent_height = width_dependent_height;
         match result {
             Ok(size) => size,
@@ -1575,6 +1793,7 @@ impl Widget for Grid {
 
     fn arrange(&mut self, rect: Rect, metrics: &dyn TextMetrics, cache: &mut LayoutCache) {
         self.rect = rect;
+        self.scale = metrics.scale();
         // **按最终 rect 重解轨道**。
         //
         // 为什么必须重解：`FlexItem::fill()` 的 Grid 会先被 `Flex` 用**无界约束** measure
@@ -1589,13 +1808,7 @@ impl Widget for Grid {
         if self.child_sizes.len() == self.children.len() {
             let inner_w = (rect.w - self.padding.left - self.padding.right).max(0.0);
             let inner_h = (rect.h - self.padding.top - self.padding.bottom).max(0.0);
-            let cols = self.cols.len().max(1);
-            let rows = self
-                .children
-                .len()
-                .div_ceil(cols)
-                .max(self.rows.len())
-                .max(1);
+            let rows = self.row_count();
             let spans: Vec<GridSpan> = (0..self.children.len())
                 .map(|i| self.effective_span(i))
                 .collect();
@@ -1606,7 +1819,10 @@ impl Widget for Grid {
                 + self.gap.0 * (provisional.len().saturating_sub(1)) as f32;
             let needs_min = inner_w.is_finite()
                 && provisional_total > inner_w + 0.01
-                && self.cols.iter().any(|t| matches!(t, GridTrack::Auto));
+                && self
+                    .cols
+                    .iter()
+                    .any(|t| matches!(t, GridTrack::Auto | GridTrack::MinMax { .. }));
             if needs_min && self.child_min_widths.len() != self.children.len() {
                 self.child_min_widths =
                     Self::measure_child_min_widths(&mut self.children, metrics, cache);
@@ -1635,8 +1851,9 @@ impl Widget for Grid {
                 metrics,
                 cache,
             );
+            let row_tracks = self.effective_row_tracks(rows);
             let rh =
-                Self::resolve_row_tracks(&self.rows, &row_content, row_spans, inner_h, self.gap.1);
+                Self::resolve_row_tracks(&row_tracks, &row_content, row_spans, inner_h, self.gap.1);
             self.col_widths = cw;
             self.row_heights = rh;
             self.col_content = col_content;
@@ -1645,7 +1862,40 @@ impl Widget for Grid {
         } else if self.col_widths.is_empty() {
             self.fallback_tracks(rect);
         }
-        let rects = self.child_rects();
+        let mut rects = self.child_rects();
+        // 绝对定位项的宽度可能来自拉伸，文本高度需要按最终宽度回填。
+        self.absolute_heights.clear();
+        self.absolute_heights.resize(self.children.len(), None);
+        for (i, child) in self.children.iter_mut().enumerate() {
+            let item = child.flex();
+            if item.absolute.is_none()
+                || !matches!(item.height, crate::Dimension::Auto)
+                || item.aspect_ratio.is_some()
+                || !child.is_width_dependent_height()
+            {
+                continue;
+            }
+            let Some(r) = rects.get_mut(i) else {
+                continue;
+            };
+            if !r.w.is_finite() {
+                continue;
+            }
+            let Some(value) = child.height_for_width(metrics, r.w.max(0.0), cache) else {
+                continue;
+            };
+            let content = rect.inset(self.padding);
+            let height = crate::layout::clamp_axis_content(
+                value,
+                item.min_height,
+                item.max_height,
+                content.h,
+                self.scale,
+            );
+            self.absolute_heights[i] = Some(height);
+            let size = Size::new(r.w, height);
+            *r = crate::layout::absolute_frame(item, size, content, self.scale, Some(height));
+        }
         // 缓存裁切矩形：`children_clip` 每帧每子控件都会读它（见字段注释）
         self.child_clip_rects.clear();
         self.child_clip_rects.extend_from_slice(&rects);
@@ -1696,6 +1946,10 @@ impl Widget for Grid {
                 let i = (start + k) % n;
                 if self.children[i].rect() == cell_rect {
                     self.clip_cursor.set(i);
+                    if self.children[i].flex().absolute.is_some() {
+                        // 绝对定位允许溢出容器（与 Flex 一致），不做逐子裁剪。
+                        return None;
+                    }
                     // 裁切矩形在 `arrange` 里已按"格 / 跨格并集"算好并缓存，
                     // 这里只读数组 —— 不再现算前缀和、也不再查 placements 哈希。
                     if let Some(r) = self.child_clip_rects.get(i).copied() {
@@ -2916,65 +3170,279 @@ mod tests {
     }
 
     #[test]
-    fn span_falls_back_to_1x1_when_the_grid_is_full() {
-        // 场景设计（2x1 网格）：a 声明 2x1 占满两列；b 也要 2x1，但已无连续空位 →
-        // 退化 1x1；而 1x1 也已没空格 → 按现有兜底落在 (0,0)。
+    fn span_auto_flow_creates_an_implicit_row_instead_of_overlapping() {
+        // 2 列 × 1 声明行：a 占满 2×1；b 也要 2×1。声明的行已满时应在底部
+        // 追加隐式 Auto 行，而不是退化为 1×1 覆盖在 (0,0)。
         let mut g = Grid::new(
             "g",
             vec![GridTrack::Fixed(50.0); 2],
             vec![GridTrack::Fixed(20.0); 1],
         )
         .with_children(vec![
-            Box::new(TestLeaf::new("a")),
-            Box::new(TestLeaf::new("b")),
+            Box::new(SizedLeaf::new("a", 40.0, 10.0)),
+            Box::new(SizedLeaf::new("b", 40.0, 25.0)),
         ]);
-        g.rect = Rect::ZERO;
-        g.col_widths = vec![50.0, 50.0];
-        g.row_heights = vec![20.0];
         g.span("a", 2, 1).expect("a 占满两列");
-        g.span("b", 2, 1).expect("b 也要两列，应退化");
-        g.ensure_cells();
+        g.span("b", 2, 1).expect("b 也要两列");
+        let mut cache = LayoutCache::new();
+        let size = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(200.0, 200.0)),
+            &mut cache,
+        );
+        assert_eq!(
+            size,
+            Size::new(100.0, 45.0),
+            "行高 = 固定 20 + 隐式 Auto 25"
+        );
+        g.arrange(Rect::from_size(size), &Mono, &mut cache);
         let rects = g.child_rects();
-        assert_eq!(rects[0], Rect::new(0.0, 0.0, 100.0, 20.0), "a 应占满");
+        assert_eq!(rects[0], Rect::new(0.0, 0.0, 100.0, 20.0), "a 占满第 0 行");
         assert_eq!(
             rects[1],
-            Rect::new(0.0, 0.0, 50.0, 20.0),
-            "b 退化为 1×1 并兜底到 (0,0)"
+            Rect::new(0.0, 20.0, 100.0, 25.0),
+            "b 应落在隐式行 1，不与其他控件重叠"
+        );
+        assert!(rects[0].bottom() <= rects[1].y);
+    }
+
+    #[test]
+    fn span_rows_may_exceed_declared_rows_via_implicit_tracks() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Fixed(50.0), GridTrack::Fixed(50.0)],
+            vec![GridTrack::Fixed(20.0); 1],
+        )
+        .with_children(vec![Box::new(SizedLeaf::new("tall", 30.0, 60.0))]);
+        g.span("tall", 1, 2).expect("行数不受声明行数限制");
+        let mut cache = LayoutCache::new();
+        let size = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(300.0, 300.0)),
+            &mut cache,
+        );
+        g.arrange(Rect::from_size(size), &Mono, &mut cache);
+        assert_eq!(g.row_heights, vec![20.0, 40.0], "隐式行补足跨行约束");
+        assert_eq!(
+            g.child_rects()[0],
+            Rect::new(0.0, 0.0, 50.0, 60.0),
+            "跨两行合计 60"
         );
     }
 
     #[test]
-    fn span_warns_only_once_per_id() {
+    fn span_wider_than_grid_degrades_to_single_cell_and_warns_once() {
+        // `span()` 入口已经拒绝列数超过网格；这里直接写 auto_spans
+        // 验证内部防御路径仍然只警告一次并退化为 1×1。
         let mut g = Grid::new(
             "g",
             vec![GridTrack::Fixed(50.0); 2],
             vec![GridTrack::Fixed(20.0); 1],
         )
         .with_children(vec![Box::new(TestLeaf::new("a"))]);
-        g.col_widths = vec![50.0, 50.0];
-        g.row_heights = vec![20.0];
-        g.span("a", 2, 1).expect("ok");
+        g.auto_spans.insert("a".to_string(), (3, 1));
         g.ensure_cells();
-        assert!(g.warned_span_ids.is_empty(), "能放下时不应警告");
+        g.ensure_cells();
+        g.ensure_cells();
+        assert_eq!(g.auto_effective, vec![(1, 1)], "超宽跨格退化为 1×1");
+        assert_eq!(g.auto_cache, vec![(0, 0)]);
+        assert_eq!(g.warned_span_ids.len(), 1, "同一 id 只警告一次");
 
-        // 再放一个放不下的
-        let mut g2 = Grid::new(
+        let mut ok = Grid::new(
             "g",
             vec![GridTrack::Fixed(50.0); 2],
             vec![GridTrack::Fixed(20.0); 1],
         )
-        .with_children(vec![
-            Box::new(TestLeaf::new("a")),
-            Box::new(TestLeaf::new("b")),
+        .with_children(vec![Box::new(TestLeaf::new("a"))]);
+        ok.span("a", 2, 1).expect("能放下");
+        ok.ensure_cells();
+        assert!(ok.warned_span_ids.is_empty(), "合法跨格不应警告");
+    }
+
+    #[test]
+    fn grid_auto_flow_creates_implicit_rows_with_auto_tracks() {
+        // 3 列 × 2 声明行，共 8 个 1×1 子控件 → 第 3 行是隐式 Auto 行。
+        let mut children: Vec<Box<dyn Widget>> = (0..6)
+            .map(|i| Box::new(SizedLeaf::new(&format!("c{i}"), 20.0, 10.0)) as Box<dyn Widget>)
+            .collect();
+        children.push(Box::new(SizedLeaf::new("c6", 20.0, 30.0)));
+        children.push(Box::new(SizedLeaf::new("c7", 20.0, 30.0)));
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Fixed(50.0); 3],
+            vec![GridTrack::Fixed(20.0); 2],
+        )
+        .with_children(children);
+        let mut cache = LayoutCache::new();
+        let size = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(300.0, 300.0)),
+            &mut cache,
+        );
+        assert_eq!(size, Size::new(150.0, 70.0), "20 + 20 + 隐式 Auto 30");
+        g.arrange(Rect::from_size(size), &Mono, &mut cache);
+        let rects = g.child_rects();
+        assert_eq!(g.row_heights, vec![20.0, 20.0, 30.0]);
+        assert_eq!(rects[0], Rect::new(0.0, 0.0, 50.0, 20.0));
+        assert_eq!(rects[5], Rect::new(100.0, 20.0, 50.0, 20.0));
+        assert_eq!(
+            rects[6],
+            Rect::new(0.0, 40.0, 50.0, 30.0),
+            "第 7 个落进隐式行"
+        );
+        assert_eq!(rects[7], Rect::new(50.0, 40.0, 50.0, 30.0));
+        for (i, a) in rects.iter().enumerate() {
+            for (j, b) in rects.iter().enumerate().skip(i + 1) {
+                assert!(
+                    !(a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()),
+                    "子控件 {i} 与 {j} 不得重叠：{a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_row_tracks_use_elastic_first_row_and_auto_implicit_rows() {
+        // 3 列、不声明行轨道：首行保持"单条弹性轨道"既有语义，多出的行是隐式 Auto。
+        let mut g = Grid::new("g", vec![GridTrack::Fixed(50.0); 3], vec![]).with_children(vec![
+            Box::new(SizedLeaf::new("a", 20.0, 10.0)),
+            Box::new(SizedLeaf::new("b", 20.0, 10.0)),
+            Box::new(SizedLeaf::new("c", 20.0, 10.0)),
+            Box::new(SizedLeaf::new("d", 20.0, 25.0)),
         ]);
-        g2.col_widths = vec![50.0, 50.0];
-        g2.row_heights = vec![20.0];
-        g2.span("a", 2, 1).expect("ok");
-        g2.span("b", 2, 1).expect("ok");
-        g2.ensure_cells();
-        g2.ensure_cells();
-        g2.ensure_cells();
-        assert_eq!(g2.warned_span_ids.len(), 1, "同一 id 只警告一次");
+        let mut cache = LayoutCache::new();
+        let size = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(150.0, 200.0)),
+            &mut cache,
+        );
+        assert_eq!(size, Size::new(150.0, 200.0), "首行弹性吃满剩余空间");
+        g.arrange(Rect::from_size(size), &Mono, &mut cache);
+        assert_eq!(
+            g.row_heights,
+            vec![175.0, 25.0],
+            "首行 Fraction(1) + 隐式 Auto 25"
+        );
+        assert_eq!(
+            g.child_rects()[3],
+            Rect::new(0.0, 175.0, 50.0, 25.0),
+            "第 4 个控件落在隐式行"
+        );
+    }
+
+    #[test]
+    fn minmax_track_clamps_content_between_min_and_max() {
+        let track = GridTrack::MinMax {
+            min: 40.0,
+            max: 100.0,
+        };
+        let resolve_one = |content: f32| Grid::resolve_tracks(&[track], 300.0, 0.0, |_| content);
+        assert_eq!(resolve_one(20.0), vec![40.0], "内容低于下限时取 min");
+        assert_eq!(resolve_one(70.0), vec![70.0], "内容在区间内时取内容");
+        assert_eq!(resolve_one(180.0), vec![100.0], "内容高于上限时取 max");
+        assert_eq!(
+            Grid::resolve_tracks(
+                &[GridTrack::MinMax {
+                    min: 40.0,
+                    max: f32::INFINITY,
+                }],
+                300.0,
+                0.0,
+                |_| 180.0,
+            ),
+            vec![180.0],
+            "max 为 INFINITY 表示无上限"
+        );
+    }
+
+    #[test]
+    fn minmax_columns_measure_and_arrange_within_bounds() {
+        let mut g = Grid::new(
+            "g",
+            vec![
+                GridTrack::MinMax {
+                    min: 40.0,
+                    max: 100.0,
+                },
+                GridTrack::Fraction(1.0),
+            ],
+            vec![GridTrack::Auto],
+        )
+        .with_children(vec![
+            Box::new(SizedLeaf::new("wide", 180.0, 10.0)),
+            Box::new(SizedLeaf::new("rest", 30.0, 10.0)),
+        ]);
+        let mut cache = LayoutCache::new();
+        let size = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(300.0, 100.0)),
+            &mut cache,
+        );
+        assert_eq!(g.col_widths[0], 100.0, "单格内容被夹到 max");
+        assert_eq!(g.col_widths[1], 200.0, "剩余空间给 Fraction 列");
+        g.arrange(Rect::from_size(size), &Mono, &mut cache);
+        let rects = g.child_rects();
+        assert_eq!(rects[0], Rect::new(0.0, 0.0, 100.0, 10.0));
+        assert_eq!(rects[1], Rect::new(100.0, 0.0, 200.0, 10.0));
+        assert_eq!(size, Size::new(300.0, 10.0));
+
+        // 行方向也走同一套夹取逻辑。
+        let mut rows = Grid::new(
+            "rows",
+            vec![GridTrack::Fraction(1.0)],
+            vec![GridTrack::MinMax {
+                min: 30.0,
+                max: 50.0,
+            }],
+        )
+        .with_children(vec![Box::new(SizedLeaf::new("tall", 10.0, 80.0))]);
+        let row_size = rows.measure(
+            &Mono,
+            Constraints::loose(Size::new(100.0, 200.0)),
+            &mut cache,
+        );
+        rows.arrange(Rect::from_size(row_size), &Mono, &mut cache);
+        assert_eq!(rows.row_heights, vec![50.0]);
+        assert_eq!(rows.child_rects()[0].h, 50.0);
+    }
+
+    #[test]
+    fn minmax_single_cell_content_is_clamped_on_span_resolution_path() {
+        // 让其中一个子项跨两列，强制列轨道走 `resolve_by_spans_mode`，
+        // 验证单格 MinMax 内容约束在该路径上同样不会超过 max。
+        let mut g = Grid::new(
+            "g",
+            vec![
+                GridTrack::MinMax {
+                    min: 40.0,
+                    max: 100.0,
+                },
+                GridTrack::Auto,
+            ],
+            vec![GridTrack::Auto, GridTrack::Auto],
+        )
+        .with_children(vec![
+            Box::new(SizedLeaf::new("wide", 180.0, 10.0)),
+            Box::new(SizedLeaf::new("sum", 50.0, 10.0)),
+        ]);
+        g.place("wide", 0..1, 0..1).expect("wide 在 (0,0)");
+        g.place("sum", 0..2, 1..2).expect("sum 跨第 1 行两列");
+        let mut cache = LayoutCache::new();
+        let size = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(300.0, 100.0)),
+            &mut cache,
+        );
+        assert_eq!(
+            g.col_widths,
+            vec![100.0, 0.0],
+            "180 被夹到 100，跨格 50 已满足"
+        );
+        assert_eq!(g.row_heights, vec![10.0, 10.0]);
+        g.arrange(Rect::from_size(size), &Mono, &mut cache);
+        let rects = g.child_rects();
+        assert_eq!(rects[0], Rect::new(0.0, 0.0, 100.0, 10.0));
+        assert_eq!(rects[1], Rect::new(0.0, 10.0, 100.0, 10.0));
     }
 
     #[test]
@@ -3125,5 +3593,312 @@ mod tests {
         let inner = &grid.children()[0].children()[0];
         assert_eq!(inner.rect().w, 80.0);
         assert_eq!(measured.get(), 2, "arrange 不得触发额外 measure");
+    }
+
+    // ================= 绝对定位 =================
+
+    /// 带 `FlexItem::absolute` 的叶子：尺寸固定，用于验证脱流几何。
+    struct AbsoluteLeaf {
+        id: &'static str,
+        size: Size,
+        item: crate::FlexItem,
+        rect: Rect,
+    }
+
+    impl AbsoluteLeaf {
+        fn new(id: &'static str, size: Size, placement: crate::AbsolutePlacement) -> Self {
+            Self {
+                id,
+                size,
+                item: crate::FlexItem {
+                    absolute: Some(placement),
+                    ..crate::FlexItem::NO_LIMITS
+                },
+                rect: Rect::ZERO,
+            }
+        }
+    }
+
+    impl Widget for AbsoluteLeaf {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn flex(&self) -> crate::FlexItem {
+            self.item
+        }
+
+        fn measure(
+            &mut self,
+            _m: &dyn TextMetrics,
+            c: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            c.constrain(self.size)
+        }
+
+        fn arrange(&mut self, rect: Rect, _m: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    #[test]
+    fn absolute_child_does_not_occupy_a_grid_cell() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Fixed(50.0), GridTrack::Fixed(50.0)],
+            vec![GridTrack::Fixed(20.0)],
+        )
+        .with_children(vec![
+            Box::new(AbsoluteLeaf::new(
+                "abs",
+                Size::new(20.0, 10.0),
+                crate::AbsolutePlacement::new().right(0.0).bottom(0.0),
+            )) as Box<dyn Widget>,
+            Box::new(SizedLeaf::new("a", 10.0, 10.0)) as Box<dyn Widget>,
+            Box::new(SizedLeaf::new("b", 10.0, 10.0)) as Box<dyn Widget>,
+        ]);
+        let mut cache = LayoutCache::new();
+        let size = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(100.0, 20.0)),
+            &mut cache,
+        );
+        g.arrange(Rect::from_size(size), &Mono, &mut cache);
+        let rects = g.child_rects();
+        assert_eq!(
+            rects[1],
+            Rect::new(0.0, 0.0, 50.0, 20.0),
+            "第一个流内子项仍落在 (0,0)"
+        );
+        assert_eq!(
+            rects[2],
+            Rect::new(50.0, 0.0, 50.0, 20.0),
+            "第二个流内子项仍落在 (1,0)：absolute 不占格"
+        );
+    }
+
+    #[test]
+    fn absolute_child_positions_against_grid_content_box() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Fixed(50.0)],
+            vec![GridTrack::Fixed(20.0)],
+        )
+        .padding(Edges::all(7.0))
+        .with_children(vec![Box::new(AbsoluteLeaf::new(
+            "abs",
+            Size::new(20.0, 10.0),
+            crate::AbsolutePlacement::new().right(10.0).bottom(5.0),
+        )) as Box<dyn Widget>]);
+        g.rect = Rect::new(100.0, 200.0, 150.0, 80.0);
+        g.col_widths = vec![50.0];
+        g.row_heights = vec![20.0];
+        g.child_sizes = vec![Size::new(20.0, 10.0)];
+        let r = g.child_rects()[0];
+        // 内容盒 = (107, 207, 136, 66)
+        assert_eq!(
+            r,
+            Rect::new(
+                107.0 + 136.0 - 10.0 - 20.0,
+                207.0 + 66.0 - 5.0 - 10.0,
+                20.0,
+                10.0
+            ),
+            "right/bottom 相对去掉 padding 的内容盒"
+        );
+    }
+
+    #[test]
+    fn absolute_child_does_not_contribute_to_auto_tracks() {
+        let mut g =
+            Grid::new("g", vec![GridTrack::Auto], vec![GridTrack::Auto]).with_children(vec![
+                Box::new(AbsoluteLeaf::new(
+                    "abs",
+                    Size::new(200.0, 100.0),
+                    crate::AbsolutePlacement::new().left(0.0).top(0.0),
+                )) as Box<dyn Widget>,
+                Box::new(SizedLeaf::new("flow", 10.0, 12.0)) as Box<dyn Widget>,
+            ]);
+        let mut cache = LayoutCache::new();
+        let size = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(400.0, 400.0)),
+            &mut cache,
+        );
+        assert_eq!(size, Size::new(10.0, 12.0), "Auto 轨道只由流内子项撑开");
+        assert_eq!(g.col_widths, vec![10.0]);
+        assert_eq!(g.row_heights, vec![12.0]);
+    }
+
+    #[test]
+    fn absolute_stretch_fills_grid_content_box() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Fixed(50.0)],
+            vec![GridTrack::Fixed(20.0)],
+        )
+        .padding(Edges::all(5.0))
+        .with_children(vec![Box::new(AbsoluteLeaf::new(
+            "abs",
+            Size::new(10.0, 10.0),
+            crate::AbsolutePlacement::new()
+                .stretch_x(4.0)
+                .top(3.0)
+                .bottom(2.0),
+        )) as Box<dyn Widget>]);
+        g.rect = Rect::new(0.0, 0.0, 100.0, 60.0);
+        g.col_widths = vec![50.0];
+        g.row_heights = vec![20.0];
+        g.child_sizes = vec![Size::new(10.0, 10.0)];
+        assert_eq!(
+            g.child_rects()[0],
+            Rect::new(9.0, 8.0, 82.0, 45.0),
+            "水平按 left/right 拉伸，垂直按 top/bottom 拉伸"
+        );
+    }
+
+    #[test]
+    fn absolute_child_is_not_clipped_to_a_cell() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Fixed(50.0)],
+            vec![GridTrack::Fixed(20.0)],
+        )
+        .with_children(vec![Box::new(AbsoluteLeaf::new(
+            "abs",
+            Size::new(200.0, 100.0),
+            crate::AbsolutePlacement::new().left(0.0).top(0.0),
+        )) as Box<dyn Widget>]);
+        let mut cache = LayoutCache::new();
+        let size = g.measure(&Mono, Constraints::loose(Size::new(50.0, 20.0)), &mut cache);
+        g.arrange(Rect::from_size(size), &Mono, &mut cache);
+        let child_rect = g.children[0].rect();
+        assert_eq!(
+            g.children_clip(child_rect),
+            None,
+            "绝对定位允许溢出，不做格子裁剪"
+        );
+    }
+
+    #[test]
+    fn absolute_percent_size_resolves_against_content_box() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Fixed(50.0)],
+            vec![GridTrack::Fixed(20.0)],
+        )
+        .padding(Edges::all(10.0))
+        .with_children(vec![Box::new(AbsoluteLeaf::new(
+            "abs",
+            Size::new(1.0, 1.0),
+            crate::AbsolutePlacement::new().left(0.0).top(0.0),
+        )) as Box<dyn Widget>]);
+        // 覆盖为百分比尺寸：内容盒 200×100。
+        g.children[0] = Box::new({
+            let mut leaf = AbsoluteLeaf::new(
+                "abs",
+                Size::new(1.0, 1.0),
+                crate::AbsolutePlacement::new().left(0.0).top(0.0),
+            );
+            leaf.item.width = crate::Dimension::Percent(50.0);
+            leaf.item.height = crate::Dimension::Percent(25.0);
+            leaf
+        });
+        g.rect = Rect::new(0.0, 0.0, 220.0, 120.0);
+        g.child_sizes = vec![Size::new(1.0, 1.0)];
+        assert_eq!(
+            g.child_rects()[0],
+            Rect::new(10.0, 10.0, 100.0, 25.0),
+            "Percent 相对去掉 padding 的内容盒解析"
+        );
+    }
+
+    /// 绝对定位 + 宽度相关高度：`arrange` 回填后，`child_rects()` 必须返回同一矩形。
+    struct AbsoluteWrappedLeaf {
+        rect: Rect,
+    }
+
+    impl Widget for AbsoluteWrappedLeaf {
+        fn id(&self) -> &str {
+            "abs-wrapped"
+        }
+
+        fn flex(&self) -> crate::FlexItem {
+            crate::FlexItem {
+                absolute: Some(crate::AbsolutePlacement::new().left(0.0).right(0.0)),
+                ..crate::FlexItem::NO_LIMITS
+            }
+        }
+
+        fn measure(
+            &mut self,
+            _m: &dyn TextMetrics,
+            c: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            c.constrain(Size::new(10.0, 10.0))
+        }
+
+        fn height_for_width(
+            &mut self,
+            _m: &dyn TextMetrics,
+            width: f32,
+            _cache: &mut LayoutCache,
+        ) -> Option<f32> {
+            Some(width * 0.5)
+        }
+
+        fn is_width_dependent_height(&self) -> bool {
+            true
+        }
+
+        fn arrange(&mut self, rect: Rect, _m: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    #[test]
+    fn absolute_backfilled_height_is_stable_after_arrange() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Fixed(50.0)],
+            vec![GridTrack::Fixed(20.0)],
+        )
+        .padding(Edges::all(5.0))
+        .with_children(vec![
+            Box::new(AbsoluteWrappedLeaf { rect: Rect::ZERO }) as Box<dyn Widget>
+        ]);
+        let mut cache = LayoutCache::new();
+        let size = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(110.0, 60.0)),
+            &mut cache,
+        );
+        let _ = size;
+        g.arrange(Rect::new(0.0, 0.0, 110.0, 60.0), &Mono, &mut cache);
+        let arranged = g.children[0].rect();
+        assert_eq!(
+            arranged,
+            Rect::new(5.0, 5.0, 100.0, 50.0),
+            "拉伸宽度 100，回填高度 = 宽度 / 2"
+        );
+        assert_eq!(
+            g.child_rects()[0],
+            arranged,
+            "公开几何必须与真实 arrange 结果一致"
+        );
     }
 }

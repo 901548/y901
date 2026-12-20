@@ -30,6 +30,26 @@ indicators, and the emoji skin-tone modifiers used by the fallback tests.
 DejaVu does contain U+1F600 and U+2764; tests therefore use U+1F44D when they
 need a character that is unambiguously provided by the emoji fixture.
 
+## DejaVu-test.ttc
+
+- Container: TrueType Collection (`ttcf`), two faces.
+- Face 0: DejaVu Sans 2.37 (`DejaVuSans.ttf`), family `DejaVu Sans`.
+- Face 1: DejaVu Sans Mono 2.37 (`DejaVuSansMono.ttf`), family
+  `DejaVu Sans Mono`.
+- Generation: built deterministically on 2026-12-17 from the two committed TTF
+  payloads with fontTools 4.57.0 (`TTCollection`), without modifying any
+  outline, cmap, metric or name table of either face.
+- License: Bitstream Vera / DejaVu license, see `LICENSE-DejaVu.txt`.
+- Intended test scenarios:
+  - TTC face 0 and non-zero face parsing and metrics;
+  - shared `FontResourceSnapshot` with distinct `ResolvedFaceId`s;
+  - invalid face index and truncated/corrupt collection rejection;
+  - shaping and rasterization both consuming the same collection face index.
+
+The collection shares the `ttcf` container layout with OpenType Collections
+(OTC). The same face-index plumbing is exercised by real TTC outline faces;
+no CFF-based OTC fixture is committed here.
+
 ## NotoSansSC-test.ttf
 
 - Family/version: Noto Sans SC, `Version 2.004-H2`
@@ -110,6 +130,40 @@ to the sequences above.
 
 This is a tiny script subset with GSUB features `abvs`, `akhn`, `half` and
 `pres`; it is not a general-purpose Devanagari font.
+
+## Partial-coverage and sequence-negative fixtures
+
+These four small subsets are derived deterministically from the committed
+fixtures above with fontTools 4.57.0 (`python -m fontTools.subset`) on
+2026-12-18. They carry the same license as their source fixture
+(`LICENSE-DejaVu.txt` or `LICENSE-OFL-1.1.txt`) and exist only to exercise
+fallback context decisions:
+
+- `DejaVuSansArabicMeem-test.ttf`: DejaVu Sans subset with cmap coverage for
+  U+0645 (م) only.
+  - Command:
+    `python -m fontTools.subset DejaVuSans.ttf --unicodes=U+0645 --layout-features=* --no-hinting --output-file=DejaVuSansArabicMeem-test.ttf`
+  - Purpose: partial Arabic primary face for joining-context fallback.
+- `DejaVuSansArabicRa-test.ttf`: DejaVu Sans subset with cmap coverage for
+  U+0631 (ر) only.
+  - Command:
+    `python -m fontTools.subset DejaVuSans.ttf --unicodes=U+0631 --layout-features=* --no-hinting --output-file=DejaVuSansArabicRa-test.ttf`
+  - Purpose: complementary Arabic face for `ContextUnsafe` tests.
+- `NotoSansDevanagariKa-test.ttf`: Noto Sans Devanagari subset with cmap
+  coverage for U+0915 (क) only.
+  - Command:
+    `python -m fontTools.subset NotoSansDevanagari-test.ttf --unicodes=U+0915 --layout-features=* --no-hinting --output-file=NotoSansDevanagariKa-test.ttf`
+  - Purpose: partial Devanagari primary face for conservative Indic context.
+- `NotoEmojiFamilyNoZwj-test.ttf`: Noto Emoji subset containing the four
+  family emoji scalars U+1F468, U+1F469, U+1F467 and U+1F466 but
+  intentionally omitting U+200D ZWJ.
+  - Command:
+    `python -m fontTools.subset NotoEmojiSequences-test.ttf --unicodes=U+1F468,U+1F469,U+1F467,U+1F466 --layout-features= --no-hinting --output-file=NotoEmojiFamilyNoZwj-test.ttf`
+  - Purpose: cmap-covered but sequence-unsupported emoji family, separating
+    sequence support from cmap coverage.
+
+The `--no-hinting` flag is used for these derived diagnostics fixtures only;
+the source fixtures keep their original tables unchanged.
 
 ## NotoSansJP-test.ttf, NotoSansKR-test.ttf and NotoSansTC-test.ttf
 

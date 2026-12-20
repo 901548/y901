@@ -83,14 +83,16 @@ pub use layout::{
 };
 #[cfg(feature = "shaping")]
 pub use layout::{
-    shape_text_by_cluster_with_direction_and_resolution, MissingGlyphDiagnostic,
+    shape_text_by_cluster_with_direction_and_resolution,
+    shape_text_by_cluster_with_direction_and_resolution_at, MissingGlyphDiagnostic,
     MissingGlyphReason, ShapedLayoutReport, MAX_MISSING_GLYPH_DIAGNOSTICS,
 };
 #[cfg(feature = "shaping")]
 #[doc(hidden)]
 pub use layout::{
     shape_text_by_cluster_with_runs_and_faces, shape_text_by_cluster_with_runs_and_resolution,
-    ShapedRunCaretStop, ShapedRunsReport, ShapingRun,
+    shape_text_by_cluster_with_runs_and_resolution_at, ShapedRunCaretStop, ShapedRunsReport,
+    ShapingRun,
 };
 #[cfg(feature = "shaping")]
 pub use shape::{

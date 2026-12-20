@@ -5,16 +5,22 @@
 //! 折行是**纯几何**问题："给定宽度与测量函数，切在哪"。它不需要窗口、图集或字体引擎，
 //! 因此可以完全单测；而组件（`TextLabel` / `RichText` / `TextArea`）只需要接上测量函数。
 //!
-//! ## 规则（最小可用版，但每条都有理由）
+//! ## 规则
 //!
-//! 1. **优先在空格处断行**（拉丁文按词）——这是排版惯例，也是"词不被劈开"的唯一保证；
-//! 2. **没有空格可断时按 grapheme cluster 断**（CJK 没有词间空格，长 URL 也没有）；
+//! 1. **UAX #14 断行机会**（[`unicode_linebreak`]）决定词间断点；
+//! 2. **断点吸附到 UAX #29 grapheme cluster 边界**，组合记号、ZWJ emoji 不被劈开；
 //! 3. **保守避头尾**：行首不放收尾标点，行尾不放开启标点；连续禁则整段跨过；
-//! 4. **单个 cluster 比整行还宽时**：照样单独成行（宁可超宽，也不要死循环或丢字符）；
-//! 5. **保留原有换行符** `\n`（显式换行永远优先，折叠它会让"多行文本"变成一行）。
+//! 4. **所有 UAX #14 机会都放不下时按 cluster 贪心填满**（超长 URL / 单词不拆成一个字符一行）；
+//! 5. **单个 cluster 比整行还宽时**：照样单独成行（宁可超宽，也不要死循环或丢字符）；
+//! 6. **保留原有换行符** `\n`（显式换行永远优先，折叠它会让"多行文本"变成一行）。
 //!
-//! 不做：完整 UAX #14、连字符断词（hyphenation）、语言相关禁则表、两端对齐。
+//! 不做：语言相关连字符断词（hyphenation）、完整语言禁则表、两端对齐。
+//! U+00AD SOFT HYPHEN 由 UAX #14 产生断行机会；调用方决定是否显示连字符。
 //! 这里只覆盖最常见的中日韩标点边界；遇到尚未收录的标点时保持普通 cluster 断行。
+
+use std::borrow::Cow;
+
+use unicode_linebreak::{linebreaks, BreakOpportunity};
 
 /// 不允许出现在**行首**的收尾标点（保守 v1，不承诺完整 UAX #14）。
 const FORBIDDEN_LINE_START: &str = "，。、；：？！）〕］｝〉》」』】〙〗〞…—～·”’";
@@ -126,6 +132,39 @@ pub struct WrappedLine {
     pub start: usize,
 }
 
+/// 自动折行策略。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WrapMode {
+    /// UAX #14 词边界折行；超长不可断片段再退回字素簇贪心填充。
+    #[default]
+    Word,
+    /// 只在字素簇边界折行，忽略词边界（适合窄列、代码或 URL）。
+    Character,
+    /// 不自动折行，只按段落分隔符切行。
+    NoWrap,
+}
+
+/// [`wrap_with_options`] 的选项。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WrapOptions {
+    /// 自动折行策略。
+    pub mode: WrapMode,
+    /// 最多保留的视觉行数；`None` 或 `Some(0)` 表示不限制。
+    pub max_lines: Option<usize>,
+    /// 超出 `max_lines` 时在最后一行末尾追加 `…` 并裁到可用宽度以内。
+    pub ellipsis: bool,
+}
+
+impl Default for WrapOptions {
+    fn default() -> Self {
+        Self {
+            mode: WrapMode::Word,
+            max_lines: None,
+            ellipsis: false,
+        }
+    }
+}
+
 /// 是否为 Unicode 段落分隔符。
 ///
 /// Unicode Bidi 的段落分隔符都结束一个逻辑段落：LF、CR、CRLF、
@@ -194,17 +233,44 @@ pub fn logical_line_count(text: &str) -> usize {
 ///
 /// 返回：至少一行（空文本返回一个空行），每行 `text` 已去掉行尾空格。
 pub fn wrap(text: &str, max_w: f32, measure: impl Fn(&str) -> f32) -> Vec<WrappedLine> {
-    let wrap_enabled = max_w.is_finite() && max_w > 0.0;
+    wrap_with_options(text, max_w, measure, WrapOptions::default())
+}
+
+/// 按策略与行数上限折行。
+///
+/// `max_w` 非正数 / 非有限值等价于 [`WrapMode::NoWrap`]。
+/// `max_lines` 截断时仍至少保留一行；`ellipsis` 会保证最后一行加上 `…`
+/// 后不超过 `max_w`（单个省略号本身比可用宽度还宽时保留省略号）。
+pub fn wrap_with_options(
+    text: &str,
+    max_w: f32,
+    measure: impl Fn(&str) -> f32,
+    options: WrapOptions,
+) -> Vec<WrappedLine> {
+    let width_valid = max_w.is_finite() && max_w > 0.0;
+    let mode = if width_valid {
+        options.mode
+    } else {
+        WrapMode::NoWrap
+    };
     let mut out = Vec::new();
     for range in paragraph_ranges(text) {
         let para = &text[range.clone()];
-        if !wrap_enabled {
+        if mode == WrapMode::NoWrap {
             out.push(WrappedLine {
                 text: para.trim_end().to_string(),
                 start: range.start,
             });
         } else {
-            wrap_paragraph(para, range.start, max_w, &measure, &mut out);
+            match mode {
+                WrapMode::Word => {
+                    wrap_paragraph_uax14(para, range.start, max_w, &measure, &mut out);
+                }
+                WrapMode::Character => {
+                    wrap_paragraph_character(para, range.start, max_w, &measure, &mut out);
+                }
+                WrapMode::NoWrap => unreachable!("handled above"),
+            }
         }
     }
     if out.is_empty() {
@@ -213,18 +279,70 @@ pub fn wrap(text: &str, max_w: f32, measure: impl Fn(&str) -> f32) -> Vec<Wrappe
             start: 0,
         });
     }
+    apply_max_lines(
+        &mut out,
+        max_w,
+        &measure,
+        options.max_lines,
+        options.ellipsis,
+    );
     out
 }
 
-/// 折一个段落（不含段落分隔符）。
-fn wrap_paragraph(
+fn boundary_at_or_before(boundaries: &[usize], offset: usize) -> usize {
+    boundaries
+        .partition_point(|boundary| *boundary <= offset)
+        .saturating_sub(1)
+        .min(boundaries.len().saturating_sub(1))
+}
+
+/// 行尾是 U+00AD 且后面还有同段文本时，断行点必须显示可见连字符。
+///
+/// U+00AD 本身是零宽、不可见的格式字符；只有“恰好在这里断行”才需要把
+/// 它画成 `-`。段落末尾的 soft hyphen 没有断行，必须保持不可见。
+fn visible_text(text: &str, start: usize, end: usize) -> Cow<'_, str> {
+    let end = end.min(text.len());
+    let visible = text[start..end].trim_end();
+    let breaks_here = end < text.len();
+    if !visible.contains('\u{00AD}') {
+        return Cow::Borrowed(visible);
+    }
+    let mut owned = String::with_capacity(visible.len());
+    let mut chars = visible.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\u{00AD}' {
+            owned.push(ch);
+            continue;
+        }
+        // 只有“恰好在 soft hyphen 后断行”才显示可见连字符；段落末尾或
+        // 行中间的 soft hyphen 都必须保持不可见。
+        if breaks_here && chars.peek().is_none() {
+            owned.push('-');
+        }
+    }
+    Cow::Owned(owned)
+}
+
+fn next_non_space_cluster(text: &str, boundaries: &[usize], offset: usize) -> usize {
+    let cluster_count = boundaries.len().saturating_sub(1);
+    let mut cluster = boundary_at_or_before(boundaries, offset.min(text.len()));
+    while cluster < cluster_count && &text[boundaries[cluster]..boundaries[cluster + 1]] == " " {
+        cluster += 1;
+    }
+    cluster
+}
+
+/// UAX #14 词边界折行。
+fn wrap_paragraph_uax14(
     para: &str,
     base: usize,
     max_w: f32,
     measure: &impl Fn(&str) -> f32,
     out: &mut Vec<WrappedLine>,
 ) {
-    if para.is_empty() {
+    // 空段落与纯空白段落都只占一个空行：行尾空白不进入可见文本，
+    // 因此 `"   "` 与 `""` 的排版结果必须一致。
+    if para.trim().is_empty() {
         out.push(WrappedLine {
             text: String::new(),
             start: base,
@@ -232,50 +350,90 @@ fn wrap_paragraph(
         return;
     }
 
-    // 断点只落在 grapheme cluster 边界上：组合记号、ZWJ emoji 与变体选择符
-    // 都和基字一起移动，不能被折成两半。
     let boundaries = crate::cluster::cluster_boundaries(para);
     let cluster_count = boundaries.len() - 1;
-    let mut line_start = 0usize; // 当前行首个 cluster 的下标
+    let mut opportunities: Vec<(usize, bool)> = linebreaks(para)
+        .map(|(offset, opportunity)| {
+            let snapped = boundaries[boundary_at_or_before(&boundaries, offset.min(para.len()))];
+            (snapped, opportunity == BreakOpportunity::Mandatory)
+        })
+        .filter(|(end, _)| *end > 0 && *end <= para.len())
+        .collect();
+    opportunities.sort_by_key(|(end, _)| *end);
+    opportunities.dedup_by(|right, left| {
+        if right.0 == left.0 {
+            left.1 |= right.1;
+            true
+        } else {
+            false
+        }
+    });
+    if opportunities.last().map(|(end, _)| *end) != Some(para.len()) {
+        opportunities.push((para.len(), true));
+    } else if let Some(last) = opportunities.last_mut() {
+        last.0 = para.len();
+        last.1 = true;
+    }
 
-    while line_start < cluster_count {
-        let line_byte_start = boundaries[line_start];
-        let mut fit_end = line_start;
-        let mut index = line_start;
-        while index < cluster_count {
-            let candidate_end = boundaries[index + 1];
-            let candidate = para[line_byte_start..candidate_end].trim_end();
-            if measure(candidate) <= max_w || candidate.is_empty() {
-                fit_end = index + 1;
-                index += 1;
+    let mut line_start = 0usize;
+    while line_start < para.len() {
+        let first = opportunities.partition_point(|(end, _)| *end <= line_start);
+        let mandatory_index = opportunities[first..]
+            .iter()
+            .position(|(_, mandatory)| *mandatory)
+            .map(|offset| first + offset)
+            .unwrap_or(opportunities.len() - 1);
+        let mandatory_end = opportunities[mandatory_index].0;
+
+        let mut selected: Option<(usize, bool)> = None;
+        for (end, mandatory) in &opportunities[first..=mandatory_index] {
+            if *end <= line_start {
+                continue;
+            }
+            let visible = visible_text(para, line_start, *end);
+            if visible.is_empty() {
+                continue;
+            }
+            if measure(&visible) <= max_w {
+                selected = Some((*end, *mandatory));
             } else {
                 break;
             }
         }
-        // 单个 cluster 就超宽：强制放这一格，保证每轮都有进展。
-        if fit_end == line_start {
-            fit_end = line_start + 1;
-        }
 
-        let mut cut = fit_end;
-        // 只有"后面还有内容放不下"时才回退到最近空格；整段都放得下时
-        // 不能因为段中恰好有空格而人为切行。
-        if fit_end < cluster_count {
-            if let Some(space) = (line_start..fit_end)
-                .rev()
-                .find(|&index| &para[boundaries[index]..boundaries[index + 1]] == " ")
+        let (mut cut, _) = selected.unwrap_or_else(|| {
+            let start_cluster = boundary_at_or_before(&boundaries, line_start);
+            let end_cluster = boundary_at_or_before(&boundaries, mandatory_end);
+            let mut fit = start_cluster;
+            for (cluster, _boundary) in boundaries
+                .iter()
+                .enumerate()
+                .take(end_cluster + 1)
+                .skip(start_cluster + 1)
             {
-                cut = space + 1;
+                let candidate = visible_text(para, line_start, boundaries[cluster]);
+                if candidate.is_empty() || measure(&candidate) <= max_w {
+                    fit = cluster;
+                } else {
+                    break;
+                }
             }
-        }
+            if fit == start_cluster {
+                fit = (start_cluster + 1).min(cluster_count);
+            }
+            (boundaries[fit], false)
+        });
 
-        if cut < cluster_count {
-            // 下一行实际会跳过行首空格，因此禁则检查必须看跳过后的首个
-            // 非空格 cluster；行尾同理，`trim_end()` 会丢掉尾部空格。
+        if cut < para.len() && cut > line_start {
+            let start_cluster = boundary_at_or_before(&boundaries, line_start);
+            let cut_cluster = boundary_at_or_before(&boundaries, cut);
+            let limit_cluster = boundary_at_or_before(&boundaries, mandatory_end.max(cut));
             let starts_forbidden_after_skip = |index: usize| {
                 let mut actual = index;
                 while actual < cluster_count
-                    && &para[boundaries[actual]..boundaries[actual + 1]] == " "
+                    && para[boundaries[actual]..boundaries[actual + 1]]
+                        .chars()
+                        .all(char::is_whitespace)
                 {
                     actual += 1;
                 }
@@ -284,42 +442,163 @@ fn wrap_paragraph(
             };
             let ends_forbidden_before_trim = |index: usize| {
                 let mut actual = index;
-                while actual > line_start
-                    && &para[boundaries[actual]..boundaries[actual + 1]] == " "
+                while actual > start_cluster
+                    && para[boundaries[actual]..boundaries[actual + 1]]
+                        .chars()
+                        .all(char::is_whitespace)
                 {
                     actual -= 1;
                 }
-                actual >= line_start
+                actual >= start_cluster
                     && is_line_end_forbidden(&para[boundaries[actual]..boundaries[actual + 1]])
             };
+            let adjusted = adjust_kinsoku_boundary(
+                start_cluster,
+                cut_cluster,
+                limit_cluster,
+                starts_forbidden_after_skip,
+                ends_forbidden_before_trim,
+            );
+            if adjusted > start_cluster {
+                cut = boundaries[adjusted.min(cluster_count)];
+            }
+        }
+
+        if cut <= line_start {
+            let next_cluster = boundary_at_or_before(&boundaries, line_start) + 1;
+            cut = boundaries[next_cluster.min(cluster_count)];
+        }
+        let visible = visible_text(para, line_start, cut);
+        if visible.is_empty() {
+            // 切点只覆盖空白：不产出空行，继续从下一个非空白字符开始。
+            let cluster = next_non_space_cluster(para, &boundaries, cut);
+            if cluster >= cluster_count {
+                break;
+            }
+            line_start = boundaries[cluster];
+            continue;
+        }
+        out.push(WrappedLine {
+            text: visible.to_string(),
+            start: base + line_start,
+        });
+        let cluster = next_non_space_cluster(para, &boundaries, cut);
+        if cluster >= cluster_count {
+            break;
+        }
+        line_start = boundaries[cluster];
+    }
+}
+
+/// 纯字素簇折行（不利用 UAX #14 词边界）。
+fn wrap_paragraph_character(
+    para: &str,
+    base: usize,
+    max_w: f32,
+    measure: &impl Fn(&str) -> f32,
+    out: &mut Vec<WrappedLine>,
+) {
+    if para.trim().is_empty() {
+        out.push(WrappedLine {
+            text: String::new(),
+            start: base,
+        });
+        return;
+    }
+    let boundaries = crate::cluster::cluster_boundaries(para);
+    let cluster_count = boundaries.len() - 1;
+    let mut line_start = 0usize;
+    while line_start < cluster_count {
+        let mut fit = line_start;
+        for cluster in line_start + 1..=cluster_count {
+            let candidate = visible_text(para, boundaries[line_start], boundaries[cluster]);
+            if measure(&candidate) <= max_w || candidate.is_empty() {
+                fit = cluster;
+            } else {
+                break;
+            }
+        }
+        if fit == line_start {
+            fit = line_start + 1;
+        }
+        let mut cut = fit;
+        if cut > line_start && cut < cluster_count {
             cut = adjust_kinsoku_boundary(
                 line_start,
                 cut,
                 cluster_count,
-                starts_forbidden_after_skip,
-                ends_forbidden_before_trim,
+                |mut index| {
+                    while index < cluster_count
+                        && para[boundaries[index]..boundaries[index + 1]]
+                            .chars()
+                            .all(char::is_whitespace)
+                    {
+                        index += 1;
+                    }
+                    index < cluster_count
+                        && is_line_start_forbidden(&para[boundaries[index]..boundaries[index + 1]])
+                },
+                |mut index| {
+                    while index > line_start
+                        && para[boundaries[index]..boundaries[index + 1]]
+                            .chars()
+                            .all(char::is_whitespace)
+                    {
+                        index -= 1;
+                    }
+                    index >= line_start
+                        && is_line_end_forbidden(&para[boundaries[index]..boundaries[index + 1]])
+                },
             );
         }
-        // 防御：helper 只会在 `(line_start, limit]` 内返回；这里仍保证有进展。
         if cut <= line_start {
             cut = line_start + 1;
         }
-
-        out.push(WrappedLine {
-            text: para[line_byte_start..boundaries[cut]]
-                .trim_end()
-                .to_string(),
-            start: base + line_byte_start,
-        });
-
-        line_start = cut;
-        // 自动折行后的行首空格不单独成行，也不画在下一行开头。
-        while line_start < cluster_count {
-            if &para[boundaries[line_start]..boundaries[line_start + 1]] != " " {
-                break;
-            }
-            line_start += 1;
+        let visible = visible_text(para, boundaries[line_start], boundaries[cut]);
+        if visible.is_empty() {
+            line_start = next_non_space_cluster(para, &boundaries, boundaries[cut]);
+            continue;
         }
+        out.push(WrappedLine {
+            text: visible.to_string(),
+            start: base + boundaries[line_start],
+        });
+        line_start = next_non_space_cluster(para, &boundaries, boundaries[cut]);
+    }
+}
+
+fn apply_max_lines(
+    lines: &mut Vec<WrappedLine>,
+    max_w: f32,
+    measure: &impl Fn(&str) -> f32,
+    max_lines: Option<usize>,
+    ellipsis: bool,
+) {
+    let Some(limit) = max_lines.filter(|limit| *limit > 0) else {
+        return;
+    };
+    if lines.len() <= limit {
+        return;
+    }
+    lines.truncate(limit);
+    if !ellipsis {
+        return;
+    }
+    let Some(last) = lines.last_mut() else {
+        return;
+    };
+    let boundaries = crate::cluster::cluster_boundaries(&last.text);
+    let mut best = 0usize;
+    for &cluster in &boundaries {
+        let candidate = format!("{}…", &last.text[..cluster]);
+        if max_w.is_finite() && max_w > 0.0 && measure(&candidate) > max_w {
+            break;
+        }
+        best = cluster;
+    }
+    last.text.truncate(best);
+    if !last.text.ends_with('…') {
+        last.text.push('…');
     }
 }
 
@@ -562,5 +841,183 @@ mod tests {
             .join(" ");
         let strip = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
         assert_eq!(strip(&joined), strip(src));
+    }
+
+    #[test]
+    fn wrapper_options_support_character_no_wrap_and_ellipsis() {
+        let character = wrap_with_options(
+            "a b c",
+            16.0,
+            mono,
+            WrapOptions {
+                mode: WrapMode::Character,
+                ..WrapOptions::default()
+            },
+        );
+        assert_eq!(texts(&character), vec!["a", "b", "c"]);
+
+        let no_wrap = wrap_with_options(
+            "aa bb cc",
+            10.0,
+            mono,
+            WrapOptions {
+                mode: WrapMode::NoWrap,
+                ..WrapOptions::default()
+            },
+        );
+        assert_eq!(texts(&no_wrap), vec!["aa bb cc"]);
+
+        let ellipsized = wrap_with_options(
+            "alpha beta gamma",
+            60.0,
+            mono,
+            WrapOptions {
+                mode: WrapMode::Word,
+                max_lines: Some(1),
+                ellipsis: true,
+            },
+        );
+        assert_eq!(ellipsized.len(), 1);
+        assert_eq!(ellipsized[0].text, "alpha…");
+        assert!(mono(&ellipsized[0].text) <= 60.0);
+        assert_eq!(ellipsized[0].start, 0);
+    }
+
+    #[test]
+    fn soft_hyphen_creates_a_uax14_break_opportunity() {
+        let out = wrap("hy\u{00ad}phen", 45.0, mono);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].text, "hy-", "断行点必须显示可见连字符");
+        assert_eq!(out[1].text, "phen");
+        assert_eq!(out[1].start, 4, "下一行 start 指向 soft hyphen 之后");
+    }
+
+    #[test]
+    fn soft_hyphen_stays_invisible_when_no_break_happens() {
+        let out = wrap("hy\u{00ad}phen", 200.0, mono);
+        assert_eq!(texts(&out), vec!["hyphen"]);
+        assert_eq!(out[0].start, 0);
+    }
+
+    #[test]
+    fn soft_hyphen_break_accounts_for_visible_hyphen_width() {
+        // 每字符 10px；`hy-` = 30px、`phen` = 40px。宽度 40 时两行都应放得下；
+        // 若测量把 U+00AD 当成免费字符，断行候选会与实际绘制宽度脱节。
+        let out = wrap("hy\u{00ad}phen", 40.0, mono);
+        assert_eq!(texts(&out), vec!["hy-", "phen"]);
+        assert!(mono(&out[0].text) <= 40.0);
+    }
+
+    #[test]
+    fn leading_spaces_are_preserved_when_they_fit_with_content() {
+        for mode in [WrapMode::Word, WrapMode::Character] {
+            let out = wrap_with_options(
+                "  abc",
+                100.0,
+                mono,
+                WrapOptions {
+                    mode,
+                    ..WrapOptions::default()
+                },
+            );
+            assert_eq!(texts(&out), vec!["  abc"], "mode={mode:?}");
+            assert_eq!(out[0].start, 0, "mode={mode:?}");
+        }
+    }
+
+    #[test]
+    fn narrow_leading_spaces_do_not_create_empty_lines() {
+        for mode in [WrapMode::Word, WrapMode::Character] {
+            let out = wrap_with_options(
+                "  abc",
+                20.0,
+                mono,
+                WrapOptions {
+                    mode,
+                    ..WrapOptions::default()
+                },
+            );
+            assert!(
+                out.iter().all(|line| !line.text.is_empty()),
+                "mode={mode:?} 不应生成空行：{out:?}"
+            );
+            assert_eq!(
+                texts(&out).concat(),
+                "abc",
+                "mode={mode:?} 只裁掉无法与内容一起容纳的前导空格"
+            );
+            assert_eq!(out[0].start, 2, "mode={mode:?}");
+        }
+    }
+
+    #[test]
+    fn whitespace_only_paragraphs_own_one_empty_line_in_every_mode() {
+        for mode in [WrapMode::Word, WrapMode::Character, WrapMode::NoWrap] {
+            let out = wrap_with_options(
+                " \t\u{3000}",
+                50.0,
+                mono,
+                WrapOptions {
+                    mode,
+                    ..WrapOptions::default()
+                },
+            );
+            assert_eq!(out.len(), 1, "mode={mode:?}");
+            assert_eq!(out[0].text, "", "mode={mode:?}");
+        }
+    }
+
+    #[test]
+    fn trailing_unicode_whitespace_is_trimmed_in_every_mode() {
+        for mode in [WrapMode::Word, WrapMode::Character, WrapMode::NoWrap] {
+            let out = wrap_with_options(
+                "abc\u{3000}\u{00a0} ",
+                100.0,
+                mono,
+                WrapOptions {
+                    mode,
+                    ..WrapOptions::default()
+                },
+            );
+            assert_eq!(texts(&out), vec!["abc"], "mode={mode:?}");
+        }
+    }
+
+    #[test]
+    fn character_mode_respects_cjk_kinsoku() {
+        for text in ["中文，中文", "中《文", "「你好」"] {
+            let out = wrap_with_options(
+                text,
+                20.0,
+                mono,
+                WrapOptions {
+                    mode: WrapMode::Character,
+                    ..WrapOptions::default()
+                },
+            );
+            assert!(
+                out.iter()
+                    .all(|line| !line_starts_forbidden(line.text.trim_start())),
+                "{text:?} 在 Character 模式把收尾标点放到行首：{out:?}"
+            );
+            assert!(
+                out.iter()
+                    .all(|line| !line_ends_forbidden(line.text.trim_end())),
+                "{text:?} 在 Character 模式把开启标点留到行尾：{out:?}"
+            );
+            let joined: String = out.iter().map(|line| line.text.as_str()).collect();
+            assert_eq!(joined, text, "{text:?} 的 Character 折行必须无损");
+        }
+    }
+
+    #[test]
+    fn kinsoku_skips_intervening_whitespace() {
+        let out = wrap("中 ，中", 24.0, mono);
+        assert_eq!(texts(&out), vec!["中 ，", "中"]);
+        assert!(
+            out.iter()
+                .all(|line| !line_starts_forbidden(line.text.trim_start())),
+            "跳过空白后仍不得把收尾标点放到行首：{out:?}"
+        );
     }
 }

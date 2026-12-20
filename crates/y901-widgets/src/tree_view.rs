@@ -70,6 +70,8 @@ pub struct TreeView {
     roots: Vec<TreeItem>,
     /// 选中路径
     selected: Option<Vec<usize>>,
+    /// 指针悬停路径（只影响绘制；折叠/删除后自动清除）。
+    hovered: Option<Vec<usize>>,
     /// 用户输入改变选中路径时发出的命令（args = {"path": [usize...]}）。
     select_command: Option<y901_ui::Command>,
     /// 垂直滚动偏移（像素）
@@ -118,6 +120,7 @@ impl TreeView {
             label: String::new(),
             roots,
             selected: None,
+            hovered: None,
             select_command: None,
             scroll_offset: 0.0,
             // 初始值 = `scale = 1.0` 下的几何；真实值在 `measure()` 里按 DPI 写入。
@@ -176,6 +179,13 @@ impl TreeView {
         }
         let mut path = Vec::new();
         walk(&self.roots, 0, &mut path, &mut self.visible);
+        let hovered_visible = self
+            .hovered
+            .as_ref()
+            .is_some_and(|hovered| self.visible.iter().any(|(path, _)| path == hovered));
+        if !hovered_visible {
+            self.hovered = None;
+        }
         // **折叠/删节点后必须把滚动偏移夹回来**：否则 `scroll_offset` 仍指向
         // 已经不存在的行，`visible_range()` 的 `first.min(len)..last` 变成空区间 ——
         // 整个控件只画出背景，而且 `row_at()` 对所有像素返回 None，点击全失效。
@@ -362,6 +372,25 @@ impl TreeView {
                 }
                 self.selected = Some(path);
                 EventResult::Redraw
+            }
+            UiEvent::MouseMove { pos } => {
+                let next = self
+                    .row_at(*pos)
+                    .and_then(|i| self.visible.get(i))
+                    .map(|(path, _)| path.clone());
+                if self.hovered == next {
+                    EventResult::Ignored
+                } else {
+                    self.hovered = next;
+                    EventResult::Redraw
+                }
+            }
+            UiEvent::MouseLeave => {
+                if self.hovered.take().is_some() {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
             }
             UiEvent::Focus(focused) => {
                 let _ = focused;
@@ -645,6 +674,7 @@ impl Widget for TreeView {
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
         let normal = ctx.theme().style(Role::LIST, State::Normal);
         let selected = ctx.theme().style(Role::LIST, State::Selected);
+        let hovered = ctx.theme().style(Role::LIST, State::Hovered);
         let style = TextStyle::fg(normal.fg);
 
         // 只画可见范围内的行（虚拟化）。
@@ -660,6 +690,8 @@ impl Widget for TreeView {
             let is_sel = self.selected.as_ref() == Some(&path);
             if is_sel {
                 ctx.fill_rect(r, selected.bg);
+            } else if self.hovered.as_ref() == Some(&path) {
+                ctx.fill_rect(r, hovered.bg);
             }
 
             let x0 = r.x + depth as f32 * self.indent;
@@ -676,21 +708,23 @@ impl Widget for TreeView {
                 let cy = r.y + r.h * 0.5;
                 let cx = x0 + self.chevron * 0.5;
                 let color = normal.fg;
+                let unit = self.chevron / CHEVRON;
+                let thickness = unit.max(1.0);
                 for k in 0..5 {
-                    let w = 6.0 - k as f32 * 1.0;
+                    let w = (6.0 - k as f32) * unit;
                     let y = if expanded {
-                        cy - 3.0 + k as f32
+                        cy - 3.0 * unit + k as f32 * unit
                     } else {
                         // 收起：向右的三角
                         continue;
                     };
-                    ctx.fill_rect(Rect::new(cx - w * 0.5, y, w, 1.0), color);
+                    ctx.fill_rect(Rect::new(cx - w * 0.5, y, w, thickness), color);
                 }
                 if !expanded {
                     for k in 0..5 {
-                        let h = 6.0 - k as f32 * 1.0;
-                        let x = cx - 3.0 + k as f32;
-                        ctx.fill_rect(Rect::new(x, cy - h * 0.5, 1.0, h), color);
+                        let h = (6.0 - k as f32) * unit;
+                        let x = cx - 3.0 * unit + k as f32 * unit;
+                        ctx.fill_rect(Rect::new(x, cy - h * 0.5, thickness, h), color);
                     }
                 }
             }
@@ -771,6 +805,84 @@ mod tests {
         assert_eq!(t.visible_len(), 1, "折叠后只应剩父节点");
         let rows = t.visible_rows();
         assert_eq!(rows[0].1, 0, "父节点深度 0");
+    }
+
+    #[test]
+    fn hover_tracks_rows_clears_on_leave_and_collapse() {
+        use y901_ui::layout::LayoutCache;
+
+        let mut t = TreeView::new("t", two_level());
+        let mut cache = LayoutCache::new();
+        let m = soft();
+        t.measure(
+            &m,
+            Constraints::loose(Size::new(W as f32, H as f32)),
+            &mut cache,
+        );
+        t.arrange(Rect::new(0.0, 0.0, W as f32, H as f32), &m, &mut cache);
+        let mut ctx = EventCtx::new(None, Size::new(W as f32, H as f32));
+
+        let parent = Pos::new(40.0, ROW_H * 0.5);
+        let child = Pos::new(60.0, ROW_H * 1.5);
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::MouseMove { pos: parent }),
+            EventResult::Redraw
+        );
+        assert_eq!(t.hovered.as_deref(), Some(&[0usize][..]));
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::MouseMove { pos: parent }),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::MouseMove { pos: child }),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            t.hovered.as_deref(),
+            Some(&[0usize, 0usize][..]),
+            "hover 必须按路径跟踪，而不是固定首行"
+        );
+        assert_eq!(t.event(&mut ctx, &UiEvent::MouseLeave), EventResult::Redraw);
+        assert!(t.hovered.is_none());
+
+        let _ = t.event(&mut ctx, &UiEvent::MouseMove { pos: child });
+        assert_eq!(t.hovered.as_deref(), Some(&[0usize, 0usize][..]));
+        assert!(t.toggle_expanded(&[0]));
+        assert!(
+            t.hovered.is_none(),
+            "折叠后不可见行的 hover 必须清除，避免重建后悬停错误行"
+        );
+    }
+
+    #[test]
+    fn dpi_measure_scales_row_indent_and_chevron_together() {
+        use y901_ui::layout::LayoutCache;
+
+        struct Scaled(f32);
+        impl TextMetrics for Scaled {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 8.0 * self.0, 16.0 * self.0)
+            }
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0 * self.0
+            }
+            fn scale(&self) -> f32 {
+                self.0
+            }
+        }
+
+        let mut t = TreeView::new("t", two_level());
+        let mut cache = LayoutCache::new();
+        let metrics = Scaled(2.0);
+        let size = t.measure(
+            &metrics,
+            Constraints::loose(Size::new(400.0, 300.0)),
+            &mut cache,
+        );
+        t.arrange(Rect::from_size(size), &metrics, &mut cache);
+        assert_eq!(t.row_h, ROW_H * 2.0);
+        assert_eq!(t.indent, INDENT * 2.0);
+        assert_eq!(t.chevron, CHEVRON * 2.0);
     }
 
     #[test]

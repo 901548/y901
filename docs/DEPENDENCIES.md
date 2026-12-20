@@ -1,7 +1,10 @@
 # 依赖决策记录
 
 > 只记录**需要解释**的依赖。普通依赖见各 `Cargo.toml`。
-> 审计方式：`cargo audit` 与 `cargo deny check`。
+> 审计方式：CI 使用 `cargo deny --all-features check`（由 `deny.toml` 汇总
+> advisories、licenses、bans 与 sources）；有网络时辅以 `cargo audit`。两者
+> 都不只是“没有告警”：`deny.toml` 对已知的 6 条维护性公告逐条记录 ignore
+> 理由与重新评估条件。
 >
 > **2026-12-10 锁文件卫生**：根锁文件与 Workbench 锁文件已把已 yank 的
 > `serde 1.0.229` / `serde_core` / `serde_derive` 升到 `1.0.230`，
@@ -9,6 +12,26 @@
 > `deny.toml` 中已不存在的 `RUSTSEC-2017-0008` 豁免已删除；
 > `cargo deny --offline check` 输出 `advisories ok, bans ok, licenses ok,
 > sources ok`。在线 advisory DB 刷新仍受 GitHub 网络影响，发布前需重跑在线检查。
+
+## `fontdb 0.24.0` —— Linux 系统字体发现（仅 `y901-backend-x11`）
+
+**状态**：纯 Rust，MIT/Apache-2.0 兼容，当前在允许许可证集合内；不是 C/C++
+依赖。仅作为 `x86_64-unknown-linux-gnu` 目标的 `y901-backend-x11` 传递依赖
+出现，默认构建的 Windows/WASM 依赖图不包含它。
+
+**为什么引入**：P2.3 Linux FontLocator 需要枚举字形目录、解析 face collection
+与读取字体元数据。`fontdb` 使用 `ttf-parser` 而不是 FreeType/Fontconfig，并且
+在 manifest 中关闭默认 feature、只启用 `std` 与 `fs`，避免额外系统探测或
+`memmap` 路径。它还引入纯 Rust 的 `slotmap` 与 `tinyvec` 传递依赖。
+
+**当前边界**：`LinuxFontLocator` 是 `y901-backend-x11` 的私有模块，已接入
+X11 生产软后端的启动扫描与弹层/DPI 重建缓存路径，只构建请求字族与
+`FontPolicy` 回退字族的 catalog；目录构建失败时回退旧的
+`resolve_font_path` / `platform_fallback_paths` 路径。真实 Linux 桌面、
+系统字体热更新与跨平台 fallback 验收仍未完成。
+
+**重新评估条件**：升级 Rust MSRV、引入默认 feature（尤其是 fontconfig/C 绑定）、
+需要支持不可信远程字体文件，或 `fontdb` 出现实际安全公告时重新审计。
 
 ## `ttf-parser 0.25.1` —— unmaintained
 
@@ -123,6 +146,21 @@ shaping 只做字形映射，不执行字体里的 hinting 程序（`ttf-parser`
 
 ## 审计基线
 
+### 当前门禁（2026-12-19）
+
+```text
+cargo deny --offline --all-features check
+  → advisories ok, bans ok, licenses ok, sources ok
+  → exit code 0
+```
+
+`deny.toml` 的 `[graph] all-features = true` 强制把 `shaping`、`unix-atspi`、
+`windows-uia` 等可选依赖也纳入检查；6 条 ignore 与 §`ttf-parser`/`rustybuzz`/
+`zvariant` 的说明一一对应。该命令在离线状态使用本地 advisory 数据库，发布前
+仍应在可联网环境刷新数据库并重跑；不要把离线结果外推为“没有未来公告”。
+
+### 历史快照（2026-11-22，`cargo audit`）
+
 ```
 cargo audit            # 2026-11-22，portable-pty 升到 0.9.0 之后
   → 0 vulnerabilities
@@ -141,7 +179,8 @@ cargo audit            # 2026-11-22，portable-pty 升到 0.9.0 之后
 | `zvariant` / `zvariant_derive` / `zbus_names` | `accesskit_unix → zbus` | 否 —— 由 AccessKit 的 Linux 后端决定 |
 
 `cargo audit` 未安装时不能把审计当作通过；发布前必须显式安装并运行 ——
-"没审计"不等于"审计通过"。
+"没审计"不等于"审计通过"。该快照只记录当天的 `cargo audit` 输出；当前门禁以
+`cargo deny` + `deny.toml` 为准，详见 [SECURITY.md](../SECURITY.md)。
 
 ## `miniz_oxide` 双版本（`0.8.9` + `0.9.1`）
 

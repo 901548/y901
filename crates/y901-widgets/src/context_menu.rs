@@ -278,8 +278,16 @@ mod tests {
             .and_then(|m| m.item_rect_at(0))
             .expect("应能拿到菜单的第 0 项矩形");
 
+        let pos = Pos::new(item.x + item.w * 0.5, item.y + item.h * 0.5);
         tree.dispatch(&UiEvent::MouseDown {
-            pos: Pos::new(item.x + item.w * 0.5, item.y + item.h * 0.5),
+            pos,
+            button: MouseButton::Left,
+            modifiers: Default::default(),
+        });
+        assert_eq!(hits.get(), 0, "按下只建立按压态，不得提前提交");
+
+        tree.dispatch(&UiEvent::MouseUp {
+            pos,
             button: MouseButton::Left,
             modifiers: Default::default(),
         });

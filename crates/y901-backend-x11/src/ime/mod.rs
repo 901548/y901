@@ -43,8 +43,12 @@ pub trait ImeClient: Send {
     /// 是否真的接上了输入法（`NoIme` 恒为 false）。
     fn available(&self) -> bool;
 
-    /// 把按键交给输入法；返回 [`KeyOutcome::Consumed`] 时调用方不得再发 `KeyDown`。
-    fn filter_key(&mut self, keyval: u32, keycode: u32, state: u32) -> KeyOutcome;
+    /// 把按键交给输入法；返回 [`KeyOutcome::Consumed`] 时调用方不得再发
+    /// `KeyDown`/`KeyUp`。
+    ///
+    /// `pressed` 必须如实反映 X11 的 KeyPress/KeyRelease：IBus 引擎靠释放
+    /// 事件跟踪修饰键与切换键，只发按下会让状态卡住。
+    fn filter_key(&mut self, keyval: u32, keycode: u32, state: u32, pressed: bool) -> KeyOutcome;
 
     /// 告知输入法候选窗应该出现在哪里（输入框光标位置，屏幕坐标）。
     fn set_cursor_location(&mut self, x: i32, y: i32, w: i32, h: i32);
@@ -77,7 +81,13 @@ impl ImeClient for NoIme {
         false
     }
 
-    fn filter_key(&mut self, _keyval: u32, _keycode: u32, _state: u32) -> KeyOutcome {
+    fn filter_key(
+        &mut self,
+        _keyval: u32,
+        _keycode: u32,
+        _state: u32,
+        _pressed: bool,
+    ) -> KeyOutcome {
         KeyOutcome::Forward
     }
 
@@ -118,7 +128,8 @@ mod tests {
         let mut ime = NoIme;
         assert!(!ime.available());
         for kv in [0x61u32, 0x0d, 0x20, 0x1008ff] {
-            assert_eq!(ime.filter_key(kv, 0, 0), KeyOutcome::Forward);
+            assert_eq!(ime.filter_key(kv, 0, 0, true), KeyOutcome::Forward);
+            assert_eq!(ime.filter_key(kv, 0, 0, false), KeyOutcome::Forward);
         }
         assert!(ime.take_events().is_empty());
     }

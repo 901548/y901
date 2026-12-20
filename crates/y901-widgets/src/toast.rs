@@ -1038,7 +1038,6 @@ impl Widget for ToastQueue {
         let button_style = TextStyle::fg(button_fg);
         let border = ctx.theme().divider_color();
         let panel_bg = ctx.theme().style(Role::PANEL, State::Hovered).bg;
-        let focus_color = ctx.theme().style(Role::TEXT, State::Focused).fg;
         let focused_rect = self.focused_button_rect();
 
         ctx.push_clip(self.rect);
@@ -1091,7 +1090,7 @@ impl Widget for ToastQueue {
                 );
             }
             if let Some(rect) = focused_rect {
-                ctx.stroke_round_rect(rect, focus_color, 2.0 * scale, 5.0 * scale);
+                crate::style::paint_focus_ring(ctx, rect, 5.0 * scale);
             }
             ctx.pop_clip();
         }
@@ -1838,13 +1837,13 @@ mod tests {
         tree.node_as_mut::<ToastQueue>("toast")
             .expect("toast queue")
             .render(&mut recorder);
-        let focus_color = y901_ui::Theme::DARK.style(Role::TEXT, State::Focused).fg;
+        let focus_color = y901_ui::Theme::DARK.tokens().focus_ring.color;
         assert!(
             recorder
                 .fills
                 .iter()
                 .any(|(rect, color)| { *color == focus_color && rect_overlaps(*rect, target) }),
-            "当前 active_descendant 的按钮应收到可见焦点环"
+            "当前 active_descendant 的按钮应收到主题令牌色的可见焦点环"
         );
     }
 }

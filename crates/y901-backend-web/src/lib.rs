@@ -3,8 +3,11 @@
 //! 设计见 `docs/WASM.md`。**不依赖 `web-sys`**：需要的外部符号手写在 [`bindings`]，
 //! 避免 `web-sys` 的编译时间膨胀（决策 D6）。
 //!
-//! 阶段：**S1-a**。已有：手写绑定、`Present` 上屏、`WasmWindow` 的 `WindowBackend` 实现。
-//! 未做（S1-b）：`WasmRuntime::run` + rAF 循环 + `create_runtime()` 的 wasm 分支。
+//! 阶段：**S1-b 已完成基础闭环**——手写绑定、`Present` 上屏、`WasmWindow`、
+//! `WasmRuntime::run` + rAF 循环与 `create_runtime()` 的 wasm 分支均已接通。
+//! 浏览器真实设备/读屏器验收与平台限制见 `docs/WASM.md` 与 `docs/PLATFORMS.md`。
+
+#![deny(missing_docs)]
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -17,10 +20,11 @@ use y901_runtime::profile::{FrameMeta, FrameProfile};
 use y901_runtime::render_stats::{self, BackendKind, RenderStats, StageId};
 use y901_runtime::runtime::frame_step_with_stats;
 use y901_runtime::window::{RenderOutcome, WindowBackend};
-use y901_runtime::{Host, RawEvent};
+use y901_runtime::{Host, LifecycleEvent, RawEvent, WindowEvent};
 use y901_ui::tree::TabRoute;
 use y901_ui::{
-    DroppedFile, FocusError, Json, Key, Modifiers, MouseButton, Semantics, Size, UiEvent, UiTree,
+    DroppedFile, FocusError, Json, Key, Modifiers, PointerId, PointerKind, Pos, Semantics, Size,
+    UiEvent, UiTree,
 };
 
 thread_local! {
@@ -32,6 +36,12 @@ thread_local! {
 }
 
 const NODE_OWNER_ATTR: &str = "data-y901-ime-owner";
+
+/// 浏览器端字体引擎的**逻辑**基准字号（未乘 DPR）。
+///
+/// 引擎创建时必须传入物理字号（`logical × dpr`）；DPR 变化时也要用同一个逻辑
+/// 基准重新物理化，否则跨屏拖动或浏览器缩放后字号会停在旧 DPR。
+const WASM_BASE_FONT_SIZE_PX: f32 = 16.0;
 
 fn next_node_owner_token(instance_id: &str) -> String {
     let seq = NODE_OWNER_SEQ.with(|next| {
@@ -54,6 +64,7 @@ pub mod bindings;
 #[cfg(feature = "web-editable-mirror")]
 mod editable_mirror;
 pub mod font_engine;
+pub mod font_registry;
 pub mod frame;
 pub mod ime_binding;
 pub mod input;
@@ -73,6 +84,39 @@ pub use keys::{
 pub use present::Present;
 pub use web_clipboard::{get_text as clipboard_get_text, set_text as clipboard_set_text};
 
+/// 把浏览器媒体查询结果映射为 [`y901_ui::theme::SystemTheme`]。
+///
+/// `dark` / `forced_colors` 为 `None` 表示查询不可用，按浅色、非高对比度处理。
+pub fn system_theme_from_queries(
+    dark: Option<bool>,
+    forced_colors: Option<bool>,
+) -> y901_ui::theme::SystemTheme {
+    y901_ui::theme::SystemTheme {
+        dark: dark.unwrap_or(false),
+        high_contrast: forced_colors.unwrap_or(false),
+    }
+}
+
+/// 查询当前浏览器的主题与强制色彩偏好。
+///
+/// 仅在 wasm32 浏览器中实际读取 `prefers-color-scheme` 与 `forced-colors`；
+/// 其它目标或缺少 `window` 时退回浅色。
+pub fn system_theme() -> y901_ui::theme::SystemTheme {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(window) = bindings::global_window() {
+            let dark = window
+                .match_media("(prefers-color-scheme: dark)")
+                .map(|query| query.matches());
+            let forced_colors = window
+                .match_media("(forced-colors: active)")
+                .map(|query| query.matches());
+            return system_theme_from_queries(dark, forced_colors);
+        }
+    }
+    system_theme_from_queries(None, None)
+}
+
 /// 光标 CSS 是否需要重写：值相同、且优先级已经是 `important` 时跳过。
 ///
 /// **为什么重要**：鼠标在同一个控件上移动时，`cursor_at` 的结果逐帧不变；
@@ -88,18 +132,33 @@ fn cursor_needs_write(current: &str, priority: &str, target: &str) -> bool {
 /// 光标命中与 `Host::on_event` 派发，排队全部移动只会让输入延迟落后于真实指针。
 /// 只合并**队尾连续**的 `MouseMove`：若队列尾部已有按下/抬起/键盘事件，就保留
 /// 新事件在它后面，绝不改变与按钮操作的相对顺序。
-fn push_pointer_move(events: &Rc<RefCell<VecDeque<RawEvent>>>, x: f32, y: f32) {
+fn push_pointer_move(
+    events: &Rc<RefCell<VecDeque<RawEvent>>>,
+    pointer: PointerId,
+    kind: PointerKind,
+    x: f32,
+    y: f32,
+) {
     let mut queue = events.borrow_mut();
-    if let Some(RawEvent::MouseMove {
+    if let Some(RawEvent::PointerMove {
+        pointer: last_pointer,
+        kind: last_kind,
         x: last_x,
         y: last_y,
     }) = queue.back_mut()
     {
-        *last_x = x;
-        *last_y = y;
-        return;
+        if *last_pointer == pointer && *last_kind == kind {
+            *last_x = x;
+            *last_y = y;
+            return;
+        }
     }
-    queue.push_back(RawEvent::MouseMove { x, y });
+    queue.push_back(RawEvent::PointerMove {
+        pointer,
+        kind,
+        x,
+        y,
+    });
 }
 
 /// 把一次滚轮事件放进队列；同一位置、同一修饰键的连续滚轮累加 delta。
@@ -440,7 +499,22 @@ impl WasmState {
                 self.canvas.set_height(h);
                 let rebuilt = self.soft.resize(w, h);
                 // **DPI 变化会影响字号 ⇒ 布局缓存必须作废**（与换字体同理）。
+                //
+                // 引擎的基准字号在创建时已经物理化（`engine.size_px()` 是物理像素），
+                // 所以只写 `dpi_scale` 不会改变缺省字号的字形与行高：HiDPI 屏上
+                // 文字仍按 1x 尺寸绘制。这里必须用同一批已发布 face 按新 DPR
+                // 重建引擎；显式字体注册表仍持有原始 bytes / face index，因此
+                // 重建不会丢失资源身份或回退链。
                 self.soft.set_dpi_scale(dpr);
+                let scale_rebuild_failed = scale_changed
+                    && !crate::font_registry::rebuild_engine_for_scale(
+                        &mut self.soft,
+                        WASM_BASE_FONT_SIZE_PX,
+                    );
+                if scale_rebuild_failed {
+                    // 引擎重建失败时保留旧引擎；字号停留在旧 DPR 比崩溃/空白更安全，
+                    // 且失败原因已写入 console。
+                }
                 {
                     let WasmState { soft, tree, .. } = self;
                     if let Some(tree) = tree.as_mut() {
@@ -454,6 +528,13 @@ impl WasmState {
                 // **同步坐标钳制用的画布高度**（拉伸后必须更新，否则边缘处会钳错）。
                 self.canvas_h.set(h as f32);
                 self.dpr.set(dpr);
+                // 与 Win32/X11 同语义：字体引擎与软后端都已按新 DPR 生效后才上报。
+                // 重建失败时引擎仍停在旧 DPR，不能对外谎报 scale。
+                if scale_changed && !scale_rebuild_failed {
+                    self.events.borrow_mut().push_back(RawEvent::Window {
+                        event: WindowEvent::ScaleChanged(dpr),
+                    });
+                }
                 self.events
                     .borrow_mut()
                     .push_back(RawEvent::Resize { w, h });
@@ -564,6 +645,8 @@ pub struct RawEventCounters {
     pub mouse_down: u64,
     /// 指针抬起。
     pub mouse_up: u64,
+    /// 指针被取消（系统手势/设备断开）。
+    pub pointer_cancel: u64,
     /// 滚轮。
     pub wheel: u64,
     /// 文件拖放。
@@ -574,6 +657,10 @@ pub struct RawEventCounters {
     pub cursor: u64,
     /// 关窗请求。
     pub close: u64,
+    /// 窗口激活 / 失活 / 挂起 / 恢复等生命周期事件。
+    pub lifecycle: u64,
+    /// 窗口几何 / 状态 / 缩放变化。
+    pub window_events: u64,
     /// 最近一个事件的稳定英文名（尚无事件时为 `None`）。
     pub last_kind: Option<&'static str>,
 }
@@ -595,6 +682,22 @@ impl RawEventCounters {
                 RawEvent::MouseUp { .. } => {
                     self.mouse_up = self.mouse_up.saturating_add(1);
                     "mouse_up"
+                }
+                RawEvent::PointerMove { .. } => {
+                    self.mouse_move = self.mouse_move.saturating_add(1);
+                    "mouse_move"
+                }
+                RawEvent::PointerDown { .. } => {
+                    self.mouse_down = self.mouse_down.saturating_add(1);
+                    "mouse_down"
+                }
+                RawEvent::PointerUp { .. } => {
+                    self.mouse_up = self.mouse_up.saturating_add(1);
+                    "mouse_up"
+                }
+                RawEvent::PointerCancel { .. } => {
+                    self.pointer_cancel = self.pointer_cancel.saturating_add(1);
+                    "pointer_cancel"
                 }
                 RawEvent::Wheel { .. } => {
                     self.wheel = self.wheel.saturating_add(1);
@@ -642,6 +745,14 @@ impl RawEventCounters {
                     "close"
                 }
                 RawEvent::SessionEnd { .. } => "session_end",
+                RawEvent::Lifecycle { .. } => {
+                    self.lifecycle = self.lifecycle.saturating_add(1);
+                    "lifecycle"
+                }
+                RawEvent::Window { .. } => {
+                    self.window_events = self.window_events.saturating_add(1);
+                    "window"
+                }
             };
             self.last_kind = Some(kind);
         }
@@ -659,11 +770,14 @@ impl RawEventCounters {
         self.mouse_move = self.mouse_move.saturating_add(frame.mouse_move);
         self.mouse_down = self.mouse_down.saturating_add(frame.mouse_down);
         self.mouse_up = self.mouse_up.saturating_add(frame.mouse_up);
+        self.pointer_cancel = self.pointer_cancel.saturating_add(frame.pointer_cancel);
         self.wheel = self.wheel.saturating_add(frame.wheel);
         self.drop = self.drop.saturating_add(frame.drop);
         self.resize = self.resize.saturating_add(frame.resize);
         self.cursor = self.cursor.saturating_add(frame.cursor);
         self.close = self.close.saturating_add(frame.close);
+        self.lifecycle = self.lifecycle.saturating_add(frame.lifecycle);
+        self.window_events = self.window_events.saturating_add(frame.window_events);
         if frame.last_kind.is_some() {
             self.last_kind = frame.last_kind;
         }
@@ -682,11 +796,14 @@ impl RawEventCounters {
             .set("mouseMove", self.mouse_move)
             .set("mouseDown", self.mouse_down)
             .set("mouseUp", self.mouse_up)
+            .set("pointerCancel", self.pointer_cancel)
             .set("wheel", self.wheel)
             .set("drop", self.drop)
             .set("resize", self.resize)
             .set("cursor", self.cursor)
             .set("close", self.close)
+            .set("lifecycle", self.lifecycle)
+            .set("windowEvents", self.window_events)
             .set("lastKind", self.last_kind.unwrap_or(""))
     }
 }
@@ -913,6 +1030,12 @@ pub struct WasmState {
     /// 普通 `type=text` 会在 AXTree 暴露 IME 预编辑串。帧末同步一次即可覆盖
     /// 点击/Tab 造成的焦点变化。
     pub focus_sensitive: Rc<std::cell::Cell<bool>>,
+    /// 当前 IME 绑定世代。
+    ///
+    /// 焦点 owner、代理种类或敏感状态发生变化，以及 blur / 取消组字时推进。
+    /// 所有 DOM 监听器写入的 `RawEvent::Ime` 都携带该世代；`WasmWindow`
+    /// 据此拒绝跨焦点迟到事件，避免旧字段的提交串落到新控件。
+    pub ime_epoch: Rc<std::cell::Cell<u64>>,
     /// 隐藏 IME 当前绑定的框架焦点身份。
     ///
     /// 只跟踪布尔敏感态不够：敏感字段 A 切到敏感字段 B 时 `password` → `password`
@@ -1026,6 +1149,8 @@ pub struct WasmWindow<'a> {
     pub events: &'a Rc<RefCell<VecDeque<RawEvent>>>,
     /// 本实例的 Fullscreen 异步错误槽。
     pub fullscreen_error: &'a FullscreenErrorSlot,
+    /// 当前 IME 绑定世代（与 DOM 监听器共享）。
+    pub ime_epoch: &'a Cell<u64>,
 }
 
 fn apply_web_window_attributes(attributes: y901_runtime::WindowAttributes) -> Result<(), String> {
@@ -1047,6 +1172,10 @@ impl WindowBackend for WasmWindow<'_> {
         // 这一差异已写进 `docs/WASM.md`。
         let drained: Vec<RawEvent> = self.events.borrow_mut().drain(..).collect();
         Some(drained)
+    }
+
+    fn ime_event_is_current(&self, epoch: u64) -> bool {
+        ime_epoch_is_current(self.ime_epoch.get(), epoch)
     }
 
     fn viewport(&self) -> (u32, u32) {
@@ -1287,6 +1416,7 @@ impl WasmState {
             ime_textarea: None,
             ime_multiline_id,
             focus_sensitive: Rc::new(std::cell::Cell::new(false)),
+            ime_epoch: Rc::new(std::cell::Cell::new(1)),
             ime_focus_id: Rc::new(RefCell::new(None)),
             ime_last_committed: Rc::new(RefCell::new(String::new())),
             pending_ime_edit: Rc::new(RefCell::new(None)),
@@ -1464,6 +1594,63 @@ fn clear_ime_echo_for_focus_change(
     }
     last_committed.borrow_mut().clear();
     true
+}
+
+/// Advance an IME binding epoch without ever producing the unversioned `0`.
+fn next_ime_epoch(current: u64) -> u64 {
+    let next = current.wrapping_add(1);
+    if next == 0 {
+        1
+    } else {
+        next
+    }
+}
+
+/// Advance the shared IME binding epoch and return the new value.
+fn advance_ime_epoch(epoch: &Cell<u64>) -> u64 {
+    let next = next_ime_epoch(epoch.get());
+    epoch.set(next);
+    next
+}
+
+/// Whether an IME event epoch is acceptable for the current binding.
+///
+/// `0` is the legacy unversioned convention used by tests and old paths; the
+/// runtime already treats it as accepted, while versioned events must match
+/// the live binding.
+fn ime_epoch_is_current(current: u64, epoch: u64) -> bool {
+    epoch == 0 || epoch == current
+}
+
+#[cfg(test)]
+mod ime_epoch_tests {
+    use super::{advance_ime_epoch, ime_epoch_is_current, next_ime_epoch};
+    use std::cell::Cell;
+
+    #[test]
+    fn next_epoch_never_returns_the_unversioned_zero() {
+        assert_eq!(next_ime_epoch(0), 1);
+        assert_eq!(next_ime_epoch(1), 2);
+        assert_eq!(next_ime_epoch(u64::MAX), 1);
+    }
+
+    #[test]
+    fn advancing_the_shared_cell_invalidates_the_previous_epoch() {
+        let epoch = Cell::new(1);
+        let next = advance_ime_epoch(&epoch);
+        assert_eq!(next, 2);
+        assert_eq!(epoch.get(), 2);
+        assert!(!ime_epoch_is_current(epoch.get(), 1));
+        assert!(ime_epoch_is_current(epoch.get(), 2));
+    }
+
+    #[test]
+    fn epoch_gate_keeps_legacy_zero_but_rejects_stale_versions() {
+        assert!(ime_epoch_is_current(7, 0));
+        assert!(ime_epoch_is_current(7, 7));
+        assert!(!ime_epoch_is_current(7, 6));
+        assert!(!ime_epoch_is_current(7, 8));
+    }
 }
 
 fn semantic_prop<'a>(semantics: &'a Semantics, key: &str) -> Option<&'a str> {
@@ -1747,6 +1934,7 @@ struct EditableMirrorBridge<'a> {
     value_proxy: &'a Cell<bool>,
     proxy_kind: &'a Cell<crate::ime_binding::ProxyKind>,
     last_mirror: &'a RefCell<Option<bindings::Element>>,
+    ime_epoch: &'a Cell<u64>,
 }
 
 #[cfg(feature = "web-editable-mirror")]
@@ -1756,6 +1944,7 @@ fn leave_editable_mirror(
     owner: &str,
     previous: &bindings::Element,
 ) {
+    advance_ime_epoch(bridge.ime_epoch);
     let input_element: Option<&bindings::Element> = bridge.input.map(|value| value.unchecked_ref());
     let textarea_element: Option<&bindings::Element> =
         bridge.textarea.map(|value| value.unchecked_ref());
@@ -1927,11 +2116,11 @@ fn sync_editable_mirror(
         }
         changed
     };
-    if focus_changed
-        || previous
-            .as_ref()
-            .is_some_and(|previous| !previous.is_same_node(&target))
-    {
+    let mirror_changed = previous
+        .as_ref()
+        .map_or(true, |previous| !previous.is_same_node(&target));
+    if focus_changed || mirror_changed {
+        advance_ime_epoch(bridge.ime_epoch);
         bridge.composing.set(false);
         bridge.last_committed.borrow_mut().clear();
     }
@@ -1996,6 +2185,7 @@ fn apply_pending_ime_edit(tree: &mut UiTree, pending: &RefCell<Option<PendingIme
 
 /// Shared cells the DOM bridge needs while the UI tree is mutably borrowed.
 struct ImeDomBridge<'a> {
+    canvas: &'a bindings::HtmlCanvasElement,
     input: Option<&'a JsValue>,
     textarea: Option<&'a JsValue>,
     focus_sensitive: &'a Cell<bool>,
@@ -2004,6 +2194,95 @@ struct ImeDomBridge<'a> {
     composing: &'a Cell<bool>,
     value_proxy: &'a Cell<bool>,
     proxy_kind: &'a Cell<crate::ime_binding::ProxyKind>,
+    ime_epoch: &'a Cell<u64>,
+    dpr: f32,
+}
+
+/// 把插入符锚点（画布内**设备像素**）换算成隐藏 IME 代理的视口 CSS 坐标。
+///
+/// 隐藏代理使用 `position: fixed`，`left/top` 是视口 CSS 像素；而
+/// [`UiTree::focused_ime_anchor`] 返回的是画布客户区设备像素。因此既要除以
+/// `devicePixelRatio`，也要加上画布自身的视口偏移 —— 画布不在页面左上角时
+/// 少加这一项会让候选窗整体偏到左上。
+///
+/// 非有限输入返回 `None`：NaN/Inf 写进 `style.left` 会被浏览器静默丢弃，
+/// 但随后读取 `getPropertyValue` 又会得到空串，导致每帧重复写入；
+/// 直接跳过本帧更安全。`dpr` 非有限或 `<= 0` 时退化为 `1.0`，
+/// 与 [`WasmState::dpr`] 的规整口径一致。
+fn ime_proxy_viewport_position(
+    canvas_left: f64,
+    canvas_top: f64,
+    dpr: f32,
+    anchor: Pos,
+) -> Option<(f64, f64)> {
+    if !canvas_left.is_finite() || !canvas_top.is_finite() {
+        return None;
+    }
+    let anchor_x = f64::from(anchor.x);
+    let anchor_y = f64::from(anchor.y);
+    if !anchor_x.is_finite() || !anchor_y.is_finite() {
+        return None;
+    }
+    let dpr = if dpr.is_finite() && dpr > 0.0 {
+        f64::from(dpr)
+    } else {
+        1.0
+    };
+    let left = canvas_left + anchor_x / dpr;
+    let top = canvas_top + anchor_y / dpr;
+    if left.is_finite() && top.is_finite() {
+        Some((left, top))
+    } else {
+        None
+    }
+}
+
+/// 单条 CSS 长度值；`px` 是 IME 代理唯一的长度单位。
+fn ime_proxy_css_px(value: f64) -> String {
+    format!("{value}px")
+}
+
+/// 只在值确实变化时写 `style.left/top`，避免每帧触发一次样式失效。
+fn set_ime_proxy_position(element: &bindings::Element, left: f64, top: f64) {
+    let style = element.style();
+    let left = ime_proxy_css_px(left);
+    let top = ime_proxy_css_px(top);
+    if style.get_property_value("left") != left {
+        style.set_property("left", &left);
+    }
+    if style.get_property_value("top") != top {
+        style.set_property("top", &top);
+    }
+}
+
+/// 让当前活跃的隐藏 IME 代理跟随框架插入符。
+///
+/// 组字期间也要定位：候选窗由浏览器绘制，位置只取决于代理元素，
+/// 不取决于 Rust 侧是否回写 value/selection。
+fn position_ime_proxy(
+    tree: &UiTree,
+    canvas: &bindings::HtmlCanvasElement,
+    input: &bindings::HtmlInputElement,
+    textarea: Option<&bindings::HtmlTextAreaElement>,
+    kind: crate::ime_binding::ProxyKind,
+    dpr: f32,
+) {
+    let Some(anchor) = tree.focused_ime_anchor() else {
+        return;
+    };
+    let rect = canvas.bounding_client_rect();
+    let Some((left, top)) = ime_proxy_viewport_position(rect.left(), rect.top(), dpr, anchor)
+    else {
+        return;
+    };
+    let element: &bindings::Element = match kind {
+        crate::ime_binding::ProxyKind::TextArea => match textarea {
+            Some(textarea) => textarea.unchecked_ref(),
+            None => return,
+        },
+        _ => input.unchecked_ref(),
+    };
+    set_ime_proxy_position(element, left, top);
 }
 
 /// Keep the hidden IME input aligned with framework focus, value and selection.
@@ -2022,7 +2301,7 @@ fn sync_ime_bridge(tree: &UiTree, bridge: ImeDomBridge<'_>, refresh: bool) {
     let focus_id = tree.focus();
     let sensitive = focused_control_is_sensitive(tree);
     let previous_sensitive = bridge.focus_sensitive.replace(sensitive);
-    let needs_clear = {
+    let (needs_clear, focus_changed) = {
         let mut last_focus = bridge.focus_id.borrow_mut();
         let focus_changed =
             clear_ime_echo_for_focus_change(last_focus.as_deref(), focus_id, bridge.last_committed);
@@ -2035,7 +2314,7 @@ fn sync_ime_bridge(tree: &UiTree, bridge: ImeDomBridge<'_>, refresh: bool) {
         if focus_changed {
             *last_focus = focus_id.map(str::to_string);
         }
-        needs_clear
+        (needs_clear, focus_changed)
     };
 
     let snapshot = if sensitive {
@@ -2051,6 +2330,20 @@ fn sync_ime_bridge(tree: &UiTree, bridge: ImeDomBridge<'_>, refresh: bool) {
     let active_proxy = snapshot.is_some();
     let was_proxy = bridge.value_proxy.replace(active_proxy);
     let previous_kind = bridge.proxy_kind.get();
+    let active_kind = if sensitive {
+        crate::ime_binding::ProxyKind::Input
+    } else {
+        target_kind
+    };
+    let binding_changed = focus_changed
+        || previous_sensitive != sensitive
+        || previous_kind != active_kind
+        || was_proxy != active_proxy;
+    if binding_changed {
+        advance_ime_epoch(bridge.ime_epoch);
+        bridge.composing.set(false);
+        bridge.last_committed.borrow_mut().clear();
+    }
 
     let Some(input_js) = bridge.input else {
         bridge.value_proxy.set(false);
@@ -2059,6 +2352,17 @@ fn sync_ime_bridge(tree: &UiTree, bridge: ImeDomBridge<'_>, refresh: bool) {
     let input: &bindings::HtmlInputElement = input_js.unchecked_ref();
     let textarea: Option<&bindings::HtmlTextAreaElement> =
         bridge.textarea.map(|value| value.unchecked_ref());
+
+    // 候选窗锚点跟随插入符。敏感控件与普通控件都走隐藏代理，
+    // 只是 value 镜像策略不同；位置计算与敏感性无关。
+    position_ime_proxy(
+        tree,
+        bridge.canvas,
+        input,
+        textarea,
+        active_kind,
+        bridge.dpr,
+    );
 
     let set_hidden = |active: crate::ime_binding::ProxyKind| {
         let input_hidden = active == crate::ime_binding::ProxyKind::TextArea;
@@ -2461,12 +2765,14 @@ fn frame_once(
         ime_input,
         ime_textarea,
         focus_sensitive,
+        ime_epoch,
         ime_focus_id,
         ime_last_committed,
         pending_ime_edit,
         ime_composing,
         ime_value_proxy,
         ime_proxy_kind,
+        dpr,
         pending_tab_steps,
         aria,
         aria_doc,
@@ -2485,12 +2791,14 @@ fn frame_once(
         ime_input,
         ime_textarea,
         focus_sensitive,
+        ime_epoch,
         ime_focus_id,
         ime_last_committed,
         pending_ime_edit,
         ime_composing,
         ime_value_proxy,
         ime_proxy_kind,
+        dpr,
         pending_tab_steps,
         ..
     } = state;
@@ -2506,6 +2814,7 @@ fn frame_once(
         canvas,
         events: &*events,
         fullscreen_error,
+        ime_epoch: ime_epoch.as_ref(),
     };
     let evs = window.wait_events(0).unwrap_or_default();
     let mut input = RawEventCounters::default();
@@ -2537,6 +2846,7 @@ fn frame_once(
                     value_proxy: ime_value_proxy.as_ref(),
                     proxy_kind: ime_proxy_kind.as_ref(),
                     last_mirror: &ime_editable_last,
+                    ime_epoch: ime_epoch.as_ref(),
                 },
                 &editable_owner,
             )
@@ -2550,6 +2860,7 @@ fn frame_once(
         sync_ime_bridge(
             tree,
             ImeDomBridge {
+                canvas,
                 input: ime_input.as_ref(),
                 textarea: ime_textarea.as_ref(),
                 focus_sensitive: focus_sensitive.as_ref(),
@@ -2558,6 +2869,8 @@ fn frame_once(
                 composing: ime_composing.as_ref(),
                 value_proxy: ime_value_proxy.as_ref(),
                 proxy_kind: ime_proxy_kind.as_ref(),
+                ime_epoch: ime_epoch.as_ref(),
+                dpr: dpr.get(),
             },
             refresh_ime,
         );
@@ -3119,6 +3432,22 @@ fn global_window_target() -> bindings::EventTarget {
     win_js.unchecked_into()
 }
 
+/// 在独立状态轴上做去重，并在真实转换时产出一个生命周期事件。
+fn lifecycle_event_transition(
+    state: &Cell<bool>,
+    next: bool,
+    when_true: LifecycleEvent,
+    when_false: LifecycleEvent,
+) -> Option<RawEvent> {
+    if state.get() == next {
+        return None;
+    }
+    state.set(next);
+    Some(RawEvent::Lifecycle {
+        event: if next { when_true } else { when_false },
+    })
+}
+
 /// 当前焦点元素的 `id`（`None` = 无焦点）。
 /// **P1/P2：挂鼠标、滚轮与键盘监听器**。
 ///
@@ -3158,6 +3487,9 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     // wasm-bindgen 的外部类型本身就是 `JsValue` 的包装；clippy 提示这里无需 `.into()`。
     let canvas_js: JsValue = state.canvas.clone();
     let events = Rc::clone(&state.events);
+    // 两条独立生命周期轴：window focus/blur 管 active，visibilitychange 管 suspended。
+    let lifecycle_active = Rc::new(Cell::new(true));
+    let lifecycle_suspended = Rc::new(Cell::new(false));
     // Tab 出口从 canvas 放行一次：keydown 里先 `canvas.focus()`，随后浏览器
     // 的默认动作继续移动焦点；canvas focus 监听器看到这一位时不能又把焦点
     // 抢回隐藏代理。除了 Tab 出口，任何其他 canvas 获焦都应按当前代理转交。
@@ -3177,6 +3509,8 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     let ime_composing = Rc::clone(&state.ime_composing);
     let ime_value_proxy = Rc::clone(&state.ime_value_proxy);
     let ime_focus_id = Rc::clone(&state.ime_focus_id);
+    let ime_epoch = Rc::clone(&state.ime_epoch);
+    let ime_composition_epoch = Rc::new(Cell::new(0u64));
     #[cfg(feature = "web-editable-mirror")]
     let editable_owner: Option<String> = Some(state.ime_owner_token.clone());
     #[cfg(not(feature = "web-editable-mirror"))]
@@ -3311,24 +3645,24 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     //    `mouse*` 在触摸上只有兼容事件，且拖拽会被浏览器当成滚动手势吞掉
     //    （配合 canvas 的 CSS `touch-action: none`）。
     // 3. **`pointercancel`**：触摸时系统手势介入（下拉刷新、侧滑返回）会发它而不是
-    //    `pointerup`。不处理就会留下永久拖拽态 —— 收到即补一个 `MouseUp`。
+    //    `pointerup`。不处理就会留下永久拖拽态 —— 转为 `RawEvent::PointerCancel`，
+    //    由树清掉该指针捕获并通知 `pointer_capture_lost`，不把取消误判为点击完成。
     //
     // 兼容性：所有现代浏览器（Chrome 55+ / Safari 13+ / Firefox 59+）都支持；
     // T3 的定位是"demo/reach"，不背 IE 的包袱。
 
     // **当前按住的指针 id**（`None` = 没按住）。三处共用：down 设、move/up/cancel 读。
     let pointer_id: Rc<std::cell::Cell<Option<i32>>> = Rc::new(std::cell::Cell::new(None));
-    // **按下时的坐标与按钮**。`pointercancel` 不保证带最后一次 move，
-    // 必须用它补 MouseUp；否则按下后系统手势直接取消会留下永久拖拽态。
-    type PressOrigin = (f32, f32, MouseButton, y901_ui::Modifiers);
+    // **按下时的坐标**。`pointercancel` 不保证带最后一次 move，
+    // 取消事件用它作为最后已知位置。
+    type PressOrigin = (f32, f32);
     let press_origin: Rc<std::cell::Cell<Option<PressOrigin>>> =
         Rc::new(std::cell::Cell::new(None));
     // **非主指针**（第二根及以后的手指 / 笔）。
     //
-    // 框架的输入模型仍只有一套鼠标事件，不能同时表达两个独立指针。以前第二根手指
-    // 按下会覆盖 `pointer_id`，并再发一次 `MouseDown`；任意一根手指抬起又会清掉主指针，
-    // 把单指拖拽变成“第二根手指一碰就断”。这里明确选择：只让第一根手指驱动框架，
-    // 其余指针在 DOM 层被忽略，直到它们自己抬起/取消。
+    // 树已支持按 `PointerId` 区分多指针；DOM 层目前仍只让第一根指针驱动框架，
+    // 避免多指触摸改变现有单指交互。其他指针按下只做 DOM 捕获与登记，直到它们
+    // 自己抬起/取消，防止同一 pointerId 复用后被误判为忽略。
     //
     // 这不是完整的多指手势（缩放/旋转仍不提供），但能保证**多指触摸不会破坏单指交互**。
     let ignored_pointers: Rc<RefCell<Vec<i32>>> = Rc::new(RefCell::new(Vec::new()));
@@ -3370,9 +3704,11 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                 me.offset_x() as f32,
                 me.offset_y() as f32,
             );
+            let kind = keys::pointer_kind_from_dom(&pe.pointer_type());
+            let pointer = keys::pointer_id_from_dom(id);
             // **记下待处理的光标位置**：命中测试需要 `tree`，回调里拿不到。
             cursor_for.set(Some((mx, my)));
-            push_pointer_move(&evs, mx, my);
+            push_pointer_move(&evs, pointer, kind, mx, my);
         });
         let target: bindings::EventTarget = canvas_js.clone().unchecked_into();
         target.add_event_listener("pointermove", &handler);
@@ -3411,8 +3747,10 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             };
             let pe: &bindings::PointerEvent = val.unchecked_ref();
             let id = pe.pointer_id();
+            let kind = keys::pointer_kind_from_dom(&pe.pointer_type());
+            let pointer = keys::pointer_id_from_dom(id);
             // 已有一根主指针按住：后续手指只登记、不派发、不抢焦点。
-            // 主指针自己重复 down（少见）也直接丢弃，避免重复 MouseDown。
+            // 主指针自己重复 down（少见）也直接丢弃，避免重复 PointerDown。
             if let Some(active) = pointer_cell.get() {
                 if active != id {
                     // 第二根手指也必须捕获：否则它在画布外抬起时收不到
@@ -3447,8 +3785,10 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             );
             let mods =
                 keys::mods_from_event(me.ctrl_key(), me.shift_key(), me.alt_key(), me.meta_key());
-            press_origin_for.set(Some((px, py, button, mods)));
-            evs.borrow_mut().push_back(RawEvent::MouseDown {
+            press_origin_for.set(Some((px, py)));
+            evs.borrow_mut().push_back(RawEvent::PointerDown {
+                pointer,
+                kind,
                 x: px,
                 y: py,
                 button,
@@ -3517,6 +3857,8 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             };
             let pe: &bindings::PointerEvent = val.unchecked_ref();
             let id = pe.pointer_id();
+            let kind = keys::pointer_kind_from_dom(&pe.pointer_type());
+            let pointer = keys::pointer_id_from_dom(id);
             // 只认主指针。第二根手指的 up 只把登记项删掉，不能清空主指针状态。
             if pointer_cell.get() != Some(id) {
                 let mut ignored = ignored_for.borrow_mut();
@@ -3538,7 +3880,9 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             );
             let mods =
                 keys::mods_from_event(me.ctrl_key(), me.shift_key(), me.alt_key(), me.meta_key());
-            evs.borrow_mut().push_back(RawEvent::MouseUp {
+            evs.borrow_mut().push_back(RawEvent::PointerUp {
+                pointer,
+                kind,
                 x: px,
                 y: py,
                 button,
@@ -3556,10 +3900,9 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
 
     // ---- pointercancel：系统手势抢走了这次触摸 ----
     //
-    // **必须补一个 `MouseUp`**：这条路径上浏览器**不会**再发 `pointerup`，
-    // 框架若收不到抬起事件，控件会永久停在拖拽态（与 Win32 丢 `WM_*BUTTONUP`
-    // 是同一类故障）。位置取最后一次已知的光标位置，按钮一律按左键收尾 ——
-    // 触摸没有"按键"语义，能用左键把状态清干净就够了。
+    // 这条路径上浏览器**不会**再发 `pointerup`。发 `RawEvent::PointerCancel`
+    // 而不是合成 `MouseUp`：树会清掉该指针的捕获并通知捕获持有者
+    // `pointer_capture_lost`，既不会留下永久拖拽态，也不会把取消误判为点击。
     {
         let evs = Rc::clone(&events);
         let press_origin_for = Rc::clone(&press_origin);
@@ -3569,6 +3912,8 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
             let pe: &bindings::PointerEvent = val.unchecked_ref();
             let id = pe.pointer_id();
+            let kind = keys::pointer_kind_from_dom(&pe.pointer_type());
+            let pointer = keys::pointer_id_from_dom(id);
             if pointer_cell.get() != Some(id) {
                 let mut ignored = ignored_for.borrow_mut();
                 if let Some(pos) = ignored.iter().position(|p| *p == id) {
@@ -3579,10 +3924,13 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             let canvas: &bindings::HtmlCanvasElement = capture_for.unchecked_ref();
             let _ = canvas.release_pointer_capture(id);
             pointer_cell.set(None);
-            if let Some((x, y, button, mods)) = press_origin_for.take() {
-                evs.borrow_mut()
-                    .push_back(RawEvent::MouseUp { x, y, button, mods });
-            }
+            let (x, y) = press_origin_for.take().unwrap_or((0.0, 0.0));
+            evs.borrow_mut().push_back(RawEvent::PointerCancel {
+                pointer,
+                kind,
+                x,
+                y,
+            });
         });
         let target: bindings::EventTarget = canvas_js.clone().unchecked_into();
         target.add_event_listener("pointercancel", &handler);
@@ -3925,6 +4273,8 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             let composing_for = Rc::clone(&ime_composing);
             let value_proxy_for = Rc::clone(&ime_value_proxy);
             let editable_owner_for = editable_owner.clone();
+            let epoch_for = Rc::clone(&ime_epoch);
+            let composition_for = Rc::clone(&ime_composition_epoch);
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
                 let Some(kind) = active_ime_proxy_kind(
                     &ime_for,
@@ -3934,6 +4284,8 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                     return; // 组字发在别的输入框上：不归我们
                 };
                 composing_for.set(true);
+                let epoch = epoch_for.get();
+                composition_for.set(epoch);
                 // 全文代理必须保留完整正文，让输入法在原文基础上组字；
                 // 敏感/旧路径仍清空 value，避免候选串留下明文。
                 if !value_proxy_for.get() {
@@ -3946,7 +4298,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                 evs.borrow_mut().push_back(RawEvent::Ime {
                     text: String::new(),
                     composition: true,
-                    epoch: 0,
+                    epoch,
                 });
             });
             let target: bindings::EventTarget = global_window_target();
@@ -3963,6 +4315,9 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             let ime_for = clone_element(input_element);
             let ime_textarea_for = textarea_element.as_ref().map(clone_element);
             let editable_owner_for = editable_owner.clone();
+            let composing_for = Rc::clone(&ime_composing);
+            let epoch_for = Rc::clone(&ime_epoch);
+            let composition_for = Rc::clone(&ime_composition_epoch);
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
                 if active_ime_proxy_kind(
                     &ime_for,
@@ -3973,11 +4328,19 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                 {
                     return;
                 }
+                if !composing_for.get() {
+                    return;
+                }
+                let epoch = epoch_for.get();
+                let token = composition_for.get();
+                if token != 0 && token != epoch {
+                    return;
+                }
                 let ce: &bindings::CompositionEvent = val.unchecked_ref();
                 evs.borrow_mut().push_back(RawEvent::Ime {
                     text: ce.data(),
                     composition: true,
-                    epoch: 0,
+                    epoch,
                 });
             });
             let target: bindings::EventTarget = global_window_target();
@@ -4001,6 +4364,8 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             let composing_for = Rc::clone(&ime_composing);
             let value_proxy_for = Rc::clone(&ime_value_proxy);
             let editable_owner_for = editable_owner.clone();
+            let epoch_for = Rc::clone(&ime_epoch);
+            let composition_for = Rc::clone(&ime_composition_epoch);
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
                 let Some(kind) = active_ime_proxy_kind(
                     &ime_for,
@@ -4009,7 +4374,14 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                 ) else {
                     return; // 组字发在别的输入框上：不归我们
                 };
-                composing_for.set(false);
+                let was_composing = composing_for.replace(false);
+                let token = composition_for.replace(0);
+                let current_epoch = epoch_for.get();
+                if token != 0 && token != current_epoch {
+                    last_for.borrow_mut().clear();
+                    return;
+                }
+                let epoch = if token == 0 { current_epoch } else { token };
                 let ce: &bindings::CompositionEvent = val.unchecked_ref();
                 if value_proxy_for.get() {
                     #[cfg(feature = "web-editable-mirror")]
@@ -4044,10 +4416,21 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                     evs.borrow_mut().push_back(RawEvent::Ime {
                         text,
                         composition: false,
-                        epoch: 0,
+                        epoch,
                     });
                 } else {
                     last_for.borrow_mut().clear();
+                    if was_composing {
+                        // 取消组字：浏览器以空 `compositionend` 结束，但控件侧
+                        // 的 `preedit` 只有收到空 `Compose` 才会清空。漏掉这一条
+                        // 会让已取消的拼音串继续画在插入符处。
+                        let cancel_epoch = advance_ime_epoch(&epoch_for);
+                        evs.borrow_mut().push_back(RawEvent::Ime {
+                            text: String::new(),
+                            composition: true,
+                            epoch: cancel_epoch,
+                        });
+                    }
                 }
             });
             let target: bindings::EventTarget = global_window_target();
@@ -4075,6 +4458,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             let focus_for = Rc::clone(&ime_focus_id);
             let value_proxy_for = Rc::clone(&ime_value_proxy);
             let editable_owner_for = editable_owner.clone();
+            let epoch_for = Rc::clone(&ime_epoch);
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
                 let Some(kind) = active_ime_proxy_kind(
                     &ime_for,
@@ -4132,7 +4516,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                 evs.borrow_mut().push_back(RawEvent::Ime {
                     text,
                     composition: false,
-                    epoch: 0,
+                    epoch: epoch_for.get(),
                 });
             });
             let target: bindings::EventTarget = global_window_target();
@@ -4175,10 +4559,22 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         if let Some(owner) = editable_owner.clone() {
             let last_for = Rc::clone(&last_committed);
             let composing_for = Rc::clone(&ime_composing);
+            let composition_for = Rc::clone(&ime_composition_epoch);
+            let epoch_for = Rc::clone(&ime_epoch);
+            let events_for = Rc::clone(&events);
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
                 if editable_mirror_event_target(&val, &owner).is_some() {
                     last_for.borrow_mut().clear();
-                    composing_for.set(false);
+                    let was_composing = composing_for.replace(false);
+                    composition_for.set(0);
+                    let epoch = advance_ime_epoch(&epoch_for);
+                    if was_composing {
+                        events_for.borrow_mut().push_back(RawEvent::Ime {
+                            text: String::new(),
+                            composition: true,
+                            epoch,
+                        });
+                    }
                 }
             });
             let target: bindings::EventTarget = global_window_target();
@@ -4194,9 +4590,23 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         {
             let last_for = Rc::clone(&last_committed);
             let composing_for = Rc::clone(&ime_composing);
+            let composition_for = Rc::clone(&ime_composition_epoch);
+            let epoch_for = Rc::clone(&ime_epoch);
+            let events_for_blur = Rc::clone(&events);
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
                 last_for.borrow_mut().clear();
-                composing_for.set(false);
+                let was_composing = composing_for.replace(false);
+                composition_for.set(0);
+                let epoch = advance_ime_epoch(&epoch_for);
+                // 离开代理可能发生在组字中途（切换窗口/点击别处），浏览器
+                // 未必补发空 `compositionend`；显式清控件 preedit。
+                if was_composing {
+                    events_for_blur.borrow_mut().push_back(RawEvent::Ime {
+                        text: String::new(),
+                        composition: true,
+                        epoch,
+                    });
+                }
             });
             let target: bindings::EventTarget = input_js.clone().unchecked_into();
             target.add_event_listener("blur", &handler);
@@ -4209,9 +4619,21 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         if let Some(textarea_js) = textarea_js.clone() {
             let last_for = Rc::clone(&last_committed);
             let composing_for = Rc::clone(&ime_composing);
+            let composition_for = Rc::clone(&ime_composition_epoch);
+            let epoch_for = Rc::clone(&ime_epoch);
+            let events_for_blur = Rc::clone(&events);
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
                 last_for.borrow_mut().clear();
-                composing_for.set(false);
+                let was_composing = composing_for.replace(false);
+                composition_for.set(0);
+                let epoch = advance_ime_epoch(&epoch_for);
+                if was_composing {
+                    events_for_blur.borrow_mut().push_back(RawEvent::Ime {
+                        text: String::new(),
+                        composition: true,
+                        epoch,
+                    });
+                }
             });
             let target: bindings::EventTarget = textarea_js.unchecked_into();
             target.add_event_listener("blur", &handler);
@@ -4280,7 +4702,17 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         let ime_for_blur = ime_element.as_ref().map(clone_element);
         let ime_textarea_for_blur = ime_textarea_element.as_ref().map(clone_element);
         let editable_owner_for_blur = editable_owner.clone();
+        let lifecycle_active_for_blur = Rc::clone(&lifecycle_active);
+        let events_for_blur = Rc::clone(&state.events);
         let on_blur = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
+            if let Some(event) = lifecycle_event_transition(
+                &lifecycle_active_for_blur,
+                false,
+                LifecycleEvent::Activated,
+                LifecycleEvent::Deactivated,
+            ) {
+                events_for_blur.borrow_mut().push_back(event);
+            }
             // **看真实焦点，不看"是否交互过"**：用户点了页面外部 input 再切标签，
             // interacted 仍为 true，但焦点早已不属于 Y901，回来时不能抢。
             let canvas: &bindings::HtmlCanvasElement = canvas_for_blur.unchecked_ref();
@@ -4302,9 +4734,19 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
 
         let interacted_for = Rc::clone(&interacted_cell);
         let had_focus_for = Rc::clone(&input_had_focus_cell);
+        let lifecycle_active_for_focus = Rc::clone(&lifecycle_active);
+        let events_for_focus = Rc::clone(&state.events);
         #[cfg(feature = "web-editable-mirror")]
         let editable_mirror_for_focus = Rc::clone(&ime_editable_last);
         let on_focus = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
+            if let Some(event) = lifecycle_event_transition(
+                &lifecycle_active_for_focus,
+                true,
+                LifecycleEvent::Activated,
+                LifecycleEvent::Deactivated,
+            ) {
+                events_for_focus.borrow_mut().push_back(event);
+            }
             if keys::should_refocus(interacted_for.get(), had_focus_for.get()) {
                 let kind = proxy_kind_for_focus.get();
                 #[cfg(feature = "web-editable-mirror")]
@@ -4339,6 +4781,45 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             target: win_target,
             kind: "focus".to_string(),
             handler: on_focus,
+        });
+    }
+
+    // ---- document visibilitychange：页面隐藏/恢复（独立于 window focus/blur）----
+    if let Some(document) = bindings::global_window().and_then(|window| window.document()) {
+        let events_for_visibility = Rc::clone(&state.events);
+        let lifecycle_suspended_for_visibility = Rc::clone(&lifecycle_suspended);
+        let initially_hidden = document.hidden();
+        if let Some(event) = lifecycle_event_transition(
+            &lifecycle_suspended_for_visibility,
+            initially_hidden,
+            LifecycleEvent::Suspended,
+            LifecycleEvent::Resumed,
+        ) {
+            events_for_visibility.borrow_mut().push_back(event);
+        }
+        let visibility_events = Rc::clone(&state.events);
+        let visibility_suspended = Rc::clone(&lifecycle_suspended);
+        let on_visibility = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
+            let hidden = bindings::global_window()
+                .and_then(|window| window.document())
+                .map(|document| document.hidden())
+                .unwrap_or(false);
+            if let Some(event) = lifecycle_event_transition(
+                &visibility_suspended,
+                hidden,
+                LifecycleEvent::Suspended,
+                LifecycleEvent::Resumed,
+            ) {
+                visibility_events.borrow_mut().push_back(event);
+            }
+        });
+        let doc_js: JsValue = document.into();
+        let doc_target: bindings::EventTarget = doc_js.unchecked_into();
+        doc_target.add_event_listener("visibilitychange", &on_visibility);
+        listeners.push(Listener {
+            target: doc_target,
+            kind: "visibilitychange".to_string(),
+            handler: on_visibility,
         });
     }
 
@@ -4539,6 +5020,74 @@ mod dispose_after_frame_tests {
     #[test]
     fn ordinary_frame_keeps_the_raf_loop_alive() {
         assert!(!should_dispose_after_frame(&frame(false, false, false)));
+    }
+}
+
+#[cfg(test)]
+mod ime_proxy_position_tests {
+    use super::{ime_proxy_css_px, ime_proxy_viewport_position};
+    use y901_ui::Pos;
+
+    #[test]
+    fn dpr_one_maps_device_pixels_to_css_pixels_directly() {
+        let position = ime_proxy_viewport_position(0.0, 0.0, 1.0, Pos::new(120.0, 34.0));
+        assert_eq!(position, Some((120.0, 34.0)));
+    }
+
+    #[test]
+    fn dpr_two_halves_the_caret_offset() {
+        let position = ime_proxy_viewport_position(0.0, 0.0, 2.0, Pos::new(120.0, 34.0));
+        assert_eq!(position, Some((60.0, 17.0)));
+    }
+
+    #[test]
+    fn canvas_viewport_offset_is_added_after_dpr_scaling() {
+        // 画布左上角在视口 (40, 80) CSS 像素处，插入符在画布内 (200, 100) 设备像素，
+        // dpr = 2：期望 (40 + 100, 80 + 50)。
+        let position = ime_proxy_viewport_position(40.0, 80.0, 2.0, Pos::new(200.0, 100.0));
+        assert_eq!(position, Some((140.0, 130.0)));
+    }
+
+    #[test]
+    fn non_positive_or_non_finite_dpr_falls_back_to_one() {
+        for dpr in [0.0_f32, -2.0, f32::NAN, f32::INFINITY] {
+            let position = ime_proxy_viewport_position(10.0, 20.0, dpr, Pos::new(5.0, 6.0));
+            assert_eq!(position, Some((15.0, 26.0)), "dpr={dpr} 应退化为 1.0");
+        }
+    }
+
+    #[test]
+    fn non_finite_anchor_or_canvas_rect_is_skipped() {
+        assert_eq!(
+            ime_proxy_viewport_position(0.0, 0.0, 1.0, Pos::new(f32::NAN, 1.0)),
+            None
+        );
+        assert_eq!(
+            ime_proxy_viewport_position(0.0, 0.0, 1.0, Pos::new(1.0, f32::INFINITY)),
+            None
+        );
+        assert_eq!(
+            ime_proxy_viewport_position(f64::NAN, 0.0, 1.0, Pos::new(1.0, 1.0)),
+            None
+        );
+        assert_eq!(
+            ime_proxy_viewport_position(0.0, f64::INFINITY, 1.0, Pos::new(1.0, 1.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn negative_anchor_preserves_relative_offset() {
+        // 画布内负坐标（例如候选点位于滚动容器上沿之外）不做钳制：
+        // 钳制属于布局层语义，这里只保证换算结果仍是有限值。
+        let position = ime_proxy_viewport_position(10.0, 10.0, 2.0, Pos::new(-8.0, -4.0));
+        assert_eq!(position, Some((6.0, 8.0)));
+    }
+
+    #[test]
+    fn css_px_formatting_is_stable() {
+        assert_eq!(ime_proxy_css_px(0.0), "0px");
+        assert_eq!(ime_proxy_css_px(12.5), "12.5px");
     }
 }
 
@@ -5166,44 +5715,96 @@ mod pointer_move_coalescing_tests {
     use std::collections::VecDeque;
     use std::rc::Rc;
     use y901_runtime::RawEvent;
-    use y901_ui::MouseButton;
+    use y901_ui::{MouseButton, PointerId, PointerKind};
+
+    const POINTER: PointerId = PointerId::new(2);
+    const KIND: PointerKind = PointerKind::Mouse;
 
     #[test]
     fn consecutive_moves_collapse_to_the_latest_position() {
         let queue = Rc::new(RefCell::new(VecDeque::new()));
-        push_pointer_move(&queue, 1.0, 2.0);
-        push_pointer_move(&queue, 3.0, 4.0);
-        push_pointer_move(&queue, 5.0, 6.0);
+        push_pointer_move(&queue, POINTER, KIND, 1.0, 2.0);
+        push_pointer_move(&queue, POINTER, KIND, 3.0, 4.0);
+        push_pointer_move(&queue, POINTER, KIND, 5.0, 6.0);
 
         let drained: Vec<_> = queue.borrow_mut().drain(..).collect();
-        assert_eq!(drained, vec![RawEvent::MouseMove { x: 5.0, y: 6.0 }]);
+        assert_eq!(
+            drained,
+            vec![RawEvent::PointerMove {
+                pointer: POINTER,
+                kind: KIND,
+                x: 5.0,
+                y: 6.0,
+            }]
+        );
     }
 
     #[test]
     fn button_events_keep_moves_in_order() {
         let queue = Rc::new(RefCell::new(VecDeque::new()));
-        push_pointer_move(&queue, 1.0, 2.0);
-        queue.borrow_mut().push_back(RawEvent::MouseDown {
+        push_pointer_move(&queue, POINTER, KIND, 1.0, 2.0);
+        queue.borrow_mut().push_back(RawEvent::PointerDown {
+            pointer: POINTER,
+            kind: KIND,
             x: 1.0,
             y: 2.0,
             button: MouseButton::Left,
             mods: Default::default(),
         });
-        push_pointer_move(&queue, 3.0, 4.0);
-        push_pointer_move(&queue, 5.0, 6.0);
+        push_pointer_move(&queue, POINTER, KIND, 3.0, 4.0);
+        push_pointer_move(&queue, POINTER, KIND, 5.0, 6.0);
 
         let drained: Vec<_> = queue.borrow_mut().drain(..).collect();
         assert_eq!(
             drained,
             vec![
-                RawEvent::MouseMove { x: 1.0, y: 2.0 },
-                RawEvent::MouseDown {
+                RawEvent::PointerMove {
+                    pointer: POINTER,
+                    kind: KIND,
+                    x: 1.0,
+                    y: 2.0,
+                },
+                RawEvent::PointerDown {
+                    pointer: POINTER,
+                    kind: KIND,
                     x: 1.0,
                     y: 2.0,
                     button: MouseButton::Left,
                     mods: Default::default(),
                 },
-                RawEvent::MouseMove { x: 5.0, y: 6.0 },
+                RawEvent::PointerMove {
+                    pointer: POINTER,
+                    kind: KIND,
+                    x: 5.0,
+                    y: 6.0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn moves_from_different_pointers_are_not_coalesced() {
+        let queue = Rc::new(RefCell::new(VecDeque::new()));
+        let second = PointerId::new(3);
+        push_pointer_move(&queue, POINTER, PointerKind::Touch, 1.0, 2.0);
+        push_pointer_move(&queue, second, PointerKind::Touch, 3.0, 4.0);
+
+        let drained: Vec<_> = queue.borrow_mut().drain(..).collect();
+        assert_eq!(
+            drained,
+            vec![
+                RawEvent::PointerMove {
+                    pointer: POINTER,
+                    kind: PointerKind::Touch,
+                    x: 1.0,
+                    y: 2.0,
+                },
+                RawEvent::PointerMove {
+                    pointer: second,
+                    kind: PointerKind::Touch,
+                    x: 3.0,
+                    y: 4.0,
+                },
             ]
         );
     }
@@ -5608,6 +6209,94 @@ mod fullscreen_error_tests {
 }
 
 #[cfg(test)]
+mod lifecycle_event_tests {
+    use super::lifecycle_event_transition;
+    use std::cell::Cell;
+    use y901_runtime::{LifecycleEvent, RawEvent};
+
+    #[test]
+    fn active_axis_deduplicates_window_focus_and_blur() {
+        let active = Cell::new(true);
+        assert_eq!(
+            lifecycle_event_transition(
+                &active,
+                true,
+                LifecycleEvent::Activated,
+                LifecycleEvent::Deactivated
+            ),
+            None
+        );
+        assert_eq!(
+            lifecycle_event_transition(
+                &active,
+                false,
+                LifecycleEvent::Activated,
+                LifecycleEvent::Deactivated
+            ),
+            Some(RawEvent::Lifecycle {
+                event: LifecycleEvent::Deactivated
+            })
+        );
+        assert_eq!(
+            lifecycle_event_transition(
+                &active,
+                false,
+                LifecycleEvent::Activated,
+                LifecycleEvent::Deactivated
+            ),
+            None
+        );
+        assert_eq!(
+            lifecycle_event_transition(
+                &active,
+                true,
+                LifecycleEvent::Activated,
+                LifecycleEvent::Deactivated
+            ),
+            Some(RawEvent::Lifecycle {
+                event: LifecycleEvent::Activated
+            })
+        );
+    }
+
+    #[test]
+    fn suspended_axis_is_independent_of_active_axis() {
+        let suspended = Cell::new(false);
+        assert_eq!(
+            lifecycle_event_transition(
+                &suspended,
+                true,
+                LifecycleEvent::Suspended,
+                LifecycleEvent::Resumed
+            ),
+            Some(RawEvent::Lifecycle {
+                event: LifecycleEvent::Suspended
+            })
+        );
+        assert_eq!(
+            lifecycle_event_transition(
+                &suspended,
+                true,
+                LifecycleEvent::Suspended,
+                LifecycleEvent::Resumed
+            ),
+            None
+        );
+        assert_eq!(
+            lifecycle_event_transition(
+                &suspended,
+                false,
+                LifecycleEvent::Suspended,
+                LifecycleEvent::Resumed
+            ),
+            Some(RawEvent::Lifecycle {
+                event: LifecycleEvent::Resumed
+            })
+        );
+    }
+}
+
+#[cfg(test)]
 mod debug_tests {
     use super::{Json, RawEvent, RawEventCounters, WasmDebugState};
     use y901_ui::{Key, Modifiers, MouseButton};
@@ -5667,12 +6356,15 @@ mod debug_tests {
                 x: 1.0,
                 y: 2.0,
             },
+            RawEvent::Lifecycle {
+                event: y901_runtime::LifecycleEvent::Deactivated,
+            },
             RawEvent::Close,
         ];
 
         let mut frame = RawEventCounters::default();
         frame.record_frame(&events);
-        assert_eq!(frame.total, 14);
+        assert_eq!(frame.total, 15);
         assert_eq!(frame.key_down, 1);
         assert_eq!(frame.key_repeat, 1);
         assert_eq!(frame.key_up, 1);
@@ -5686,19 +6378,73 @@ mod debug_tests {
         assert_eq!(frame.resize, 1);
         assert_eq!(frame.cursor, 1);
         assert_eq!(frame.drop, 1);
+        assert_eq!(frame.lifecycle, 1);
         assert_eq!(frame.close, 1);
         assert_eq!(frame.last_kind, Some("close"));
 
         let mut total = RawEventCounters::default();
         total.accumulate(frame);
         total.accumulate(frame);
-        assert_eq!(total.total, 28);
+        assert_eq!(total.total, 30);
         assert_eq!(total.key_repeat, 2);
+        assert_eq!(total.lifecycle, 2);
         assert_eq!(total.last_kind, Some("close"));
 
         let json = total.to_json();
         assert_eq!(json.get("lastKind").and_then(Json::as_str), Some("close"));
         assert_eq!(json.get("wheel").and_then(Json::as_f64), Some(2.0));
+        assert_eq!(json.get("lifecycle").and_then(Json::as_f64), Some(2.0));
+    }
+
+    #[test]
+    fn pointer_events_share_pointer_counters_and_track_cancel() {
+        use y901_ui::{PointerId, PointerKind};
+
+        let pointer = PointerId::new(2);
+        let events = vec![
+            RawEvent::PointerMove {
+                pointer,
+                kind: PointerKind::Mouse,
+                x: 1.0,
+                y: 2.0,
+            },
+            RawEvent::PointerDown {
+                pointer,
+                kind: PointerKind::Touch,
+                x: 1.0,
+                y: 2.0,
+                button: MouseButton::Left,
+                mods: Modifiers::default(),
+            },
+            RawEvent::PointerUp {
+                pointer,
+                kind: PointerKind::Touch,
+                x: 3.0,
+                y: 4.0,
+                button: MouseButton::Left,
+                mods: Modifiers::default(),
+            },
+            RawEvent::PointerCancel {
+                pointer,
+                kind: PointerKind::Touch,
+                x: 3.0,
+                y: 4.0,
+            },
+        ];
+
+        let mut frame = RawEventCounters::default();
+        frame.record_frame(&events);
+        assert_eq!(frame.total, 4);
+        assert_eq!(frame.mouse_move, 1);
+        assert_eq!(frame.mouse_down, 1);
+        assert_eq!(frame.mouse_up, 1);
+        assert_eq!(frame.pointer_cancel, 1);
+        assert_eq!(frame.last_kind, Some("pointer_cancel"));
+
+        let json = frame.to_json();
+        assert_eq!(json.get("mouseDown").and_then(Json::as_f64), Some(1.0));
+        assert_eq!(json.get("mouseUp").and_then(Json::as_f64), Some(1.0));
+        assert_eq!(json.get("pointerCancel").and_then(Json::as_f64), Some(1.0));
     }
 
     #[test]

@@ -1,0 +1,194 @@
+# 无障碍集成指南
+
+> 事实基线：workspace `0.15.0` 为**未发布 release candidate**，最新已发布版本为
+> `0.14.0`；`y901::app` 为实验性 v1。本文描述当前源码的无障碍映射与平台接线，
+> 不把旧版本验收日志当成当前版本的证据。所有真实读屏器验收以
+> [PLATFORMS.md](PLATFORMS.md) 与 [STATUS.md](STATUS.md) 为准。
+
+Y901 的无障碍能力由 `a11y` feature 显式开启，默认关闭。核心流程是：
+
+```text
+Widget::semantics / UiTree 语义树
+        ├─ AccessKit TreeUpdate → Windows UIA / Linux AT-SPI
+        └─ ARIA 纯映射 → Web 隐藏 DOM 镜像
+```
+
+映射层位于 `y901_a11y`，平台适配器由各后端按目标平台和 feature 接入。
+
+## 1. 语义树到 AccessKit / ARIA
+
+### 1.1 语义字段
+
+`Semantics` 定义在 [y901-ui/src/widget.rs](../crates/y901-ui/src/widget.rs)，主要
+字段与用途如下：
+
+| 字段 | 用途 |
+|---|---|
+| `label` | 可访问名称。必须是静态元数据（字段名、按钮名等），不得拼接用户输入或密码 |
+| `value` / `description` | 当前值与补充说明；敏感节点会在出口脱敏 |
+| `role` | Y901 角色，映射到 AccessKit 或 ARIA 角色 |
+| `actions` | 节点支持的 `ActionSpec` 列表 |
+| `exposed_to_ai` | 是否进入无障碍/外部工具树；默认关闭，false 时整棵子树跳过 |
+| `sensitive` | 敏感标记；触发所有无障碍出口的最后一道脱敏 |
+| `disabled` / `focused` / `state` | 控件状态；`focused` 由框架注入，组件不应自行伪造 |
+| `expanded` / `has_popup` / `selected` / `checked` / `level` | 展开、弹层、选择、勾选、层级状态 |
+| `value_range` / `value_step` / `orientation` | 数值范围、步进与方向 |
+| `controls` / `active_descendant` / `labelled_by` / `described_by` | 节点关系 |
+| `live` / `modal` / `required` / `invalid` | 实时区域、模态、必填与校验状态 |
+| `text_selection` | 文本编辑控件的选区/光标（UTF-8 字节偏移，相对 `value`） |
+
+### 1.2 角色映射
+
+- AccessKit：未知角色映射为 `Role::Unknown`，不猜测；`panel` / `split_view` 映射为
+  `GenericContainer`；`text_input` 根据 `sensitive` 与多行属性细化为
+  `PasswordInput` / `MultilineTextInput` / `TextInput`。
+- ARIA：角色表独立维护，未知角色落到 `generic`；`window` 映射为 `application`，
+  `panel` / `split_view` / `scroll_view` 映射为 `group`。
+
+### 1.3 动作与关系
+
+- 动作映射覆盖 `click` / `toggle` / `dismiss` / `close` / `select*` / `open` →
+  `Click`，`focus` → `Focus`，`set_text` / `set_value` / `set` → `SetValue`，
+  `scroll_up*` / `scroll_down*` → `ScrollUp` / `ScrollDown`，`step` →
+  `Increment` / `Decrement`，`expand` / `collapse` → `Expand` / `Collapse`。
+- `route_action` 把 AccessKit 动作转换为 `Focus` / `Blur` / `UiEvent::Action`；
+  `SetValue` 只有在 `ActionData` 类型匹配时才派发，不猜测值。
+- `dispatch_action_request` 使用最近一次推送的 `NodeIdMap` 反查 Y901 节点，并用
+  `UiTree::a11y_focus_target` 校验节点仍存在。真实控件按记录的默认激活动作精确回派；
+  虚拟子节点保留 `click` 给父容器翻译；已删除节点返回 `NodeGone`。
+- 文本选区：设置了 `Semantics::text_selection` 的非敏感节点会额外生成一个
+  `Role::TextRun` 子节点，`value` 来自 `Semantics::value`，`character_lengths`
+  按字素簇的 UTF-8 字节长度生成（病态超长簇退回逐 `char`）。文本控件节点持有
+  `text_selection` 并声明 `Action::SetTextSelection`；平台动作回派时把
+  `TextPosition.character_index` 还原成 UTF-8 字节偏移，经
+  `UiEvent::SetTextSelection` 交给 `TextInput`/`TextArea`，由控件收敛越界值并
+  吸附到字素边界。`TextRun` 是出口合成的虚拟节点，不进入 Y901 语义树或外部
+  工具网关。
+- `labelled_by`、`described_by`、`controls`、`active_descendant` 的悬空引用会被丢弃。
+  敏感节点屏蔽 `described_by`，但保留 `labelled_by`（字段名通常仍是必要的名称语义）。
+- 几何 bounds 来自语义 `rect`；原生弹层子树通过 `rebase_subtree_to_surface` 转为
+  surface-local 坐标，失败时 fail-closed/不提交该更新。
+
+### 1.4 敏感字段
+
+敏感内容在所有无障碍出口执行统一脱敏：
+
+- `value` / `description` 使用固定占位“敏感内容已隐藏”；空密码框仍导出空串，避免
+  误报“有值”或丢失可编辑值语义。
+- `text_selection` 在敏感节点上整体忽略：密码框不生成 `TextRun`，也不导出选区，
+  因为掩码文本的字节长度与原文不等，偏移会泄露原文结构。
+- AccessKit 不导出敏感节点的当前数字值（min/max/step 仍保留），改用固定占位文本；
+  ARIA 不输出敏感节点动作参数表，并标记 `data-y901-sensitive`。
+- `label` 不参与自动脱敏，因此组件必须把密码、令牌、动态用户内容放进
+  `value` / `description`，绝不能放进 `label`。
+
+### 1.5 稳定节点身份
+
+AccessKit 的 `NodeId` 由 Y901 节点 id 的 FNV-1a 64 哈希生成，碰撞时线性探测，跨帧
+稳定。这样列表删行不会让后续节点的动作落到邻居；但动作仍必须使用当帧 `NodeIdMap`
+校验，旧节点被删除后不能命中。
+
+## 2. 平台适配器
+
+### 2.1 Windows UIA
+
+- 使用 `accesskit_windows` 的 `SubclassingAdapter`；适配器必须在 `ShowWindow` 之前
+  挂载，失败时按降级路径运行。
+- 原生弹层拥有独立 UIA 根；桥与表面销毁顺序已加固，避免读屏器短暂持有已失效节点。
+- 动作队列为有界队列（上限 256，满时丢最旧），推送时保存最新树供新客户端初始化并
+  触发 UIA 事件。
+- 当前测试主要覆盖队列/初始树与合成消息，未替代真实 HWND/读屏器验收。
+
+### 2.2 Linux AT-SPI
+
+- 使用 `accesskit_unix::Adapter` 经 D-Bus 暴露 AT-SPI，不绑定具体窗口类型。
+- 已接入主窗口与原生弹层的独立 AT-SPI root bounds 与 window focused 状态。
+- 弹层 adapter 未激活或提交失败时 fail-open：弹层仍保留在主树，不因无障碍失败阻断
+  原生弹层；动作队列与 UIA 同类，上限 256。
+- 同时存在 IBus raw D-Bus 与 AT-SPI D-Bus 两套连接，二者职责独立。
+- 真实 Orca/AT-SPI 验收本轮未重跑（**NOT VERIFIED**）。
+
+### 2.3 Web ARIA 镜像
+
+- 使用视觉隐藏但仍在无障碍树中的 DOM 容器（1px + clip，不能使用 `display:none`）。
+- 默认路径下真实浏览器焦点在隐藏的 `<input>` / `<textarea>` IME 代理上；镜像节点
+  默认只读，只提供角色、名称、状态、关系与导航结构，不抢焦点。
+- 文本 selection/caret 由隐藏原生代理持有并由浏览器自身暴露；只读 ARIA 镜像
+  不复制选区，也不声称提供屏幕放大镜所需的字符级选区几何。
+- 镜像按稳定 DOM id 维护节点池，语义指纹未变时走快速路径；语义变化时增量
+  reconcile，只有拓扑变化才移动子节点，并对外部脚本破坏做 ownership/freshness
+  校验。
+- 容器上使用不随树重建而替换的委托 `click` 将 AT 激活转成 `UiEvent::Action`。
+- live region 仅用于校验错误公告（固定 `role="alert"` 区域，`data-y901-live-region`），
+  不是通用 live announcement 队列。
+- 当前没有当前浏览器的真人读屏器验收（**NOT VERIFIED**）。
+
+### 2.4 实验性 `web-editable-mirror`
+
+该 feature 默认关闭，不属于 release 体积预算矩阵：
+
+- 仅接管非敏感、启用、未只读且声明 `set_text` 的单行 `TextInput` 或多行
+  `TextArea`；密码、禁用、只读和其他控件仍回退隐藏原生代理。
+- 镜像节点设为 `contenteditable="plaintext-only"`，显式写 `aria-multiline`，并保证
+  同一时刻只有一个可编辑焦点面；隐藏代理退出焦点并清空。
+- 使用 DOM Range ↔ UTF-16/grapheme/UTF-8 映射、回声抑制与 U+200B 尾随哨兵处理
+  多行末尾换行。
+- [design/web-editable-a11y-mirror.md](design/web-editable-a11y-mirror.md) 中的真实
+  Chrome/NVDA 证据指向 `v0.14.0` 归档；当前 `main` 只有最小守卫，不能冒充当前版本
+  已通过真实验收。
+
+## 3. 动态更新与空闲刷新
+
+- 正常渲染路径在帧后更新平台树；空闲且本帧未上屏时，运行时按
+  `A11Y_REFRESH = 500ms` 调用 `WindowBackend::refresh_a11y`，使读屏器在应用静止后
+  启动仍能拿到树。无客户端连接时该推送应为空操作。
+- 平台适配器收到动作后在 UI 线程用最近一次推送的映射回派；不在主线程之外修改
+  `UiTree`。
+- `focused` 由 UI 树焦点路径注入，语义变化后应通过现有帧/刷新流程推送，不要从
+  平台适配器反推并写回框架焦点。
+
+## 4. Widget 集成清单
+
+1. 为参与导航/自动化的节点设置稳定、唯一的节点 id，并显式设置
+   `exposed_to_ai = true`（现有构建器 `.exposed(true)`）。
+2. `label` 使用静态、可读的名称；动态值放 `value` / `description`，敏感内容标记
+   `sensitive = true`。
+3. 按控件实际语义声明角色、`actions` 与状态字段（`expanded`、`checked`、`selected`、
+   `value_range`、`value_step`、`orientation`、`modal`、`required`、`invalid` 等）。
+4. 需要关联时填写 `labelled_by` / `described_by` / `controls` / `active_descendant`，
+   目标必须在同一棵已暴露语义树内；虚拟化列表/表格/菜单按现有控件的虚拟子节点约定
+   提供语义，不要伪造父容器动作。
+5. 只有真正需要主动播报的区域才设置 `live`；不要把普通状态栏、聊天流和全部错误
+   都标成 assertive。
+6. 密码/令牌/密钥等字段设置 `sensitive = true`，并避免在 `label`、调试日志或自定义
+   动作参数中泄漏原文。
+7. 控件卸载或树重建时保持稳定 id；不要让同一语义节点在不同帧随机换 id，否则读屏器
+   焦点与动作缓存会失效。
+
+## 5. 已知缺口
+
+- Web 只读 ARIA 镜像不镜像文本选区；Web 的选区语义由隐藏原生 `<input>` /
+  `<textarea>` 代理提供，字符级选区几何（屏幕放大镜）未验证。
+- 没有通用 live announcement 队列；Web 仅校验错误有固定 live region，其他平台依赖
+  节点的 live 语义，不承诺任意文本主动播报。
+- 平台对 `described_by` 的解析不保证完整；复杂关系应以平台最低公共能力为准。
+- macOS `NSAccessibility` 未实现，因此 macOS 没有无障碍后端。
+- 真实 Windows Narrator/UIA、Linux Orca/AT-SPI、Web 当前浏览器读屏器验收本轮均未
+  重跑（**NOT VERIFIED**）。[A11Y_ACCEPTANCE.md](A11Y_ACCEPTANCE.md) 是已归档说明，
+  不能作为新版本证据。
+
+## 6. 测试方法
+
+分三层验证，不要把结果混写：
+
+1. **纯映射测试**：在普通单元测试中构造 `Semantics`/`NodeInfo`，断言 AccessKit
+   角色、动作、关系、敏感脱敏、`NodeId` 稳定性与 ARIA 属性映射。
+2. **平台适配器测试**：在对应后端测试动作队列、弹层独立根、fail-open、销毁顺序与
+   合成事件；这些测试仍不等同于真实系统读屏器。
+3. **真实读屏器验收**：必须在目标版本的 Windows Narrator/UIA、Linux Orca/AT-SPI
+   与 Web 浏览器/读屏器环境中另行执行并记录证据；未执行就明确写 **NOT VERIFIED**。
+
+相关文档：[PLATFORMS.md](PLATFORMS.md)、[STATUS.md](STATUS.md)、
+[A11Y_ACCEPTANCE.md](A11Y_ACCEPTANCE.md)、
+[design/web-editable-a11y-mirror.md](design/web-editable-a11y-mirror.md)、
+[FRAMEWORK_GUIDE.md](FRAMEWORK_GUIDE.md)、[API_STABILITY.md](API_STABILITY.md)。

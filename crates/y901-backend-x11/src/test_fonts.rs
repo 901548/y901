@@ -9,6 +9,7 @@ pub(crate) const CJK: &[u8] =
     include_bytes!("../../y901-render/testdata/fonts/NotoSansSC-test.ttf");
 pub(crate) const EMOJI: &[u8] =
     include_bytes!("../../y901-render/testdata/fonts/NotoEmoji-test.ttf");
+pub(crate) const TTC: &[u8] = include_bytes!("../../y901-render/testdata/fonts/DejaVu-test.ttc");
 
 pub(crate) fn latin() -> Vec<u8> {
     LATIN.to_vec()
@@ -24,4 +25,8 @@ pub(crate) fn cjk() -> Vec<u8> {
 
 pub(crate) fn emoji() -> Vec<u8> {
     EMOJI.to_vec()
+}
+
+pub(crate) fn ttc() -> Vec<u8> {
+    TTC.to_vec()
 }

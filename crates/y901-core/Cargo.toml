@@ -12,3 +12,6 @@ categories = ["gui"]
 
 [dependencies]
 unicode-width = "0.2"
+
+[package.metadata.docs.rs]
+all-features = true

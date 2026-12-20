@@ -104,6 +104,10 @@ pub struct Menu {
     panel: Rect,
     hover: Option<usize>,
     highlighted: usize,
+    /// 每项是否禁用；与 `items` 等长。
+    disabled: Vec<bool>,
+    /// 指针按下中的项（配合指针捕获实现 press → release 选择）。
+    pressed: Option<usize>,
     /// **DPI 缩放缓存**，唯一写入点是 `arrange`（`m.scale()`）。
     ///
     /// **唯一消费者是 [`Menu::item_rect_at`]** —— 它是 `&self` 公开方法，
@@ -144,6 +148,8 @@ impl Menu {
             panel: Rect::ZERO,
             hover: None,
             highlighted: 0,
+            disabled: Vec::new(),
+            pressed: None,
             cached_scale: 1.0,
             item: FlexItem::default(),
             on_select: None,
@@ -163,9 +169,81 @@ impl Menu {
     /// 最后一项；不会重置 `open`。
     pub fn items(mut self, items: Vec<String>) -> Self {
         self.items = items;
+        self.disabled.resize(self.items.len(), false);
         self.hover = None;
+        self.pressed = None;
         self.highlighted = self.highlighted.min(self.items.len().saturating_sub(1));
         self
+    }
+
+    /// 将若干菜单项标记为禁用（0 起始下标；越界忽略）。
+    ///
+    /// 禁用项不响应悬停、按下、键盘确认与 `select` 动作，并带
+    /// `semantics().disabled = true`；不暴露 `select` 动作。
+    pub fn disabled_items(mut self, indices: impl IntoIterator<Item = usize>) -> Self {
+        self.disabled = vec![false; self.items.len()];
+        for index in indices {
+            if let Some(flag) = self.disabled.get_mut(index) {
+                *flag = true;
+            }
+        }
+        self.hover = None;
+        self.pressed = None;
+        if self.is_item_disabled(self.highlighted) {
+            self.highlighted = self.first_enabled();
+        }
+        self
+    }
+
+    /// 运行时设置某一项是否禁用；返回是否真的发生变化。
+    pub fn set_item_disabled(&mut self, index: usize, disabled: bool) -> bool {
+        let Some(flag) = self.disabled.get_mut(index) else {
+            return false;
+        };
+        if *flag == disabled {
+            return false;
+        }
+        *flag = disabled;
+        if disabled {
+            if self.hover == Some(index) {
+                self.hover = None;
+            }
+            if self.pressed == Some(index) {
+                self.pressed = None;
+            }
+            if self.highlighted == index {
+                self.highlighted = self.first_enabled();
+            }
+        }
+        true
+    }
+
+    /// 第 `index` 项是否禁用；越界返回 `false`。
+    pub fn is_item_disabled(&self, index: usize) -> bool {
+        self.disabled.get(index).copied().unwrap_or(false)
+    }
+
+    fn first_enabled(&self) -> usize {
+        (0..self.items.len())
+            .find(|index| !self.is_item_disabled(*index))
+            .unwrap_or(0)
+    }
+
+    /// 从 `from` 起按 `delta` 环形寻找下一个可用项；全禁用返回 `None`。
+    fn step_enabled(&self, from: usize, delta: isize) -> Option<usize> {
+        let len = self.items.len();
+        if len == 0 {
+            return None;
+        }
+        let mut index = from as isize;
+        for _ in 0..len {
+            index = (index + delta).rem_euclid(len as isize);
+            let candidate = index as usize;
+            if !self.is_item_disabled(candidate) {
+                return Some(candidate);
+            }
+        }
+        None
     }
 
     /// 选中菜单项时发给应用层的命令名（默认 `"menu.select"`）。
@@ -205,6 +283,9 @@ impl Menu {
     /// 为什么要 `request_close_popup`：菜单作为**浮层内容**时，`self.close()`
     /// 只改自己的 `open` 标志，浮层本身仍在树上——看起来就是"菜单没关掉"。
     fn commit_selection(&mut self, ctx: &mut EventCtx, i: usize) {
+        if i >= self.items.len() || self.is_item_disabled(i) {
+            return;
+        }
         let label = self.items.get(i).cloned().unwrap_or_default();
         if let Some(cb) = self.on_select.as_ref() {
             cb(i, &label);
@@ -222,8 +303,9 @@ impl Menu {
     /// 返回：无。副作用：无（不会自动聚焦；需要键盘导航时由应用层 `set_focus`）。
     pub fn open(&mut self) {
         self.open = true;
-        self.highlighted = 0;
+        self.highlighted = self.first_enabled();
         self.hover = None;
+        self.pressed = None;
         if let Some(state) = self.open_state.as_ref() {
             state.set(true);
         }
@@ -243,6 +325,7 @@ impl Menu {
     pub fn close(&mut self) {
         self.open = false;
         self.hover = None;
+        self.pressed = None;
         if let Some(state) = self.open_state.as_ref() {
             state.set(false);
         }
@@ -338,6 +421,10 @@ impl Widget for Menu {
         Some(self.rect)
     }
 
+    fn pointer_capture_lost(&mut self) {
+        self.pressed = None;
+    }
+
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         if !self.open {
             return EventResult::Ignored;
@@ -356,6 +443,9 @@ impl Widget for Menu {
                     return EventResult::Ignored;
                 }
                 let i = index as usize;
+                if self.is_item_disabled(i) {
+                    return EventResult::Ignored;
+                }
                 self.commit_selection(ctx, i);
                 // 关闭会改变 is_open：必须重建索引，否则该项仍留在 paint_order 里
                 EventResult::Relayout
@@ -363,8 +453,9 @@ impl Widget for Menu {
             UiEvent::MouseMove { pos } => {
                 // 命中与绘制都用 `ctx.scale()`（同一 trait 方法，同一后端实例）。
                 let scale = ctx.scale();
-                let hover =
-                    (0..self.items.len()).find(|i| self.item_rect(*i, scale).contains(*pos));
+                let hover = (0..self.items.len()).find(|i| {
+                    !self.is_item_disabled(*i) && self.item_rect(*i, scale).contains(*pos)
+                });
                 if hover != self.hover {
                     self.hover = hover;
                     EventResult::Redraw
@@ -372,19 +463,56 @@ impl Widget for Menu {
                     EventResult::Ignored
                 }
             }
+            UiEvent::MouseLeave => {
+                self.pressed = None;
+                if self.hover.take().is_some() {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
+            }
             UiEvent::MouseDown { pos, button, .. } => {
                 let scale = ctx.scale();
-                if *button == y901_ui::MouseButton::Left && self.panel.contains(*pos) {
+                if *button == y901_ui::MouseButton::Left {
                     if let Some(i) =
                         (0..self.items.len()).find(|i| self.item_rect(*i, scale).contains(*pos))
                     {
-                        self.commit_selection(ctx, i);
+                        if self.is_item_disabled(i) {
+                            // 禁用项吞掉按下，但菜单保持打开（桌面菜单惯例）。
+                            self.pressed = None;
+                            return EventResult::Handled;
+                        }
+                        self.pressed = Some(i);
+                        self.hover = Some(i);
+                        ctx.set_pointer_capture(self.id.clone());
+                        return EventResult::Redraw;
                     }
                 }
-                // 无论点哪里，菜单都关闭；并吞掉这次点击，避免穿透到底层
+                // 非左键、面板内空白或面板外：关闭菜单并吞掉点击，避免穿透到底层
+                self.pressed = None;
                 self.close();
                 ctx.stop_propagation();
                 EventResult::Relayout
+            }
+            UiEvent::MouseUp { pos, button, .. } => {
+                let Some(i) = self.pressed.take() else {
+                    return EventResult::Ignored;
+                };
+                ctx.release_pointer_capture();
+                let scale = ctx.scale();
+                if *button == y901_ui::MouseButton::Left
+                    && !self.is_item_disabled(i)
+                    && self.item_rect(i, scale).contains(*pos)
+                {
+                    self.commit_selection(ctx, i);
+                    ctx.stop_propagation();
+                    return EventResult::Relayout;
+                }
+                // 拖出目标后松手：取消选择，菜单保持打开。
+                self.hover = (0..self.items.len()).find(|index| {
+                    !self.is_item_disabled(*index) && self.item_rect(*index, scale).contains(*pos)
+                });
+                EventResult::Redraw
             }
             UiEvent::Key {
                 key: y901_ui::Key::Escape,
@@ -402,12 +530,15 @@ impl Widget for Menu {
                 let repeat = matches!(event, UiEvent::KeyRepeat { .. });
                 match key {
                     y901_ui::Key::Down => {
-                        self.highlighted = (self.highlighted + 1) % self.items.len();
+                        self.highlighted = self
+                            .step_enabled(self.highlighted, 1)
+                            .unwrap_or(self.highlighted);
                         EventResult::Redraw
                     }
                     y901_ui::Key::Up => {
-                        self.highlighted =
-                            (self.highlighted + self.items.len() - 1) % self.items.len();
+                        self.highlighted = self
+                            .step_enabled(self.highlighted, -1)
+                            .unwrap_or(self.highlighted);
                         EventResult::Redraw
                     }
                     y901_ui::Key::Enter => {
@@ -416,6 +547,9 @@ impl Widget for Menu {
                             return EventResult::Handled;
                         }
                         let i = self.highlighted.min(self.items.len() - 1);
+                        if self.is_item_disabled(i) {
+                            return EventResult::Handled;
+                        }
                         self.commit_selection(ctx, i);
                         EventResult::Relayout
                     }
@@ -437,14 +571,36 @@ impl Widget for Menu {
         ctx.fill_rect(self.panel, panel_style.bg);
         ctx.stroke_rect(self.panel, y901_ui::Color::rgba(0.35, 0.38, 0.45, 1.0), 1.0);
 
+        let muted = ctx.theme().muted_text_color();
+        let disabled_style = ctx.theme().style(Role::LIST_ITEM, State::Disabled);
         for (i, label) in self.items.iter().enumerate() {
             let r = self.item_rect(i, ctx.scale());
-            if self.hover == Some(i) || self.highlighted == i {
+            let disabled = self.is_item_disabled(i);
+            if !disabled
+                && (self.hover == Some(i) || self.pressed == Some(i) || self.highlighted == i)
+            {
                 let hover = ctx.theme().style(Role::LIST_ITEM, State::Hovered);
                 ctx.fill_rect(r, hover.bg);
             }
-            let fg = ctx.theme().style(Role::LIST_ITEM, State::Normal).fg;
-            ctx.draw_text(Pos::new(r.x + 10.0, r.y + 4.0), label, &TextStyle::fg(fg));
+            let fg = if disabled {
+                if disabled_style.fg.a > 0.0 {
+                    disabled_style.fg
+                } else {
+                    muted
+                }
+            } else {
+                ctx.theme().style(Role::LIST_ITEM, State::Normal).fg
+            };
+            let style = TextStyle::fg(fg);
+            let line_h = ctx.line_height(&style);
+            ctx.draw_text(
+                Pos::new(
+                    r.x + 10.0 * ctx.scale(),
+                    r.y + ((r.h - line_h) * 0.5).max(0.0),
+                ),
+                label,
+                &style,
+            );
         }
     }
 
@@ -471,8 +627,12 @@ impl Widget for Menu {
                 let mut sem = y901_ui::Semantics::default()
                     .exposed(true)
                     .label(self.items[i].clone())
-                    .action("select")
                     .prop("index", i.to_string());
+                if self.is_item_disabled(i) {
+                    sem = sem.disabled(true);
+                } else {
+                    sem = sem.action("select");
+                }
                 if i == self.highlighted {
                     sem = sem.state("highlighted", true);
                 }
@@ -501,6 +661,9 @@ impl Widget for Menu {
             return None;
         }
         let index = self.virtual_item(target)?;
+        if self.is_item_disabled(index) {
+            return None;
+        }
         match event {
             UiEvent::Action { name, .. } if name == "click" => Some(UiEvent::Action {
                 name: "select".to_string(),
@@ -548,6 +711,12 @@ pub struct Dialog {
     active_button: Option<usize>,
     /// arrange 时算出的按钮矩形，与 buttons 一一对应。
     button_rects: Vec<Rect>,
+    /// 每按钮是否禁用；与 `buttons` 等长。
+    disabled_buttons: Vec<bool>,
+    /// 当前悬停的按钮下标。
+    hover_button: Option<usize>,
+    /// 当前按下中的按钮下标（指针捕获期间）。
+    pressed_button: Option<usize>,
     item: FlexItem,
     /// 面板尺寸（运行时可由 `set_size` 改；默认 420×220）。
     panel_size: Size,
@@ -576,6 +745,9 @@ impl Dialog {
             buttons: Vec::new(),
             active_button: None,
             button_rects: Vec::new(),
+            disabled_buttons: Vec::new(),
+            hover_button: None,
+            pressed_button: None,
             item: FlexItem::default(),
             panel_size: Size::new(420.0, 220.0),
             panel_style: None,
@@ -598,6 +770,8 @@ impl Dialog {
     /// 自动把焦点移到第一个可聚焦子节点）。
     pub fn open(&mut self) {
         self.open = true;
+        self.hover_button = None;
+        self.pressed_button = None;
         self.reset_active_button();
     }
 
@@ -619,6 +793,9 @@ impl Dialog {
     pub fn set_buttons(&mut self, buttons: Vec<(String, String)>) {
         self.buttons = buttons;
         self.button_rects.clear();
+        self.disabled_buttons.resize(self.buttons.len(), false);
+        self.hover_button = None;
+        self.pressed_button = None;
         self.reset_active_button();
     }
 
@@ -627,9 +804,11 @@ impl Dialog {
         self.active_button
     }
 
-    /// 按钮为空时清空选中项；否则选中最后一项（常见的默认/主操作）。
+    /// 没有可用按钮时清空选中项；否则选中最后一个未禁用按钮（常见的默认/主操作）。
     fn reset_active_button(&mut self) {
-        self.active_button = self.buttons.len().checked_sub(1);
+        self.active_button = (0..self.buttons.len())
+            .rev()
+            .find(|index| !self.is_button_disabled(*index));
     }
 
     fn move_active_button(&mut self, delta: i32) -> bool {
@@ -637,18 +816,30 @@ impl Dialog {
         if len == 0 {
             return false;
         }
-        let current = self.active_button.unwrap_or(len - 1) as i32;
-        let next = (current + delta).rem_euclid(len as i32) as usize;
-        if self.active_button == Some(next) {
-            return false;
+        let start = self
+            .active_button
+            .unwrap_or(if delta >= 0 { len - 1 } else { 0 }) as i32;
+        let mut current = start;
+        for _ in 0..len {
+            current = (current + delta).rem_euclid(len as i32);
+            let next = current as usize;
+            if !self.is_button_disabled(next) {
+                if self.active_button == Some(next) {
+                    return false;
+                }
+                self.active_button = Some(next);
+                return true;
+            }
         }
-        self.active_button = Some(next);
-        true
+        false
     }
 
     /// 激活按钮：发命令、请求关闭浮层、关闭自身。三条副作用在一个地方发生，
     /// 避免鼠标与键盘路径再次分叉。
     fn activate_button(&mut self, ctx: &mut EventCtx, index: usize) {
+        if self.is_button_disabled(index) {
+            return;
+        }
         let Some((_, action)) = self.buttons.get(index) else {
             return;
         };
@@ -656,6 +847,48 @@ impl Dialog {
         ctx.emit_app(action, Json::obj());
         ctx.request_close_popup(self.id.clone());
         self.close();
+    }
+
+    /// 将若干按钮标记为禁用（0 起始下标；越界忽略）。
+    pub fn disabled_buttons(mut self, indices: impl IntoIterator<Item = usize>) -> Self {
+        self.disabled_buttons = vec![false; self.buttons.len()];
+        for index in indices {
+            if let Some(flag) = self.disabled_buttons.get_mut(index) {
+                *flag = true;
+            }
+        }
+        self.hover_button = None;
+        self.pressed_button = None;
+        self.reset_active_button();
+        self
+    }
+
+    /// 运行时设置某一按钮是否禁用；返回是否真的发生变化。
+    pub fn set_button_disabled(&mut self, index: usize, disabled: bool) -> bool {
+        let Some(flag) = self.disabled_buttons.get_mut(index) else {
+            return false;
+        };
+        if *flag == disabled {
+            return false;
+        }
+        *flag = disabled;
+        if disabled {
+            if self.hover_button == Some(index) {
+                self.hover_button = None;
+            }
+            if self.pressed_button == Some(index) {
+                self.pressed_button = None;
+            }
+            if self.active_button == Some(index) {
+                self.reset_active_button();
+            }
+        }
+        true
+    }
+
+    /// 第 `index` 个按钮是否禁用；越界返回 `false`。
+    pub fn is_button_disabled(&self, index: usize) -> bool {
+        self.disabled_buttons.get(index).copied().unwrap_or(false)
     }
 
     /// 运行时清空全部子节点（并 `on_unmount` 它们）。
@@ -756,6 +989,10 @@ impl Dialog {
         if open && !self.open {
             self.reset_active_button();
         }
+        if !open {
+            self.hover_button = None;
+            self.pressed_button = None;
+        }
         self.open = open;
     }
 
@@ -770,6 +1007,7 @@ impl Dialog {
             .into_iter()
             .map(|(label, action)| (label.into(), action.into()))
             .collect();
+        self.disabled_buttons = vec![false; self.buttons.len()];
         self.reset_active_button();
         self
     }
@@ -780,6 +1018,8 @@ impl Dialog {
     /// 返回：无。副作用：无。框架会把焦点还给之前的节点（若有）。
     pub fn close(&mut self) {
         self.open = false;
+        self.hover_button = None;
+        self.pressed_button = None;
     }
 
     /// 是否已打开（关闭时不绘制、不命中、不进索引）。
@@ -915,6 +1155,11 @@ impl Widget for Dialog {
         self.rect
     }
 
+    fn pointer_capture_lost(&mut self) {
+        self.pressed_button = None;
+        self.hover_button = None;
+    }
+
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         if !self.open {
             return EventResult::Ignored;
@@ -934,18 +1179,31 @@ impl Widget for Dialog {
                 if index < 0.0 || index as usize >= self.buttons.len() {
                     return EventResult::Ignored;
                 }
+                if self.is_button_disabled(index as usize) {
+                    return EventResult::Ignored;
+                }
                 self.activate_button(ctx, index as usize);
                 EventResult::Relayout
             }
             // 按钮命中优先于"吞掉外部点击"
-            UiEvent::MouseDown { pos, .. } => {
+            UiEvent::MouseDown { pos, button, .. } => {
                 // Capture 阶段不拦截，让子节点先看到事件
                 if ctx.phase == y901_ui::EventPhase::Capture {
                     return EventResult::Ignored;
                 }
                 if let Some(index) = self.button_rects.iter().position(|r| r.contains(*pos)) {
-                    self.activate_button(ctx, index);
-                    return EventResult::Relayout;
+                    if self.is_button_disabled(index) {
+                        self.pressed_button = None;
+                        return EventResult::Handled;
+                    }
+                    if *button == y901_ui::MouseButton::Left {
+                        self.active_button = Some(index);
+                        self.pressed_button = Some(index);
+                        self.hover_button = Some(index);
+                        ctx.set_pointer_capture(self.id.clone());
+                        return EventResult::Redraw;
+                    }
+                    return EventResult::Handled;
                 }
                 // 面板内的点击放行给子节点；只吞面板外的
                 if self.panel.contains(*pos) {
@@ -954,12 +1212,61 @@ impl Widget for Dialog {
                 ctx.stop_propagation();
                 EventResult::Handled
             }
-            UiEvent::MouseMove { .. } | UiEvent::Wheel { .. } => {
-                // 面板内的事件交给子节点；只有面板外才吞掉
-                if let UiEvent::MouseMove { pos } = event {
-                    if self.panel.contains(*pos) {
-                        return EventResult::Ignored;
+            UiEvent::MouseUp { pos, button, .. } => {
+                if ctx.phase == y901_ui::EventPhase::Capture {
+                    return EventResult::Ignored;
+                }
+                let Some(index) = self.pressed_button.take() else {
+                    return EventResult::Ignored;
+                };
+                ctx.release_pointer_capture();
+                if *button == y901_ui::MouseButton::Left
+                    && !self.is_button_disabled(index)
+                    && self
+                        .button_rects
+                        .get(index)
+                        .is_some_and(|r| r.contains(*pos))
+                {
+                    self.activate_button(ctx, index);
+                    return EventResult::Relayout;
+                }
+                self.hover_button = self
+                    .button_rects
+                    .iter()
+                    .enumerate()
+                    .find(|(i, r)| !self.is_button_disabled(*i) && r.contains(*pos))
+                    .map(|(i, _)| i);
+                EventResult::Redraw
+            }
+            UiEvent::MouseMove { pos } => {
+                if self.panel.contains(*pos) {
+                    let hover = self
+                        .button_rects
+                        .iter()
+                        .enumerate()
+                        .find(|(i, r)| !self.is_button_disabled(*i) && r.contains(*pos))
+                        .map(|(i, _)| i);
+                    if hover != self.hover_button {
+                        self.hover_button = hover;
+                        return EventResult::Redraw;
                     }
+                    return EventResult::Ignored;
+                }
+                self.hover_button = None;
+                ctx.stop_propagation();
+                EventResult::Handled
+            }
+            UiEvent::MouseLeave => {
+                if self.hover_button.take().is_some() {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            UiEvent::Wheel { pos, .. } => {
+                // 面板内的事件交给子节点；只有面板外才吞掉
+                if self.panel.contains(*pos) {
+                    return EventResult::Ignored;
                 }
                 ctx.stop_propagation();
                 EventResult::Handled
@@ -992,6 +1299,9 @@ impl Widget for Dialog {
                     let Some(index) = self.active_button else {
                         return EventResult::Ignored;
                     };
+                    if self.is_button_disabled(index) {
+                        return EventResult::Handled;
+                    }
                     self.activate_button(ctx, index);
                     EventResult::Relayout
                 }
@@ -1019,10 +1329,12 @@ impl Widget for Dialog {
                 ctx.stroke_rect(self.panel, y901_ui::Color::rgba(0.40, 0.44, 0.52, 1.0), 1.0);
             }
         }
+        let scale = ctx.scale();
+        let title_style = TextStyle::fg(panel_style.fg);
         ctx.draw_text(
-            Pos::new(self.panel.x + 16.0, self.panel.y + 10.0),
+            Pos::new(self.panel.x + 16.0 * scale, self.panel.y + 10.0 * scale),
             &self.title,
-            &TextStyle::fg(panel_style.fg),
+            &title_style,
         );
 
         // 底部按钮条：颜色全部来自主题
@@ -1030,9 +1342,18 @@ impl Widget for Dialog {
             let Some(r) = self.button_rects.get(i) else {
                 break;
             };
-            let active = self.active_button == Some(i);
-            let state = if active {
+            let disabled = self.is_button_disabled(i);
+            let active = self.active_button == Some(i) && !disabled;
+            let pressed = self.pressed_button == Some(i) && !disabled;
+            let hovered = self.hover_button == Some(i) && !disabled;
+            let state = if disabled {
+                State::Disabled
+            } else if pressed {
+                State::Pressed
+            } else if active {
                 State::Focused
+            } else if hovered {
+                State::Hovered
             } else {
                 State::Normal
             };
@@ -1050,11 +1371,13 @@ impl Widget for Dialog {
             if active {
                 ctx.stroke_rect(*r, style.fg, 2.0);
             }
-            let w = ctx.measure_text(label, &TextStyle::fg(style.fg)).w;
+            let text_style = TextStyle::fg(style.fg);
+            let w = ctx.measure_text(label, &text_style).w;
+            let line_h = ctx.line_height(&text_style);
             ctx.draw_text(
-                Pos::new(r.x + (r.w - w) * 0.5, r.y + 4.0),
+                Pos::new(r.x + (r.w - w) * 0.5, r.y + ((r.h - line_h) * 0.5).max(0.0)),
                 label,
-                &TextStyle::fg(style.fg),
+                &text_style,
             );
         }
     }
@@ -1083,8 +1406,12 @@ impl Widget for Dialog {
                 let mut sem = y901_ui::Semantics::default()
                     .exposed(true)
                     .label(label.clone())
-                    .action("select")
                     .prop("action", action.clone());
+                if self.is_button_disabled(index) {
+                    sem = sem.disabled(true);
+                } else {
+                    sem = sem.action("select");
+                }
                 if self.active_button == Some(index) {
                     sem = sem.state("active", true);
                 }
@@ -1107,6 +1434,9 @@ impl Widget for Dialog {
 
     fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
         let index = self.virtual_button(target)?;
+        if self.is_button_disabled(index) {
+            return None;
+        }
         match event {
             UiEvent::Action { name, .. } if name == "click" => Some(UiEvent::Action {
                 name: "select".to_string(),
@@ -1136,7 +1466,25 @@ pub fn menu_command(menu: &str, open: bool) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use y901_ui::layout::LayoutCache;
     use y901_ui::Modifiers;
+    use y901_ui::PointerCapture;
+
+    struct Metrics(f32);
+
+    impl TextMetrics for Metrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 7.0, 14.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            14.0
+        }
+
+        fn scale(&self) -> f32 {
+            self.0
+        }
+    }
 
     fn event_menu() -> Menu {
         let mut menu = Menu::new("menu").items(vec!["A".to_string(), "B".to_string()]);
@@ -1145,6 +1493,49 @@ mod tests {
         menu.cached_scale = 1.0;
         menu.open();
         menu
+    }
+
+    fn arranged_dialog(scale: f32) -> Dialog {
+        let mut dialog =
+            Dialog::new("dialog", "Confirm").buttons(vec![("Cancel", "cancel"), ("OK", "ok")]);
+        let mut cache = LayoutCache::new();
+        dialog.arrange(
+            Rect::new(0.0, 0.0, 800.0, 600.0),
+            &Metrics(scale),
+            &mut cache,
+        );
+        dialog.open();
+        dialog
+    }
+
+    fn center(rect: Rect) -> Pos {
+        Pos::new(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
+    }
+
+    fn mouse_down(pos: Pos, button: y901_ui::MouseButton) -> UiEvent {
+        UiEvent::MouseDown {
+            pos,
+            button,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    fn mouse_up(pos: Pos, button: y901_ui::MouseButton) -> UiEvent {
+        UiEvent::MouseUp {
+            pos,
+            button,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    fn app_command_names(ctx: &EventCtx) -> Vec<(&str, &Json)> {
+        ctx.commands
+            .iter()
+            .map(|command| match command {
+                Command::App { name, args } => (name.as_str(), args),
+                other => panic!("expected app command, got {other:?}"),
+            })
+            .collect()
     }
 
     #[test]
@@ -1214,5 +1605,379 @@ mod tests {
             menu.semantics().active_descendant.as_deref(),
             Some("menu#item0")
         );
+    }
+
+    #[test]
+    fn menu_selects_only_on_release_over_the_pressed_item() {
+        let selected = Rc::new(Cell::new(None));
+        let observed = Rc::clone(&selected);
+        let mut menu = event_menu().on_select(move |index, _label| observed.set(Some(index)));
+        let item = menu.item_rect(1, 1.0);
+        let pos = center(item);
+
+        let mut down_ctx = EventCtx::new(None, Size::new(220.0, 100.0));
+        assert_eq!(
+            menu.event(&mut down_ctx, &mouse_down(pos, y901_ui::MouseButton::Left)),
+            EventResult::Redraw
+        );
+        assert!(menu.is_open(), "按下不能提前提交并关闭菜单");
+        assert_eq!(menu.pressed, Some(1));
+        assert!(down_ctx.commands.is_empty());
+        assert_eq!(
+            down_ctx.pointer_capture,
+            Some(PointerCapture::Capture("menu".to_string()))
+        );
+        assert_eq!(selected.get(), None);
+
+        let mut up_ctx = EventCtx::new(None, Size::new(220.0, 100.0));
+        assert_eq!(
+            menu.event(&mut up_ctx, &mouse_up(pos, y901_ui::MouseButton::Left)),
+            EventResult::Relayout
+        );
+        assert!(!menu.is_open(), "松手提交后菜单必须关闭");
+        assert_eq!(menu.pressed, None);
+        assert_eq!(up_ctx.pointer_capture, Some(PointerCapture::Release));
+        assert_eq!(up_ctx.close_popup_requests, vec!["menu".to_string()]);
+        assert_eq!(selected.get(), Some(1));
+        let commands = app_command_names(&up_ctx);
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].0, "menu.select");
+        assert_eq!(commands[0].1.get("index").and_then(Json::as_f64), Some(1.0));
+        assert_eq!(commands[0].1.get("label").and_then(Json::as_str), Some("B"));
+    }
+
+    #[test]
+    fn menu_release_outside_pressed_item_cancels_without_command() {
+        let selected = Rc::new(Cell::new(None));
+        let observed = Rc::clone(&selected);
+        let mut menu = event_menu().on_select(move |index, _| observed.set(Some(index)));
+        let item = menu.item_rect(0, 1.0);
+        let pos = center(item);
+
+        let mut ctx = EventCtx::new(None, Size::new(220.0, 100.0));
+        assert_eq!(
+            menu.event(&mut ctx, &mouse_down(pos, y901_ui::MouseButton::Left)),
+            EventResult::Redraw
+        );
+        let mut up_ctx = EventCtx::new(None, Size::new(220.0, 100.0));
+        assert_eq!(
+            menu.event(
+                &mut up_ctx,
+                &mouse_up(Pos::new(400.0, 400.0), y901_ui::MouseButton::Left)
+            ),
+            EventResult::Redraw
+        );
+        assert!(menu.is_open(), "拖出后松手只能取消按下，不能关闭菜单");
+        assert_eq!(menu.pressed, None);
+        assert_eq!(menu.hover, None);
+        assert_eq!(selected.get(), None);
+        assert!(up_ctx.commands.is_empty());
+        assert_eq!(up_ctx.pointer_capture, Some(PointerCapture::Release));
+    }
+
+    #[test]
+    fn menu_disabled_items_ignore_pointer_and_keyboard_and_report_disabled() {
+        let mut menu = Menu::new("menu")
+            .items(vec!["A".to_string(), "B".to_string(), "C".to_string()])
+            .disabled_items([0, 2]);
+        menu.rect = Rect::new(0.0, 0.0, 220.0, 120.0);
+        menu.panel = Rect::new(0.0, 0.0, 220.0, 92.0);
+        menu.cached_scale = 1.0;
+        menu.open();
+        assert_eq!(menu.highlighted(), 1, "打开时必须跳过禁用项");
+
+        let disabled_rect = menu.item_rect(0, 1.0);
+        let mut move_ctx = EventCtx::new(None, Size::new(220.0, 120.0));
+        assert_eq!(
+            menu.event(
+                &mut move_ctx,
+                &UiEvent::MouseMove {
+                    pos: center(disabled_rect),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(menu.hover, None, "禁用项不得进入 hover");
+
+        let mut down_ctx = EventCtx::new(None, Size::new(220.0, 120.0));
+        assert_eq!(
+            menu.event(
+                &mut down_ctx,
+                &mouse_down(center(disabled_rect), y901_ui::MouseButton::Left)
+            ),
+            EventResult::Handled
+        );
+        assert_eq!(menu.pressed, None, "禁用项不得进入 pressed");
+        assert!(menu.is_open(), "点击禁用项应吞掉事件但保持菜单打开");
+        assert_eq!(down_ctx.pointer_capture, None);
+        assert!(down_ctx.commands.is_empty());
+
+        let mut select_ctx = EventCtx::new(None, Size::new(220.0, 120.0));
+        assert_eq!(
+            menu.event(
+                &mut select_ctx,
+                &UiEvent::Action {
+                    name: "select".to_string(),
+                    args: Json::obj().set("index", 0),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert!(menu.is_open());
+        assert!(select_ctx.commands.is_empty());
+
+        let mut key_ctx = EventCtx::new(None, Size::new(220.0, 120.0));
+        assert_eq!(
+            menu.event(
+                &mut key_ctx,
+                &UiEvent::Key {
+                    key: y901_ui::Key::Down,
+                    modifiers: Modifiers::default(),
+                },
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            menu.highlighted(),
+            1,
+            "下方向键应跳过末尾禁用项并回到唯一启用项"
+        );
+
+        let children = menu.a11y_virtual_children();
+        assert_eq!(children.len(), 3);
+        assert!(children[0].semantics.disabled);
+        assert!(children[0].semantics.actions.is_empty());
+        assert!(children[2].semantics.disabled);
+        assert!(!children[1].semantics.disabled);
+        assert!(children[1]
+            .semantics
+            .actions
+            .iter()
+            .any(|action| action.name == "select"));
+        let click = UiEvent::Action {
+            name: "click".to_string(),
+            args: Json::Null,
+        };
+        assert!(menu.a11y_virtual_event("menu#item0", &click).is_none());
+        assert!(matches!(
+            menu.a11y_virtual_event("menu#item1", &click),
+            Some(UiEvent::Action { name, args })
+                if name == "select"
+                    && args.get("index").and_then(Json::as_f64) == Some(1.0)
+        ));
+    }
+
+    #[test]
+    fn dialog_activates_button_only_on_release_and_emits_action() {
+        let mut dialog = arranged_dialog(1.0);
+        assert_eq!(dialog.active_button(), Some(1));
+        assert_eq!(
+            dialog.a11y_virtual_event(
+                "dialog#button0",
+                &UiEvent::Action {
+                    name: "click".to_string(),
+                    args: Json::Null,
+                }
+            ),
+            Some(UiEvent::Action {
+                name: "select".to_string(),
+                args: Json::obj().set("index", 0),
+            })
+        );
+
+        let cancel = dialog.button_rects[0];
+        let ok = dialog.button_rects[1];
+        let mut down_ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dialog.event(
+                &mut down_ctx,
+                &mouse_down(center(cancel), y901_ui::MouseButton::Left)
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(dialog.active_button(), Some(0));
+        assert_eq!(dialog.pressed_button, Some(0));
+        assert!(dialog.is_open());
+        assert!(down_ctx.commands.is_empty());
+        assert_eq!(
+            down_ctx.pointer_capture,
+            Some(PointerCapture::Capture("dialog".to_string()))
+        );
+
+        let mut drag_up_ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dialog.event(
+                &mut drag_up_ctx,
+                &mouse_up(center(ok), y901_ui::MouseButton::Left)
+            ),
+            EventResult::Redraw
+        );
+        assert!(dialog.is_open(), "拖到别的按钮松手不得激活任何按钮");
+        assert_eq!(dialog.pressed_button, None);
+        assert!(drag_up_ctx.commands.is_empty());
+        assert_eq!(drag_up_ctx.pointer_capture, Some(PointerCapture::Release));
+
+        let mut down_again = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dialog.event(
+                &mut down_again,
+                &mouse_down(center(cancel), y901_ui::MouseButton::Left)
+            ),
+            EventResult::Redraw
+        );
+        let mut up_ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dialog.event(
+                &mut up_ctx,
+                &mouse_up(center(cancel), y901_ui::MouseButton::Left)
+            ),
+            EventResult::Relayout
+        );
+        assert!(!dialog.is_open(), "在按下按钮上松手后必须关闭对话框");
+        assert_eq!(up_ctx.close_popup_requests, vec!["dialog".to_string()]);
+        let commands = app_command_names(&up_ctx);
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].0, "cancel");
+        assert_eq!(commands[0].1, &Json::obj());
+    }
+
+    #[test]
+    fn dialog_disabled_buttons_skip_keyboard_pointer_and_semantics() {
+        let mut dialog = Dialog::new("dialog", "Confirm")
+            .buttons(vec![("A", "a"), ("B", "b"), ("C", "c"), ("D", "d")])
+            .disabled_buttons([1]);
+        let mut cache = LayoutCache::new();
+        dialog.arrange(Rect::new(0.0, 0.0, 800.0, 600.0), &Metrics(1.0), &mut cache);
+        dialog.open();
+        assert_eq!(dialog.active_button(), Some(3));
+
+        let tab = |key| UiEvent::Key {
+            key,
+            modifiers: Modifiers::default(),
+        };
+        let mut left_ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dialog.event(&mut left_ctx, &tab(y901_ui::Key::Left)),
+            EventResult::Redraw
+        );
+        assert_eq!(dialog.active_button(), Some(2));
+        let mut next_left = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dialog.event(&mut next_left, &tab(y901_ui::Key::Up)),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            dialog.active_button(),
+            Some(0),
+            "左侧必须跳过索引 1 的禁用按钮"
+        );
+        let mut enter_ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dialog.event(&mut enter_ctx, &tab(y901_ui::Key::Enter)),
+            EventResult::Relayout
+        );
+        assert!(!dialog.is_open(), "Enter/Space 在启用项上必须激活");
+        assert_eq!(
+            app_command_names(&enter_ctx)
+                .into_iter()
+                .map(|(name, _)| name.to_string())
+                .collect::<Vec<_>>(),
+            vec!["a".to_string()]
+        );
+
+        let mut disabled_dialog = Dialog::new("dialog", "Confirm")
+            .buttons(vec![("A", "a"), ("B", "b")])
+            .disabled_buttons([0]);
+        let mut cache = LayoutCache::new();
+        disabled_dialog.arrange(Rect::new(0.0, 0.0, 800.0, 600.0), &Metrics(1.0), &mut cache);
+        disabled_dialog.open();
+        let disabled_rect = disabled_dialog.button_rects[0];
+        let mut down_ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            disabled_dialog.event(
+                &mut down_ctx,
+                &mouse_down(center(disabled_rect), y901_ui::MouseButton::Left)
+            ),
+            EventResult::Handled
+        );
+        assert_eq!(disabled_dialog.pressed_button, None);
+        assert_eq!(down_ctx.pointer_capture, None);
+        assert!(down_ctx.commands.is_empty());
+        assert!(disabled_dialog.is_open());
+
+        let mut select_ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            disabled_dialog.event(
+                &mut select_ctx,
+                &UiEvent::Action {
+                    name: "select".to_string(),
+                    args: Json::obj().set("index", 0),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(select_ctx.commands.is_empty());
+
+        let children = disabled_dialog.a11y_virtual_children();
+        assert!(children[0].semantics.disabled);
+        assert!(children[0].semantics.actions.is_empty());
+        assert!(!children[1].semantics.disabled);
+        let click = UiEvent::Action {
+            name: "click".to_string(),
+            args: Json::Null,
+        };
+        assert!(disabled_dialog
+            .a11y_virtual_event("dialog#button0", &click)
+            .is_none());
+    }
+
+    #[test]
+    fn dialog_swallows_outside_pointer_and_wheel_without_blocking_children() {
+        let mut dialog = arranged_dialog(1.0);
+        let inside = Pos::new(dialog.panel.x + 20.0, dialog.panel.y + 20.0);
+        let outside = Pos::new(790.0, 590.0);
+
+        let mut inside_ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dialog.event(
+                &mut inside_ctx,
+                &mouse_down(inside, y901_ui::MouseButton::Left)
+            ),
+            EventResult::Ignored
+        );
+        assert!(!inside_ctx.stop_propagation);
+
+        let mut outside_ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dialog.event(
+                &mut outside_ctx,
+                &mouse_down(outside, y901_ui::MouseButton::Left)
+            ),
+            EventResult::Handled
+        );
+        assert!(outside_ctx.stop_propagation);
+
+        let wheel = UiEvent::Wheel {
+            pos: outside,
+            delta: -1.0,
+            mods: Modifiers::default(),
+        };
+        let mut wheel_ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(dialog.event(&mut wheel_ctx, &wheel), EventResult::Handled);
+        assert!(wheel_ctx.stop_propagation);
+    }
+
+    #[test]
+    fn dialog_layout_scales_buttons_with_dpi() {
+        let dialog = arranged_dialog(1.5);
+        assert_eq!(dialog.button_rects.len(), 2);
+        assert!((dialog.button_rects[0].w - 132.0).abs() < 0.01);
+        assert!((dialog.button_rects[0].h - 42.0).abs() < 0.01);
+        assert!(
+            (dialog.button_rects[1].x - (dialog.button_rects[0].x + 132.0 + 12.0)).abs() < 0.01
+        );
+        let inner_right = dialog.panel.right() - 24.0;
+        let last = dialog.button_rects[1];
+        assert!((last.right() - inner_right).abs() < 0.01);
     }
 }

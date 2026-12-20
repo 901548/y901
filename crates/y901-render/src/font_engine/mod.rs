@@ -8,6 +8,7 @@
 //! 3. 扫描线用**非零环绕规则**，半开区间 `[ymin, ymax)` 避免顶点双计。
 
 mod engine;
+mod fallback;
 mod flatten;
 mod raster;
 

@@ -1926,6 +1926,142 @@ mod tests {
     }
 
     #[test]
+    fn ttc_faces_share_resource_and_expose_distinct_identity_and_metrics() {
+        let context = fixture_context();
+        let resource = Arc::new(
+            FontResourceSnapshot::from_bytes(crate::test_fonts::collection())
+                .expect("TTC resource"),
+        );
+        assert_eq!(
+            ttf_parser::fonts_in_collection(resource.data()),
+            Some(2),
+            "fixture must be a real two-face TTC"
+        );
+
+        let face_zero =
+            FaceSlot::from_resource(context, Arc::clone(&resource), 0, VariationKey::empty())
+                .expect("TTC face 0");
+        let face_one =
+            FaceSlot::from_resource(context, Arc::clone(&resource), 1, VariationKey::empty())
+                .expect("TTC face 1");
+
+        assert_eq!(face_zero.face_index(), 0);
+        assert_eq!(face_one.face_index(), 1);
+        assert_eq!(face_zero.id().resource(), resource.id());
+        assert_eq!(face_one.id().resource(), resource.id());
+        assert_ne!(
+            face_zero.id(),
+            face_one.id(),
+            "same resource with a different collection face index is a different face identity"
+        );
+        assert!(Arc::ptr_eq(face_zero.resource(), face_one.resource()));
+        assert!(Arc::ptr_eq(face_zero.resource(), &resource));
+        assert_eq!(face_zero.data().as_ref(), resource.data().as_ref());
+        assert_eq!(face_one.data().as_ref(), resource.data().as_ref());
+
+        // Metrics and cmap coverage must come from the exact face index.
+        for (slot, index) in [(&face_zero, 0u32), (&face_one, 1u32)] {
+            let parsed =
+                ttf_parser::Face::parse(slot.data(), index).expect("direct collection face");
+            assert_eq!(slot.metrics().ascent(), f32::from(parsed.ascender()));
+            assert_eq!(
+                slot.metrics().descent(),
+                parsed
+                    .typographic_descender()
+                    .map(i32::from)
+                    .unwrap_or_else(|| i32::from(parsed.descender()))
+                    .abs() as f32
+            );
+            assert_eq!(slot.metrics().line_gap(), f32::from(parsed.line_gap()));
+            assert_eq!(slot.metrics().units_per_em(), parsed.units_per_em());
+        }
+        let sans_a = ttf_parser::Face::parse(face_zero.data(), 0)
+            .expect("sans")
+            .glyph_hor_advance(
+                ttf_parser::Face::parse(face_zero.data(), 0)
+                    .expect("sans")
+                    .glyph_index('A')
+                    .expect("A"),
+            );
+        let mono_a = ttf_parser::Face::parse(face_one.data(), 1)
+            .expect("mono")
+            .glyph_hor_advance(
+                ttf_parser::Face::parse(face_one.data(), 1)
+                    .expect("mono")
+                    .glyph_index('A')
+                    .expect("A"),
+            );
+        assert_ne!(
+            sans_a, mono_a,
+            "face 0 and face 1 must have distinct metrics"
+        );
+
+        let mut builder = FontCatalog::builder(context);
+        builder
+            .add_face(
+                FontFamily::new("DejaVu Sans"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                Arc::new(face_zero.clone()),
+            )
+            .expect("sans catalog entry");
+        builder
+            .add_face(
+                FontFamily::new("DejaVu Sans Mono"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                Arc::new(face_one.clone()),
+            )
+            .expect("mono catalog entry");
+        let catalog = builder.build();
+        assert_eq!(catalog.face_table().len(), 2);
+        assert_eq!(
+            catalog
+                .resolve(
+                    &FontFamily::new("DejaVu Sans Mono"),
+                    FontWeight::NORMAL,
+                    FontStyle::Normal
+                )
+                .expect("mono face")
+                .id(),
+            face_one.id()
+        );
+    }
+
+    #[test]
+    fn ttc_invalid_face_index_and_corrupt_collection_fail_closed() {
+        let context = fixture_context();
+        let collection = crate::test_fonts::collection();
+        assert!(matches!(
+            FaceSlot::from_bytes(context, collection.clone(), 2, VariationKey::empty()),
+            Err(FaceSlotError::InvalidFaceIndex {
+                face_index: 2,
+                face_count: Some(2)
+            })
+        ));
+        assert!(matches!(
+            FaceSlot::from_bytes(context, collection.clone(), u32::MAX, VariationKey::empty()),
+            Err(FaceSlotError::InvalidFaceIndex {
+                face_index: u32::MAX,
+                face_count: Some(2)
+            })
+        ));
+
+        let mut truncated = collection;
+        truncated.truncate(48);
+        assert!(matches!(
+            FaceSlot::from_bytes(context, truncated, 0, VariationKey::empty()),
+            Err(FaceSlotError::InvalidData(_))
+        ));
+
+        let corrupt_header = b"ttcf\x00\x02\x00\x00\x00\x00\x00\x0b\xff\xff\xff\xff".to_vec();
+        assert!(matches!(
+            FaceSlot::from_bytes(context, corrupt_header, 0, VariationKey::empty()),
+            Err(FaceSlotError::InvalidData(_)) | Err(FaceSlotError::InvalidFaceIndex { .. })
+        ));
+    }
+
+    #[test]
     fn face_slot_rebinding_preserves_resource_face_and_metrics() {
         let old_context = FontContextIdentity::from_nonzero(201).expect("context");
         let new_context = FontContextIdentity::from_nonzero(202).expect("context");

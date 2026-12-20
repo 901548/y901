@@ -5,6 +5,32 @@
 use crate::event_code;
 use crate::{get_u16, get_u32};
 
+/// 由 ICCCM `WM_STATE` 与 EWMH `_NET_WM_STATE` 推导窗口状态。
+///
+/// 纯函数：调用方负责读取属性，本函数只解释值。`wm_state == 3` 是
+/// `IconicState`（最小化），它优先于 EWMH 标记；否则
+/// `_NET_WM_STATE_MAXIMIZED_VERT` 与 `_NET_WM_STATE_MAXIMIZED_HORZ`
+/// 同时存在才算最大化（只有一边是平铺，不是最大化）。
+///
+/// 放在本模块而不是 `window`：`window` 只在 unix 上编译，而这段判定
+/// 与平台调用无关，放在这里才能在任意宿主机上直接单测。
+pub fn window_state_from_properties(
+    wm_state: Option<u32>,
+    net_wm_state_atoms: &[u32],
+    maximized_vert: u32,
+    maximized_horz: u32,
+) -> y901_runtime::WindowState {
+    if wm_state == Some(3) {
+        return y901_runtime::WindowState::Minimized;
+    }
+    if net_wm_state_atoms.contains(&maximized_vert) && net_wm_state_atoms.contains(&maximized_horz)
+    {
+        y901_runtime::WindowState::Maximized
+    } else {
+        y901_runtime::WindowState::Normal
+    }
+}
+
 /// 解码出的事件。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum X11Event {
@@ -124,6 +150,22 @@ pub enum X11Event {
         /// 被取消映射的窗口
         window: u32,
     },
+    /// 窗口被映射（`MapNotify`）。
+    Mapped {
+        /// 事件窗口
+        event: u32,
+        /// 被映射的窗口
+        window: u32,
+    },
+    /// 窗口属性变化（`PropertyNotify`）。
+    Property {
+        /// 事件窗口
+        window: u32,
+        /// 发生变化的属性原子
+        atom: u32,
+        /// 0 = NewValue，1 = Deleted
+        state: u8,
+    },
     /// **SelectionNotify（事件码 31）**：一次 `ConvertSelection` 的结果。
     ///
     /// 谁需要它：XDND 拖放要先把 `XdndSelection` 转成 `text/uri-list`
@@ -151,6 +193,15 @@ pub enum X11Event {
         format: u8,
         /// 数据（按 `format` 解释）
         data: [u32; 5],
+    },
+    /// 键盘映射变化（`MappingNotify`，事件码 34）。
+    MappingNotify {
+        /// 请求类型：0 = Modifier，1 = Keyboard，2 = Pointer
+        request: u8,
+        /// 第一个变化的 keycode
+        first_keycode: u8,
+        /// 变化的 keycode 数量
+        count: u8,
     },
     /// 本轮不关心的事件（保留码与原始字节，方便调试）
     Unknown {
@@ -271,6 +322,15 @@ pub fn decode_event(bytes: &[u8]) -> Result<X11Event, DecodeError> {
             event: ev(4),
             window: ev(8),
         },
+        event_code::MAP_NOTIFY => X11Event::Mapped {
+            event: ev(4),
+            window: ev(8),
+        },
+        event_code::PROPERTY_NOTIFY => X11Event::Property {
+            window: ev(4),
+            atom: ev(8),
+            state: bytes[16],
+        },
         event_code::SELECTION_NOTIFY => X11Event::SelectionNotify {
             // 布局（X11 规范 "SelectionNotify"）：
             //   4-7 time / 8-11 requestor / 12-15 selection / 16-19 target /
@@ -289,6 +349,11 @@ pub fn decode_event(bytes: &[u8]) -> Result<X11Event, DecodeError> {
             message_type: ev(8),
             format: bytes[1],
             data: [ev(12), ev(16), ev(20), ev(24), ev(28)],
+        },
+        event_code::MAPPING_NOTIFY => X11Event::MappingNotify {
+            request: bytes[4],
+            first_keycode: bytes[5],
+            count: bytes[6],
         },
         _ => X11Event::Unknown { code },
     })
@@ -316,6 +381,23 @@ mod tests {
                 target: 0xDDEE_FF00,
                 property: 0x1234_5678,
                 time: 0x1122_3344,
+            }
+        );
+    }
+
+    #[test]
+    fn mapping_notify_fields_match_the_x11_layout() {
+        let mut bytes = [0u8; 32];
+        bytes[0] = event_code::MAPPING_NOTIFY;
+        bytes[4] = 1;
+        bytes[5] = 8;
+        bytes[6] = 248;
+        assert_eq!(
+            decode_event(&bytes).expect("MappingNotify"),
+            X11Event::MappingNotify {
+                request: 1,
+                first_keycode: 8,
+                count: 248,
             }
         );
     }
@@ -354,6 +436,69 @@ mod tests {
                 event: 0x1122_3344,
                 window: 0x5566_7788,
             }
+        );
+    }
+
+    #[test]
+    fn map_and_property_notify_decode_the_state_inputs() {
+        let mut bytes = [0u8; 32];
+        bytes[0] = event_code::MAP_NOTIFY;
+        bytes[4..8].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&0x5566_7788u32.to_le_bytes());
+        assert_eq!(
+            decode_event(&bytes).expect("MapNotify"),
+            X11Event::Mapped {
+                event: 0x1122_3344,
+                window: 0x5566_7788,
+            }
+        );
+
+        // PropertyNotify 布局：4-7 window / 8-11 atom / 12-15 time /
+        // 16 state（0 = NewValue，1 = Deleted）。
+        let mut bytes = [0u8; 32];
+        bytes[0] = event_code::PROPERTY_NOTIFY;
+        bytes[4..8].copy_from_slice(&0x0102_0304u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&0x0A0B_0C0Du32.to_le_bytes());
+        bytes[16] = 1;
+        assert_eq!(
+            decode_event(&bytes).expect("PropertyNotify"),
+            X11Event::Property {
+                window: 0x0102_0304,
+                atom: 0x0A0B_0C0D,
+                state: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn window_state_prefers_iconic_and_requires_both_maximize_axes() {
+        let (vert, horz) = (102, 103);
+        assert_eq!(
+            window_state_from_properties(Some(3), &[vert, horz], vert, horz),
+            y901_runtime::WindowState::Minimized,
+            "IconicState 是权威最小化信号，不应被残留的 EWMH 标记覆盖"
+        );
+        assert_eq!(
+            window_state_from_properties(Some(1), &[vert, horz], vert, horz),
+            y901_runtime::WindowState::Maximized
+        );
+        assert_eq!(
+            window_state_from_properties(Some(1), &[vert], vert, horz),
+            y901_runtime::WindowState::Normal,
+            "只有一个方向最大化时是平铺，不是最大化"
+        );
+        assert_eq!(
+            window_state_from_properties(Some(1), &[], vert, horz),
+            y901_runtime::WindowState::Normal
+        );
+        assert_eq!(
+            window_state_from_properties(None, &[vert, horz], vert, horz),
+            y901_runtime::WindowState::Maximized,
+            "无窗口管理器时 WM_STATE 不存在，但 EWMH 仍可表达最大化"
+        );
+        assert_eq!(
+            window_state_from_properties(None, &[], vert, horz),
+            y901_runtime::WindowState::Normal
         );
     }
 }

@@ -1,8 +1,10 @@
-# 声明式应用层（v1.4 / 实验性）
+# 声明式应用层（实验性 v1）
 
-> 状态：`v1.4 / experimental`。本文描述当前 `main` 源码中的 `y901::app`，它不是
-> 1.0 稳定 API，也不属于已发布的 `0.14.0` API。接口、行为与性能特征都可能继续调整。
-> 发布状态以 [STATUS.md](STATUS.md) 为准。
+> 状态：**实验性 v1（0.15.0 release candidate）**。本文描述当前工作树中的
+> `y901::app`；应用入口、生命周期、消息/任务与多窗口会话 API 已具备 v1 能力，
+> 但在 1.0 前不承诺完整 API 稳定性，0.x minor 版本仍可能需要迁移。该层首次随
+> `0.15.0` 候选版本提供，不在已发布的 `0.14.0` 中。分级规则见
+> [API_STABILITY.md](API_STABILITY.md)，发布状态以 [STATUS.md](STATUS.md) 为准。
 
 ## 定位
 
@@ -15,16 +17,19 @@
 - 低层控件、布局、事件、焦点、弹层、语义树和渲染契约仍由 `y901-ui` /
   `y901-widgets` 提供。
 - `y901::app` 负责消息队列、命令路由、受控值同步和整树重建。
-- 需要自定义绘制、弹层、异步唤醒、多窗口或细粒度更新时，仍应使用 retained-mode，
-  参见 [FRAMEWORK_GUIDE.md](FRAMEWORK_GUIDE.md) 与 [FRAMEWORK.md](FRAMEWORK.md)。
+- 需要自定义绘制、弹层/overlay、细粒度局部更新或直接控制 `UiTree` 生命周期时，
+  仍应使用 retained-mode，参见 [FRAMEWORK_GUIDE.md](FRAMEWORK_GUIDE.md) 与
+  [FRAMEWORK.md](FRAMEWORK.md)。异步消息、后台任务和多窗口会话已由应用层提供。
 
 当前 v1 支持的基础元素是 `text`、`button`、`text_input`、`text_area`、
 `checkbox`、`row`、`column`、`scroll`、`spacer`、`Element::custom` 与
 `Element::custom_with_commands`。v1.3 实验 API 另提供 `progress`、`slider`、
-`select`、`tabs`、`tree` 与 `table`。v1.4 实验 API 在此基础上增加
+`select`、`tabs`、`tree` 与 `table`。v1.4 在此基础上增加
 `radio_group`、`switch`、`number_input`、`spinner`、`list_view` 与
-`ListSelection`。公开入口主要有 `App`、`Cx`、`CxHandle`、`Element`、`AppHost`、
-`run_app` 与 `run_app_many`。
+`ListSelection`。v1.5 增加运行期多窗口会话入口 `run_app_session` /
+`run_app_session_with_handle`，以及 `Cx::window_id` / `Cx::session` 窗口身份。
+公开入口主要有 `App`、`Cx`、`CxHandle`、`Element`、`AppHost`、`run_app`、
+`run_app_many`、`run_app_session` 与 `run_app_session_with_handle`。
 
 ## 最小计数器
 
@@ -68,10 +73,14 @@ fn main() -> Result<(), String> {
 按钮点击会由 `AppHost::command` 转成消息并调用 `Cx::send`，因此这条路径本身就会
 安排下一次重建；即使 `update` 没有显式调用 `Cx::request_redraw`，计数文本也会刷新。
 
-`run_app` 是启动便利入口。需要自行组合 runtime 时，`AppHost::new(app)` 返回
+`run_app` 是单窗口启动便利入口。需要自行组合 runtime 时，`AppHost::new(app)` 返回
 `(AppHost<A>, UiTree)`：先把两者交给 `PlatformRuntime::run`，后续由 `Host::idle`
 驱动消息处理与重建。`AppHost::new` 还会执行 `App::init`、清空初始化阶段投递的
 消息并构建首棵树。
+
+普通应用开发者只需要实现 `App`、用 `Element` 描述 `view()`，并通过 `Cx` 投递消息、
+请求重绘、启动任务与访问会话；不需要直接操作 `UiTree`、底层 `Command` 或平台
+backend 结构。需要自定义窗口/帧循环时再使用 `AppHost` 与 `PlatformRuntime`。
 
 ## 消息流
 
@@ -264,7 +273,105 @@ fn on_session_end(&mut self, _cx: &mut Cx<Self::Msg>) {
   调用一次 `Host::idle`，所以钩子必须同步保存状态、停止后台工作，不能依赖
   `Cx::send`、`CxHandle` 或之后的重绘来落盘。
 
-## 桌面多窗口（v1.2 experimental）
+## 应用级事件观察（`App::on_event`）
+
+`App::on_event` 在控件树分发**之前**收到每一条原始 `UiEvent`：
+
+```rust
+fn on_event(&mut self, event: &UiEvent, cx: &mut Cx<Self::Msg>) -> EventResult {
+    if let UiEvent::Key { key, modifiers } = event {
+        if *key == Key::S && modifiers.ctrl {
+            cx.send(Msg::Save);
+            return EventResult::Handled;
+        }
+    }
+    EventResult::Ignored
+}
+```
+
+用途是窗口级快捷键、全局拖放协调、输入诊断这类"不想包裹每个控件"的需求。
+
+关键语义：
+
+- 这是**只观察**的钩子。返回 `Handled` 只表示应用已处理，控件树仍会收到同一条
+  事件；需要阻止控件响应时，应在自定义控件里消费事件。
+- 钩子内可以 `send` / `request_redraw`；消息在本帧后续 `idle` 中处理，不会在
+  事件派发中途重入重建界面。
+- 需要"控件先处理、应用兜底"的语义时，应实现自定义控件或在 `update` 里根据
+  控件命令决定，而不是依赖这个钩子。
+
+## 窗口级事件（`App::on_window_event`）
+
+移动、最小化/最大化、DPI 缩放变化不进入控件命中模型，通过独立钩子观察：
+
+```rust
+fn on_window_event(&mut self, event: y901::runtime::WindowEvent, cx: &mut Cx<Self::Msg>) {
+    match event {
+        y901::runtime::WindowEvent::ScaleChanged(scale) => {
+            self.scale = scale;
+            cx.request_redraw();
+        }
+        y901::runtime::WindowEvent::StateChanged(state) => {
+            self.minimized = state == y901::runtime::WindowState::Minimized;
+        }
+        y901::runtime::WindowEvent::Moved { .. } => {}
+    }
+}
+```
+
+关键语义：
+
+- 与 `App::on_event` 相同，钩子在帧内同步调用；改界面请 `request_redraw` 或发消息，
+  让重建发生在随后的 `idle`。
+- `StateChanged` 只描述操作系统窗口状态，不是控件可见性；最小化时不会伪造 `Resize`。
+- `ScaleChanged` 只在平台真正提交新 scale（字体引擎与后端都已生效）后上报；重建失败
+  时保持旧值，应用不会拿到一个"看似生效"的 DPI。
+- 平台没有提供的信息不会伪造：Web 没有窗口坐标，就不会产生 `Moved`。
+
+## 控件间拖放（v1.6）
+
+`y901-ui` 提供窗口**内部**的拖放会话（区别于 `UiEvent::FileDrop` 表示的外部
+文件拖入）：
+
+- 源控件在按下并移动超过阈值后调用 `EventCtx::begin_drag(DragPayload::new(kind, data))`；
+- 树建立会话并向源派发 `DragStart`，之后只向源派发 `DragMove`（预览跟随指针）；
+- 目标控件通过 `Widget::drop_target()` 返回 `DropTarget::accepting(kind)` 声明
+  自己接受哪些载荷；命中从最深节点向上冒泡，禁用/关闭节点被跳过；
+- 目标依次收到 `DragEnter` / `DragOver` / `DragLeave` / `Drop`；
+- 会话结束时源收到一次 `DragEnd { dropped }`，`dropped = false` 表示目标拒绝或
+  手势被取消，源必须回滚预览。
+
+```rust
+impl Widget for Card {
+    fn drop_target(&self) -> Option<DropTarget> {
+        Some(DropTarget::accepting("card"))
+    }
+
+    fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        match event {
+            UiEvent::Drop { payload, .. } => {
+                let Some(id) = payload.downcast_ref::<u64>() else {
+                    return EventResult::Ignored;
+                };
+                self.accept(*id); // 返回 Ignored 即拒绝本次放置
+                EventResult::Handled
+            }
+            _ => EventResult::Ignored,
+        }
+    }
+}
+```
+
+约定：
+
+- `DropTarget` 只做**载荷类型**协商；业务校验（索引范围、权限）放在 `Drop` 里，
+  返回 `Ignored` 拒绝。
+- 每个 `DragEnter` 都有配对的 `DragLeave`；`Drop` 之后也会补一次 `DragLeave`。
+- Esc 只结束会话、不释放指针捕获（指针仍按着，释放会导致随后的抬起落到别的控件）；
+  `PointerCancel`、窗口失活、控件卸载会同时结束会话并清理捕获。
+- 源控件不能假设会话期间还能收到普通 `MouseMove`；需要跟随指针请用 `DragMove`。
+
+## 桌面多窗口（v1.2 起；v1.5 增加运行期会话）
 
 ```rust
 pub fn run_app_many<A, F>(
@@ -276,8 +383,9 @@ where
     F: FnMut(usize) -> A + Send + 'static,
 ```
 
-- `make(i)` 为窗口 `i` 创建一个**独立**的 `App`、`Cx` 和 `CxHandle` 空间；消息、
-  registry 与控件树不跨窗口共享。
+- `make(i)` 中的 `i` 是启动列表索引（`0..options_list.len()`），只用于启动创建与
+  错误定位，不是跨运行期稳定的窗口身份。每个索引创建一个**独立**的 `App`、`Cx`
+  和 `CxHandle` 空间；消息、registry 与控件树不跨窗口共享。
 - 跨窗口共享业务状态需要应用自行使用 `Arc<Mutex<_>>`、消息总线等协调；应用层
   **不提供**跨窗口广播、焦点或 label 命名同步。
 - Win32 / X11 后端并行运行各自窗口，默认运行时实现串行；工厂调用的线程与顺序
@@ -285,11 +393,75 @@ where
 - wasm32 只有单个 page/canvas：`run_app_many` 直接返回
   `Err("run_app_many: Web 后端只支持单 canvas")`，不会调用多窗口运行时入口。
 
+### 运行期多窗口会话（v1.5）
+
+需要运行期开窗、关窗、聚焦或整个会话退出时，使用会话入口：
+
+```rust
+use y901::app::{run_app_session, App, Cx, Element};
+use y901::runtime::session::{SessionHandle, WindowId};
+use y901::runtime::Options;
+
+fn make_window(_id: WindowId, _options: Options, session: SessionHandle) -> MyApp {
+    MyApp {
+        session: Some(session),
+    }
+}
+
+run_app_session(vec![Options::new("主窗口", 800, 600)], make_window)?;
+```
+
+稳定入口与窗口身份：
+
+```rust
+pub fn run_app_session<A, F>(
+    initial: Vec<y901_runtime::Options>,
+    make: F,
+) -> Result<(), String>
+where
+    A: App,
+    F: FnMut(WindowId, y901_runtime::Options, SessionHandle) -> A + Send + 'static;
+
+pub fn run_app_session_with_handle<A, F, R>(
+    initial: Vec<y901_runtime::Options>,
+    make: F,
+    on_ready: R,
+) -> Result<(), String>
+where
+    A: App,
+    F: FnMut(WindowId, y901_runtime::Options, SessionHandle) -> A + Send + 'static,
+    R: FnOnce(SessionHandle) + 'static;
+
+impl<M> Cx<M> {
+    pub fn window_id(&self) -> Option<WindowId>;
+    pub fn session(&self) -> Option<&SessionHandle>;
+}
+```
+
+- `make` 在每个窗口自己的线程内调用，返回该窗口独立的 `App` 实例；`App::init`
+  及之后所有 `Cx` 钩子都能读取 `cx.window_id()` 与 `cx.session()`。
+- `run_app_session` 的 `initial` 为空时遵循运行时旧会话入口语义：Win32/X11 直接
+  返回 `Ok(())`，不会调用 `make`。需要从空窗口启动并在启动阶段主动开窗时，使用
+  `run_app_session_with_handle` 并在 `on_ready` 中同步调用 `session.open(options)`。
+- `on_ready` 在协调器线程执行，只能同步提交请求；不能等待 `SessionEvent`，否则
+  会自锁。窗口级创建结果通过 `SessionHandle::drain_events()` 观察。
+- `Cx::request_exit()` 只请求关闭当前窗口；关闭整个会话使用
+  `cx.session().map(SessionHandle::quit)`。两者仍然遵循可否决的
+  `App::on_close_request` 审批语义。
+- 需要绕开声明式层自行组合运行时，可调用
+  `AppHost::new_in_session(window_id, session, app)`；它与
+  [`y901_runtime::PlatformRuntime::run_session`] 的工厂签名直接对应。
+- wasm32 固定为单 page/canvas：两个会话入口都返回明确的不支持错误，不会降级
+  成单窗口并伪装成功。
+- 会话层不提供跨窗口广播、共享业务状态或焦点策略；应用自行用 `Arc<Mutex<_>>`、
+  消息通道或命令协调。`WindowId` 是稳定会话身份，不是线程下标或平台句柄。
+
 ## v1.3 实验性控件与焦点/主题
 
 > 状态：`v1.3 / experimental`。`progress`、`slider`、`select`、`tabs`、`tree`、
-> `table` 以及 `Cx::focus` / `Cx::clear_focus` / `Cx::set_theme` 是当前 `main`
-> 源码中的实验 API，不属于已发布的 `0.14.0`；签名与语义仍可能调整。
+> `table` 以及 `Cx::focus` / `Cx::clear_focus` / `Cx::set_theme` 是当前
+> `0.15.0` 候选工作树中的实验 API，不在已发布的 `0.14.0` 中；在 `0.15.0`
+> 候选版本中仍标记为实验性，签名与语义可能调整。
 
 这些元素沿用 v1 的整树重建模型。每个元素应设置稳定 `.id(...)` 或 `.key(...)`；
 交互命令名就是最终有效 ID。
@@ -542,7 +714,7 @@ fn update(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
 ## v1.4 实验性表单控件
 
 > 状态：`v1.4 / experimental`。`radio_group`、`switch`、`number_input`、`spinner`
-> 与 `list_view` 是当前 `main` 源码中的实验 API，不属于已发布的 `0.14.0`；签名与
+> 与 `list_view` 在 `0.15.0` 候选版本中仍标记为实验性，不属于已发布的 `0.14.0`；签名与
 > 行为仍可能调整。
 
 这些元素沿用 v1 的整树重建模型。每个元素应设置稳定 `.id(...)` 或 `.key(...)`；
@@ -946,8 +1118,8 @@ flex 转发：`Element::flex(...)` 可直接应用于 `text`、`button`、`text_
   `Command::Node` 级联，不会在新树的命令注册表上误执行。
 - 控件自己打开的 popup/overlay 不属于主树状态，整树替换时会被关闭。
 - IME 组合态在整树重建时取消，`preedit` 不会迁移。
-- 桌面 v1.2 已提供 `run_app_many` 启动入口，但不提供跨窗口广播、共享状态或焦点
-  协调；wasm 仍是单 canvas，后台任务应使用异步任务而非线程。
+- 桌面已提供 `run_app_many` 与 `run_app_session*` 多窗口入口，但不提供跨窗口广播、
+  共享状态或焦点协调；wasm 仍是单 canvas，后台任务应使用异步任务而非线程。
 - `custom` 的 `Element::flex(...)` 不生效，必须由 factory 自行设置。
 - 样式没有继承或主题级联；v1 只支持上表列出的显式属性，其余属性会被忽略。
 - 应用层 `slider` 的取值范围固定为 `0..=1`；业务量程换算由应用负责。

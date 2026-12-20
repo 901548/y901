@@ -6,13 +6,157 @@
 //! - 滚动条是独立 Widget，通过 `Command::Node` 把自己的拖拽换算成比例发给滚动视图，
 //!   两者互不持有对方类型。
 
+use std::ops::Range;
+
 use y901_ui::{
     Command, Constraints, Edges, EventCtx, EventResult, FlexItem, Json, Pos, Rect, RenderCtx, Role,
-    Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    ScrollDelta, ScrollSource, Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
 };
 
 /// 滚动条宽度（逻辑像素）。
 pub const BAR_WIDTH: f32 = 10.0;
+
+/// 虚拟化窗口：滚动容器可按该结果只构建/排布可见范围内的项目。
+///
+/// 契约：
+/// * `start..end` 是含 overscan 的半开项目区间；
+/// * `total_extent`、`leading_extent`、`window_extent` 是逻辑像素尺寸；
+/// * 所有字段都是有限、非负值；非有限输入按 0 处理。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VirtualWindow {
+    /// 窗口首项下标（含）。
+    pub start: usize,
+    /// 窗口末项下标（不含）。
+    pub end: usize,
+    /// 全部项目的总尺寸。
+    pub total_extent: f32,
+    /// `start` 之前被跳过的尺寸（用于顶部 spacer）。
+    pub leading_extent: f32,
+    /// 窗口内项目的尺寸（`end - start` 项之和）。
+    pub window_extent: f32,
+}
+
+impl VirtualWindow {
+    /// 窗口内项目数量。
+    pub fn len(&self) -> usize {
+        self.end.saturating_sub(self.start)
+    }
+
+    /// 窗口是否为空。
+    pub fn is_empty(&self) -> bool {
+        self.start >= self.end
+    }
+
+    /// 半开区间 `start..end`。
+    pub fn range(&self) -> Range<usize> {
+        self.start..self.end
+    }
+}
+
+fn sanitize_extent(value: f32) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value as f64
+    } else {
+        0.0
+    }
+}
+
+/// 等尺寸项目的虚拟化窗口。
+///
+/// 输入：`item_count`、固定 `item_extent`、`viewport_extent`、当前 `offset`
+/// 与 `overscan` 项数。返回含 overscan 的可见窗口。
+///
+/// 边界：`item_extent <= 0`、`viewport_extent <= 0` 或 `item_count == 0`
+/// 时窗口为空，但仍报告 `total_extent`。
+pub fn fixed_virtual_window(
+    item_count: usize,
+    item_extent: f32,
+    viewport_extent: f32,
+    offset: f32,
+    overscan: usize,
+) -> VirtualWindow {
+    let extent = sanitize_extent(item_extent);
+    let total_f64 = ((item_count as f64) * extent).min(f32::MAX as f64);
+    let total_extent = total_f64 as f32;
+    let viewport = sanitize_extent(viewport_extent);
+    if item_count == 0 || extent <= 0.0 || viewport <= 0.0 {
+        return VirtualWindow {
+            total_extent,
+            ..VirtualWindow::default()
+        };
+    }
+
+    let max_offset = (total_f64 - viewport).max(0.0);
+    let offset = if offset.is_finite() {
+        (offset as f64).clamp(0.0, max_offset)
+    } else {
+        0.0
+    };
+    let first = ((offset / extent).floor() as usize).min(item_count);
+    let last = (((offset + viewport) / extent).ceil() as usize)
+        .min(item_count)
+        .max(first);
+    let start = first.saturating_sub(overscan);
+    let end = last.saturating_add(overscan).min(item_count);
+    VirtualWindow {
+        start,
+        end,
+        total_extent,
+        leading_extent: ((start as f64) * extent) as f32,
+        window_extent: (((end - start) as f64) * extent) as f32,
+    }
+}
+
+/// 变尺寸项目的虚拟化窗口。
+///
+/// 输入：每项逻辑像素尺寸切片、视口尺寸、当前 `offset` 与 `overscan` 项数。
+/// 非有限/负尺寸按 0 处理，总尺寸钳制到 `f32::MAX` 以内。内部构建前缀和并
+/// 二分查找窗口，时间复杂度 O(n)，单次布局避免重复扫描。
+pub fn variable_virtual_window(
+    item_extents: &[f32],
+    viewport_extent: f32,
+    offset: f32,
+    overscan: usize,
+) -> VirtualWindow {
+    let count = item_extents.len();
+    let mut prefix = Vec::with_capacity(count + 1);
+    prefix.push(0.0f64);
+    let mut sum = 0.0f64;
+    for &extent in item_extents {
+        sum += sanitize_extent(extent);
+        prefix.push(sum.min(f32::MAX as f64));
+    }
+    let total_f64 = *prefix.last().unwrap_or(&0.0);
+    let total_extent = total_f64 as f32;
+    let viewport = sanitize_extent(viewport_extent);
+    if count == 0 || total_f64 <= 0.0 || viewport <= 0.0 {
+        return VirtualWindow {
+            total_extent,
+            ..VirtualWindow::default()
+        };
+    }
+
+    let max_offset = (total_f64 - viewport).max(0.0);
+    let offset = if offset.is_finite() {
+        (offset as f64).clamp(0.0, max_offset)
+    } else {
+        0.0
+    };
+    let ends = &prefix[1..];
+    let first = ends.partition_point(|&end| end <= offset).min(count);
+    let visible_end = offset + viewport;
+    let fully = ends.partition_point(|&end| end <= visible_end);
+    let last = if fully < count { fully + 1 } else { count }.max(first);
+    let start = first.saturating_sub(overscan).min(count);
+    let end = last.saturating_add(overscan).min(count);
+    VirtualWindow {
+        start,
+        end,
+        total_extent,
+        leading_extent: prefix[start] as f32,
+        window_extent: (prefix[end] - prefix[start]) as f32,
+    }
+}
 
 /// 竖向滚动容器：**主轴无界测量**子节点，超出部分靠视口裁剪。
 pub struct ScrollView {
@@ -37,6 +181,12 @@ pub struct ScrollView {
     stick_to_bottom: bool,
     /// 粘底是否处于激活状态：用户上滚后失效，回到底部自动重新激活。
     stick_armed: bool,
+    /// 显式滚动锚点：该后代控件的屏幕位置在内容上方变化时保持不变。
+    scroll_anchor_id: Option<String>,
+    /// 上一次布局时锚点在内容坐标系中的 y（用于检测上方内容变化）。
+    anchor_content_y: Option<f32>,
+    /// 最近一次布局的 DPI 缩放；滚动条宽度、行步长使用同一口径。
+    scale: f32,
 }
 
 impl ScrollView {
@@ -62,6 +212,9 @@ impl ScrollView {
             show_bar: true,
             stick_to_bottom: false,
             stick_armed: false,
+            scroll_anchor_id: None,
+            anchor_content_y: None,
+            scale: 1.0,
         }
     }
 
@@ -119,6 +272,74 @@ impl ScrollView {
         self.offset
     }
 
+    /// 以统一滚动增量滚动；`delta.y > 0` 向顶部滚动（与 `UiEvent::Wheel` 同向）。
+    ///
+    /// 返回是否真的改变了偏移；到达边界或增量无效时返回 `false`，
+    /// 调用方/事件路由据此放行给外层滚动容器（scroll chaining）。
+    pub fn scroll_by(&mut self, delta: ScrollDelta, _source: ScrollSource) -> bool {
+        if !delta.y.is_finite() || delta.y == 0.0 {
+            return false;
+        }
+        self.set_offset(self.offset - delta.y)
+    }
+
+    /// 以指定来源滚动到绝对偏移（自动钳制到 `0..=max_offset()`）。
+    pub fn scroll_to_offset(&mut self, offset: f32, _source: ScrollSource) -> bool {
+        if !offset.is_finite() {
+            return false;
+        }
+        self.set_offset(offset)
+    }
+
+    /// 设置显式滚动锚点（后代控件 id）。
+    ///
+    /// 后续布局中若锚点上方内容高度变化，`ScrollView` 会自动调整 `offset`
+    /// 以保持锚点在视口中的位置稳定。`None` 清除锚点。
+    pub fn set_scroll_anchor(&mut self, widget_id: Option<String>) -> bool {
+        if self.scroll_anchor_id == widget_id {
+            return false;
+        }
+        self.scroll_anchor_id = widget_id;
+        self.anchor_content_y = None;
+        true
+    }
+
+    /// 构造期设置滚动锚点。
+    pub fn anchor_to(mut self, widget_id: impl Into<String>) -> Self {
+        let id = widget_id.into();
+        if self.scroll_anchor_id.as_deref() != Some(id.as_str()) {
+            self.scroll_anchor_id = Some(id);
+            self.anchor_content_y = None;
+        }
+        self
+    }
+
+    /// 当前滚动锚点的控件 id。
+    pub fn scroll_anchor_id(&self) -> Option<&str> {
+        self.scroll_anchor_id.as_deref()
+    }
+
+    /// 按当前偏移/视口计算等尺寸项目的虚拟化窗口。
+    pub fn virtual_window(
+        &self,
+        item_count: usize,
+        item_extent: f32,
+        overscan: usize,
+    ) -> VirtualWindow {
+        fixed_virtual_window(item_count, item_extent, self.inner.h, self.offset, overscan)
+    }
+
+    /// 按当前偏移/视口返回等尺寸项目的可见下标区间（含 `overscan`）。
+    pub fn visible_item_range(
+        &self,
+        item_count: usize,
+        item_extent: f32,
+        overscan: usize,
+    ) -> Range<usize> {
+        self.virtual_window(item_count, item_extent, overscan)
+            .range()
+    }
+
     /// 伴随滚动条的 id（`{容器 id}.bar`），供外部工具 `query` / `invoke` 定位。
     ///
     /// 返回：借用字符串。副作用：无。
@@ -155,6 +376,7 @@ struct ScrollViewState {
     offset: f32,
     stick_to_bottom: bool,
     stick_armed: bool,
+    scroll_anchor_id: Option<String>,
 }
 
 impl Widget for ScrollView {
@@ -206,6 +428,7 @@ impl Widget for ScrollView {
         c: Constraints,
         cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
+        self.scale = metrics.scale();
         // 主轴无界：问内容到底多高
         // （`kids` 正常恰好 1 个；这里用 `first_mut` 而不是 `[0]`，
         //   把"不变量被破坏"从 panic 降级成"内容高度为 0"。）
@@ -245,9 +468,14 @@ impl Widget for ScrollView {
         metrics: &dyn TextMetrics,
         cache: &mut y901_ui::layout::LayoutCache,
     ) {
+        self.scale = metrics.scale();
         self.viewport = rect;
         self.show_bar = self.content_h > rect.h + 0.5;
-        let bar_w = if self.show_bar { BAR_WIDTH } else { 0.0 };
+        let bar_w = if self.show_bar {
+            BAR_WIDTH * self.scale
+        } else {
+            0.0
+        };
         self.inner = Rect::new(rect.x, rect.y, (rect.w - bar_w).max(0.0), rect.h);
 
         // **滚动条出现后要按更窄的宽度重新量一次内容**。
@@ -302,9 +530,48 @@ impl Widget for ScrollView {
             kid.arrange(content_rect, metrics, cache);
         }
 
+        // 滚动锚定：锚点在内容坐标系里的 y 只会在其上方内容变化时改变。
+        // 保持它在视口中的位置不变，需要把该变化量补偿进 offset，并用新
+        // offset 再摆一次内容（这次重排不影响内容坐标，只改变屏幕平移）。
+        let anchor_y = self.scroll_anchor_id.as_deref().and_then(|id| {
+            self.kids
+                .first()
+                .and_then(|kid| find_widget_rect(kid.as_ref(), id))
+                .map(|anchor| anchor.y - (self.inner.y - self.offset))
+        });
+        match anchor_y {
+            Some(content_y) => {
+                let previous = self.anchor_content_y.replace(content_y);
+                if let Some(previous) = previous {
+                    let delta = content_y - previous;
+                    if !(self.stick_to_bottom && self.stick_armed) && delta.abs() > 0.01 {
+                        let adjusted = (self.offset + delta).clamp(0.0, self.max_offset());
+                        if (adjusted - self.offset).abs() > 0.01 {
+                            self.offset = adjusted;
+                            if self.stick_to_bottom {
+                                self.stick_armed = self.is_at_bottom();
+                            }
+                            let content_rect = Rect::new(
+                                self.inner.x,
+                                self.inner.y - self.offset,
+                                self.inner.w,
+                                self.content_h,
+                            );
+                            if let Some(kid) = self.kids.first_mut() {
+                                kid.arrange(content_rect, metrics, cache);
+                            }
+                        }
+                    }
+                }
+            }
+            None => self.anchor_content_y = None,
+        }
+
         // 同步滚动条几何
+        let bar_w = BAR_WIDTH * self.scale;
+        self.bar.scale = self.scale;
         self.bar.arrange_at(
-            Rect::new(rect.right() - BAR_WIDTH, rect.y, BAR_WIDTH, rect.h),
+            Rect::new(rect.right() - bar_w, rect.y, bar_w, rect.h),
             if self.content_h > 0.0 {
                 (rect.h / self.content_h).min(1.0)
             } else {
@@ -333,6 +600,7 @@ impl Widget for ScrollView {
             offset: self.offset,
             stick_to_bottom: self.stick_to_bottom,
             stick_armed: self.stick_armed,
+            scroll_anchor_id: self.scroll_anchor_id.clone(),
         }))
     }
 
@@ -344,6 +612,7 @@ impl Widget for ScrollView {
             offset,
             stick_to_bottom,
             stick_armed,
+            scroll_anchor_id,
         } = *state;
         // 新树尚未 measurement/arrange，此时没有 content_h/inner.h 可用于
         // `set_offset` 的钳制；直接恢复，下一次 arrange 会按新内容高度收敛。
@@ -354,6 +623,8 @@ impl Widget for ScrollView {
         };
         self.stick_to_bottom = stick_to_bottom;
         self.stick_armed = stick_armed;
+        self.scroll_anchor_id = scroll_anchor_id;
+        self.anchor_content_y = None;
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -412,11 +683,23 @@ impl Widget for ScrollView {
                 if !self.inner.contains(*pos) {
                     return EventResult::Ignored;
                 }
-                let step = *delta / 120.0 * 48.0;
-                if self.set_offset(self.offset - step) {
+                let step = *delta / 120.0 * 48.0 * self.scale;
+                if self.scroll_by(ScrollDelta::vertical(step), ScrollSource::Wheel) {
                     EventResult::Relayout
                 } else {
-                    EventResult::Handled
+                    // 已经到顶/到底：不消费滚轮，让父级滚动容器继续滚动（scroll chaining）。
+                    EventResult::Ignored
+                }
+            }
+            UiEvent::Scroll { pos, delta, source } => {
+                if !self.inner.contains(*pos) {
+                    return EventResult::Ignored;
+                }
+                if self.scroll_by(*delta, *source) {
+                    EventResult::Relayout
+                } else {
+                    // 精确输入（触摸/触控板）在边界同样放行，支持嵌套滚动链。
+                    EventResult::Ignored
                 }
             }
             UiEvent::Action { name, args } if name == "scroll_to_ratio" => {
@@ -446,14 +729,15 @@ impl Widget for ScrollView {
                 if *modifiers == y901_ui::Modifiers::default() =>
             {
                 use y901_ui::Key;
-                let page = (self.inner.h * 0.9).max(48.0);
+                let line = 48.0 * self.scale;
+                let page = (self.inner.h * 0.9).max(line);
                 let target = match key {
                     Key::PageDown => self.offset + page,
                     Key::PageUp => self.offset - page,
                     Key::Home => 0.0,
                     Key::End => self.max_offset(),
-                    Key::Down => self.offset + 48.0,
-                    Key::Up => self.offset - 48.0,
+                    Key::Down => self.offset + line,
+                    Key::Up => self.offset - line,
                     _ => return EventResult::Ignored,
                 };
                 if self.set_offset(target) {
@@ -485,6 +769,16 @@ impl Widget for ScrollView {
     }
 }
 
+fn find_widget_rect(widget: &dyn Widget, id: &str) -> Option<Rect> {
+    if widget.id() == id {
+        return Some(widget.rect());
+    }
+    widget
+        .children()
+        .iter()
+        .find_map(|child| find_widget_rect(child.as_ref(), id))
+}
+
 /// 竖向滚动条。拖拽时把自己换算成比例交给目标滚动视图。
 pub struct Scrollbar {
     pub(crate) id: String,
@@ -509,6 +803,8 @@ pub struct Scrollbar {
     on_change: Option<Box<dyn FnMut(f32)>>,
     /// 外部注入的滚动条样式（`None` = 走主题）。
     style: Option<crate::style::WidgetStyle>,
+    /// 最近一次布局的 DPI 缩放。
+    scale: f32,
 }
 
 impl Scrollbar {
@@ -533,6 +829,7 @@ impl Scrollbar {
             offset: 0.0,
             on_change: None,
             style: None,
+            scale: 1.0,
         }
     }
 
@@ -559,13 +856,19 @@ impl Scrollbar {
         // 滑块实际高 24 → 底边 = 0.9 × (100-24) + 24 = 92.4，**差 7.6px 到不了底**；
         // 轨道比 24 还矮时滑块会直接画出轨道外。
         let h = (self.rect.h * self.thumb_ratio)
-            .max(24.0)
+            .max(24.0 * self.scale)
             .min(self.rect.h.max(0.0));
         let travel = (self.rect.h - h).max(0.0);
         // 把"比例位置"换算成"该比例下恰好贴底的像素位置"，再用像素夹紧保证不越界。
         let ratio = self.start_ratio.clamp(0.0, 1.0);
         let y = self.rect.y + (travel * ratio).clamp(0.0, travel);
-        Rect::new(self.rect.x + 2.0, y, (self.rect.w - 4.0).max(2.0), h)
+        let inset = 2.0 * self.scale;
+        Rect::new(
+            self.rect.x + inset,
+            y,
+            (self.rect.w - inset * 2.0).max(2.0 * self.scale),
+            h,
+        )
     }
 
     pub(crate) fn ratio_at(&self, y: f32) -> f32 {
@@ -714,20 +1017,22 @@ impl Widget for Scrollbar {
 
     fn measure(
         &mut self,
-        _m: &dyn TextMetrics,
+        m: &dyn TextMetrics,
         c: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        c.constrain(Size::new(BAR_WIDTH, c.max.h))
+        self.scale = m.scale();
+        c.constrain(Size::new(BAR_WIDTH * self.scale, c.max.h))
     }
 
     fn arrange(
         &mut self,
         rect: Rect,
-        _m: &dyn TextMetrics,
+        m: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
+        self.scale = m.scale();
         self.visible = self.total > self.viewport;
         self.refresh_ratios();
     }
@@ -1001,5 +1306,332 @@ mod thumb_geometry_tests {
             Rect::from_size(Size::new(100.0, 50.0)),
             "ScrollView 视口 rect 必须保持正式大小"
         );
+    }
+
+    #[test]
+    fn wheel_at_scroll_edge_is_ignored_for_outer_scroll_chaining() {
+        let metrics = FixedMetrics;
+        let mut cache = y901_ui::layout::LayoutCache::new();
+        let mut scroll = ScrollView::new("scroll-chain", Box::new(ScrollChild));
+        let size = scroll.measure(
+            &metrics,
+            Constraints::loose(Size::new(100.0, 50.0)),
+            &mut cache,
+        );
+        assert_eq!(size, Size::new(100.0, 50.0));
+        scroll.arrange(Rect::from_size(size), &metrics, &mut cache);
+
+        let mut ctx = EventCtx::new(None, size);
+        let up_at_top = UiEvent::Wheel {
+            delta: 120.0,
+            pos: Pos::new(10.0, 10.0),
+            mods: y901_ui::Modifiers::default(),
+        };
+        assert_eq!(
+            scroll.event(&mut ctx, &up_at_top),
+            EventResult::Ignored,
+            "顶部继续上滚必须放行给外层容器"
+        );
+
+        let mut ctx = EventCtx::new(None, size);
+        let down = UiEvent::Wheel {
+            delta: -120.0,
+            pos: Pos::new(10.0, 10.0),
+            mods: y901_ui::Modifiers::default(),
+        };
+        assert_eq!(
+            scroll.event(&mut ctx, &down),
+            EventResult::Relayout,
+            "容器自身可滚时必须消费滚轮"
+        );
+        scroll.scroll_to_end();
+        let mut ctx = EventCtx::new(None, size);
+        let down_at_bottom = UiEvent::Wheel {
+            delta: -120.0,
+            pos: Pos::new(10.0, 10.0),
+            mods: y901_ui::Modifiers::default(),
+        };
+        assert_eq!(
+            scroll.event(&mut ctx, &down_at_bottom),
+            EventResult::Ignored,
+            "底部继续下滚必须放行给外层容器"
+        );
+    }
+
+    #[test]
+    fn touch_and_trackpad_scroll_deltas_reach_the_same_offset_contract() {
+        let metrics = FixedMetrics;
+        let mut cache = y901_ui::layout::LayoutCache::new();
+        let mut scroll = ScrollView::new("scroll-precise", Box::new(ScrollChild));
+        let size = scroll.measure(
+            &metrics,
+            Constraints::loose(Size::new(100.0, 50.0)),
+            &mut cache,
+        );
+        scroll.arrange(Rect::from_size(size), &metrics, &mut cache);
+
+        let mut ctx = EventCtx::new(None, size);
+        let touch = UiEvent::Scroll {
+            delta: ScrollDelta::vertical(-80.0),
+            pos: Pos::new(10.0, 10.0),
+            source: ScrollSource::Touch,
+        };
+        assert_eq!(scroll.event(&mut ctx, &touch), EventResult::Relayout);
+        assert_eq!(scroll.offset(), 80.0);
+
+        let mut ctx = EventCtx::new(None, size);
+        let trackpad = UiEvent::Scroll {
+            delta: ScrollDelta::vertical(-30.0),
+            pos: Pos::new(10.0, 10.0),
+            source: ScrollSource::Trackpad,
+        };
+        assert_eq!(scroll.event(&mut ctx, &trackpad), EventResult::Relayout);
+        assert_eq!(scroll.offset(), 110.0);
+
+        let mut ctx = EventCtx::new(None, size);
+        let at_edge = UiEvent::Scroll {
+            delta: ScrollDelta::vertical(200.0),
+            pos: Pos::new(10.0, 10.0),
+            source: ScrollSource::Touch,
+        };
+        assert_eq!(
+            scroll.event(&mut ctx, &at_edge),
+            EventResult::Relayout,
+            "向上滚动 110 到达顶端仍应消费事件"
+        );
+        assert_eq!(scroll.offset(), 0.0);
+        assert_eq!(
+            scroll.event(&mut ctx, &at_edge),
+            EventResult::Ignored,
+            "顶端继续向前必须放行给外层滚动容器"
+        );
+        assert!(scroll.scroll_by(ScrollDelta::vertical(-50.0), ScrollSource::Programmatic));
+        assert_eq!(scroll.offset(), 50.0);
+    }
+
+    #[test]
+    fn fixed_virtual_window_covers_visible_items_plus_overscan() {
+        let w = fixed_virtual_window(100, 20.0, 50.0, 45.0, 1);
+        assert_eq!(w.range(), 1..6);
+        assert_eq!(w.len(), 5);
+        assert_eq!(w.total_extent, 2000.0);
+        assert_eq!(w.leading_extent, 20.0);
+        assert_eq!(w.window_extent, 100.0);
+
+        let bottom = fixed_virtual_window(100, 20.0, 50.0, 1950.0, 1);
+        assert_eq!(bottom.range(), 96..100);
+        assert_eq!(bottom.leading_extent, 1920.0);
+        assert_eq!(bottom.window_extent, 80.0);
+
+        assert!(fixed_virtual_window(0, 20.0, 50.0, 0.0, 2).is_empty());
+        assert!(fixed_virtual_window(10, f32::NAN, 50.0, 0.0, 2).is_empty());
+        assert_eq!(
+            fixed_virtual_window(10, f32::INFINITY, 50.0, 0.0, 2).total_extent,
+            0.0
+        );
+    }
+
+    #[test]
+    fn variable_virtual_window_handles_mixed_extents_and_invalid_values() {
+        let extents = [30.0, 10.0, 20.0, 40.0, 50.0, 30.0];
+        let w = variable_virtual_window(&extents, 40.0, 70.0, 1);
+        assert_eq!(w.range(), 2..6);
+        assert_eq!(w.total_extent, 180.0);
+        assert_eq!(w.leading_extent, 40.0);
+        assert_eq!(w.window_extent, 140.0);
+
+        let mixed = variable_virtual_window(&[f32::NAN, 20.0, -5.0, f32::INFINITY], 10.0, 0.0, 0);
+        assert_eq!(mixed.total_extent, 20.0);
+        assert!(mixed.total_extent.is_finite());
+        assert_eq!(mixed.range(), 1..2);
+    }
+
+    struct DynamicBox {
+        id: &'static str,
+        height: Rc<Cell<f32>>,
+        version: Rc<Cell<u64>>,
+        rect: Rect,
+    }
+
+    impl Widget for DynamicBox {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn layout_version(&self) -> u64 {
+            self.version.get()
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(100.0, self.height.get()))
+        }
+
+        fn arrange(
+            &mut self,
+            rect: Rect,
+            _metrics: &dyn TextMetrics,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    struct AnchorLeaf {
+        rect: Rect,
+    }
+
+    impl Widget for AnchorLeaf {
+        fn id(&self) -> &str {
+            "anchor"
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(20.0, 20.0))
+        }
+
+        fn arrange(
+            &mut self,
+            rect: Rect,
+            _metrics: &dyn TextMetrics,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    #[test]
+    fn scroll_anchor_compensates_for_content_growth_above() {
+        let head_h = Rc::new(Cell::new(50.0f32));
+        let version = Rc::new(Cell::new(0u64));
+        let content = y901_ui::Flex::column("content")
+            .push(Box::new(DynamicBox {
+                id: "header",
+                height: head_h.clone(),
+                version: version.clone(),
+                rect: Rect::ZERO,
+            }))
+            .push(Box::new(AnchorLeaf { rect: Rect::ZERO }))
+            .push(Box::new(DynamicBox {
+                id: "tail",
+                height: Rc::new(Cell::new(200.0)),
+                version: Rc::new(Cell::new(0)),
+                rect: Rect::ZERO,
+            }));
+        let mut scroll = ScrollView::new("scroll-anchor", Box::new(content)).anchor_to("anchor");
+        assert_eq!(scroll.scroll_anchor_id(), Some("anchor"));
+        let metrics = FixedMetrics;
+        let mut cache = y901_ui::layout::LayoutCache::new();
+        let constraints = Constraints::loose(Size::new(100.0, 100.0));
+
+        let size = scroll.measure(&metrics, constraints, &mut cache);
+        scroll.offset = 100.0;
+        scroll.arrange(Rect::from_size(size), &metrics, &mut cache);
+        let before = find_widget_rect(scroll.kids[0].as_ref(), "anchor").expect("anchor exists");
+        assert_eq!(before.y, -50.0, "anchor 初始视口位置 = 50 - offset(100)");
+        assert_eq!(scroll.anchor_content_y, Some(50.0));
+
+        head_h.set(80.0);
+        version.set(1);
+        cache.mark_dirty("header");
+        let size = scroll.measure(&metrics, constraints, &mut cache);
+        scroll.arrange(Rect::from_size(size), &metrics, &mut cache);
+        let after = find_widget_rect(scroll.kids[0].as_ref(), "anchor").expect("anchor exists");
+        assert_eq!(scroll.content_h, 300.0);
+        assert_eq!(scroll.offset(), 130.0, "上方增高 30 必须补偿进 offset");
+        assert_eq!(after.y, before.y, "锚点在视口中的位置必须稳定");
+        assert_eq!(scroll.anchor_content_y, Some(80.0));
+    }
+
+    #[test]
+    fn scroll_view_exposes_virtual_window_from_current_viewport() {
+        let metrics = FixedMetrics;
+        let mut cache = y901_ui::layout::LayoutCache::new();
+        let mut scroll = ScrollView::new("scroll-virtual", Box::new(ScrollChild));
+        let size = scroll.measure(
+            &metrics,
+            Constraints::loose(Size::new(100.0, 50.0)),
+            &mut cache,
+        );
+        scroll.offset = 100.0;
+        scroll.arrange(Rect::from_size(size), &metrics, &mut cache);
+        assert_eq!(scroll.visible_item_range(100, 20.0, 1), 4..9);
+        let window = scroll.virtual_window(100, 20.0, 1);
+        assert_eq!(window.range(), 4..9);
+        assert_eq!(window.total_extent, 2000.0);
+    }
+
+    #[test]
+    fn scrollbar_and_keyboard_steps_scale_with_dpi() {
+        struct ScaledMetrics(f32);
+        impl TextMetrics for ScaledMetrics {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 8.0, 16.0 * self.0)
+            }
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0 * self.0
+            }
+            fn scale(&self) -> f32 {
+                self.0
+            }
+        }
+
+        let metrics = ScaledMetrics(2.0);
+        let mut cache = y901_ui::layout::LayoutCache::new();
+        let mut scroll = ScrollView::new("scroll-scaled", Box::new(ScrollChild));
+        let size = scroll.measure(
+            &metrics,
+            Constraints::tight(Size::new(400.0, 200.0)),
+            &mut cache,
+        );
+        assert_eq!(size, Size::new(400.0, 200.0));
+        scroll.arrange(Rect::from_size(size), &metrics, &mut cache);
+        assert!((scroll.bar.rect.w - 20.0).abs() < 0.01);
+        assert!((scroll.inner.w - 380.0).abs() < 0.01);
+
+        let mut ctx = EventCtx::new(None, size);
+        assert_eq!(
+            scroll.event(
+                &mut ctx,
+                &UiEvent::Key {
+                    key: y901_ui::Key::Down,
+                    modifiers: y901_ui::Modifiers::default(),
+                },
+            ),
+            EventResult::Relayout
+        );
+        assert!(
+            (scroll.offset() - 96.0).abs() < 0.01,
+            "2x DPI 下一行步长应为 96px"
+        );
+
+        let mut bar = Scrollbar::new("bar", "target");
+        bar.scale = 2.0;
+        bar.arrange_at(Rect::new(0.0, 0.0, 20.0, 200.0), 0.01, 0.0, true);
+        let thumb = bar.thumb();
+        assert!((thumb.h - 48.0).abs() < 0.01, "滑块最小高度必须随 DPI 缩放");
+        assert!((thumb.x - 4.0).abs() < 0.01);
+        assert!((thumb.w - 12.0).abs() < 0.01);
     }
 }

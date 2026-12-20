@@ -18,7 +18,7 @@ use y901_ui::{
     Size, TextDirection, TextMetrics, TextRun, TextStyle,
 };
 
-use crate::font::{glyph_top, DirtyRect, FontEngine};
+use crate::font::{glyph_top, strike_through_y, DirtyRect, FontEngine};
 use crate::render_state::RenderState;
 use crate::soft::SoftBackend;
 
@@ -239,17 +239,34 @@ impl GpuInstance {
         to: [f32; 4],
         dir: [f32; 2],
     ) -> Self {
+        Self::gradient_rect_with_basis(pos, size, pos, size, from, to, dir)
+    }
+
+    fn gradient_rect_with_basis(
+        pos: [f32; 2],
+        size: [f32; 2],
+        basis_pos: [f32; 2],
+        basis_size: [f32; 2],
+        from: [f32; 4],
+        to: [f32; 4],
+        dir: [f32; 2],
+    ) -> Self {
         let len2 = dir[0] * dir[0] + dir[1] * dir[1];
-        if len2 <= f32::EPSILON || size[0] <= 0.0 || size[1] <= 0.0 {
+        if len2 <= f32::EPSILON
+            || size[0] <= 0.0
+            || size[1] <= 0.0
+            || basis_size[0] <= 0.0
+            || basis_size[1] <= 0.0
+        {
             return Self::solid(pos, size, [0.0; 4], from);
         }
         let mut t_min = f32::MAX;
         let mut t_max = f32::MIN;
         for (cx, cy) in [
             (0.0, 0.0),
-            (size[0], 0.0),
-            (0.0, size[1]),
-            (size[0], size[1]),
+            (basis_size[0], 0.0),
+            (0.0, basis_size[1]),
+            (basis_size[0], basis_size[1]),
         ] {
             let t = (cx * dir[0] + cy * dir[1]) / len2;
             t_min = t_min.min(t);
@@ -259,18 +276,17 @@ impl GpuInstance {
         if span <= f32::EPSILON {
             return Self::solid(pos, size, [0.0; 4], from);
         }
+        let gx = dir[0] / (len2 * span);
+        let gy = dir[1] / (len2 * span);
+        let offset_x = pos[0] - basis_pos[0];
+        let offset_y = pos[1] - basis_pos[1];
         Self {
             pos,
             size,
             uv_rect: [0.0; 4],
             color: from,
             color_end: to,
-            gradient: [
-                dir[0] / (len2 * span),
-                dir[1] / (len2 * span),
-                1.0,
-                -t_min / span,
-            ],
+            gradient: [gx, gy, 1.0, offset_x * gx + offset_y * gy - t_min / span],
             params: [0.0, 1.0, 0.0, 0.0],
         }
     }
@@ -914,9 +930,11 @@ impl<'a> GpuCanvas<'a> {
             self.soft.text_size_px(),
             px_final,
         );
+        let visible_end = text.trim_end().len();
         let mut pen_x = origin.x;
         let start = pen_x;
-        for ch in text.chars() {
+        for (byte, ch) in text.char_indices() {
+            let visible = byte < visible_end;
             let adv = self.soft.text_advance_for(ch, px_final, cell_w);
             if style.bg.a > 0.0 {
                 self.fill_rect_device(Rect::new(pen_x, origin.y, adv, cell_h), style.bg);
@@ -933,9 +951,15 @@ impl<'a> GpuCanvas<'a> {
                     cell_w,
                 });
             }
-            if style.underline {
+            if style.underline && visible {
                 self.fill_rect_device(
                     Rect::new(pen_x, origin.y + cell_h - 2.0, adv, 1.0),
+                    style.fg,
+                );
+            }
+            if style.strike_through && visible {
+                self.fill_rect_device(
+                    Rect::new(pen_x, origin.y + strike_through_y(cell_h), adv, 1.0),
                     style.fg,
                 );
             }
@@ -1003,7 +1027,7 @@ impl<'a> GpuCanvas<'a> {
             scale,
         );
         let layout = self.build_shaped_layout_directional(text, px_final, direction)?;
-        Some(self.paint_shaped_layout(origin, style, px_final, &layout))
+        Some(self.paint_shaped_layout(origin, text, style, px_final, &layout))
     }
 
     #[cfg(feature = "shaping")]
@@ -1022,13 +1046,14 @@ impl<'a> GpuCanvas<'a> {
             scale,
         );
         let layout = self.build_shaped_layout_with_runs(text, px_final, runs)?;
-        Some(self.paint_shaped_layout(origin, style, px_final, &layout))
+        Some(self.paint_shaped_layout(origin, text, style, px_final, &layout))
     }
 
     #[cfg(feature = "shaping")]
     fn paint_shaped_layout(
         &mut self,
         origin: Pos,
+        text: &str,
         style: &TextStyle,
         px_final: f32,
         layout: &crate::text::ShapedLayout,
@@ -1041,11 +1066,32 @@ impl<'a> GpuCanvas<'a> {
             px_final,
         );
         let width = layout.width;
+        let box_w = width.max(cell_w);
         if style.bg.a > 0.0 {
-            self.fill_rect_device(
-                Rect::new(origin.x, origin.y, width.max(cell_w), cell_h),
-                style.bg,
-            );
+            self.fill_rect_device(Rect::new(origin.x, origin.y, box_w, cell_h), style.bg);
+        }
+        if style.underline {
+            let decoration_w = layout.decoration_width(text);
+            if decoration_w > 0.0 {
+                self.fill_rect_device(
+                    Rect::new(origin.x, origin.y + cell_h - 2.0, decoration_w, 1.0),
+                    style.fg,
+                );
+            }
+        }
+        if style.strike_through {
+            let decoration_w = layout.decoration_width(text);
+            if decoration_w > 0.0 {
+                self.fill_rect_device(
+                    Rect::new(
+                        origin.x,
+                        origin.y + strike_through_y(cell_h),
+                        decoration_w,
+                        1.0,
+                    ),
+                    style.fg,
+                );
+            }
         }
         let atlas_size = self.soft.font_atlas().1 as f32;
         if atlas_size <= 0.0 {
@@ -1182,6 +1228,10 @@ impl TextMetrics for GpuCanvas<'_> {
 
     fn font_metrics(&self, style: &TextStyle) -> FontMetrics {
         self.soft.font_metrics(style)
+    }
+
+    fn line_font_metrics(&self, text: &str, style: &TextStyle) -> FontMetrics {
+        self.soft.line_font_metrics(text, style)
     }
 }
 
@@ -1334,6 +1384,10 @@ impl RenderCtx for GpuCanvas<'_> {
     }
 
     fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
+        if !width.is_finite() || width <= 0.0 || rect.is_empty() {
+            return;
+        }
+        let width = width.max(1.0);
         self.fill_rect(Rect::new(rect.x, rect.y, rect.w, width), color);
         self.fill_rect(
             Rect::new(rect.x, rect.bottom() - width, rect.w, width),
@@ -1364,9 +1418,11 @@ impl RenderCtx for GpuCanvas<'_> {
         let cell_w = self.soft.cell_size().w;
         let cell_h = self.soft.cell_size().h;
         let base_px = self.soft.text_size_px();
+        let visible_end = text.trim_end().len();
         let mut pen_x = origin.x;
         let start = pen_x;
-        for ch in text.chars() {
+        for (byte, ch) in text.char_indices() {
+            let visible = byte < visible_end;
             let span = self.soft.text_cell_span(ch) as f32;
             let adv = self.soft.text_advance_for(ch, base_px, cell_w) * scale;
             if style.bg.a > 0.0 {
@@ -1375,9 +1431,15 @@ impl RenderCtx for GpuCanvas<'_> {
             if ch != ' ' {
                 self.push_glyph(pen_x, origin.y, span, ch, style.fg, style.bold);
             }
-            if style.underline {
+            if style.underline && visible {
                 self.fill_rect_device(
                     Rect::new(pen_x, origin.y + cell_h - 2.0, adv, 1.0),
+                    style.fg,
+                );
+            }
+            if style.strike_through && visible {
+                self.fill_rect_device(
+                    Rect::new(pen_x, origin.y + strike_through_y(cell_h), adv, 1.0),
                     style.fg,
                 );
             }
@@ -1452,23 +1514,29 @@ impl RenderCtx for GpuCanvas<'_> {
             return;
         }
         if radius <= 0.5 {
-            self.scene.push_instance(GpuInstance::gradient_rect(
-                [r.x, r.y],
-                [r.w, r.h],
-                [from.r, from.g, from.b, from.a],
-                [to.r, to.g, to.b, to.a],
-                [dir.0, dir.1],
-            ));
+            self.scene
+                .push_instance(GpuInstance::gradient_rect_with_basis(
+                    [r.x, r.y],
+                    [r.w, r.h],
+                    [rect.x, rect.y],
+                    [rect.w, rect.h],
+                    [from.r, from.g, from.b, from.a],
+                    [to.r, to.g, to.b, to.a],
+                    [dir.0, dir.1],
+                ));
             return;
         }
-        self.scene.push_instance(GpuInstance::gradient_round_rect(
+        let mut inst = GpuInstance::gradient_rect_with_basis(
             [r.x, r.y],
             [r.w, r.h],
+            [rect.x, rect.y],
+            [rect.w, rect.h],
             [from.r, from.g, from.b, from.a],
             [to.r, to.g, to.b, to.a],
             [dir.0, dir.1],
-            radius,
-        ));
+        );
+        inst.params = [radius.clamp(0.0, r.w.min(r.h) * 0.5), 1.0, 0.0, 1.0];
+        self.scene.push_instance(inst);
     }
 
     fn stroke_round_rect(&mut self, rect: Rect, color: Color, width: f32, radius: f32) {
@@ -1501,13 +1569,16 @@ impl RenderCtx for GpuCanvas<'_> {
         if r.w <= 0.0 || r.h <= 0.0 {
             return;
         }
-        self.scene.push_instance(GpuInstance::gradient_rect(
-            [r.x, r.y],
-            [r.w, r.h],
-            [from.r, from.g, from.b, from.a],
-            [to.r, to.g, to.b, to.a],
-            [dir.0, dir.1],
-        ));
+        self.scene
+            .push_instance(GpuInstance::gradient_rect_with_basis(
+                [r.x, r.y],
+                [r.w, r.h],
+                [rect.x, rect.y],
+                [rect.w, rect.h],
+                [from.r, from.g, from.b, from.a],
+                [to.r, to.g, to.b, to.a],
+                [dir.0, dir.1],
+            ));
     }
 
     fn push_opacity(&mut self, opacity: f32) {
@@ -1769,6 +1840,80 @@ mod tests {
         assert_eq!(i.gradient[2], 1.0);
         assert!((i.gradient[0] - 0.01).abs() < 1e-6);
         assert_eq!(i.gradient[3], 0.0);
+    }
+
+    #[test]
+    fn clipped_gradient_preserves_basis_phase() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.push_clip(Rect::new(50.0, 0.0, 50.0, 100.0));
+            c.fill_gradient_rect_dir(
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+                Color::rgb(0.0, 0.0, 0.0),
+                Color::rgb(1.0, 1.0, 1.0),
+                (1.0, 0.0),
+            );
+        }
+        assert_eq!(scene.instances().len(), 1);
+        let inst = scene.instances()[0];
+        assert_eq!(inst.pos, [50.0, 0.0]);
+        assert_eq!(inst.size, [50.0, 100.0]);
+        assert!((inst.gradient[0] - 0.01).abs() < 1e-6);
+        assert!((inst.gradient[3] - 0.5).abs() < 1e-6);
+        let visible_left_t = 0.0 * inst.gradient[0] + 0.0 * inst.gradient[1] + inst.gradient[3];
+        let visible_right_t = 50.0 * inst.gradient[0] + inst.gradient[3];
+        assert!((visible_left_t - 0.5).abs() < 1e-6);
+        assert!((visible_right_t - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn diagonal_clipped_gradient_offsets_both_axes() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.push_clip(Rect::new(25.0, 50.0, 25.0, 25.0));
+            c.fill_gradient_rect_dir(
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+                Color::BLACK,
+                Color::WHITE,
+                (1.0, 1.0),
+            );
+        }
+        let inst = scene.instances()[0];
+        assert_eq!(inst.pos, [25.0, 50.0]);
+        assert_eq!(inst.size, [25.0, 25.0]);
+        assert!((inst.gradient[0] - 0.005).abs() < 1e-6);
+        assert!((inst.gradient[1] - 0.005).abs() < 1e-6);
+        let origin_t = inst.gradient[3];
+        assert!((origin_t - 0.375).abs() < 1e-6);
+        let far_t = 25.0 * inst.gradient[0] + 25.0 * inst.gradient[1] + inst.gradient[3];
+        assert!((far_t - 0.625).abs() < 1e-6);
+    }
+
+    #[test]
+    fn clipped_gradient_round_rect_keeps_basis_and_radius() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.push_clip(Rect::new(50.0, 0.0, 50.0, 100.0));
+            c.fill_gradient_round_rect(
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+                Color::BLACK,
+                Color::WHITE,
+                (1.0, 0.0),
+                12.0,
+            );
+        }
+        let inst = scene.instances()[0];
+        assert_eq!(inst.pos, [50.0, 0.0]);
+        assert_eq!(inst.size, [50.0, 100.0]);
+        assert!((inst.gradient[0] - 0.01).abs() < 1e-6);
+        assert!((inst.gradient[3] - 0.5).abs() < 1e-6);
+        assert_eq!(inst.params[0], 12.0);
     }
 
     #[test]

@@ -3,12 +3,16 @@
 //! 平台特有的部分（窗口创建、D3D/GDI 提交、IME、光标、快照）都在 [`Window`] 里；
 //! 事件循环本身与 X11 共用 `y901-runtime::runtime::run_loop`。
 
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETHIGHCONTRAST};
 use y901_runtime::session::{
     run_with_spawner, SessionHandle, SessionSpawner, SessionWindowFactory, WindowControlReceiver,
     WindowControlSource, WindowId,
 };
 use y901_runtime::{Host, Options, PlatformRuntime};
+use y901_ui::theme::SystemTheme;
 use y901_ui::{PopupHosting, UiTree};
 
 use crate::window::Window;
@@ -47,6 +51,78 @@ fn double_click_window_from_millis(millis: u32) -> Option<Duration> {
 fn platform_double_click_window() -> Option<Duration> {
     // SAFETY: GetDoubleClickTime 无参数、无借用，可在任意线程调用。
     double_click_window_from_millis(unsafe { GetDoubleClickTime() })
+}
+
+fn wide_null(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Pure mapping from observed Windows preferences to [`SystemTheme`].
+///
+/// `dark` is `None` when `AppsUseLightTheme` cannot be read (older builds or
+/// locked-down registry); the fallback is light, matching the Windows default.
+fn system_theme_from(dark: Option<bool>, high_contrast: bool) -> SystemTheme {
+    SystemTheme {
+        dark: dark.unwrap_or(false),
+        high_contrast,
+    }
+}
+
+fn windows_high_contrast_active() -> bool {
+    let mut info = HIGHCONTRASTW {
+        cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+        dwFlags: 0,
+        lpszDefaultScheme: std::ptr::null_mut(),
+    };
+    // SAFETY: `info` is a valid, correctly sized HIGHCONTRASTW for the call.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            info.cbSize,
+            &mut info as *mut HIGHCONTRASTW as *mut std::ffi::c_void,
+            0,
+        )
+    };
+    ok != 0 && (info.dwFlags & HCF_HIGHCONTRASTON) != 0
+}
+
+fn windows_apps_use_light_theme() -> Option<bool> {
+    let subkey = wide_null(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value_name = wide_null("AppsUseLightTheme");
+    let mut value: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: pointers reference valid, null-terminated wide strings and a
+    // four-byte output buffer whose size is passed alongside it.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut value as *mut u32 as *mut std::ffi::c_void,
+            &mut size,
+        )
+    };
+    (status == 0 && size == std::mem::size_of::<u32>() as u32).then_some(value != 0)
+}
+
+/// 查询当前 Windows 系统主题偏好（深色 / 高对比度）。
+///
+/// 与 [`y901_ui::theme::Theme::resolve`] 配合使用：
+///
+/// ```no_run
+/// let system = y901_backend_win32::system_theme();
+/// let _theme = y901_ui::theme::Theme::resolve(
+///     y901_ui::theme::ThemeMode::System,
+///     system,
+/// );
+/// ```
+///
+/// 任何读取失败都退回浅色、非高对比度，不 panic。
+pub fn system_theme() -> SystemTheme {
+    let dark = windows_apps_use_light_theme().map(|light| !light);
+    system_theme_from(dark, windows_high_contrast_active())
 }
 
 /// 把平台无关的窗口选项与启动期系统偏好落实到 `UiTree`。
@@ -490,6 +566,37 @@ mod double_click_window_tests {
         );
         assert_eq!(double_click_window_from_millis(0), None);
         assert_eq!(double_click_window_from_millis(10_001), None);
+    }
+}
+
+#[cfg(test)]
+mod system_theme_tests {
+    use super::{system_theme_from, wide_null};
+
+    #[test]
+    fn missing_registry_value_falls_back_to_light() {
+        let theme = system_theme_from(None, false);
+        assert!(!theme.dark);
+        assert!(!theme.high_contrast);
+    }
+
+    #[test]
+    fn observed_preferences_map_to_system_theme() {
+        let dark = system_theme_from(Some(true), false);
+        assert!(dark.dark);
+        assert!(!dark.high_contrast);
+        let light = system_theme_from(Some(false), false);
+        assert!(!light.dark);
+        let contrast = system_theme_from(Some(false), true);
+        assert!(contrast.high_contrast);
+        assert!(!contrast.dark);
+    }
+
+    #[test]
+    fn wide_strings_are_null_terminated() {
+        let wide = wide_null("AppsUseLightTheme");
+        assert_eq!(wide.last().copied(), Some(0));
+        assert_eq!(wide.len(), "AppsUseLightTheme".encode_utf16().count() + 1);
     }
 }
 

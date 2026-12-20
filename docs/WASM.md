@@ -3,6 +3,22 @@
 Y901 的 Web 后端面向 `wasm32-unknown-unknown`，与桌面后端共用布局、控件、语义树、
 渲染场景和文本管线。
 
+## Feature 转发
+
+Workspace 默认 feature 保持为空；Web 能力通过 facade 显式开启并由 shell 转发到
+wasm32 后端：
+
+| Facade feature | 转发链 | 作用 |
+|---|---|---|
+| `a11y` | `y901/a11y` → `y901-shell/a11y` → `y901-backend-web/a11y` | 隐藏 ARIA 镜像 |
+| `shaping` | `y901/shaping` → `y901-shell/shaping` → `y901-backend-web/shaping` | 复杂文本 shaping 与私有 fallback resolver |
+| `webgl` | `y901/webgl` → `y901-shell/webgl` → `y901-backend-web/webgl` | WebGL2 实例化上屏；无上下文时回退 Canvas 2D |
+| `web-editable-mirror` | `y901/web-editable-mirror` → shell → web；隐含 `a11y` | 实验性可编辑 ARIA 镜像 |
+| `devtools` | `y901/devtools` → `y901-shell/devtools` → shell 的 Web 调试导出 | 仅本地诊断，不可进入 release 包 |
+
+平台相关的原生后端仍由 target 条件隔离，不会因这些 feature 进入 WASM 依赖图。
+完整矩阵与守卫见 [FEATURES.md](FEATURES.md)。
+
 ## 构建
 
 ```powershell
@@ -16,8 +32,17 @@ pwsh -NoProfile -File scripts/web-build.ps1 -Profile release
 pwsh -NoProfile -File scripts/web-build.ps1 -Profile release -A11y
 pwsh -NoProfile -File scripts/web-build.ps1 -Profile release -Shaping
 pwsh -NoProfile -File scripts/web-build.ps1 -Profile release -WebGl
-pwsh -NoProfile -File scripts/web-build.ps1 -Profile release -DevTools
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile release -EditableMirror
 ```
+
+本地调试构建（只用于开发，不是发布产物）：
+
+```powershell
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools
+```
+
+`-Profile release` 与 `-DevTools` 组合会被脚本直接拒绝。脚本按 workspace
+`Cargo.lock` 匹配 `wasm-bindgen` CLI 版本（当前为 `0.2.129`），不依赖 `wasm-pack`。
 
 构建输出目录：
 
@@ -29,7 +54,10 @@ pwsh -NoProfile -File scripts/web-build.ps1 -Profile release -DevTools
 | `www/pkg-webgl` | 带 WebGL2 上屏的包 |
 | `www/pkg-a11y-editable` | 实验性可编辑 ARIA 镜像包 |
 
-这些目录都是生成物，不入库。
+这些目录都是生成物，不入库。Release 构建同时执行硬体积预算：`www/pkg`
+1.5 MiB、`www/pkg-a11y` 1.75 MiB、`www/pkg-shaping` 2.25 MiB、`www/pkg-webgl`
+1.5 MiB；`pkg-a11y-editable` 为实验性包，不进入发布预算矩阵。当前实测基线见
+[PERFORMANCE.md](PERFORMANCE.md)。
 
 ## 运行
 
@@ -60,27 +88,66 @@ python -m http.server 8000 --directory www
 - 文件拖放只暴露浏览器提供的 name/size/MIME，不暴露绝对路径。
 - 运行时全屏使用标准 Fullscreen API，必须由用户手势触发。
 
+## 显式字体（P2.4）
+
+WASM 端只接受调用方显式提供的字体 bytes，不枚举系统字体，也不依赖浏览器
+`FontFace` 或 CSS 字体匹配。字节与可选 collection face index 通过
+`ExplicitFontRegistry`（`y901-backend-web`）管理，并绑定到当前
+`FontContextIdentity`；相同 bytes 共享资源身份，同一 TTC/OTC 资源的不同 face
+通过 `ResolvedFaceId.face_index` 区分。
+
+保留的兼容导出：
+
+- `y901_font_loaded(bytes)` / `y901_font_loaded_for(instance_id, bytes)`：
+  安装/替换默认 primary（face 0）。
+- `y901_font_fallback_loaded(bytes)` /
+  `y901_font_fallback_loaded_for(instance_id, bytes)`：按注册顺序追加 fallback。
+
+带 face index 与完整生命周期的导出：
+
+- `y901_font_loaded_with_face(bytes, face_index)` 与
+  `y901_font_fallback_loaded_with_face(bytes, face_index)`（以及 `_for` 变体）；
+- `y901_font_register(family, weight, style, role, face_index, bytes)`（返回
+  非零 `registration_id`）；
+- `y901_font_replace(registration_id, family, weight, style, role, face_index, bytes)`；
+- `y901_font_unregister(registration_id)` 与 `y901_font_clear()`。
+
+`style` 为 `0 = Normal / 1 = Italic / 2 = Oblique`，`role` 为
+`0 = Primary / 1 = Fallback`。字体目录无实际变化时不递增
+`FontContextRevision`；实际变化单次递增并使 layout/shaped cache 失效。所有
+`*_for` 变体只作用于指定 runtime 实例。
+
+启用 `shaping` 后，Web 文本路径与桌面共用 shaped 布局、Unicode Bidi、私有
+multi-fragment mapping 校验和私有 fallback resolver；字体解析与回退仍只使用
+已显式注册的字体 bytes。未启用 `shaping` 时保持等宽兼容路径。
+
 ## 无障碍
 
 启用 `a11y` 后，框架维护隐藏 ARIA 镜像，包含角色、名字、值、焦点和活动项。
 Web 端不会把原生 input 的 `value` 复制到镜像，避免敏感文本泄漏。
+`web-editable-mirror` 是实验性焦点面，不属于稳定 API。文本 selection/caret
+由隐藏原生输入代理持有，只读 ARIA 镜像不复制；真实浏览器读屏器验收为
+**NOT VERIFIED**。
 
 ## 限制
 
 - Web 是 T3 演示与触达层级，不是生产环境承诺。
 - 浏览器内的独立 OS 弹层不可用。
 - 剪贴板权限、全屏和 IME 行为受浏览器安全模型限制。
-- 真人读屏器验收不能由自动化 AxTree 检查替代。
+- 浏览器 smoke、IME 与真人读屏器验收为 **NOT VERIFIED**，不能由编译或
+  release 体积门禁替代。
 - 整屏动画仍受 CPU 软光栅限制。
 - 不支持在浏览器中 spawn 进程；`TerminalWidget::attach_shell` 会返回错误。
+- 系统主题只提供快照，不监听实时变化。
 
 ## 调试
 
-开发者构建使用 `-DevTools`，生产发布不要启用。`www/debug.html` 暴露有界的统一
-快照和 action trace；`DevTools` 关闭时相关导出不会编译进产物。
+开发者构建使用 `-Profile dev -DevTools`，生产发布禁止启用。`www/debug.html`
+暴露有界的统一快照和 action trace；`DevTools` 关闭时相关导出不会编译进产物。
 
 相关文档：
 
-- `TEXT_PIPELINE.md`
-- `PERFORMANCE.md`
-- `runbooks/web.md`
+- [TEXT_PIPELINE.md](TEXT_PIPELINE.md)
+- [PERFORMANCE.md](PERFORMANCE.md)
+- [PLATFORMS.md](PLATFORMS.md)
+- [runbooks/web.md](runbooks/web.md)

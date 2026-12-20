@@ -117,6 +117,11 @@ impl ImeState {
         self.epoch
     }
 
+    /// 当前是否处于组字态（含尚未写入串的 STARTCOMPOSITION）。
+    pub fn is_composing(&self) -> bool {
+        self.active || !self.composing.is_empty()
+    }
+
     fn next_epoch(&self) -> u64 {
         self.epoch.wrapping_add(1).max(1)
     }

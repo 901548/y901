@@ -328,17 +328,29 @@ impl Widget for MenuBar {
                     EventResult::Ignored
                 }
             }
+            UiEvent::MouseLeave => {
+                if self.hovered.take().is_some() {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
+            }
             UiEvent::MouseDown { pos, button, .. } => {
                 if *button != y901_ui::MouseButton::Left {
-                    self.pressed_title = None;
+                    if self.pressed_title.take().is_some() {
+                        ctx.release_pointer_capture();
+                    }
                     return EventResult::Ignored;
                 }
                 if let Some(index) = self.title_at(*pos) {
                     ctx.request_focus(self.id.clone());
                     self.pressed_title = Some(index);
+                    ctx.set_pointer_capture(self.id.clone());
                     EventResult::Handled
                 } else {
-                    self.pressed_title = None;
+                    if self.pressed_title.take().is_some() {
+                        ctx.release_pointer_capture();
+                    }
                     if self.clear_open_state() {
                         EventResult::Redraw
                     } else {
@@ -348,10 +360,15 @@ impl Widget for MenuBar {
             }
             UiEvent::MouseUp { pos, button, .. } => {
                 if *button != y901_ui::MouseButton::Left {
-                    self.pressed_title = None;
+                    if self.pressed_title.take().is_some() {
+                        ctx.release_pointer_capture();
+                    }
                     return EventResult::Ignored;
                 }
                 let pressed = self.pressed_title.take();
+                if pressed.is_some() {
+                    ctx.release_pointer_capture();
+                }
                 if let Some(index) = pressed.filter(|index| self.title_at(*pos) == Some(*index)) {
                     ctx.request_focus(self.id.clone());
                     if self.open_menu(ctx, index) {
@@ -392,7 +409,9 @@ impl Widget for MenuBar {
             UiEvent::Focus(false) => {
                 // 打开菜单时焦点会移入浮层。此时不能清 `active`/`opened`，
                 // 否则菜单栏的按下态与当前标题会立即丢失。
-                self.pressed_title = None;
+                if self.pressed_title.take().is_some() {
+                    ctx.release_pointer_capture();
+                }
                 if self.opened.is_none() {
                     self.active = None;
                     EventResult::Redraw
@@ -701,6 +720,83 @@ mod tests {
             modifiers: Default::default(),
         });
         assert!(!tree.has_popup(), "按下/抬起不在同一标题时不应打开菜单");
+    }
+
+    #[test]
+    fn menubar_press_captures_pointer_and_release_or_cancel_resolves() {
+        use y901_ui::{MouseButton, PointerCapture};
+
+        let mut b = bar();
+        arrange(&mut b);
+        let r = b.title_rects()[0];
+        let pos = Pos::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
+
+        let mut hover_ctx = EventCtx::new(None, Size::new(400.0, 40.0));
+        assert_eq!(
+            b.event(&mut hover_ctx, &UiEvent::MouseMove { pos }),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            b.event(&mut hover_ctx, &UiEvent::MouseLeave),
+            EventResult::Redraw
+        );
+
+        let mut down_ctx = EventCtx::new(None, Size::new(400.0, 40.0));
+        assert_eq!(
+            b.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert_eq!(
+            down_ctx.pointer_capture,
+            Some(PointerCapture::Capture("bar".to_string()))
+        );
+
+        b.pointer_capture_lost();
+        let mut cancelled_ctx = EventCtx::new(None, Size::new(400.0, 40.0));
+        assert_eq!(
+            b.event(
+                &mut cancelled_ctx,
+                &UiEvent::MouseUp {
+                    pos,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Ignored,
+            "捕获丢失后孤立 MouseUp 不得打开菜单"
+        );
+        assert!(cancelled_ctx.popup_requests.is_empty());
+
+        let mut down_ctx = EventCtx::new(None, Size::new(400.0, 40.0));
+        let _ = b.event(
+            &mut down_ctx,
+            &UiEvent::MouseDown {
+                pos,
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        let mut up_ctx = EventCtx::new(None, Size::new(400.0, 40.0));
+        assert_eq!(
+            b.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(up_ctx.pointer_capture, Some(PointerCapture::Release));
+        assert_eq!(up_ctx.popup_requests.len(), 1, "同标题释放应请求菜单浮层");
     }
 
     #[test]

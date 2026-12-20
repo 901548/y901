@@ -41,6 +41,8 @@ pub struct Checkbox {
     item: FlexItem,
     rect: Rect,
     focused: bool,
+    hovered: bool,
+    pressed: bool,
 }
 
 impl Checkbox {
@@ -56,6 +58,8 @@ impl Checkbox {
             item: FlexItem::default(),
             rect: Rect::ZERO,
             focused: false,
+            hovered: false,
+            pressed: false,
         }
     }
 
@@ -197,18 +201,60 @@ impl Widget for Checkbox {
         self.rect
     }
 
+    fn pointer_capture_lost(&mut self) {
+        self.pressed = false;
+    }
+
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         if self.disabled {
             return EventResult::Ignored;
         }
         match event {
-            UiEvent::MouseDown { pos, .. } => {
-                if !self.rect.contains(*pos) {
+            UiEvent::MouseDown {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } if self.rect.contains(*pos) => {
+                ctx.request_focus(self.id.clone());
+                self.hovered = true;
+                self.pressed = true;
+                ctx.set_pointer_capture(self.id.clone());
+                EventResult::Redraw
+            }
+            UiEvent::MouseMove { pos } => {
+                let hovered = self.rect.contains(*pos);
+                if hovered == self.hovered {
+                    EventResult::Ignored
+                } else {
+                    self.hovered = hovered;
+                    EventResult::Redraw
+                }
+            }
+            UiEvent::MouseLeave => {
+                let was_active = self.hovered || self.pressed;
+                self.hovered = false;
+                if self.pressed {
+                    self.pressed = false;
+                    ctx.release_pointer_capture();
+                }
+                if was_active {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            UiEvent::MouseUp { pos, button, .. } => {
+                if !self.pressed {
                     return EventResult::Ignored;
                 }
-                ctx.request_focus(self.id.clone());
-                self.toggle_from_input(ctx);
-                EventResult::Handled
+                self.pressed = false;
+                ctx.release_pointer_capture();
+                let inside = self.rect.contains(*pos);
+                self.hovered = inside;
+                if *button == y901_ui::MouseButton::Left && inside {
+                    self.toggle_from_input(ctx);
+                }
+                EventResult::Redraw
             }
             UiEvent::Focus(focused) => {
                 self.focused = *focused;
@@ -244,6 +290,10 @@ impl Widget for Checkbox {
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
         let state = if self.disabled {
             State::Disabled
+        } else if self.pressed {
+            State::Pressed
+        } else if self.hovered {
+            State::Hovered
         } else if self.focused {
             State::Focused
         } else {
@@ -444,12 +494,26 @@ mod tests {
                     modifiers: Modifiers::default(),
                 }
             ),
-            EventResult::Handled
+            EventResult::Redraw
+        );
+        assert!(!cb.checked(), "按下不得提前切换");
+        assert!(ctx.commands.is_empty());
+        let mut up_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            cb.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(20.0, 12.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
         );
         assert!(cb.checked());
         assert_eq!(changes.get(), 1);
-        assert_eq!(ctx.commands.len(), 1, "鼠标切换应发出一条命令");
-        let Some(Command::App { name, args }) = ctx.commands.first() else {
+        assert_eq!(up_ctx.commands.len(), 1, "鼠标切换应发出一条命令");
+        let Some(Command::App { name, args }) = up_ctx.commands.first() else {
             panic!("expected app command");
         };
         assert_eq!(name, "checkbox:changed");
@@ -504,5 +568,118 @@ mod tests {
         assert!(cb.checked());
         assert_eq!(changes.get(), 3);
         assert_eq!(a11y_ctx.commands.len(), 1);
+    }
+
+    #[test]
+    fn mouse_release_outside_and_capture_loss_cancel_toggle() {
+        let mut cb = Checkbox::new("c", "x", false);
+        cb.rect = Rect::new(0.0, 0.0, 100.0, 24.0);
+        let mut down_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            cb.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(20.0, 12.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            down_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture("c".to_string()))
+        );
+        let mut up_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            cb.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(150.0, 12.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(!cb.checked(), "拖出后松手不得切换");
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+
+        let mut down_again = EventCtx::new(None, Size::new(200.0, 100.0));
+        cb.event(
+            &mut down_again,
+            &UiEvent::MouseDown {
+                pos: Pos::new(20.0, 12.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        cb.pointer_capture_lost();
+        assert!(!cb.pressed);
+
+        let mut leave_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        cb.event(
+            &mut leave_ctx,
+            &UiEvent::MouseDown {
+                pos: Pos::new(20.0, 12.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        let mut mouse_leave = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            cb.event(&mut mouse_leave, &UiEvent::MouseLeave),
+            EventResult::Redraw
+        );
+        assert!(!cb.hovered);
+        assert!(!cb.pressed);
+        assert_eq!(
+            mouse_leave.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+    }
+
+    #[test]
+    fn disabled_checkbox_ignores_pointer_keyboard_and_action() {
+        let mut cb = Checkbox::new("c", "x", false).disabled(true);
+        cb.rect = Rect::new(0.0, 0.0, 100.0, 24.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        let down = UiEvent::MouseDown {
+            pos: Pos::new(20.0, 12.0),
+            button: y901_ui::MouseButton::Left,
+            modifiers: Modifiers::default(),
+        };
+        let up = UiEvent::MouseUp {
+            pos: Pos::new(20.0, 12.0),
+            button: y901_ui::MouseButton::Left,
+            modifiers: Modifiers::default(),
+        };
+        for event in [
+            down,
+            up,
+            UiEvent::MouseMove {
+                pos: Pos::new(20.0, 12.0),
+            },
+            UiEvent::MouseLeave,
+            UiEvent::Key {
+                key: Key::Char(' '),
+                modifiers: Modifiers::default(),
+            },
+            UiEvent::Action {
+                name: "click".to_string(),
+                args: y901_ui::Json::obj(),
+            },
+        ] {
+            assert_eq!(cb.event(&mut ctx, &event), EventResult::Ignored);
+        }
+        assert!(!cb.checked());
+        assert!(ctx.pointer_capture.is_none());
+        assert!(ctx.focus_request.is_none());
+        assert!(ctx.commands.is_empty());
+        assert!(cb.is_disabled());
+        assert!(cb.semantics().disabled);
     }
 }

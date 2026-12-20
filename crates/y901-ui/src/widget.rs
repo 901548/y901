@@ -5,7 +5,7 @@
 //! 应用层提供实现，组件只依赖 trait。
 
 use crate::color::{Color, TextStyle};
-use crate::event::{EventResult, UiEvent};
+use crate::event::{EventResult, FocusSource, MouseButton, PointerId, PointerKind, UiEvent};
 use crate::geometry::{Edges, Pos, Rect, Size};
 use crate::typography::{FontGeneration, FontMetrics};
 use web_time::Duration;
@@ -311,6 +311,82 @@ pub enum Justify {
     SpaceAround,
 }
 
+/// 绝对定位锚点（逻辑像素，按 DPI 缩放，相对父容器内容盒）。
+///
+/// 每一边为 `Some(v)` 表示距对应边的偏移；`None` 表示该边不约束。
+/// 两个相对边同时给出且对应轴尺寸为 `Auto` / `Flex` 时，该项沿该轴拉伸。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AbsolutePlacement {
+    /// 距父容器内容盒左边的偏移。
+    pub left: Option<f32>,
+    /// 距父容器内容盒上边的偏移。
+    pub top: Option<f32>,
+    /// 距父容器内容盒右边的偏移。
+    pub right: Option<f32>,
+    /// 距父容器内容盒下边的偏移。
+    pub bottom: Option<f32>,
+}
+
+impl AbsolutePlacement {
+    /// 无偏移（定位到父容器内容盒左上角）。
+    pub const fn new() -> Self {
+        Self {
+            left: None,
+            top: None,
+            right: None,
+            bottom: None,
+        }
+    }
+
+    /// 四边贴满父容器内容盒。
+    pub const fn fill() -> Self {
+        Self {
+            left: Some(0.0),
+            top: Some(0.0),
+            right: Some(0.0),
+            bottom: Some(0.0),
+        }
+    }
+
+    /// 设置左边偏移。
+    pub const fn left(mut self, value: f32) -> Self {
+        self.left = Some(value);
+        self
+    }
+
+    /// 设置上边偏移。
+    pub const fn top(mut self, value: f32) -> Self {
+        self.top = Some(value);
+        self
+    }
+
+    /// 设置右边偏移。
+    pub const fn right(mut self, value: f32) -> Self {
+        self.right = Some(value);
+        self
+    }
+
+    /// 设置下边偏移。
+    pub const fn bottom(mut self, value: f32) -> Self {
+        self.bottom = Some(value);
+        self
+    }
+
+    /// 水平方向贴满（`left = right = offset`）。
+    pub const fn stretch_x(mut self, offset: f32) -> Self {
+        self.left = Some(offset);
+        self.right = Some(offset);
+        self
+    }
+
+    /// 垂直方向贴满（`top = bottom = offset`）。
+    pub const fn stretch_y(mut self, offset: f32) -> Self {
+        self.top = Some(offset);
+        self.bottom = Some(offset);
+        self
+    }
+}
+
 /// 组件在父容器里的伸缩参数。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FlexItem {
@@ -318,6 +394,28 @@ pub struct FlexItem {
     pub width: Dimension,
     /// 高度约束。
     pub height: Dimension,
+    /// 主轴基准尺寸（flex-basis）。
+    ///
+    /// `Auto` 时主轴按 `width` / `height`（或内容）解析；非 `Auto` 时优先于
+    /// `width` / `height` 作为主轴基准，并参与剩余空间与溢出计算。
+    pub basis: Dimension,
+    /// 主轴收缩权重（flex-shrink）。默认 `0.0` = 不收缩（保持历史溢出行为）。
+    ///
+    /// 主轴内容总长超过容器可用长度时，可收缩项按 `shrink × 基准尺寸`
+    /// 的比例分担缺口，且不会低于各自的 min 约束。
+    pub shrink: f32,
+    /// 元素外边距（逻辑像素，按 DPI 缩放）。布局分配给元素的矩形之外的空间。
+    pub margin: Edges,
+    /// 宽高比（`width / height`）。仅正有限值生效。
+    ///
+    /// 一条轴为 `Auto` 时，由另一轴的确定尺寸按比例推导；两轴都显式时不覆盖。
+    pub aspect_ratio: Option<f32>,
+    /// 绝对定位（`position: absolute`）。`None`（默认）= 参与 Flex 正常流。
+    ///
+    /// `Some` 时该项脱离主轴/交叉轴分配，不贡献容器自然尺寸，也不参与换行分组；
+    /// 在 arrange 阶段按 [`AbsolutePlacement`] 相对**父容器内容盒**（去掉 padding）
+    /// 定位。`basis` / grow / shrink 对绝对定位项不生效。
+    pub absolute: Option<AbsolutePlacement>,
     /// 宽度下界；`Px(0.0)`（默认）= 无下界。
     pub min_width: Dimension,
     /// 宽度上界；`Auto`（默认）= 无上界。
@@ -333,6 +431,11 @@ impl FlexItem {
     pub const NO_LIMITS: Self = Self {
         width: Dimension::Auto,
         height: Dimension::Auto,
+        basis: Dimension::Auto,
+        shrink: 0.0,
+        margin: Edges::ZERO,
+        aspect_ratio: None,
+        absolute: None,
         min_width: Dimension::Px(0.0),
         max_width: Dimension::Auto,
         min_height: Dimension::Px(0.0),
@@ -390,6 +493,36 @@ impl FlexItem {
             height: Dimension::Flex(factor),
             ..Self::NO_LIMITS
         }
+    }
+
+    /// 主轴基准尺寸（`flex-basis`）。
+    pub const fn basis(mut self, basis: Dimension) -> Self {
+        self.basis = basis;
+        self
+    }
+
+    /// 主轴收缩权重（`flex-shrink`）；负值按 0 处理。
+    pub const fn shrink(mut self, factor: f32) -> Self {
+        self.shrink = if factor > 0.0 { factor } else { 0.0 };
+        self
+    }
+
+    /// 设置四边外边距（逻辑像素）。
+    pub const fn margin(mut self, margin: Edges) -> Self {
+        self.margin = margin;
+        self
+    }
+
+    /// 设置宽高比（`width / height`）；非正值等同于不设置。
+    pub const fn aspect_ratio(mut self, ratio: f32) -> Self {
+        self.aspect_ratio = if ratio > 0.0 { Some(ratio) } else { None };
+        self
+    }
+
+    /// 设置绝对定位（脱离 Flex 流，相对父容器内容盒定位）。
+    pub const fn absolute(mut self, placement: AbsolutePlacement) -> Self {
+        self.absolute = Some(placement);
+        self
     }
 
     /// 宽度下界（逻辑像素）。
@@ -1382,6 +1515,27 @@ pub struct EventCtx {
     pub target: String,
     /// 置 true 后，框架立刻停止后续阶段（捕获拦截 / 冒泡截断）。
     pub stop_propagation: bool,
+    /// 当前事件对应的指针身份；非指针事件为 `None`。
+    ///
+    /// 传统 `Mouse*` 事件归一化为 [`PointerId::MOUSE`]。控件可用它区分
+    /// 多指针手势（例如两根手指分别拖拽两个滑块）。
+    #[doc(hidden)]
+    pub pointer_id: Option<PointerId>,
+    /// 当前指针的设备类型；非指针事件为 [`PointerKind::Mouse`]。
+    #[doc(hidden)]
+    pub pointer_kind: PointerKind,
+    /// 本次指针事件按下的鼠标键（`None` 表示移动或非指针事件）。
+    #[doc(hidden)]
+    pub pointer_button: Option<MouseButton>,
+    /// 本次聚焦后焦点环是否应显示（`:focus-visible` 语义）。
+    #[doc(hidden)]
+    pub focus_visible: bool,
+    /// 本次事件推导出的焦点来源（指针/键盘/程序化）。
+    #[doc(hidden)]
+    pub focus_source: Option<FocusSource>,
+    /// 是否有处理器调用了 [`EventCtx::prevent_default`]。
+    #[doc(hidden)]
+    pub default_prevented: bool,
     /// 本次分发里**真正要求重排**的节点 id（框架内部记账，组件不要读写）。
     ///
     /// 用途：`Relayout` 的脏区要标在"请求者"身上，而不是命中目标身上
@@ -1393,6 +1547,12 @@ pub struct EventCtx {
     pub propagate: bool,
     /// 指针捕获请求，分发结束后由框架落实。
     pub pointer_capture: Option<crate::event::PointerCapture>,
+    /// 拖拽开始请求：控件在指针按下并移动超过阈值后调用
+    /// [`EventCtx::begin_drag`]，树会建立拖放会话并在同一帧派发 `DragStart`。
+    ///
+    /// 一次分发里只有第一个请求生效；`None` 表示本事件不发起拖拽。
+    #[doc(hidden)]
+    pub drag_start: Option<crate::event::DragPayload>,
     /// 焦点守卫：在处理 `Focus` 事件时置 true 可以拒绝这次焦点变更。
     #[doc(hidden)]
     pub focus_vetoed: bool,
@@ -1444,9 +1604,16 @@ impl EventCtx {
             phase: crate::event::EventPhase::Target,
             target: String::new(),
             stop_propagation: false,
+            pointer_id: None,
+            pointer_kind: PointerKind::Mouse,
+            pointer_button: None,
+            focus_visible: true,
+            focus_source: None,
+            default_prevented: false,
             relayout_from: None,
             propagate: false,
             pointer_capture: None,
+            drag_start: None,
             focus_vetoed: false,
             ime_candidate: None,
             ime_candidate_cleared: false,
@@ -1475,6 +1642,22 @@ impl EventCtx {
         self.ime_candidate_cleared = true;
     }
 
+    /// 发起控件间拖拽。
+    ///
+    /// 典型用法：在 `MouseDown`/`PointerDown` 里记下起点并捕获指针，移动超过
+    /// 阈值后调用本方法；树会在本帧建立拖放会话，把 `DragStart` 发给源控件，
+    /// 之后按指针位置向声明了 `Widget::drop_target` 的控件派发
+    /// `DragEnter` / `DragOver` / `DragLeave` / `Drop`。
+    ///
+    /// 约束：同一时刻只允许一个拖放会话；已有会话时新请求被忽略。会话结束
+    /// 时树会释放源控件的指针捕获，并向源派发一次 `DragEnd`（`dropped` 表示
+    /// 目标是否接受了放置），源据此提交或回滚预览状态。
+    pub fn begin_drag(&mut self, payload: crate::event::DragPayload) {
+        if self.drag_start.is_none() {
+            self.drag_start = Some(payload);
+        }
+    }
+
     /// 拒绝本次焦点变更（只能在 `UiEvent::Focus` 的处理中调用）。
     pub fn veto_focus(&mut self) {
         self.focus_vetoed = true;
@@ -1483,6 +1666,45 @@ impl EventCtx {
     /// 立刻终止后续阶段（Capture 里拦事件、Bubble 里截断都用它）。
     pub fn stop_propagation(&mut self) {
         self.stop_propagation = true;
+    }
+
+    /// 当前事件的指针身份。
+    ///
+    /// 传统 `Mouse*` 事件返回 [`PointerId::MOUSE`]；键盘/文本等非指针事件返回
+    /// `None`。规范 `Pointer*` 事件返回其携带的身份。
+    pub fn pointer_id(&self) -> Option<PointerId> {
+        self.pointer_id
+    }
+
+    /// 当前事件的指针设备类型；非指针事件返回 [`PointerKind::Mouse`]。
+    pub fn pointer_kind(&self) -> PointerKind {
+        self.pointer_kind
+    }
+
+    /// 当前焦点（在 `Focus(true)` 处理中）是否应显示焦点环。
+    ///
+    /// 键盘遍历与程序化聚焦为 `true`；指针点击引发的聚焦为 `false`。
+    /// 不关心焦点的控件可以忽略它。
+    pub fn is_focus_visible(&self) -> bool {
+        self.focus_visible
+    }
+
+    /// 本次事件推导出的焦点来源；非输入事件返回 `None`。
+    pub fn focus_source(&self) -> Option<FocusSource> {
+        self.focus_source
+    }
+
+    /// 取消本事件的宿主默认动作，但不停止传播。
+    ///
+    /// 宿主或平台层（例如浏览器后端）通过 [`crate::DispatchOutcome`] 的
+    /// `default_prevented` 读取结果；在捕获阶段调用也会作用于整个派发。
+    pub fn prevent_default(&mut self) {
+        self.default_prevented = true;
+    }
+
+    /// 本次派发里是否已有处理器取消默认动作。
+    pub fn is_default_prevented(&self) -> bool {
+        self.default_prevented
     }
 
     /// 即使 `Handled` 也继续冒泡。
@@ -1830,6 +2052,21 @@ fn json_type_name(value: &crate::json::Json) -> &'static str {
     }
 }
 
+/// 文本编辑控件的选区（UTF-8 字节偏移）。
+///
+/// `anchor` 是选区起点，`focus` 是活动端；两者相等表示只有光标、没有选区。
+/// 偏移始终相对同一节点 [`Semantics::value`] 的 UTF-8 字节序列，**不是**
+/// UTF-16 或字符索引。无障碍出口会把它转换成平台要求的 TextRun 字符索引；
+/// 组件必须保证偏移落在 `value` 的合法字素边界上，越界值由出口 fail-safe
+/// 收敛到文本末尾。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextSelectionSemantics {
+    /// 选区锚点（UTF-8 字节偏移）。
+    pub anchor: usize,
+    /// 选区活动端/光标（UTF-8 字节偏移）。
+    pub focus: usize,
+}
+
 /// 语义描述：给外部工具与**无障碍桥**读的节点信息。
 ///
 /// `#[non_exhaustive]`：语义字段只会增加（a11y 需求会陆续补），
@@ -1923,6 +2160,11 @@ pub struct Semantics {
     /// `Some(true)` = 当前值未通过校验。错误文案仍由 `.description(..)`
     /// 或组件自己的 `.error(..)` 表达。
     pub invalid: Option<bool>,
+    /// 文本编辑控件的选区/光标（UTF-8 字节偏移，相对 [`Self::value`]）。
+    ///
+    /// 只在文本类控件上设置；`sensitive` 节点由无障碍出口整体忽略该字段
+    /// （密码的字节偏移会泄露原文结构）。非文本控件保持 `None`。
+    pub text_selection: Option<TextSelectionSemantics>,
 }
 
 impl std::fmt::Debug for Semantics {
@@ -1947,6 +2189,11 @@ impl std::fmt::Debug for Semantics {
             &REDACTED
         } else {
             &self.state
+        };
+        let text_selection: &dyn std::fmt::Debug = if self.sensitive {
+            &REDACTED
+        } else {
+            &self.text_selection
         };
 
         f.debug_struct("Semantics")
@@ -1977,6 +2224,7 @@ impl std::fmt::Debug for Semantics {
             .field("modal", &self.modal)
             .field("required", &self.required)
             .field("invalid", &self.invalid)
+            .field("text_selection", text_selection)
             .finish()
     }
 }
@@ -2063,6 +2311,7 @@ impl Default for Semantics {
             modal: None,
             required: None,
             invalid: None,
+            text_selection: None,
         }
     }
 }
@@ -2141,6 +2390,16 @@ impl Semantics {
     /// 报无效状态（ARIA `aria-invalid`）。
     pub fn invalid(mut self, invalid: bool) -> Self {
         self.invalid = Some(invalid);
+        self
+    }
+
+    /// 报文本选区/光标（UTF-8 字节偏移，相对 [`Self::value`]）。
+    ///
+    /// 只用于文本编辑控件。无障碍出口会为设置了本字段的非敏感节点生成
+    /// 一个 `Role::TextRun` 子节点，并把字节偏移转换成该子节点的字符索引；
+    /// 敏感节点忽略本字段，不做 TextRun 导出。
+    pub fn text_selection(mut self, anchor: usize, focus: usize) -> Self {
+        self.text_selection = Some(TextSelectionSemantics { anchor, focus });
         self
     }
 
@@ -2363,6 +2622,19 @@ pub trait Widget {
     /// 默认空实现：不关心指针捕获的控件无需改动。
     fn pointer_capture_lost(&mut self) {}
 
+    /// 声明本控件是拖放目标。
+    ///
+    /// 返回 `Some(target)` 时，控件间拖拽经过本控件会依次收到
+    /// [`UiEvent::DragEnter`] / [`UiEvent::DragOver`] / [`UiEvent::DragLeave`]，
+    /// 指针在控件上松开时收到 [`UiEvent::Drop`]。返回 `None`（默认）表示
+    /// 不参与拖放命中，事件继续向祖先冒泡。
+    ///
+    /// `accepts` 只做载荷类型协商；业务校验应在 `Drop` 里做并返回 `Ignored`
+    /// 拒绝放置。目标被禁用或关闭时树不会派发拖放事件。
+    fn drop_target(&self) -> Option<crate::event::DropTarget> {
+        None
+    }
+
     /// 在卸载前申报"我占用了哪些纹理"。
     ///
     /// 为什么单独一个钩子而不是在 `on_unmount` 里直接释放：
@@ -2462,10 +2734,24 @@ pub trait Widget {
         false
     }
 
-    /// 是否被禁用。禁用节点会被排除在 Tab 遍历之外。
+    /// 是否被禁用。
     ///
-    /// 返回：`true` 表示不接收键盘焦点、不参与 Tab。
-    /// 副作用：无。注意它**不**阻止鼠标事件——组件应在 `event` 里自己判 `disabled`。
+    /// 返回：`true` 表示控件不可交互。
+    ///
+    /// 框架契约（P6.5）：
+    /// - 禁用节点及其整棵子树不进入 Tab 顺序，不能获得焦点，已有焦点会在结构
+    ///   校正时收到 `Focus(false)`；
+    /// - 禁用节点上的指针捕获无效，变为禁用时捕获会被撤销并回调
+    ///   [`Widget::pointer_capture_lost`]；
+    /// - `UiTree` 在派发层统一拦截交互事件（按下/抬起/滚轮/滚动/文件拖放/
+    ///   键盘/文本/动作）：命中禁用子树时事件被吞掉，不会穿透到同层控件；
+    ///   滚轮与精确滚动例外，会截断到禁用节点之前的已启用祖先（外层
+    ///   `ScrollView` 仍可滚动）；
+    /// - Hover 类事件（`MouseMove`/`MouseEnter`/`MouseLeave`）不在门控内，
+    ///   以便 Tooltip 说明禁用原因；控件可在 `event` 中忽略 hover 视效。
+    ///
+    /// 副作用：无。直接调用 `widget.event(...)` 的单元测试不经过树级门控，
+    /// 组件仍应自行检查 `disabled` 并保持不变式。
     /// 与 `semantics().disabled` 不一致会导致外部工具看到的状态与行为不符。
     fn is_disabled(&self) -> bool {
         false
@@ -2689,6 +2975,19 @@ pub trait Widget {
     /// 约束：**Capture 阶段只拦截，不要在这里做响应**——否则响应会执行两次。
     fn event(&mut self, _ctx: &mut EventCtx, _event: &UiEvent) -> EventResult {
         EventResult::Ignored
+    }
+
+    /// 是否直接接收规范指针事件族。
+    ///
+    /// 返回 `false`（默认）时，树会把 [`UiEvent::PointerDown`] /
+    /// [`UiEvent::PointerMove`] / [`UiEvent::PointerUp`] 翻译为传统 `Mouse*`
+    /// 事件，既有控件无需改动即可处理触摸与手写笔输入。
+    ///
+    /// 返回 `true` 时控件收到原始 `Pointer*` 事件，可读取
+    /// [`EventCtx::pointer_id`] 与 [`EventCtx::pointer_kind`]，并自行处理
+    /// [`UiEvent::PointerCancel`]；树不再为它合成 `Mouse*`。
+    fn accepts_pointer_events(&self) -> bool {
+        false
     }
 
     /// 出图。只允许通过 `RenderCtx`。

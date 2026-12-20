@@ -65,6 +65,19 @@ fn is_word_char(ch: char) -> bool {
 /// 没有上限时一次 10 MB 粘贴会让测量、布局、字形图集全部超线性变慢。
 pub const MAX_TEXT_LEN: usize = 16 * 1024 * 1024;
 
+/// 把字符串截断到 [`MAX_TEXT_LEN`] 以内，并保证停在**字素簇边界**。
+///
+/// 只回退到 char 边界不够：`e` + 组合重音、emoji ZWJ 序列都可能跨过上限，
+/// 截在簇内部会让光标吸附到簇首、渲染出现半个簇，甚至让后续编辑把残片
+/// 当成独立字符。这里用与光标移动同一套 UAX #29 边界规则回退。
+fn truncate_to_max(text: &mut String) {
+    if text.len() <= MAX_TEXT_LEN {
+        return;
+    }
+    let end = crate::cluster::snap(text, MAX_TEXT_LEN);
+    text.truncate(end);
+}
+
 /// 可编辑文本。
 #[derive(Clone, Debug, Default)]
 pub struct TextBuffer {
@@ -81,6 +94,12 @@ pub struct TextBuffer {
     undo_bytes: usize,
     /// 上一次编辑的时间与类别，用于把连续打字合并成一步。
     last_edit: Option<(Instant, EditKind)>,
+    /// 嵌套编辑事务深度（0 = 不在事务中）。
+    transaction_depth: u32,
+    /// 事务开始时的快照；事务提交时作为**唯一**撤销步骤入栈。
+    transaction_snapshot: Option<Snapshot>,
+    /// 事务期间是否真的改了文本。
+    transaction_modified: bool,
 }
 
 impl TextBuffer {
@@ -91,7 +110,8 @@ impl TextBuffer {
 
     /// 用初始文本构造，光标落在末尾。
     pub fn from_text(text: impl Into<String>) -> Self {
-        let text = text.into();
+        let mut text = text.into();
+        truncate_to_max(&mut text);
         let end = text.len();
         Self {
             text,
@@ -169,6 +189,9 @@ impl TextBuffer {
         let moved = pos != self.cursor;
         self.cursor = pos;
         self.anchor = pos;
+        if moved {
+            self.break_typing_coalesce();
+        }
         moved
     }
 
@@ -176,17 +199,27 @@ impl TextBuffer {
     pub fn set_selection(&mut self, anchor: usize, cursor: usize) {
         self.anchor = self.snap(anchor);
         self.cursor = self.snap(cursor);
+        self.break_typing_coalesce();
     }
 
     /// 全选。
     pub fn select_all(&mut self) {
         self.anchor = 0;
         self.cursor = self.text.len();
+        self.break_typing_coalesce();
     }
 
     /// 清除选区（保留文本）。
     pub fn clear_selection(&mut self) {
         self.anchor = self.cursor;
+        self.break_typing_coalesce();
+    }
+
+    /// 光标/选区移动后，下一段输入必须成为独立撤销步骤。
+    fn break_typing_coalesce(&mut self) {
+        if self.transaction_depth == 0 {
+            self.last_edit = None;
+        }
     }
 
     /// 上一个 char 的起始偏移。
@@ -231,6 +264,7 @@ impl TextBuffer {
         if !extend {
             self.anchor = target;
         }
+        self.break_typing_coalesce();
         true
     }
 
@@ -244,6 +278,7 @@ impl TextBuffer {
         if !extend {
             self.anchor = target;
         }
+        self.break_typing_coalesce();
         true
     }
 
@@ -257,6 +292,7 @@ impl TextBuffer {
         if !extend {
             self.anchor = target;
         }
+        self.break_typing_coalesce();
         true
     }
 
@@ -270,16 +306,86 @@ impl TextBuffer {
         if !extend {
             self.anchor = target;
         }
+        self.break_typing_coalesce();
         true
     }
 
     // ---------- 撤销 / 重做 ----------
+
+    /// 开启一个编辑事务。
+    ///
+    /// 事务内所有文本修改在提交时合并成**一步**撤销；嵌套开启只增加深度，
+    /// 由最外层提交/中止生效。光标与选区仍可自由移动，事务快照保存开启时的
+    /// 文本、光标与锚点。
+    pub fn begin_transaction(&mut self) {
+        if self.transaction_depth == 0 {
+            self.transaction_snapshot = Some(Snapshot {
+                text: self.text.clone(),
+                cursor: self.cursor,
+                anchor: self.anchor,
+            });
+            self.transaction_modified = false;
+            self.last_edit = None;
+        }
+        self.transaction_depth = self.transaction_depth.saturating_add(1);
+    }
+
+    /// 提交当前事务。返回事务中是否真的改变了文本。
+    ///
+    /// 未开启事务时返回 `false`。只有最外层提交才写入撤销历史。
+    pub fn commit_transaction(&mut self) -> bool {
+        if self.transaction_depth == 0 {
+            return false;
+        }
+        self.transaction_depth -= 1;
+        if self.transaction_depth > 0 {
+            return false;
+        }
+        let changed = self.transaction_modified;
+        if changed {
+            if let Some(snapshot) = self.transaction_snapshot.take() {
+                self.push_undo_snapshot(snapshot);
+            }
+        } else {
+            self.transaction_snapshot = None;
+        }
+        self.transaction_modified = false;
+        self.last_edit = None;
+        changed
+    }
+
+    /// 中止当前事务并恢复开启时的文本、光标与选区。
+    ///
+    /// 返回 `true` 表示事务确实被回滚。未开启事务时返回 `false`。
+    pub fn abort_transaction(&mut self) -> bool {
+        if self.transaction_depth == 0 {
+            return false;
+        }
+        self.transaction_depth = 0;
+        if let Some(snapshot) = self.transaction_snapshot.take() {
+            self.text = snapshot.text;
+            self.cursor = snapshot.cursor.min(self.text.len());
+            self.anchor = snapshot.anchor.min(self.text.len());
+        }
+        self.transaction_modified = false;
+        self.last_edit = None;
+        true
+    }
+
+    /// 当前是否处于编辑事务中。
+    pub fn in_transaction(&self) -> bool {
+        self.transaction_depth > 0
+    }
 
     /// 把"当前状态"存进撤销栈（**在改文本之前**调用）。
     ///
     /// 合并规则：`Typing` 与上一步同类且间隔小于 [`TYPING_COALESCE`] 时不重复入栈 ——
     /// 于是"连打 10 个字母"是**一步**，而"打字 → 停顿 → 打字"是两步。
     fn record(&mut self, kind: EditKind) {
+        if self.transaction_depth > 0 {
+            self.transaction_modified = true;
+            return;
+        }
         let now = Instant::now();
         if kind == EditKind::Typing {
             if let Some((last_at, EditKind::Typing)) = self.last_edit {
@@ -291,12 +397,17 @@ impl TextBuffer {
             }
         }
         self.last_edit = Some((now, kind));
-        self.undo_bytes += self.text.len();
-        self.undo.push_back(Snapshot {
+        self.push_undo_snapshot(Snapshot {
             text: self.text.clone(),
             cursor: self.cursor,
             anchor: self.anchor,
         });
+    }
+
+    /// 把一份快照压入撤销栈并执行双重容量限制。
+    fn push_undo_snapshot(&mut self, snapshot: Snapshot) {
+        self.undo_bytes += snapshot.text.len();
+        self.undo.push_back(snapshot);
         // 新编辑让"未来的撤销"失效。
         self.redo.clear();
         // 两道上限：条数与总字节。超了从**最旧**的开始丢。
@@ -390,6 +501,7 @@ impl TextBuffer {
         if !extend {
             self.anchor = target;
         }
+        self.break_typing_coalesce();
         true
     }
 
@@ -403,6 +515,7 @@ impl TextBuffer {
         if !extend {
             self.anchor = target;
         }
+        self.break_typing_coalesce();
         true
     }
 
@@ -541,6 +654,7 @@ impl TextBuffer {
             return false;
         }
         self.set_selection(start, end);
+        self.break_typing_coalesce();
         true
     }
 
@@ -553,13 +667,7 @@ impl TextBuffer {
     /// 完全没变，只更新选区且不产生撤销步骤；返回 `true` 表示文本真的改变。
     pub fn replace_text(&mut self, text: impl Into<String>, anchor: usize, cursor: usize) -> bool {
         let mut text = text.into();
-        if text.len() > MAX_TEXT_LEN {
-            let mut end = MAX_TEXT_LEN;
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            text.truncate(end);
-        }
+        truncate_to_max(&mut text);
         let text_changed = self.text != text;
         if text_changed {
             self.record(EditKind::Other);
@@ -567,6 +675,9 @@ impl TextBuffer {
         }
         self.anchor = self.snap(anchor);
         self.cursor = self.snap(cursor);
+        if !text_changed {
+            self.break_typing_coalesce();
+        }
         text_changed
     }
 
@@ -592,30 +703,59 @@ impl TextBuffer {
     }
 
     /// 在光标处插入字符串（先删选区）。
-    pub fn insert_str(&mut self, s: &str) {
+    ///
+    /// 返回 `true` 表示文本真的发生了变化；空串、已到长度上限且无选区等
+    /// no-op 返回 `false`，且不会留下撤销快照。
+    pub fn insert_str(&mut self, s: &str) -> bool {
+        self.insert_str_kind(s, EditKind::Typing)
+    }
+
+    fn insert_str_kind(&mut self, s: &str, kind: EditKind) -> bool {
         if s.is_empty() {
-            return;
+            return false;
         }
-        self.record(EditKind::Typing);
-        self.delete_selection_raw();
-        // 超限时截断到剩余容量（按字符边界切），**不 panic、不静默丢整段**。
-        let room = MAX_TEXT_LEN.saturating_sub(self.text.len());
+        // 先按“替换选区之后”的容量算可插入字节，再做任何状态修改。
+        // 这样“剩余空间放不下一个多字节字素”也是纯 no-op：既不改文本，也不留撤销快照。
+        let replaced = if self.anchor == self.cursor {
+            0
+        } else {
+            self.anchor.abs_diff(self.cursor)
+        };
+        let room = MAX_TEXT_LEN.saturating_sub(self.text.len().saturating_sub(replaced));
         let mut take = s.len().min(room);
-        while take > 0 && !s.is_char_boundary(take) {
-            take -= 1;
+        if take < s.len() {
+            // 上限截断不能切进字素簇，且有两个方向要同时满足：
+            // 1. 不能切开 `s` 自己的簇（否则 `👩‍` 这种半个 ZWJ 序列会落库）；
+            // 2. 不能切进 `s` 与光标前文本合并后的簇（例如 `s` 以组合记号开头）。
+            // 取两者边界的交集里最大的、不超过 `room` 的位置；找不到就整体 no-op。
+            while take > 0 && !s.is_char_boundary(take) {
+                take -= 1;
+            }
+            let mut prefix = String::with_capacity(self.cursor + take);
+            prefix.push_str(&self.text[..self.cursor]);
+            prefix.push_str(&s[..take]);
+            let combined = crate::cluster::cluster_boundaries(&prefix);
+            take = crate::cluster::cluster_boundaries(s)
+                .into_iter()
+                .filter(|&boundary| boundary <= take && boundary > 0)
+                .rfind(|&boundary| combined.binary_search(&(self.cursor + boundary)).is_ok())
+                .unwrap_or(0);
         }
         if take == 0 {
-            return;
+            return false;
         }
+        self.record(kind);
+        self.delete_selection_raw();
         self.text.insert_str(self.cursor, &s[..take]);
         self.cursor += take;
         self.anchor = self.cursor;
+        true
     }
 
     /// 插入单个字符。
     pub fn insert_char(&mut self, ch: char) {
         let mut buf = [0u8; 4];
-        self.insert_str(ch.encode_utf8(&mut buf));
+        let _ = self.insert_str(ch.encode_utf8(&mut buf));
     }
 
     /// 退格：删光标前一个字符（或整个选区）。
@@ -739,7 +879,14 @@ impl TextBuffer {
     /// 单个字符的物理宽度。
     ///
     /// 用 `encode_utf8` 到栈上缓冲，避免每个字符一次堆分配。
+    ///
+    /// U+00AD SOFT HYPHEN 是零宽格式字符：它只在“恰好断行”时由排版层补画
+    /// 可见 `-`。若把字体自带的连字符推进算进来，未断行位置会出现幽灵宽度，
+    /// 命中与光标也会偏移。
     pub fn char_width(ch: char, metrics: &dyn TextMetrics, style: &TextStyle) -> f32 {
+        if ch == '\u{00AD}' {
+            return 0.0;
+        }
         let mut buf = [0u8; 4];
         let s = ch.encode_utf8(&mut buf);
         metrics.measure_text(s, style).w
@@ -1322,6 +1469,144 @@ mod tests {
     }
 
     #[test]
+    fn caret_movement_breaks_typing_coalescing() {
+        let mut buf = TextBuffer::from_text("ab");
+        buf.set_cursor(2);
+        buf.insert_str("c");
+        assert_eq!(buf.text(), "abc");
+        assert_eq!(buf.undo_depth(), 1);
+
+        // 光标移动后再输入，必须另起一个撤销步骤。
+        assert!(buf.move_left(false));
+        buf.insert_str("X");
+        assert_eq!(buf.text(), "abXc");
+        assert_eq!(buf.undo_depth(), 2);
+
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "abc");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "ab");
+    }
+
+    #[test]
+    fn edit_transaction_commits_as_one_undo_step() {
+        let mut buf = TextBuffer::from_text("abc");
+        buf.set_cursor(3);
+        buf.begin_transaction();
+        assert!(buf.in_transaction());
+        buf.insert_str("d");
+        buf.backspace();
+        buf.insert_str("XY");
+        assert_eq!(buf.text(), "abcXY");
+        assert_eq!(buf.undo_depth(), 0, "事务提交前不应写入撤销历史");
+        assert!(buf.commit_transaction());
+        assert!(!buf.in_transaction());
+        assert_eq!(buf.undo_depth(), 1);
+
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "abc");
+        assert_eq!(buf.cursor(), 3, "撤销应恢复事务开始时的光标");
+        assert!(buf.redo());
+        assert_eq!(buf.text(), "abcXY");
+    }
+
+    #[test]
+    fn edit_transaction_nests_and_aborts_cleanly() {
+        let mut buf = TextBuffer::from_text("base");
+        buf.begin_transaction();
+        buf.begin_transaction();
+        buf.insert_str("!");
+        assert!(!buf.commit_transaction(), "内层提交不结束事务");
+        assert!(buf.in_transaction());
+        assert!(buf.commit_transaction());
+        assert_eq!(buf.text(), "base!");
+        assert_eq!(buf.undo_depth(), 1);
+
+        buf.begin_transaction();
+        buf.insert_str("lost");
+        assert!(buf.abort_transaction());
+        assert_eq!(buf.text(), "base!", "中止必须完整回滚事务内修改");
+        assert_eq!(buf.undo_depth(), 1, "中止不得新增撤销步骤");
+    }
+
+    #[test]
+    fn edit_transaction_abort_restores_selection_without_text_changes() {
+        let mut buf = TextBuffer::from_text("abc");
+        buf.set_cursor(1);
+        buf.begin_transaction();
+        buf.set_selection(0, 3);
+        assert_eq!(buf.selection(), Some((0, 3)));
+
+        assert!(buf.abort_transaction());
+        assert_eq!(buf.text(), "abc");
+        assert_eq!(buf.cursor(), 1, "中止必须恢复事务开启时的光标");
+        assert_eq!(buf.anchor(), 1, "中止必须恢复事务开启时的选区锚点");
+        assert_eq!(buf.selection(), None);
+        assert_eq!(buf.undo_depth(), 0);
+    }
+
+    #[test]
+    fn full_buffer_insert_is_a_noop_without_undo_noise() {
+        let full = "a".repeat(MAX_TEXT_LEN);
+        let mut buf = TextBuffer::from_text(&full);
+        assert_eq!(buf.len_bytes(), MAX_TEXT_LEN);
+        buf.insert_str("b");
+        assert_eq!(buf.len_bytes(), MAX_TEXT_LEN);
+        assert_eq!(buf.undo_depth(), 0, "no-op 插入不得留下撤销快照");
+
+        // 有选区时替换仍应成功释放空间，并记一次编辑。
+        buf.set_selection(0, 1);
+        buf.insert_str("b");
+        assert_eq!(buf.len_bytes(), MAX_TEXT_LEN);
+        assert_eq!(buf.text().as_bytes()[0], b'b');
+        assert_eq!(buf.undo_depth(), 1);
+    }
+
+    #[test]
+    fn from_text_enforces_the_length_cap_on_a_char_boundary() {
+        let huge = "a".repeat(MAX_TEXT_LEN - 1) + "中";
+        let buf = TextBuffer::from_text(huge);
+        assert_eq!(buf.len_bytes(), MAX_TEXT_LEN - 1);
+        assert!(buf.text().is_char_boundary(buf.len_bytes()));
+    }
+
+    #[test]
+    fn multi_byte_insert_that_cannot_fit_is_an_atomic_noop() {
+        let near_full = "a".repeat(MAX_TEXT_LEN - 1);
+        let mut buf = TextBuffer::from_text(&near_full);
+        assert_eq!(buf.len_bytes(), MAX_TEXT_LEN - 1);
+        // 只剩 1 字节，容不下 3 字节的“中”：不得删掉选区或留下撤销快照。
+        assert!(!buf.insert_str("中"));
+        assert_eq!(buf.text(), near_full);
+        assert_eq!(buf.undo_depth(), 0);
+
+        buf.set_selection(0, 2);
+        buf.begin_transaction();
+        assert!(buf.insert_str("中"));
+        assert_eq!(buf.text().len(), MAX_TEXT_LEN);
+        assert!(buf.commit_transaction());
+        assert_eq!(buf.undo_depth(), 1);
+        assert!(buf.undo());
+        assert_eq!(buf.text(), near_full);
+    }
+
+    #[test]
+    fn max_len_truncation_keeps_grapheme_whole() {
+        // 上限切在 emoji ZWJ 簇中间：只回退到 char 边界会留下 `👩` + ZWJ
+        // 这种半个簇。必须整个簇一起丢弃。
+        let cluster = "👩\u{200D}👩";
+        let base = "a".repeat(MAX_TEXT_LEN - 4);
+        let buf = TextBuffer::from_text(format!("{base}{cluster}"));
+        assert_eq!(buf.text(), base, "上限截断必须回退到簇首而不是簇内");
+
+        // 插入侧同理：剩余 7 字节正好切在 ZWJ 之后（char 边界、非簇边界）。
+        let mut buf = TextBuffer::from_text("a".repeat(MAX_TEXT_LEN - 7));
+        assert!(!buf.insert_str(cluster));
+        assert_eq!(buf.len_bytes(), MAX_TEXT_LEN - 7);
+        assert_eq!(buf.undo_depth(), 0, "簇内截断的 no-op 不得留下撤销快照");
+    }
+
+    #[test]
     fn history_respects_the_step_limit() {
         let mut buf = TextBuffer::new();
         // 每步之间用删除打断合并，制造大量独立步骤。
@@ -1379,6 +1664,25 @@ mod tests {
 
         assert!(buf.undo());
         assert_eq!(buf.text(), "old");
+    }
+
+    #[test]
+    fn replace_text_selection_only_change_breaks_typing_coalescing() {
+        let mut buf = TextBuffer::from_text("");
+        assert!(buf.insert_str("a"));
+        assert_eq!(buf.undo_depth(), 1);
+
+        assert!(!buf.replace_text("a", 1, 0), "同文本只更新选区");
+        assert_eq!(buf.selection(), Some((0, 1)));
+        assert_eq!(buf.undo_depth(), 1, "选区同步不得新增撤销步骤");
+
+        assert!(buf.insert_str("b"));
+        assert_eq!(buf.text(), "b");
+        assert_eq!(buf.undo_depth(), 2, "选区变化后输入必须另起一步撤销");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "a");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "");
     }
 
     #[test]

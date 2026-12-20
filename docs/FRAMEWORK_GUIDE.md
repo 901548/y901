@@ -13,22 +13,26 @@ cargo run --manifest-path templates/y901-app/Cargo.toml
 
 ```toml
 [dependencies]
-y901 = "0.14.0"
+y901 = "0.15.0"
 ```
+
+`0.15.0` 是当前工作树的未发布 release candidate；crates.io 最新已发布版本仍为
+`0.14.0`。在本地工作树中验证时请使用 path/git 依赖。
 
 常用 feature：
 
 ```toml
-y901 = { version = "0.14.0", features = ["shaping", "a11y"] }
+y901 = { version = "0.15.0", features = ["shaping", "a11y"] }
 ```
 
 ## 2. 声明式应用层（v1）
 
 `y901::app` 是实验性的声明式入口。它用 `App + Msg + Element` 描述应用，
-内部仍构建 retained-mode 的 `Widget` / `UiTree`。当前 v1 的完整行为、状态迁移
-规则和限制见 [APP_LAYER.md](APP_LAYER.md)。
+内部仍构建 retained-mode 的 `Widget` / `UiTree`。`0.15.0` 候选版本首次包含该层，
+但在 1.0 前不承诺完整 API 稳定性；完整行为、状态迁移规则和限制见
+[APP_LAYER.md](APP_LAYER.md) 与 [API_STABILITY.md](API_STABILITY.md)。
 
-本节示例对应当前 `main` 源码；`0.14.0` 已发布包不包含 `y901::app` API。
+本节示例对应当前工作树源码；已发布的 `0.14.0` 不包含 `y901::app` API。
 
 ```rust
 use y901::app::{button, column, run_app, text, App, Cx, Element};
@@ -189,6 +193,39 @@ impl Widget for StatusText {
 真实控件应保存 `arrange` 给出的矩形，并在 `render` 中使用它。不要同时维护两个不一致的
 布局来源。
 
+### 5.1 Widget Contract 矩阵
+
+第三方控件只通过 `y901_ui::Widget` 公开 trait 与 `EventCtx` / `RenderCtx` /
+`TextMetrics` / `Semantics` / `MountCtx` 交互，不依赖内部树结构或私有模块。
+
+| 契约 | 实现方必须做到 | 框架保证 |
+|---|---|---|
+| Identity | `id()` 在树内唯一且挂载后稳定；`role()` 与语义角色一致 | 按 id 索引、命中、命令路由与焦点定位 |
+| Layout | `measure` 只计算尺寸、不修改外部状态；尊重 `Constraints`；`arrange` 保存最终矩形；非有限输入安全退化 | 通过 `LayoutCache` 去重、脏标记与 DPI 变化重测 |
+| Paint | 只使用 `RenderCtx` 的图元与 `ctx.theme()` 令牌；尺寸按 `ctx.scale()` 缩放；不越过声明的 `clip()` | 自动应用祖先裁剪与节点裁剪，不要求控件手写 clip 栈 |
+| Event | 拒绝禁用输入；拖拽控件在按下时 `set_pointer_capture`、结束时释放；仅在有效松手时提交；处理 `pointer_capture_lost` | 目标/捕获路由、hover 维护、两阶段捕获+冒泡、指针取消不合成点击 |
+| State | 程序侧 `set_*` 不伪造用户输入命令；用户输入与无障碍动作走同一通知出口；同值不重复通知 | `save_state` / `restore_state` 按 id 收集迁移，缺失或类型不匹配安全忽略 |
+| Focus | `focusable()` 表示可接收焦点，不等于当前持有；通过 `UiEvent::Focus(bool)` 更新视觉；焦点环区分来源（`:focus-visible`） | Tab 遍历、焦点作用域、模态约束、关闭浮层后焦点归还 |
+| Accessibility | 提供非空可读 label（不要拿内部 id 顶替）；同步 `disabled` / `selected` / `checked` / `expanded` / `value`；虚拟行通过 `a11y_virtual_*` 映射回真实控件 | 把语义合成到平台桥；虚拟子节点纳入无障碍树但不污染 RPC 树 |
+| Disabled | 控件自身在 `event` 中检查 disabled 并保持状态不变；`is_disabled()` 与 `semantics().disabled` 一致 | 禁用节点及整棵子树不进入 Tab/焦点/指针捕获；交互事件在树层被拦截；滚轮可截断到外层已启用祖先 |
+| Visibility | `is_open() == false` 时返回 `Relayout`；关闭节点不绘制、不命中、不进索引 | 重建 paint order 与命中索引 |
+| Lifecycle | `on_mount` 申请资源；`on_unmount` 自底向上释放；纹理用 `release_textures` 申报；容器实现 `children_mut_for_traversal` 让框架遍历隐藏子节点 | 卸载、替换根、弹层关闭、树析构保证恰好一次卸载与纹理释放 |
+
+### 5.2 扩展 API 兼容规则
+
+- `Widget` 是 **Level 2 Widget Extension API**；新增 trait 方法必须提供默认实现，
+  不得在次要版本中把可选方法改成必需方法。
+- `#[doc(hidden)] pub` 仍属于公开 API，受同样的兼容性约束；内部实现应保持私有，
+  不要通过重新导出或隐藏文档规避 SemVer。
+- 扩展 API 不得要求第三方控件访问 `UiTree` 的私有字段、弹层挂载时机或事件派发内部阶段；
+  需要这些能力时由框架通过 `EventCtx` / `Widget` 钩子提供。
+- `EventResult` 语义固定：`Ignored` 继续冒泡，`Handled` 阻止冒泡，`Redraw` 仅标脏，
+  `Relayout` 触发重新布局；hover 等纯绘制变化不得返回 `Relayout`。
+- 控件内部状态迁移类型保持私有；`restore_state` 必须容忍类型不匹配与缺失。
+- 现有控件（Button/Checkbox/Radio/Slider/Switch/Tabs/ComboBox/Menu/Dialog 等）的行为矩阵
+  是扩展控件的参考实现：hover、press、release、disabled、focus、keyboard、pointer capture、
+  accessibility、High DPI 与 theme 必须同时成立。
+
 ## 6. 布局
 
 - 使用 `min_content` / `max_content` 表达内在尺寸。
@@ -204,7 +241,7 @@ impl Widget for StatusText {
 默认 `CellGridEngine` 保持等宽兼容。需要比例排版时启用 `shaping`：
 
 ```toml
-y901 = { version = "0.14.0", features = ["shaping"] }
+y901 = { version = "0.15.0", features = ["shaping"] }
 ```
 
 要求：

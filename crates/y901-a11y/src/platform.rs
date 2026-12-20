@@ -51,6 +51,21 @@ pub struct NodeIdMap {
     /// 父控件而非自身，[`crate::dispatch_action_request`] 的"真实节点"闸门
     /// 会让 `click` 原样通过，由父容器翻译成带索引的动作。
     primary_actions: std::collections::HashMap<String, String>,
+    /// AccessKit `TextRun` 节点 → 所属文本控件与字符长度表。
+    ///
+    /// 文本控件本身不是 `TextRun`：AccessKit 的 `TextSelection` 位置必须
+    /// 指向 `Role::TextRun` 子节点。本表让动作回派在**没有语义树**的情况下
+    /// 也能把字符索引还原成 UTF-8 字节偏移，并反查真正的控件节点。
+    text_runs: std::collections::HashMap<accesskit::NodeId, TextRunRecord>,
+}
+
+/// 一个无障碍 `TextRun` 子节点的回派元数据。
+#[derive(Clone, Debug)]
+pub(crate) struct TextRunRecord {
+    /// 拥有该 TextRun 的 Y901 控件 id。
+    pub(crate) owner: String,
+    /// 每个可选字符的 UTF-8 字节长度（总和 = `value` 字节长度）。
+    pub(crate) character_lengths: Vec<u8>,
 }
 
 impl From<std::collections::HashMap<String, accesskit::NodeId>> for NodeIdMap {
@@ -67,6 +82,7 @@ impl From<std::collections::HashMap<String, accesskit::NodeId>> for NodeIdMap {
             to_accesskit,
             to_y901,
             primary_actions: std::collections::HashMap::new(),
+            text_runs: std::collections::HashMap::new(),
         }
     }
 }
@@ -82,6 +98,27 @@ impl NodeIdMap {
     /// 记录真实控件对默认激活（AccessKit `Click`）应执行的动作名。
     pub fn insert_primary_action(&mut self, y901_id: impl Into<String>, action: impl Into<String>) {
         self.primary_actions.insert(y901_id.into(), action.into());
+    }
+
+    /// 记录一个合成的 `TextRun` 子节点及其字符长度表。
+    pub(crate) fn insert_text_run(
+        &mut self,
+        owner: impl Into<String>,
+        run: accesskit::NodeId,
+        character_lengths: Vec<u8>,
+    ) {
+        self.text_runs.insert(
+            run,
+            TextRunRecord {
+                owner: owner.into(),
+                character_lengths,
+            },
+        );
+    }
+
+    /// 按 `TextRun` 节点反查回派元数据。
+    pub(crate) fn text_run_record(&self, run: accesskit::NodeId) -> Option<&TextRunRecord> {
+        self.text_runs.get(&run)
     }
 
     /// Y901 id → AccessKit id。

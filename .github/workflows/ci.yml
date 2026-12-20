@@ -19,6 +19,110 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Install Rust 1.92
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.92.0"
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fmt --all -- --check
+      - name: Check and clippy
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo check --locked --workspace --all-targets
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Feature graph compile checks
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo check --locked -p y901 --all-targets --features shaping,a11y,devtools
+          cargo check --locked -p y901 --all-targets --features terminal
+          cargo check --locked -p y901-shell --all-targets --features shaping,a11y,desktop-debug
+      - name: Library unit tests
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --workspace --lib
+      - name: Integration, golden and robustness tests
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked -p y901 --test app_runtime_loop
+          cargo test --locked -p y901 --test widget_layout_render
+          cargo test --locked -p y901 --test text_shaping_raster --features shaping
+          cargo test --locked -p y901 --test reconcile_event_robustness
+          cargo test --locked -p y901-render --test golden_contracts --features shaping
+          cargo test --locked -p y901-render --test font_robustness --features shaping
+          cargo test --locked -p y901-ui --test robustness
+      - name: Shaping feature tests
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked -p y901-render --lib --features shaping
+          cargo test --locked -p y901-widgets --lib --features shaping
+          cargo test --locked -p y901-backend-win32 --lib --features shaping
+          cargo test --locked -p y901 --lib --features shaping
+      - name: Accessibility feature tests
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked -p y901-a11y --lib --features windows-uia
+          cargo test --locked -p y901 --lib --features a11y
+      - name: Zero-C dependency guard
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked -p y901-shell --test no_c_deps
+      - name: Documentation tests and rustdoc
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --workspace --doc
+          $env:RUSTDOCFLAGS = '-D warnings'
+          cargo doc --locked --workspace --no-deps
+      - name: Benchmark harness smoke
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo bench --locked -p y901 --bench framework -- --smoke
+      - name: Repository quality gates
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -File scripts/check-version-consistency.ps1
+          pwsh -NoProfile -File scripts/check-architecture.ps1
+          pwsh -NoProfile -File scripts/check-feature-graph.ps1
+          pwsh -NoProfile -File scripts/check-doc-links.ps1
+          pwsh -NoProfile -File scripts/check-semver-bump.ps1
+          pwsh -NoProfile -File scripts/check-packaging.ps1 -Online
+      - name: App template
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Push-Location templates/y901-app
+          try {
+            cargo check --locked
+            cargo check --locked --target wasm32-unknown-unknown
+          }
+          finally {
+            Pop-Location
+          }
+
+  linux:
+    name: Linux / X11
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - name: Install Rust 1.92
         uses: dtolnay/rust-toolchain@master
         with:
@@ -27,62 +131,41 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Format, check, clippy
-        shell: pwsh
         run: |
           cargo fmt --all -- --check
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo check --workspace --all-targets
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --workspace --all-targets -- -D warnings
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo check --locked --workspace --all-targets
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Library and feature tests
+        run: |
+          cargo test --locked --workspace --lib
+          cargo test --locked -p y901-render --lib --features shaping
+          cargo test --locked -p y901-backend-x11 --lib --features shaping,a11y
+          cargo test --locked -p y901 --lib --features shaping,a11y
+      - name: Integration and robustness tests
+        run: |
+          cargo test --locked -p y901 --test app_runtime_loop
+          cargo test --locked -p y901 --test widget_layout_render
+          cargo test --locked -p y901 --test text_shaping_raster --features shaping
+          cargo test --locked -p y901 --test reconcile_event_robustness
+          cargo test --locked -p y901-render --test golden_contracts --features shaping
+          cargo test --locked -p y901-render --test font_robustness --features shaping
+          cargo test --locked -p y901-ui --test robustness
       - name: Zero-C dependency guard
-        shell: pwsh
-        run: cargo test -p y901-shell --test no_c_deps
-      - name: Library unit tests
-        shell: pwsh
-        run: cargo test --workspace --lib
-      - name: Release metadata
-        shell: pwsh
+        run: cargo test --locked -p y901-shell --test no_c_deps
+      - name: Rustdoc
         run: |
-          ./scripts/check-version-consistency.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./scripts/check-architecture.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./scripts/check-doc-links.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./scripts/check-packaging.ps1 -Online
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+      - name: Repository quality gates
+        run: |
+          pwsh -NoProfile -File scripts/check-version-consistency.ps1
+          pwsh -NoProfile -File scripts/check-architecture.ps1
+          pwsh -NoProfile -File scripts/check-feature-graph.ps1
+          pwsh -NoProfile -File scripts/check-doc-links.ps1
       - name: App template
-        shell: pwsh
-        run: |
-          Push-Location templates/y901-app
-          cargo check --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo check --locked --target wasm32-unknown-unknown
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Pop-Location
-
-  linux:
-    name: Linux / X11 compile
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust 1.92
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.92.0"
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Check framework
-        run: |
-          cargo fmt --all -- --check
-          cargo check --workspace --all-targets
-          cargo clippy --workspace --all-targets -- -D warnings
-      - name: Check app template
         run: cargo check --locked --manifest-path templates/y901-app/Cargo.toml
 
   wasm:
-    name: Web / wasm32 compile
+    name: Web / wasm32
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -92,5 +175,30 @@ jobs:
           toolchain: "1.92.0"
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - name: Check workspace for wasm32
-        run: cargo check --workspace --all-targets --target wasm32-unknown-unknown
+      - name: Compile workspace for wasm32
+        run: cargo check --locked --workspace --all-targets --target wasm32-unknown-unknown
+      - name: Feature matrix compile
+        run: |
+          cargo check --locked -p y901-backend-web --lib --target wasm32-unknown-unknown --features shaping,a11y,webgl,web-editable-mirror
+          cargo check --locked -p y901-shell --lib --target wasm32-unknown-unknown --features shaping,a11y,webgl,web-editable-mirror
+          cargo check --locked -p y901 --lib --target wasm32-unknown-unknown --features shaping,a11y,webgl,web-editable-mirror,devtools
+      - name: Feature graph
+        run: pwsh -NoProfile -File scripts/check-feature-graph.ps1
+      - name: Install wasm-bindgen CLI 0.2.129
+        run: cargo install --locked wasm-bindgen-cli --version 0.2.129
+      - name: Release web bundles and size budgets
+        run: pwsh -NoProfile -File scripts/web-build.ps1 -Profile release -A11y -Shaping -WebGl
+
+  deny:
+    name: Dependencies / licenses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust 1.92
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.92.0"
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --all-features

@@ -14,9 +14,10 @@ use web_time::Instant;
 use y901_ui::text::TextBuffer;
 use y901_ui::{
     cluster_boundaries, shape_line_runs_with_visual_stops, BidiParagraph, Color, Command,
-    Constraints, Dimension, Edges, EventCtx, EventResult, FlexItem, Json, Key, Modifiers, Pos,
-    ProportionalEngine, Rect, RenderCtx, Role, Semantics, Size, State, TextCaret, TextDirection,
-    TextMetrics, TextRun, TextStyle, UiEvent, VisualCaretStop, Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
+    Constraints, Dimension, Edges, EventCtx, EventResult, FlexItem, FontGeneration, Json, Key,
+    Modifiers, Pos, ProportionalEngine, Rect, RenderCtx, Role, Semantics, Size, State, TextCaret,
+    TextDirection, TextGlyph, TextMetrics, TextRun, TextStyle, UiEvent, VisualCaretStop, Widget,
+    DEFAULT_DOUBLE_CLICK_WINDOW,
 };
 
 use crate::{is_single_line_separator, single_line_text};
@@ -413,6 +414,13 @@ pub(crate) fn selection_spans_with_metrics<M: TextMetrics + ?Sized>(
         let selected_start = start.max(run.range.start);
         let selected_end = end.min(run.range.end);
         if selected_start < selected_end {
+            let (selected_start, selected_end) = expand_selection_to_shaping_clusters(
+                run,
+                &layout.glyphs,
+                text.len(),
+                selected_start,
+                selected_end,
+            );
             let bounds = run_bounds
                 .as_ref()
                 .and_then(|bounds| bounds.get(run_index))
@@ -465,11 +473,10 @@ pub(crate) fn selection_spans_with_metrics<M: TextMetrics + ?Sized>(
                     offset: selected_end,
                     x: end_x,
                 });
-                spans.extend(selection_spans_from_carets(
-                    &selected_stops,
-                    selected_start,
-                    selected_end,
-                ));
+                let segment =
+                    selection_spans_from_carets(&selected_stops, selected_start, selected_end);
+                unresolved_selection |= segment.is_empty();
+                spans.extend(segment);
                 continue;
             }
             let segment = selection_spans_from_carets(stops, selected_start, selected_end);
@@ -481,6 +488,45 @@ pub(crate) fn selection_spans_with_metrics<M: TextMetrics + ?Sized>(
         spans.extend(selection_spans_from_carets(&layout.carets, start, end));
     }
     Some(merge_visual_spans(spans))
+}
+
+/// 扩展选区，使其完整覆盖被部分命中的 shaping cluster。
+///
+/// 连字会让多个 grapheme 共享同一个字形；src 内第二个 grapheme 的起止 caret
+/// 往往落在同一 X 上，单靠停靠点会得到零宽选区。这里从当前视觉 run 内实际
+/// 出现的 glyph cluster 起点推导逻辑区间 `[cluster_start, next_cluster_start)`，
+/// 把落在区间内部的选区边界向外吸附到整个 cluster，再交给既有的停靠点几何。
+fn expand_selection_to_shaping_clusters(
+    run: &TextRun,
+    glyphs: &[TextGlyph],
+    text_len: usize,
+    mut selected_start: usize,
+    mut selected_end: usize,
+) -> (usize, usize) {
+    let run_end = run.range.end.min(text_len);
+    if run.range.start >= run_end {
+        return (selected_start, selected_end);
+    }
+    let mut cluster_starts = glyphs
+        .iter()
+        .filter(|glyph| glyph.offset >= run.range.start && glyph.offset < run_end)
+        .map(|glyph| glyph.offset)
+        .collect::<Vec<_>>();
+    cluster_starts.sort_unstable();
+    cluster_starts.dedup();
+    for (index, &cluster_start) in cluster_starts.iter().enumerate() {
+        let cluster_end = cluster_starts.get(index + 1).copied().unwrap_or(run_end);
+        if cluster_end <= cluster_start {
+            continue;
+        }
+        if selected_start > cluster_start && selected_start < cluster_end {
+            selected_start = cluster_start;
+        }
+        if selected_end > cluster_start && selected_end < cluster_end {
+            selected_end = cluster_end;
+        }
+    }
+    (selected_start, selected_end)
 }
 
 pub(crate) fn preedit_origin_x(caret_x: f32, direction: TextDirection, width: f32) -> f32 {
@@ -594,6 +640,9 @@ pub struct TextInput {
     /// 光标/选区落点偏移一个字符。有了这两个宽度，事件里可以就地重建排版表。
     cell_w: f32,
     wide_w: f32,
+    /// 上次真实排版使用的 DPI / 字体代次；任一变化都必须重排。
+    layout_scale: f32,
+    layout_generation: Option<FontGeneration>,
 
     /// 水平滚动：文本比可视区宽时，保证光标可见。
     scroll_x: f32,
@@ -603,6 +652,8 @@ pub struct TextInput {
     line_h: f32,
 
     focused: bool,
+    /// 焦点环是否可见（`:focus-visible`）：指针点击聚焦为 false，键盘/程序化聚焦为 true。
+    focus_visible: bool,
     /// 外部注入的控件样式（`None` = 走主题）。
     /// 注意：不能叫 `style`——本结构已有 `style: TextStyle`（文本样式）。
     widget_style: Option<crate::style::WidgetStyle>,
@@ -649,6 +700,12 @@ pub struct TextInput {
     text_epoch: u64,
 }
 
+/// 搜索输入框的语义别名。
+///
+/// 与 [`TextInput`] 完全等价：复用单行编辑、IME、剪贴板、光标/选区与
+/// 无障碍语义；搜索建议与提交逻辑由应用层通过同一事件/命令契约接入。
+pub type SearchField = TextInput;
+
 impl TextInput {
     /// 新建一个空输入框，默认样式（深色底 + 白字），未聚焦。
     ///
@@ -679,10 +736,13 @@ impl TextInput {
             layout_approx_dirty: true,
             cell_w: 8.0,
             wide_w: 16.0,
+            layout_scale: 0.0,
+            layout_generation: None,
             scroll_x: 0.0,
             inner_w: 0.0,
             line_h: 16.0,
             focused: false,
+            focus_visible: false,
             widget_style: None,
             dragging: false,
             capture_owned: false,
@@ -1154,9 +1214,17 @@ impl TextInput {
     }
 
     fn layout_from_metrics(&mut self, metrics: &dyn TextMetrics) {
-        if !self.layout_dirty {
+        self.ui_scale = metrics.scale();
+        // 行高属于度量身份的一部分：只发生 DPI/字体变化时，render 不会重新
+        // arrange，必须在这里同步，否则光标、IME 锚点与选区仍用旧行高。
+        self.line_h = metrics.line_height(&self.style);
+        let metrics_changed = (metrics.scale() - self.layout_scale).abs() > 0.0001
+            || self.layout_generation != Some(metrics.font_generation());
+        if !self.layout_dirty && !metrics_changed {
             return;
         }
+        self.layout_scale = metrics.scale();
+        self.layout_generation = Some(metrics.font_generation());
         let style = self.style;
         if self.password {
             self.layout_with(|ch| TextBuffer::char_width(ch, metrics, &style));
@@ -1255,6 +1323,27 @@ impl TextInput {
         }
     }
 
+    /// **当前光标**的视觉 X（相对文本行起点）。
+    ///
+    /// 同一逻辑字节在 Bidi run 边界可能对应两个视觉停靠点；该边界最近一次
+    /// 左右导航会选择并保留一侧亲和性。绘制、滚动、IME 锚点与预编辑基点都必须
+    /// 使用这个解析结果，否则导航停在一侧，而 caret 画到去重表里的另一侧。
+    fn cursor_x(&self) -> f32 {
+        let cursor = self.buffer.cursor();
+        if let Some((hint_byte, hint_x)) = self.visual_caret_hint {
+            if hint_byte == cursor {
+                if let Some(stop) = self
+                    .visual_stops
+                    .iter()
+                    .find(|stop| stop.byte == cursor && (stop.x - hint_x).abs() <= 0.01)
+                {
+                    return stop.x;
+                }
+            }
+        }
+        self.x_of_byte(cursor)
+    }
+
     /// 行内 X → 最近的插入点（字符左半边取前、右半边取后）。
     fn byte_at_x(&self, x: f32) -> usize {
         let Some(first) = self.visual_stops.first() else {
@@ -1318,16 +1407,14 @@ impl TextInput {
         best.byte
     }
 
-    fn remember_visual_edge_hint(&mut self, byte: usize, left: bool) {
+    /// 某字节在视觉左/右端的亲和性提示（同 X 取更外侧的停靠点）。
+    fn visual_edge_hint(&self, byte: usize, left: bool) -> Option<(usize, f32)> {
         let mut candidates = self
             .visual_stops
             .iter()
             .copied()
             .filter(|glyph| glyph.byte == byte);
-        let Some(first) = candidates.next() else {
-            self.visual_caret_hint = None;
-            return;
-        };
+        let first = candidates.next()?;
         let mut best = first;
         for glyph in candidates {
             let better = if left {
@@ -1339,7 +1426,34 @@ impl TextInput {
                 best = glyph;
             }
         }
-        self.visual_caret_hint = Some((byte, best.x));
+        Some((byte, best.x))
+    }
+
+    /// 当前 caret 的完整视觉状态：选区端点 + 解析后的视觉 X。
+    fn caret_visual_state(&self) -> (usize, usize, f32) {
+        (self.buffer.anchor(), self.buffer.cursor(), self.cursor_x())
+    }
+
+    /// 把光标移到视觉目标；返回是否发生了**视觉**变化。
+    ///
+    /// 同一字节换到 Bidi 另一侧也算移动。完全没有变化时回滚 hint，
+    /// 避免几何变了却不重绘。
+    fn move_caret_to(&mut self, target: usize, hint: Option<(usize, f32)>, extend: bool) -> bool {
+        let before = self.caret_visual_state();
+        let previous_hint = self.visual_caret_hint;
+        if extend {
+            let anchor = self.buffer.anchor();
+            self.buffer.set_selection(anchor, target);
+        } else {
+            self.buffer.set_cursor(target);
+        }
+        self.visual_caret_hint = hint.filter(|(byte, _)| *byte == self.buffer.cursor());
+        if self.caret_visual_state() == before {
+            self.visual_caret_hint = previous_hint;
+            return false;
+        }
+        self.caret_visible = true;
+        true
     }
 
     /// 当前排版是否出现“视觉 X 与逻辑字节顺序不一致”。
@@ -1422,24 +1536,27 @@ impl TextInput {
         if !self.has_visual_caret_order() {
             return None;
         }
-        let cursor = self.buffer.cursor();
         let current = self.visual_stop_for_cursor(left)?;
         let Some(target) = self.visual_neighbor_stop(current, left) else {
             return Some(false);
         };
+        let before = (self.buffer.anchor(), self.buffer.cursor(), self.cursor_x());
+        let previous_hint = self.visual_caret_hint;
         if extend {
             let anchor = self.buffer.anchor();
             self.buffer.set_selection(anchor, target.byte);
         } else {
             self.buffer.set_cursor(target.byte);
         }
-        let moved = self.buffer.cursor() != cursor;
         self.visual_caret_hint =
             (self.buffer.cursor() == target.byte).then_some((target.byte, target.x));
-        if moved {
-            self.caret_visible = true;
+        // 同一字节换到 Bidi 另一侧时字节没变，但 caret X 变了：必须重绘。
+        if (self.buffer.anchor(), self.buffer.cursor(), self.cursor_x()) == before {
+            self.visual_caret_hint = previous_hint;
+            return Some(false);
         }
-        Some(moved)
+        self.caret_visible = true;
+        Some(true)
     }
 
     /// 让光标保持在可视区内。
@@ -1447,11 +1564,15 @@ impl TextInput {
         if self.inner_w <= 0.0 {
             return;
         }
-        let caret = self.x_of_byte(self.buffer.cursor());
-        let max_scroll = (self.layout_width - self.inner_w).max(0.0);
+        let caret = self.cursor_x();
+        // 末尾要留出 caret 自身的宽度：`max_scroll` 只按文本右边缘算时，
+        // 光标停在文末会被夹在右边界外 1.5px（竖线只画出一半）。
+        let max_scroll = (self.layout_width + CARET_W - self.inner_w).max(0.0);
 
-        if caret - self.scroll_x > self.inner_w {
-            self.scroll_x = caret - self.inner_w;
+        // 右侧要把 caret 自身的宽度算进去：只按 caret 左边缘判断时，
+        // 光标停在最右端会被裁掉半个竖线（1.5px 的 caret 在 1x 下可见）。
+        if caret + CARET_W - self.scroll_x > self.inner_w {
+            self.scroll_x = caret + CARET_W - self.inner_w;
         } else if caret < self.scroll_x {
             self.scroll_x = caret;
         }
@@ -1516,7 +1637,7 @@ impl TextInput {
 
     fn ime_anchor_x(&self) -> f32 {
         let pad = self.padding_scaled(self.ui_scale);
-        let base_x = self.rect.x + pad.left + self.x_of_byte(self.buffer.cursor()) - self.scroll_x;
+        let base_x = self.rect.x + pad.left + self.cursor_x() - self.scroll_x;
         let preedit = self.approximate_preedit_shape();
         preedit_after_x(base_x, preedit.direction, preedit.width)
     }
@@ -1533,13 +1654,17 @@ impl TextInput {
         if repeat && !key.is_repeatable() {
             return EventResult::Handled;
         }
-        // **组字中不碰正文**：预编辑串非空时，删字归输入法管。
-        //
-        // 这道防线必须早于 Ctrl 分支：`Ctrl+Backspace/Delete` 同样是删字，
-        // 不能让下游误投递的按键越过 IME 组合态删掉已提交正文。
-        if !self.preedit.is_empty() && matches!(key, Key::Backspace | Key::Delete) {
+        // **组字中不碰正文或选区**：预编辑串非空时，导航、删字、剪贴板、
+        // 撤销与提交都归输入法管；只有 Escape 显式取消组字。
+        if !self.preedit.is_empty() {
+            if key == Key::Escape {
+                self.preedit.clear();
+                ctx.clear_ime_candidate();
+                return EventResult::Redraw;
+            }
             return EventResult::Handled;
         }
+        ctx.clear_ime_candidate();
         // Ctrl 组合优先
         if mods.ctrl {
             match key {
@@ -1567,7 +1692,11 @@ impl TextInput {
                 Key::Char('v') | Key::Char('V') => {
                     if let Some(text) = self.clipboard.get() {
                         let text = single_line_text(text);
+                        // 粘贴是独立撤销步骤：事务会把整段粘贴合成一步，
+                        // 并打断与紧邻连续打字的合并。
+                        self.buffer.begin_transaction();
                         self.buffer.insert_str(&text);
+                        self.buffer.commit_transaction();
                         self.touch_text();
                         return EventResult::Redraw;
                     }
@@ -1629,27 +1758,21 @@ impl TextInput {
                 // 逻辑首尾）；带 Ctrl 的版本按用户预期固定走文档边界。
                 Key::Home => {
                     let target = 0;
-                    if mods.shift {
-                        let anchor = self.buffer.anchor();
-                        self.buffer.set_selection(anchor, target);
+                    let hint = self.visual_edge_hint(target, true);
+                    return if self.move_caret_to(target, hint, mods.shift) {
+                        EventResult::Redraw
                     } else {
-                        self.buffer.set_cursor(target);
-                    }
-                    self.remember_visual_edge_hint(target, true);
-                    self.caret_visible = true;
-                    return EventResult::Redraw;
+                        EventResult::Handled
+                    };
                 }
                 Key::End => {
                     let target = self.buffer.len_bytes();
-                    if mods.shift {
-                        let anchor = self.buffer.anchor();
-                        self.buffer.set_selection(anchor, target);
+                    let hint = self.visual_edge_hint(target, false);
+                    return if self.move_caret_to(target, hint, mods.shift) {
+                        EventResult::Redraw
                     } else {
-                        self.buffer.set_cursor(target);
-                    }
-                    self.remember_visual_edge_hint(target, false);
-                    self.caret_visible = true;
-                    return EventResult::Redraw;
+                        EventResult::Handled
+                    };
                 }
                 _ => return EventResult::Ignored,
             }
@@ -1704,27 +1827,21 @@ impl TextInput {
             }
             Key::Home => {
                 let target = self.visual_edge_byte(true);
-                if mods.shift {
-                    let anchor = self.buffer.anchor();
-                    self.buffer.set_selection(anchor, target);
+                let hint = self.visual_edge_hint(target, true);
+                if self.move_caret_to(target, hint, mods.shift) {
+                    EventResult::Redraw
                 } else {
-                    self.buffer.set_cursor(target);
+                    EventResult::Handled
                 }
-                self.remember_visual_edge_hint(target, true);
-                self.caret_visible = true;
-                EventResult::Redraw
             }
             Key::End => {
                 let target = self.visual_edge_byte(false);
-                if mods.shift {
-                    let anchor = self.buffer.anchor();
-                    self.buffer.set_selection(anchor, target);
+                let hint = self.visual_edge_hint(target, false);
+                if self.move_caret_to(target, hint, mods.shift) {
+                    EventResult::Redraw
                 } else {
-                    self.buffer.set_cursor(target);
+                    EventResult::Handled
                 }
-                self.remember_visual_edge_hint(target, false);
-                self.caret_visible = true;
-                EventResult::Redraw
             }
             // 单行输入：回车不插入换行，只提交。
             Key::Enter => {
@@ -1859,6 +1976,8 @@ impl Widget for TextInput {
         self.visual_stops.clear();
         self.visual_caret_hint = None;
         self.layout_width = 0.0;
+        self.layout_scale = 0.0;
+        self.layout_generation = None;
         self.caret_visible = true;
         self.last_blink = Instant::now();
     }
@@ -1940,14 +2059,16 @@ impl Widget for TextInput {
             // 否则“组字中被禁用/失焦”会留下看不见但仍在绘制的残串。
             if matches!(event, UiEvent::Focus(false)) {
                 let was_focused = self.focused;
+                let was_visible = self.focus_visible;
                 let had_preedit = !self.preedit.is_empty();
                 self.focused = false;
+                self.focus_visible = false;
                 self.caret_visible = false;
                 self.last_blink = Instant::now();
                 self.preedit.clear();
                 ctx.clear_ime_candidate();
                 self.last_click = None;
-                return if was_focused || had_preedit {
+                return if was_focused || was_visible || had_preedit {
                     EventResult::Redraw
                 } else {
                     EventResult::Ignored
@@ -1962,6 +2083,7 @@ impl Widget for TextInput {
             match event {
                 UiEvent::Focus(on) => {
                     self.focused = *on;
+                    self.focus_visible = *on && ctx.is_focus_visible();
                     self.caret_visible = *on;
                     self.last_blink = Instant::now();
                     EventResult::Redraw
@@ -1983,6 +2105,10 @@ impl Widget for TextInput {
                     }
                     if !self.rect.contains(*pos) {
                         return EventResult::Ignored;
+                    }
+                    // 组字中点击正文不得改光标/选区；让输入法先完成或取消组字。
+                    if !self.preedit.is_empty() {
+                        return EventResult::Handled;
                     }
                     // 只**请求**焦点，不在这里假定成功：请求可能被 Modal 作用域拒绝。
                     // 真正的 focused 只由框架的 Focus(true) 事件设置（单一真相）。
@@ -2073,7 +2199,6 @@ impl Widget for TextInput {
                         return EventResult::Ignored;
                     }
                     let repeat = matches!(event, UiEvent::KeyRepeat { .. });
-                    ctx.clear_ime_candidate();
                     self.handle_key(ctx, *key, *modifiers, repeat)
                 }
 
@@ -2098,6 +2223,35 @@ impl Widget for TextInput {
                     if self.last_blink.elapsed() >= BLINK {
                         self.caret_visible = !self.caret_visible;
                         self.last_blink = Instant::now();
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Ignored
+                    }
+                }
+
+                // ---- 无障碍平台选区 ----
+                UiEvent::SetTextSelection { anchor, focus } => {
+                    // 密码框不导出选区（掩码字节长度与原文不等），也不要让
+                    // 外部动作改动密码框的选区状态。
+                    if self.password {
+                        return EventResult::Ignored;
+                    }
+                    let len = self.buffer.len_bytes();
+                    let anchor = (*anchor).min(len);
+                    let focus = (*focus).min(len);
+                    let before = (self.buffer.anchor(), self.buffer.cursor());
+                    let had_preedit = !self.preedit.is_empty();
+                    self.preedit.clear();
+                    if had_preedit {
+                        ctx.clear_ime_candidate();
+                    }
+                    self.buffer.set_selection(anchor, focus);
+                    let changed = before != (self.buffer.anchor(), self.buffer.cursor());
+                    if changed || had_preedit {
+                        if self.focused {
+                            self.caret_visible = true;
+                            self.last_blink = Instant::now();
+                        }
                         EventResult::Redraw
                     } else {
                         EventResult::Ignored
@@ -2187,10 +2341,17 @@ impl Widget for TextInput {
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
         let rect = self.rect;
+        // **先同步 DPI**：`arrange` 之后窗口可能只缩放、不重新分配 rect。
+        // 若继续用旧 `ui_scale` 算内边距，文字/光标会相对边框偏移一个 padding 差。
+        let scale = ctx.scale();
+        if scale.is_finite() && scale > 0.0 {
+            self.ui_scale = scale;
+        }
         let inner = rect.inset(self.padding_scaled(self.ui_scale));
         if inner.is_empty() {
             return;
         }
+        self.inner_w = inner.w.max(0.0);
 
         // **0) 光标跟随内部滚动**。
         //
@@ -2201,8 +2362,14 @@ impl Widget for TextInput {
             self.ensure_caret_visible();
         }
 
-        // 1) 排版表（借用 ctx 的度量能力，用完立即释放）
-        if self.layout_dirty {
+        // 1) 排版表（借用 ctx 的度量能力，用完立即释放）。
+        //
+        // 条件必须同时看 `layout_dirty` 与度量身份：窗口缩放/换字体后
+        // `arrange` 可能没有重跑，只有 render 拿到新的 scale/generation。
+        if self.layout_dirty
+            || (ctx.scale() - self.layout_scale).abs() > 0.0001
+            || self.layout_generation != Some(ctx.font_generation())
+        {
             {
                 let metrics: &dyn TextMetrics = &*ctx;
                 self.layout_from_metrics(metrics);
@@ -2223,12 +2390,12 @@ impl Widget for TextInput {
             Some(style) if style.has_bg() => {
                 style.paint_bg(ctx, rect);
                 style.paint_border(ctx, rect);
-                style.paint_focus(ctx, rect, self.focused);
+                style.paint_focus(ctx, rect, self.focused && self.focus_visible);
             }
             _ => {
                 ctx.fill_rect(rect, themed.bg);
-                if self.focused {
-                    ctx.stroke_round_rect(rect, themed.fg, 1.0, 0.0);
+                if self.focused && self.focus_visible {
+                    crate::style::paint_focus_ring(ctx, rect, 0.0);
                 }
             }
         }
@@ -2320,6 +2487,14 @@ impl Widget for TextInput {
                 ctx.push_clip(Rect::new(inner.x, inner.y - 4.0, inner.w, inner.h + 4.0));
                 if self.password {
                     ctx.draw_text(Pos::new(origin_x, text_y), draw_str, &text);
+                } else if !self.layout_runs.is_empty() {
+                    ctx.draw_text_line(
+                        Pos::new(origin_x, text_y),
+                        draw_str,
+                        &text,
+                        &self.layout_runs,
+                        self.layout_direction,
+                    );
                 } else {
                     ctx.draw_text_directional(
                         Pos::new(origin_x, text_y),
@@ -2333,7 +2508,7 @@ impl Widget for TextInput {
         }
 
         // 5) IME 预编辑（完整 preedit 方向化 shaping，再画下划线）
-        let mut caret_x = origin_x + self.x_of_byte(self.buffer.cursor());
+        let mut caret_x = origin_x + self.cursor_x();
         if !self.preedit.is_empty() {
             let display = self.preedit_display_text();
             let mut preedit_style = self.style;
@@ -2345,7 +2520,7 @@ impl Widget for TextInput {
                 TextDirection::Auto
             };
             let shape = shape_visual_text(&*ctx, &display, &preedit_style, base_direction);
-            let base_x = origin_x + self.x_of_byte(self.buffer.cursor());
+            let base_x = origin_x + self.cursor_x();
             let preedit_x = preedit_origin_x(base_x, shape.direction, shape.width);
             if shape.width > 0.0 {
                 if shape.runs.is_empty() {
@@ -2425,7 +2600,13 @@ impl Widget for TextInput {
             // disabled 是顶层语义字段，不进 state（与 Button 保持一致）
             .disabled(self.disabled)
             .sensitive(self.password);
-        sem
+        if self.password {
+            sem
+        } else {
+            // 选区偏移相对 `value` 的 UTF-8 字节序列；密码模式不导出，
+            // 因为掩码长度与原文的字节长度并不等价。
+            sem.text_selection(self.buffer.anchor(), self.buffer.cursor())
+        }
     }
 
     fn ime_anchor(&self) -> Option<Pos> {
@@ -2455,8 +2636,8 @@ mod tests {
     use std::rc::Rc;
     use y901_ui::layout::LayoutCache;
     use y901_ui::{
-        cluster_boundaries, Axis, EventPhase, MouseButton, ShapedLineLayout, ShapedLineMetrics,
-        TextCaret, UiTree,
+        cluster_boundaries, Axis, EventPhase, FontGeneration, MouseButton, ShapedLineLayout,
+        ShapedLineMetrics, TextCaret, UiTree,
     };
 
     /// 等宽度量：ASCII 8px，CJK 16px。
@@ -2578,6 +2759,39 @@ mod tests {
         mount(widget);
         let mut c = ctx();
         let _ = widget.event(&mut c, &UiEvent::Focus(true));
+    }
+
+    #[test]
+    fn soft_hyphen_is_invisible_and_zero_advance_in_text_input() {
+        let mut plain = TextInput::new("soft.plain").with_text("ab");
+        mount(&mut plain);
+        plain.buffer.set_cursor(2);
+        let plain_x = plain.cursor_x();
+
+        let mut soft = TextInput::new("soft.hyphen").with_text("a\u{00AD}b");
+        mount(&mut soft);
+        soft.buffer.set_cursor(soft.buffer.text().len());
+        assert_eq!(soft.buffer.text(), "a\u{00AD}b");
+        assert!(
+            (soft.cursor_x() - plain_x).abs() <= 0.01,
+            "U+00AD 不得推进光标：{} vs {}",
+            soft.cursor_x(),
+            plain_x
+        );
+        soft.buffer.set_cursor(2);
+        assert!(
+            (soft.cursor_x() - 8.0).abs() <= 0.01,
+            "光标越过 U+00AD 后仍停在 `a` 之后：{}",
+            soft.cursor_x()
+        );
+
+        let mut rec = Recorder::default();
+        soft.render(&mut rec);
+        assert!(
+            rec.texts.iter().all(|(_, text)| !text.contains('-')),
+            "未断行时不得画出可见连字符：{:?}",
+            rec.texts
+        );
     }
 
     fn ctrl_key(w: &mut TextInput, ctx: &mut EventCtx, key: Key, shift: bool) -> EventResult {
@@ -2756,13 +2970,60 @@ mod tests {
         assert_eq!(input.x_of_byte(3), 16.0);
 
         input.buffer.set_cursor(0);
+        let mut saw_duplicate_boundary_affinity = false;
         for expected in [1, 5, 3, 1, 5] {
             key(&mut input, Key::Right, false);
             assert_eq!(input.cursor(), expected, "Right 必须按完整视觉停靠点前进");
+            let (hint_byte, hint_x) = input.visual_caret_hint.expect("导航必须保留视觉亲和性");
+            assert_eq!(hint_byte, expected);
+            assert!(
+                (input.cursor_x() - hint_x).abs() <= 0.01,
+                "绘制/IME/滚动共用的 cursor_x 必须沿用导航选中的 X"
+            );
+            if (hint_x - input.x_of_byte(expected)).abs() > 0.01 {
+                saw_duplicate_boundary_affinity = true;
+            }
         }
+        assert!(
+            saw_duplicate_boundary_affinity,
+            "该测试必须真实经过同一逻辑字节对应双视觉 X 的 Bidi 边界"
+        );
+        // 当前停在上轮（5）的反向侧：byte=5 的去重 X 是 8，而亲和停靠点在 24 一侧。
+        assert_eq!(input.cursor(), 5);
+        assert!(
+            (input.x_of_byte(5) - 8.0).abs() <= 0.01,
+            "去重表保留另一侧，正好用于验证亲和建议未被绕过"
+        );
+        assert!(
+            (input.cursor_x() - 24.0).abs() <= 0.01,
+            "光标必须停在 Bidi 边界选中的 24 一侧"
+        );
+        let anchor = input.ime_anchor().expect("聚焦后应有 IME 锚点");
+        assert!(
+            (anchor.x - 32.0).abs() <= 0.01,
+            "IME 锚点必须使用 8(padding)+24(亲和 X)，而不是去重表的 8"
+        );
+        let mut rec = Recorder::default();
+        input.render(&mut rec);
+        assert!(
+            rec.fills
+                .iter()
+                .any(|rect| { (rect.x - 32.0).abs() <= 0.01 && (rect.w - CARET_W).abs() <= 0.01 }),
+            "实际绘制 caret 的 X 必须与 navigator hint 一致：{:?}",
+            rec.fills
+        );
+
         for expected in [1, 3, 5, 1, 0] {
             key(&mut input, Key::Left, false);
             assert_eq!(input.cursor(), expected, "Left 必须逐停靠点回退");
+            let (hint_byte, hint_x) = input
+                .visual_caret_hint
+                .expect("Left 导航必须保留视觉亲和性");
+            assert_eq!(hint_byte, expected);
+            assert!(
+                (input.cursor_x() - hint_x).abs() <= 0.01,
+                "Left 导航后的 cursor_x 必须与 hint 一致"
+            );
         }
     }
 
@@ -4054,6 +4315,82 @@ mod tests {
     }
 
     #[test]
+    fn render_only_scale_change_recomputes_padding_and_origin() {
+        struct ScaledRender {
+            scale: f32,
+            origins: Vec<Pos>,
+        }
+
+        impl TextMetrics for ScaledRender {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(
+                    text.chars().count() as f32 * 8.0 * self.scale,
+                    16.0 * self.scale,
+                )
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0 * self.scale
+            }
+
+            fn scale(&self) -> f32 {
+                self.scale
+            }
+        }
+
+        impl RenderCtx for ScaledRender {
+            fn size(&self) -> Size {
+                Size::new(240.0, 48.0)
+            }
+
+            fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+            fn draw_text(&mut self, origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+                self.origins.push(origin);
+                text.chars().count() as f32 * 8.0 * self.scale
+            }
+
+            fn push_clip(&mut self, _rect: Rect) {}
+
+            fn pop_clip(&mut self) {}
+        }
+
+        let mut input = TextInput::new("dpi.render").with_text("abc");
+        let mut cache = LayoutCache::new();
+        let initial = ScaledRender {
+            scale: 1.0,
+            origins: Vec::new(),
+        };
+        input.measure(
+            &initial,
+            Constraints::loose(Size::new(240.0, 48.0)),
+            &mut cache,
+        );
+        input.arrange(Rect::new(0.0, 0.0, 240.0, 48.0), &initial, &mut cache);
+        assert_eq!(input.ui_scale, 1.0);
+
+        // 只 render：不重新 measure/arrange。
+        let mut scaled = ScaledRender {
+            scale: 2.0,
+            origins: Vec::new(),
+        };
+        input.render(&mut scaled);
+        assert_eq!(input.ui_scale, 2.0, "render 必须先同步 DPI");
+        assert_eq!(input.line_h, 32.0);
+        let origin = *scaled.origins.first().expect("应绘制正文");
+        assert!(
+            (origin.x - 16.0).abs() < 0.01,
+            "正文 x 必须使用缩放后的 padding.left：{origin:?}"
+        );
+        assert!(
+            (origin.y - 8.0).abs() < 0.01,
+            "正文 y 必须使用缩放后的 padding.top：{origin:?}"
+        );
+    }
+
+    #[test]
     fn long_text_scrolls_to_follow_caret() {
         let mut w = TextInput::new("i");
         mount_focused(&mut w);
@@ -4076,6 +4413,142 @@ mod tests {
         // 光标必须落在可视区内
         let caret_world = 8.0 + 40.0 * 8.0 - w.scroll_x();
         assert!(caret_world <= 240.0 - 8.0 + 1.0);
+    }
+
+    #[test]
+    fn caret_at_right_edge_stays_fully_visible() {
+        let mut w = TextInput::new("i");
+        mount_focused(&mut w);
+        let mut c = ctx();
+        w.event(&mut c, &UiEvent::Text("x".repeat(40)));
+        // 滚动在 render 里校准（编辑只请求重绘）。
+        let mut rec = Recorder::default();
+        w.render(&mut rec);
+        // 可视宽度 224（240 - 左右各 8）。滚动必须把 caret 的右边缘也带进来，
+        // 而不是只让左边缘刚好贴住右边。
+        let caret_right = 8.0 + 40.0 * 8.0 - w.scroll_x() + CARET_W;
+        assert!(
+            caret_right <= 240.0 - 8.0 + 0.01,
+            "caret 右边缘必须完整可见：{caret_right}"
+        );
+    }
+
+    #[test]
+    fn paste_is_its_own_undo_step() {
+        let mut w = TextInput::new("i")
+            .with_clipboard(Box::new(crate::text_input::MemoryClipboard::default()));
+        mount_focused(&mut w);
+        w.buffer.insert_str("abc");
+        assert_eq!(w.buffer.undo_depth(), 1);
+        w.clipboard.set("PASTE");
+        let mut c = ctx();
+        assert!(ctrl_key(&mut w, &mut c, Key::Char('v'), false).needs_redraw());
+        assert_eq!(w.text(), "abcPASTE");
+        assert_eq!(w.buffer.undo_depth(), 2, "粘贴必须另起一步撤销");
+        assert!(ctrl_key(&mut w, &mut c, Key::Char('z'), false).needs_redraw());
+        assert_eq!(w.text(), "abc");
+    }
+
+    #[test]
+    fn home_at_line_start_is_noop_without_redraw() {
+        let mut w = TextInput::new("i").with_text("abc");
+        mount_focused(&mut w);
+        w.buffer.set_cursor(0);
+        assert!(!key(&mut w, Key::Home, false).needs_redraw());
+        assert_eq!(w.cursor(), 0);
+        w.buffer.set_cursor(3);
+        assert!(!key(&mut w, Key::End, false).needs_redraw());
+        assert_eq!(w.cursor(), 3);
+        w.buffer.set_cursor(0);
+        assert!(key(&mut w, Key::End, false).needs_redraw());
+        assert_eq!(w.cursor(), 3);
+    }
+
+    #[test]
+    fn bidi_same_byte_affinity_move_requests_redraw() {
+        struct MixedBidiMono;
+
+        impl TextMetrics for MixedBidiMono {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 8.0, 16.0)
+            }
+
+            fn shaped_line_full_directional(
+                &self,
+                text: &str,
+                _style: &TextStyle,
+                direction: TextDirection,
+            ) -> Option<ShapedLineLayout> {
+                let boundaries = cluster_boundaries(text);
+                let width = (boundaries.len().saturating_sub(1) * 8) as f32;
+                let carets = boundaries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, offset)| TextCaret {
+                        offset,
+                        x: if direction == TextDirection::Rtl {
+                            width - index as f32 * 8.0
+                        } else {
+                            index as f32 * 8.0
+                        },
+                    })
+                    .collect();
+                Some(ShapedLineLayout {
+                    width,
+                    carets,
+                    glyphs: Vec::new(),
+                })
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        let text = "aאבb";
+        let mut input = TextInput::new("bidi.affinity").with_text(text);
+        let mut cache = LayoutCache::new();
+        input.measure(
+            &MixedBidiMono,
+            Constraints::loose(Size::new(240.0, 24.0)),
+            &mut cache,
+        );
+        input.arrange(Rect::new(0.0, 0.0, 240.0, 24.0), &MixedBidiMono, &mut cache);
+        let mut c = ctx();
+        input.event(&mut c, &UiEvent::Focus(true));
+
+        input.buffer.set_cursor(1);
+        assert!((input.cursor_x() - 8.0).abs() <= 0.01);
+        assert!(
+            input.move_caret_to(1, Some((1, 24.0)), false),
+            "同字节换侧必须报告为移动"
+        );
+        assert_eq!(input.cursor(), 1);
+        assert!((input.cursor_x() - 24.0).abs() <= 0.01);
+        assert!(
+            !input.move_caret_to(1, Some((1, 24.0)), false),
+            "同字节同侧不应报告移动"
+        );
+
+        input.buffer.set_cursor(0);
+        let mut same_byte_affinity_seen = false;
+        let mut previous_x = input.cursor_x();
+        for _ in 0..4 {
+            assert!(key(&mut input, Key::Right, false).needs_redraw());
+            let x = input.cursor_x();
+            if (x - previous_x).abs() > 0.01 && input.cursor() == 1 {
+                same_byte_affinity_seen = true;
+            }
+            previous_x = x;
+        }
+        assert!(
+            same_byte_affinity_seen,
+            "导航必须真实经过 byte 1 的另一视觉侧"
+        );
     }
 
     #[test]
@@ -4184,6 +4657,76 @@ mod tests {
         assert_eq!(w.role(), Role::TEXT_INPUT);
         assert_eq!(Axis::Horizontal, Axis::Horizontal);
         let _ = set_text_args("x");
+    }
+
+    #[test]
+    fn accessibility_text_selection_updates_buffer_and_semantics() {
+        let mut w = TextInput::new("i.a11y").with_text("e\u{0301}x");
+        mount_focused(&mut w);
+        let mut c = ctx();
+
+        assert!(w
+            .event(
+                &mut c,
+                &UiEvent::SetTextSelection {
+                    anchor: 0,
+                    focus: 3,
+                },
+            )
+            .needs_redraw());
+        assert_eq!(w.buffer.selection(), Some((0, 3)));
+        assert_eq!(
+            w.semantics().text_selection,
+            Some(y901_ui::TextSelectionSemantics {
+                anchor: 0,
+                focus: 3
+            })
+        );
+
+        // 越界偏移必须收敛到文本末尾，不能 panic 或切坏 UTF-8。
+        assert!(w
+            .event(
+                &mut c,
+                &UiEvent::SetTextSelection {
+                    anchor: 999,
+                    focus: 3,
+                },
+            )
+            .needs_redraw());
+        assert_eq!(w.buffer.selection(), Some((3, 4)));
+
+        // 落在字素内部的偏移吸附到字素起点：e + 组合重音是一个字素。
+        assert!(w
+            .event(
+                &mut c,
+                &UiEvent::SetTextSelection {
+                    anchor: 1,
+                    focus: 2,
+                },
+            )
+            .needs_redraw());
+        assert_eq!(w.buffer.selection(), None);
+        assert_eq!(w.buffer.cursor(), 0);
+    }
+
+    #[test]
+    fn password_input_ignores_accessibility_selection() {
+        let mut w = TextInput::new("pw.a11y").password(true).with_text("é");
+        mount_focused(&mut w);
+        assert_eq!(w.buffer.cursor(), 2);
+        let mut c = ctx();
+        assert_eq!(
+            w.event(
+                &mut c,
+                &UiEvent::SetTextSelection {
+                    anchor: 0,
+                    focus: 1,
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(w.buffer.cursor(), 2);
+        assert!(w.semantics().text_selection.is_none());
     }
 
     /// **提交即消费预编辑串**：`Compose` 写 `preedit`，`Text` 写 `buffer` 并清 `preedit`。
@@ -4342,6 +4885,137 @@ mod tests {
         assert!(
             input.preedit().is_empty(),
             "RPC insert_text 是提交，旧组合串必须被消费"
+        );
+    }
+
+    #[test]
+    fn composing_preedit_blocks_navigation_selection_edits_and_mouse() {
+        let mut input = TextInput::new("ime.gate").with_text("alpha beta");
+        mount_focused(&mut input);
+        input.buffer.set_selection(0, 5);
+        let mut c = ctx();
+        input.event(&mut c, &UiEvent::Compose("ni".into()));
+        let before = (
+            input.text().to_string(),
+            input.anchor(),
+            input.cursor(),
+            input.buffer.undo_depth(),
+            input.revision(),
+        );
+
+        for code in [
+            Key::Left,
+            Key::Right,
+            Key::Home,
+            Key::End,
+            Key::Backspace,
+            Key::Delete,
+            Key::Enter,
+        ] {
+            assert_eq!(
+                key(&mut input, code, false),
+                EventResult::Handled,
+                "组字中 {code:?} 必须被吞掉"
+            );
+        }
+        for code in [
+            Key::Char('a'),
+            Key::Char('c'),
+            Key::Char('x'),
+            Key::Char('v'),
+            Key::Char('z'),
+            Key::Char('y'),
+        ] {
+            let mut c = ctx();
+            assert_eq!(
+                ctrl_key(&mut input, &mut c, code, false),
+                EventResult::Handled,
+                "组字中 Ctrl+{code:?} 不得改动正文或选区"
+            );
+        }
+
+        let mut c = ctx();
+        let result = input.event(
+            &mut c,
+            &UiEvent::MouseDown {
+                pos: Pos::new(200.0, 12.0),
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert_eq!(result, EventResult::Handled);
+        assert!(c.pointer_capture.is_none(), "组字中点击不得抢指针捕获");
+        assert_eq!(input.preedit(), "ni");
+        assert_eq!(
+            (
+                input.text().to_string(),
+                input.anchor(),
+                input.cursor(),
+                input.buffer.undo_depth(),
+                input.revision()
+            ),
+            before,
+            "组字中所有导航/编辑/点击都必须保持正文、选区与撤销栈不变"
+        );
+
+        let result = key(&mut input, Key::Escape, false);
+        assert_eq!(result, EventResult::Redraw);
+        assert!(input.preedit().is_empty());
+        assert_eq!(
+            (input.text().to_string(), input.anchor(), input.cursor()),
+            (before.0, before.1, before.2)
+        );
+    }
+
+    #[test]
+    fn metrics_scale_and_font_generation_changes_invalidate_input_layout() {
+        struct ScaledMetrics(f32, FontGeneration);
+        impl TextMetrics for ScaledMetrics {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 8.0 * self.0, 16.0 * self.0)
+            }
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0 * self.0
+            }
+            fn scale(&self) -> f32 {
+                self.0
+            }
+            fn font_generation(&self) -> FontGeneration {
+                self.1
+            }
+        }
+
+        let mut input = TextInput::new("scale.cache").with_text("abc");
+        let mut cache = LayoutCache::new();
+        let first = ScaledMetrics(1.0, FontGeneration::legacy(1));
+        input.measure(
+            &first,
+            Constraints::loose(Size::new(480.0, 48.0)),
+            &mut cache,
+        );
+        input.arrange(Rect::new(0.0, 0.0, 480.0, 48.0), &first, &mut cache);
+        assert_eq!(input.cell_w, 8.0);
+        assert_eq!(input.layout_width, 24.0);
+
+        let second = ScaledMetrics(2.0, FontGeneration::legacy(1));
+        input.measure(
+            &second,
+            Constraints::loose(Size::new(480.0, 48.0)),
+            &mut cache,
+        );
+        assert_eq!(input.cell_w, 16.0, "DPI 变化必须重建字符缓存");
+        assert_eq!(input.layout_width, 48.0, "DPI 变化必须重建 caret 表");
+
+        let third = ScaledMetrics(2.0, FontGeneration::legacy(2));
+        input.measure(
+            &third,
+            Constraints::loose(Size::new(480.0, 48.0)),
+            &mut cache,
+        );
+        assert_eq!(
+            input.layout_generation,
+            Some(FontGeneration::legacy(2)),
+            "字体 generation 变化必须触发重排"
         );
     }
 
@@ -4756,5 +5430,159 @@ mod tests {
             !masked.buffer.can_undo(),
             "密码模式不一致时不得恢复撤销历史"
         );
+    }
+
+    #[test]
+    fn non_password_render_uses_precomputed_shaped_runs() {
+        #[derive(Default)]
+        struct RunRecorder {
+            lines: Vec<(String, Vec<TextRun>, TextDirection)>,
+            directional_calls: usize,
+        }
+
+        impl TextMetrics for RunRecorder {
+            fn measure_text(&self, text: &str, style: &TextStyle) -> Size {
+                Mono.measure_text(text, style)
+            }
+
+            fn line_height(&self, style: &TextStyle) -> f32 {
+                Mono.line_height(style)
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        impl RenderCtx for RunRecorder {
+            fn size(&self) -> Size {
+                Size::new(240.0, 24.0)
+            }
+
+            fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+            fn draw_text(&mut self, _origin: Pos, _text: &str, _style: &TextStyle) -> f32 {
+                0.0
+            }
+
+            fn draw_text_directional(
+                &mut self,
+                _origin: Pos,
+                _text: &str,
+                _style: &TextStyle,
+                _direction: TextDirection,
+            ) -> f32 {
+                self.directional_calls += 1;
+                0.0
+            }
+
+            fn draw_text_line(
+                &mut self,
+                _origin: Pos,
+                text: &str,
+                _style: &TextStyle,
+                runs: &[TextRun],
+                direction: TextDirection,
+            ) -> f32 {
+                self.lines
+                    .push((text.to_string(), runs.to_vec(), direction));
+                0.0
+            }
+
+            fn push_clip(&mut self, _rect: Rect) {}
+
+            fn pop_clip(&mut self) {}
+        }
+
+        let mut input = TextInput::new("runs").with_text("aאבb");
+        mount(&mut input);
+        let mut recorder = RunRecorder::default();
+        input.render(&mut recorder);
+
+        assert_eq!(recorder.directional_calls, 0);
+        assert_eq!(recorder.lines.len(), 1);
+        let (text, runs, _) = &recorder.lines[0];
+        assert_eq!(text, "aאבb");
+        assert!(runs.iter().any(|run| run.direction == TextDirection::Rtl));
+        assert!(runs.iter().any(|run| run.direction == TextDirection::Ltr));
+    }
+
+    #[test]
+    fn focus_ring_visibility_follows_focus_source_and_keeps_caret() {
+        #[derive(Default)]
+        struct RingRecorder {
+            strokes: usize,
+        }
+
+        impl TextMetrics for RingRecorder {
+            fn measure_text(&self, text: &str, style: &TextStyle) -> Size {
+                Mono.measure_text(text, style)
+            }
+
+            fn line_height(&self, style: &TextStyle) -> f32 {
+                Mono.line_height(style)
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        impl RenderCtx for RingRecorder {
+            fn size(&self) -> Size {
+                Size::new(240.0, 24.0)
+            }
+
+            fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {
+                self.strokes += 1;
+            }
+
+            fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+                text.chars().count() as f32 * 8.0
+            }
+
+            fn push_clip(&mut self, _rect: Rect) {}
+            fn pop_clip(&mut self) {}
+        }
+
+        let mut input = TextInput::new("focus.ring");
+        mount(&mut input);
+
+        let mut c = ctx();
+        c.focus_visible = false;
+        assert_eq!(
+            input.event(&mut c, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert!(input.is_focused());
+        let mut rec = RingRecorder::default();
+        input.render(&mut rec);
+        assert_eq!(rec.strokes, 0, "指针聚焦不得画焦点环");
+        assert!(input.caret_visible, "指针聚焦仍应保留文本插入符");
+
+        let mut c = ctx();
+        c.focus_visible = true;
+        assert_eq!(
+            input.event(&mut c, &UiEvent::Focus(true)),
+            EventResult::Redraw,
+            "同一输入框再次聚焦、仅可见性变化也必须重绘"
+        );
+        let mut rec = RingRecorder::default();
+        input.render(&mut rec);
+        assert_eq!(rec.strokes, 1, "键盘/程序化聚焦必须画焦点环");
+
+        let mut c = ctx();
+        assert_eq!(
+            input.event(&mut c, &UiEvent::Focus(false)),
+            EventResult::Redraw
+        );
+        assert!(!input.is_focused());
+        let mut rec = RingRecorder::default();
+        input.render(&mut rec);
+        assert_eq!(rec.strokes, 0, "失焦后焦点环必须消失");
     }
 }

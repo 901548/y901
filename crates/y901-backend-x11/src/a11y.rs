@@ -105,6 +105,24 @@ pub(crate) fn accesskit_bounds(rect: Rect) -> AccessKitRect {
     }
 }
 
+/// Main-window AT-SPI root bounds in root-window (physical) coordinates.
+///
+/// The client origin comes from `TranslateCoordinates`; the client size is the
+/// physical X drawable size tracked by the window. Keeping this pure makes
+/// negative/multi-monitor origins testable without an X server.
+pub(crate) fn main_window_accesskit_bounds(
+    origin: (i16, i16),
+    width: u16,
+    height: u16,
+) -> AccessKitRect {
+    AccessKitRect {
+        x0: origin.0 as f64,
+        y0: origin.1 as f64,
+        x1: origin.0 as f64 + width as f64,
+        y1: origin.1 as f64 + height as f64,
+    }
+}
+
 /// Main adapter focus state.
 ///
 /// The main window is focused only while it owns real input focus and the tree
@@ -272,8 +290,19 @@ pub(crate) fn dispatch_a11y_requests(
     requests: Vec<ActionRequest>,
 ) {
     for request in requests {
-        let id = node_ids.y901_of(request.target_node).map(str::to_owned);
-        dispatch_one_a11y_request(tree, id, request);
+        // The synthetic root exists only for AT-SPI shape and has no widget.
+        if node_ids.y901_of(request.target_node) == Some(NATIVE_POPUP_ROOT_ID) {
+            continue;
+        }
+        // Use the shared dispatcher so `SetTextSelection` can resolve its
+        // synthesized TextRun node and convert character indices back to
+        // UTF-8 byte offsets. The old id-only path dropped `ActionData`.
+        if matches!(
+            y901_a11y::dispatch_action_request(tree, node_ids, &request),
+            y901_a11y::A11yActionOutcome::NodeGone
+        ) {
+            warn_dropped_action(request.target_node);
+        }
     }
 }
 
@@ -520,6 +549,28 @@ mod tests {
         assert_eq!(bounds.y0, 20.0);
         assert_eq!(bounds.x1, 40.0);
         assert_eq!(bounds.y1, 60.0);
+    }
+
+    #[test]
+    fn main_window_bounds_keep_negative_and_positive_monitor_origins() {
+        assert_eq!(
+            main_window_accesskit_bounds((-1920, -1080), 1280, 720),
+            AccessKitRect {
+                x0: -1920.0,
+                y0: -1080.0,
+                x1: -640.0,
+                y1: -360.0,
+            }
+        );
+        assert_eq!(
+            main_window_accesskit_bounds((320, 180), 800, 600),
+            AccessKitRect {
+                x0: 320.0,
+                y0: 180.0,
+                x1: 1120.0,
+                y1: 780.0,
+            }
+        );
     }
 
     #[test]

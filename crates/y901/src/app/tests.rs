@@ -1,14 +1,15 @@
 use super::*;
-use crate::runtime::{Host, SessionEndInfo, Waker};
+use crate::runtime::{Host, LifecycleEvent, SessionEndInfo, Waker};
 use crate::ui::layout::LayoutCache;
 use crate::ui::{
-    Color, Command, Constraints, EventCtx, EventResult, Json, MouseButton, Pos, Rect, RenderCtx,
-    Size, TextMetrics, TextStyle, UiEvent, Widget,
+    Color, Command, Constraints, EventCtx, EventResult, Json, Key, Modifiers, MouseButton, Pos,
+    Rect, RenderCtx, Size, TextMetrics, TextStyle, UiEvent, Widget,
 };
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use y901_widgets::{
     ComboBox, ListView, NumberInput, ScrollView, Table, TableColumn, TextArea, TextInput,
     TextLabel, TreeItem, TreeView,
@@ -647,11 +648,439 @@ fn keyed_inputs_keep_state_when_reordered() {
     }));
 
     host.app.values = ["alpha".to_string(), "beta".to_string()];
+    tree.set_focus(Some("app#a".to_string()))
+        .expect("focused keyed input");
+    let _ = tree.dispatch(&UiEvent::Key {
+        key: Key::End,
+        modifiers: Modifiers::default(),
+    });
+    let _ = tree.dispatch(&UiEvent::Key {
+        key: Key::Left,
+        modifiers: Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        },
+    });
     assert!(host.command(&mut tree, Command::app("reorder", Json::obj())));
     host.idle(&mut tree);
 
     assert_eq!(input_text(&mut tree, "app#a"), "alpha");
     assert_eq!(input_text(&mut tree, "app#b"), "beta");
+    assert_eq!(
+        tree.focus(),
+        Some("app#a"),
+        "keyed focus 必须跟随控件身份而非位置"
+    );
+    assert_eq!(
+        input_selection(&mut tree, "app#a"),
+        Some((4, 5)),
+        "重建后必须保留真实编辑选区，而不只是受控文本"
+    );
+    let order: Vec<String> = tree
+        .find("app")
+        .expect("root")
+        .children()
+        .iter()
+        .map(|child| child.id().to_string())
+        .collect();
+    assert_eq!(order[0], "app#b");
+    assert_eq!(order[1], "app#a");
+}
+
+fn input_selection(tree: &mut UiTree, id: &str) -> Option<(usize, usize)> {
+    let mut selection = None;
+    assert!(tree.with_node_mut(id, &mut |widget| {
+        let input = widget
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<TextInput>())
+            .expect("node should be TextInput");
+        selection = input.selection();
+    }));
+    selection
+}
+
+struct KeyEscapingApp;
+
+impl App for KeyEscapingApp {
+    type Msg = ();
+
+    fn update(&mut self, _msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {}
+
+    fn view(&self) -> Element<Self::Msg> {
+        column(vec![
+            row(vec![text("inner"), text("nested").key("b")]).key("a"),
+            text("slash").key("a/0"),
+            text("hash").key("a#b"),
+            text("percent").key("a%2F0"),
+        ])
+    }
+}
+
+#[test]
+fn key_components_are_escaped_so_generated_ids_cannot_collide() {
+    let (_host, tree) = AppHost::new(KeyEscapingApp);
+    // 父 key a 的 slot 0 子节点：`app#a/0`；兄弟 key "a/0" 必须转义成不同 id。
+    assert!(tree.find("app#a/0").is_some());
+    assert!(tree.find("app#a%2F0").is_some());
+    // 嵌套 key b：`app#a#b`；兄弟 key "a#b" 同样必须转义。
+    assert!(tree.find("app#a#b").is_some());
+    assert!(tree.find("app#a%23b").is_some());
+    // 已包含 `%` 的 key 不得与转义结果撞车。
+    assert!(tree.find("app#a%252F0").is_some());
+    assert!(tree.duplicate_ids().is_empty());
+}
+
+struct KeyedListApp {
+    values: Vec<(String, String)>,
+    show_a: bool,
+    moved: bool,
+}
+
+enum KeyedListMsg {
+    RemoveA,
+    ReinsertA,
+    MoveB,
+}
+
+impl App for KeyedListApp {
+    type Msg = KeyedListMsg;
+
+    fn update(&mut self, msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {
+        match msg {
+            KeyedListMsg::RemoveA => self.show_a = false,
+            KeyedListMsg::ReinsertA => self.show_a = true,
+            KeyedListMsg::MoveB => self.moved = true,
+        }
+    }
+
+    fn view(&self) -> Element<Self::Msg> {
+        let mut children = Vec::new();
+        let mut b = None;
+        for (key, value) in &self.values {
+            if key == "a" {
+                if self.show_a {
+                    children.push(text_input(value.clone(), |_| KeyedListMsg::ReinsertA).key("a"));
+                }
+            } else if key == "b" {
+                b = Some(text_input(value.clone(), |_| KeyedListMsg::MoveB).key("b"));
+            } else {
+                children.push(text_input(value.clone(), |_| KeyedListMsg::MoveB).key(key.clone()));
+            }
+        }
+        match b {
+            Some(input) if self.moved => children.push(row(vec![input]).key("move")),
+            Some(input) => children.push(input),
+            None => {}
+        }
+        children.push(button("command", || KeyedListMsg::RemoveA).id("cmd"));
+        column(children)
+    }
+}
+
+fn select_last_char(tree: &mut UiTree, id: &str) {
+    tree.set_focus(Some(id.to_string())).expect("focus target");
+    let _ = tree.dispatch(&UiEvent::Key {
+        key: Key::End,
+        modifiers: Modifiers::default(),
+    });
+    let _ = tree.dispatch(&UiEvent::Key {
+        key: Key::Left,
+        modifiers: Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        },
+    });
+}
+
+#[test]
+fn keyed_remove_reinsert_and_cross_parent_move_do_not_leak_state() {
+    let (mut host, mut tree) = AppHost::new(KeyedListApp {
+        values: vec![
+            ("a".to_string(), "alpha".to_string()),
+            ("b".to_string(), "beta".to_string()),
+        ],
+        show_a: true,
+        moved: false,
+    });
+    assert!(tree.with_node_mut("app#a", &mut |widget| {
+        widget
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<TextInput>())
+            .expect("TextInput")
+            .set_text("alpha");
+    }));
+    assert!(tree.with_node_mut("app#b", &mut |widget| {
+        widget
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<TextInput>())
+            .expect("TextInput")
+            .set_text("beta");
+    }));
+    select_last_char(&mut tree, "app#a");
+    select_last_char(&mut tree, "app#b");
+    assert_eq!(input_selection(&mut tree, "app#a"), Some((4, 5)));
+    assert_eq!(input_selection(&mut tree, "app#b"), Some((3, 4)));
+
+    // 移除 a 后重建：b 的状态保留，a 的旧状态不应被保留。
+    host.app.show_a = false;
+    host.cx.request_redraw();
+    host.idle(&mut tree);
+    assert!(tree.find("app#a").is_none());
+    assert_eq!(input_selection(&mut tree, "app#b"), Some((3, 4)));
+
+    // 重新插入同 key a：新控件使用新内部状态，不继承被移除前的选区。
+    host.app.show_a = true;
+    host.cx.request_redraw();
+    host.idle(&mut tree);
+    assert!(tree.find("app#a").is_some());
+    assert_eq!(input_selection(&mut tree, "app#a"), None);
+    assert_eq!(input_selection(&mut tree, "app#b"), Some((3, 4)));
+
+    // 同一 key 跨父容器移动会生成新路径 ID，旧状态不得迁移。
+    host.app.moved = true;
+    host.cx.request_redraw();
+    host.idle(&mut tree);
+    assert!(tree.find("app#b").is_none());
+    assert!(tree.find("app#move#b").is_some());
+    assert_eq!(input_selection(&mut tree, "app#move#b"), None);
+}
+
+struct CaptureProbe {
+    id: String,
+    moves: Rc<Cell<u32>>,
+    rect: Rect,
+}
+
+impl Widget for CaptureProbe {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn measure(
+        &mut self,
+        _metrics: &dyn TextMetrics,
+        constraints: Constraints,
+        _cache: &mut LayoutCache,
+    ) -> Size {
+        constraints.constrain(Size::new(80.0, 20.0))
+    }
+
+    fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+        self.rect = rect;
+    }
+
+    fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        match event {
+            UiEvent::MouseDown { .. } => {
+                ctx.set_pointer_capture(self.id.clone());
+                EventResult::Handled
+            }
+            UiEvent::MouseMove { .. } => {
+                self.moves.set(self.moves.get() + 1);
+                EventResult::Handled
+            }
+            _ => EventResult::Ignored,
+        }
+    }
+
+    fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+}
+
+struct KeyedCaptureApp {
+    swapped: bool,
+    moves: [Rc<Cell<u32>>; 2],
+}
+
+impl KeyedCaptureApp {
+    fn probe(&self, key: &str, index: usize) -> Element<()> {
+        let moves = Rc::clone(&self.moves[index]);
+        Element::custom(move |id| {
+            Box::new(CaptureProbe {
+                id: id.to_string(),
+                moves: Rc::clone(&moves),
+                rect: Rect::ZERO,
+            })
+        })
+        .key(key)
+    }
+}
+
+impl App for KeyedCaptureApp {
+    type Msg = ();
+
+    fn update(&mut self, _msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {}
+
+    fn view(&self) -> Element<Self::Msg> {
+        if self.swapped {
+            row(vec![self.probe("b", 1), self.probe("a", 0)])
+        } else {
+            row(vec![self.probe("a", 0), self.probe("b", 1)])
+        }
+    }
+}
+
+#[test]
+fn keyed_reorder_preserves_pointer_capture_identity() {
+    let moves = [Rc::new(Cell::new(0u32)), Rc::new(Cell::new(0u32))];
+    let (mut host, mut tree) = AppHost::new(KeyedCaptureApp {
+        swapped: false,
+        moves: [Rc::clone(&moves[0]), Rc::clone(&moves[1])],
+    });
+    tree.layout(Size::new(240.0, 40.0), &Metrics);
+    let rect = tree.rect_of("app#a").expect("probe a rect");
+    let down = UiEvent::MouseDown {
+        pos: Pos::new(rect.x + 4.0, rect.y + 4.0),
+        button: MouseButton::Left,
+        modifiers: Modifiers::default(),
+    };
+    assert!(tree.dispatch(&down).is_handled());
+
+    // 同 key 重排：控件身份不变，进行中的捕获必须迁移到新树里的同一身份。
+    host.app.swapped = true;
+    host.cx.request_redraw();
+    host.idle(&mut tree);
+    tree.layout(Size::new(240.0, 40.0), &Metrics);
+
+    let outside = Pos::new(230.0, 38.0);
+    let _ = tree.dispatch(&UiEvent::MouseMove { pos: outside });
+    assert_eq!(moves[0].get(), 1, "捕获必须跟随稳定 key 到新树节点");
+    assert_eq!(moves[1].get(), 0, "非捕获节点不得收到移动事件");
+
+    let up = UiEvent::MouseUp {
+        pos: outside,
+        button: MouseButton::Left,
+        modifiers: Modifiers::default(),
+    };
+    let _ = tree.dispatch(&up);
+    let _ = tree.dispatch(&UiEvent::MouseMove { pos: outside });
+    assert_eq!(moves[0].get(), 1, "抬起后捕获必须释放");
+}
+
+#[test]
+fn duplicate_rebuild_fails_before_replacing_existing_tree() {
+    let (mut host, mut tree) = AppHost::new(DuplicateOnRebuild { duplicate: false });
+    assert!(tree.find("dup").is_some());
+    assert!(host.command(&mut tree, Command::app("dup", Json::obj())));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        host.idle(&mut tree);
+    }));
+    assert!(outcome.is_err(), "重复 id 必须 fail fast");
+    assert!(tree.find("dup").is_some(), "重建前预检失败不得卸载旧树");
+    assert!(tree.find("rebuilt.duplicate").is_none());
+}
+
+struct RestoreProbe {
+    id: String,
+    value: Rc<Cell<u32>>,
+    saw_on_focus: Rc<Cell<Option<u32>>>,
+    rect: Rect,
+}
+
+impl Widget for RestoreProbe {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn focusable(&self) -> bool {
+        true
+    }
+
+    fn measure(
+        &mut self,
+        _metrics: &dyn TextMetrics,
+        constraints: Constraints,
+        _cache: &mut LayoutCache,
+    ) -> Size {
+        constraints.constrain(Size::new(40.0, 20.0))
+    }
+
+    fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+        self.rect = rect;
+    }
+
+    fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    fn save_state(&self) -> Option<Box<dyn std::any::Any>> {
+        Some(Box::new(self.value.get()))
+    }
+
+    fn restore_state(&mut self, state: Box<dyn std::any::Any>) {
+        if let Ok(value) = state.downcast::<u32>() {
+            self.value.set(*value);
+        }
+    }
+
+    fn event(&mut self, _ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        if matches!(event, UiEvent::Focus(true)) {
+            self.saw_on_focus.set(Some(self.value.get()));
+        }
+        EventResult::Ignored
+    }
+
+    fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+}
+
+struct RestoreBeforeFocusApp {
+    cells: Rc<std::cell::RefCell<Vec<Rc<Cell<u32>>>>>,
+    saw_on_focus: Rc<Cell<Option<u32>>>,
+}
+
+impl App for RestoreBeforeFocusApp {
+    type Msg = ();
+
+    fn update(&mut self, _msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {}
+
+    fn view(&self) -> Element<Self::Msg> {
+        let cells = Rc::clone(&self.cells);
+        let saw_on_focus = Rc::clone(&self.saw_on_focus);
+        Element::custom(move |id| {
+            let value = Rc::new(Cell::new(7u32));
+            cells.borrow_mut().push(Rc::clone(&value));
+            Box::new(RestoreProbe {
+                id: id.to_string(),
+                value,
+                saw_on_focus: Rc::clone(&saw_on_focus),
+                rect: Rect::ZERO,
+            })
+        })
+    }
+}
+
+#[test]
+fn widget_state_is_restored_before_focus_event_during_rebuild() {
+    let cells = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let saw_on_focus = Rc::new(Cell::new(None));
+    let (mut host, mut tree) = AppHost::new(RestoreBeforeFocusApp {
+        cells: Rc::clone(&cells),
+        saw_on_focus: Rc::clone(&saw_on_focus),
+    });
+    let id = tree.root().id().to_string();
+    assert_eq!(id, "app");
+    cells.borrow()[0].set(42);
+    tree.set_focus(Some(id.clone()))
+        .expect("initial focus commits");
+    assert_eq!(saw_on_focus.get(), Some(42));
+    saw_on_focus.set(None);
+
+    host.cx.request_redraw();
+    host.idle(&mut tree);
+    assert_eq!(tree.focus(), Some(id.as_str()));
+    assert_eq!(
+        cells.borrow().last().map(|cell| cell.get()),
+        Some(42),
+        "新实例必须先恢复控件状态"
+    );
+    assert_eq!(
+        saw_on_focus.get(),
+        Some(42),
+        "Focus(true) 处理器必须看到恢复后的状态"
+    );
 }
 
 struct FocusProbe {
@@ -1114,6 +1543,24 @@ fn send_before_waker_attach_is_consumed_by_first_idle() {
     assert_eq!(views.get(), 2);
 }
 
+#[test]
+fn ui_invalidation_wakes_attached_runtime_waker_after_idle() {
+    let (mut host, mut tree, _handle, _views) = external_messages_app();
+    let (waker, wakes) = counting_waker();
+    host.attach_waker(waker);
+    host.idle(&mut tree);
+    wakes.store(0, Ordering::SeqCst);
+
+    tree.invalidation().push("app");
+
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        1,
+        "Signal/State 失效必须唤醒已附加的事件循环 waker"
+    );
+    assert!(tree.take_layout_request(), "失效后必须请求下一帧重排");
+}
+
 struct NonCloneMessage;
 
 fn assert_cx_handle_traits<T: Clone + Send + Sync>() {}
@@ -1307,6 +1754,48 @@ fn run_app_many_has_expected_api() {
 
     assert_run_app_many_signature::<ScrollApp, fn(usize) -> ScrollApp>();
     let _ = make_window;
+}
+
+#[test]
+fn plain_app_host_has_no_session_window_context() {
+    let (host, _tree) = AppHost::new(ScrollApp);
+
+    assert!(host.cx.window_id().is_none());
+    assert!(host.cx.session().is_none());
+}
+
+fn assert_run_app_session_signatures<A, F, R>()
+where
+    A: App,
+    F: FnMut(
+            y901_runtime::session::WindowId,
+            y901_runtime::Options,
+            y901_runtime::session::SessionHandle,
+        ) -> A
+        + Send
+        + 'static,
+    R: FnOnce(y901_runtime::session::SessionHandle) + 'static,
+{
+    let _: fn(
+        y901_runtime::session::WindowId,
+        y901_runtime::session::SessionHandle,
+        A,
+    ) -> (AppHost<A>, UiTree) = AppHost::<A>::new_in_session;
+    let _: fn(Vec<y901_runtime::Options>, F) -> Result<(), String> = run_app_session::<A, F>;
+    let _: fn(Vec<y901_runtime::Options>, F, R) -> Result<(), String> =
+        run_app_session_with_handle::<A, F, R>;
+}
+
+#[test]
+fn run_app_session_has_expected_api() {
+    type Factory = fn(
+        y901_runtime::session::WindowId,
+        y901_runtime::Options,
+        y901_runtime::session::SessionHandle,
+    ) -> ScrollApp;
+    type Ready = fn(y901_runtime::session::SessionHandle);
+
+    assert_run_app_session_signatures::<ScrollApp, Factory, Ready>();
 }
 
 #[test]
@@ -2425,4 +2914,728 @@ fn number_input_draft_is_not_committed_by_unrelated_rebuild() {
     assert_eq!(host.app.submits, 1);
     assert_eq!(host.app.changes, 2);
     assert_eq!(host.app.value, 599.0);
+}
+
+fn wait_for_task_state(mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    condition()
+}
+
+enum TaskMessageMsg {
+    Loaded,
+}
+
+struct TaskMessageApp {
+    status: &'static str,
+}
+
+impl App for TaskMessageApp {
+    type Msg = TaskMessageMsg;
+
+    fn init(&mut self, cx: &mut Cx<Self::Msg>) {
+        let handle = cx.handle();
+        std::mem::drop(cx.spawn(async move {
+            handle.send(TaskMessageMsg::Loaded);
+        }));
+    }
+
+    fn update(&mut self, msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {
+        match msg {
+            TaskMessageMsg::Loaded => self.status = "loaded",
+        }
+    }
+
+    fn view(&self) -> Element<Self::Msg> {
+        text(self.status)
+    }
+}
+
+#[test]
+fn spawned_task_delivers_message_to_ui_thread() {
+    let (mut host, mut tree) = AppHost::new(TaskMessageApp { status: "pending" });
+    let (waker, wakes) = counting_waker();
+    host.attach_waker(waker);
+
+    assert!(wait_for_task_state(|| {
+        host.idle(&mut tree);
+        label_text(&mut tree, "app") == "loaded"
+    }));
+    assert_eq!(host.app.status, "loaded");
+    assert_eq!(label_text(&mut tree, "app"), "loaded");
+    assert!(
+        wakes.load(Ordering::SeqCst) >= 1,
+        "后台任务投递消息必须唤醒事件循环"
+    );
+    assert_eq!(host.cx.active_tasks(), 0);
+}
+
+struct DropProbe(Arc<AtomicUsize>);
+
+impl Drop for DropProbe {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct TaskLifecycleApp {
+    approve: bool,
+    dropped: Arc<AtomicUsize>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl App for TaskLifecycleApp {
+    type Msg = ();
+
+    fn init(&mut self, cx: &mut Cx<Self::Msg>) {
+        let probe = DropProbe(Arc::clone(&self.dropped));
+        self.task = Some(cx.spawn(async move {
+            let _probe = probe;
+            std::future::pending::<()>().await;
+        }));
+    }
+
+    fn update(&mut self, _msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {}
+
+    fn view(&self) -> Element<Self::Msg> {
+        text("task")
+    }
+
+    fn on_close_request(&mut self, _cx: &mut Cx<Self::Msg>) -> bool {
+        self.approve
+    }
+}
+
+fn task_lifecycle_app(approve: bool) -> (AppHost<TaskLifecycleApp>, UiTree, Arc<AtomicUsize>) {
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let (host, tree) = AppHost::new(TaskLifecycleApp {
+        approve,
+        dropped: Arc::clone(&dropped),
+        task: None,
+    });
+    (host, tree, dropped)
+}
+
+#[test]
+fn close_veto_keeps_tasks_alive_and_approved_close_shuts_them_down() {
+    let (mut host, mut tree, dropped) = task_lifecycle_app(false);
+    assert_eq!(host.cx.active_tasks(), 1);
+
+    assert!(!host.on_close_request(&mut tree), "否决关闭必须返回 false");
+    host.idle(&mut tree);
+    assert_eq!(host.cx.active_tasks(), 1, "否决关闭不得取消任务");
+    assert!(wait_for_task_state(|| dropped.load(Ordering::SeqCst) == 0));
+    assert!(!host.app.task.as_ref().expect("task handle").is_finished());
+
+    host.app.approve = true;
+    assert!(host.on_close_request(&mut tree));
+    assert_eq!(
+        host.cx.active_tasks(),
+        1,
+        "批准关闭后仍需等 runtime 最终 Tick 与命令收尾，不能在审批钩子里提前取消任务"
+    );
+    host.on_shutdown(&mut tree);
+    assert!(
+        wait_for_task_state(|| {
+            dropped.load(Ordering::SeqCst) == 1
+                && host.app.task.as_ref().expect("task handle").is_finished()
+        }),
+        "批准关闭必须取消任务并丢弃 future"
+    );
+    assert_eq!(host.cx.active_tasks(), 0);
+}
+
+#[test]
+fn dropping_app_host_shuts_down_tasks() {
+    let (host, _tree, dropped) = task_lifecycle_app(true);
+    assert_eq!(host.cx.active_tasks(), 1);
+    drop(host);
+    assert!(wait_for_task_state(|| dropped.load(Ordering::SeqCst) == 1));
+}
+
+struct TaskCancelApp {
+    dropped: Arc<AtomicUsize>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl App for TaskCancelApp {
+    type Msg = ();
+
+    fn init(&mut self, cx: &mut Cx<Self::Msg>) {
+        let probe = DropProbe(Arc::clone(&self.dropped));
+        self.task = Some(cx.spawn(async move {
+            let _probe = probe;
+            std::future::pending::<()>().await;
+        }));
+    }
+
+    fn update(&mut self, _msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {}
+
+    fn view(&self) -> Element<Self::Msg> {
+        text("cancel")
+    }
+}
+
+#[test]
+fn cancel_all_tasks_cancels_pending_work_and_keeps_runtime_open() {
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let (host, _tree) = AppHost::new(TaskCancelApp {
+        dropped: Arc::clone(&dropped),
+        task: None,
+    });
+    assert_eq!(host.cx.active_tasks(), 1);
+
+    host.cx.cancel_all_tasks();
+    assert!(wait_for_task_state(|| dropped.load(Ordering::SeqCst) == 1));
+    assert!(host.app.task.as_ref().expect("task handle").is_finished());
+    assert_eq!(host.cx.active_tasks(), 0);
+    assert!(!host.cx.task_spawner().is_shutdown());
+
+    let mut follow_up = host.cx.spawn(async { 5u32 });
+    assert_eq!(
+        block_on_join(&mut follow_up),
+        Ok(5),
+        "取消全部任务后运行时仍必须可用"
+    );
+}
+
+fn block_on_join<T>(handle: &mut JoinHandle<T>) -> Result<T, JoinError> {
+    struct ThreadWaker(std::thread::Thread);
+
+    impl std::task::Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    loop {
+        match std::future::Future::poll(std::pin::Pin::new(&mut *handle), &mut cx) {
+            std::task::Poll::Ready(result) => return result,
+            std::task::Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
+struct LifecycleProbeApp {
+    events: Vec<&'static str>,
+}
+
+impl App for LifecycleProbeApp {
+    type Msg = ();
+
+    fn update(&mut self, _msg: (), _cx: &mut Cx<()>) {}
+
+    fn view(&self) -> Element<()> {
+        text("lifecycle")
+    }
+
+    fn on_background(&mut self, _cx: &mut Cx<()>) {
+        self.events.push("background");
+    }
+
+    fn on_foreground(&mut self, _cx: &mut Cx<()>) {
+        self.events.push("foreground");
+    }
+
+    fn on_suspend(&mut self, _cx: &mut Cx<()>) {
+        self.events.push("suspend");
+    }
+
+    fn on_resume(&mut self, _cx: &mut Cx<()>) {
+        self.events.push("resume");
+    }
+}
+
+#[test]
+fn lifecycle_hooks_deduplicate_and_track_two_independent_axes() {
+    let (mut host, mut tree) = AppHost::new(LifecycleProbeApp { events: Vec::new() });
+
+    host.on_lifecycle(&mut tree, LifecycleEvent::Deactivated);
+    host.on_lifecycle(&mut tree, LifecycleEvent::Deactivated);
+    assert_eq!(host.app.events, ["background"]);
+
+    host.on_lifecycle(&mut tree, LifecycleEvent::Suspended);
+    host.on_lifecycle(&mut tree, LifecycleEvent::Suspended);
+    assert_eq!(host.app.events, ["background", "suspend"]);
+
+    host.on_lifecycle(&mut tree, LifecycleEvent::Resumed);
+    host.on_lifecycle(&mut tree, LifecycleEvent::Activated);
+    host.on_lifecycle(&mut tree, LifecycleEvent::Activated);
+    assert_eq!(
+        host.app.events,
+        ["background", "suspend", "resume", "foreground"],
+        "挂起与前后台是独立状态轴，重复事件不得重复通知"
+    );
+}
+
+struct ShutdownOrderApp {
+    approve: bool,
+    log: Vec<String>,
+    dropped: Arc<AtomicUsize>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl App for ShutdownOrderApp {
+    type Msg = ();
+
+    fn init(&mut self, cx: &mut Cx<()>) {
+        let probe = DropProbe(Arc::clone(&self.dropped));
+        self.task = Some(cx.spawn(async move {
+            let _probe = probe;
+            std::future::pending::<()>().await;
+        }));
+    }
+
+    fn update(&mut self, _msg: (), _cx: &mut Cx<()>) {}
+
+    fn view(&self) -> Element<()> {
+        text("shutdown")
+    }
+
+    fn on_close_request(&mut self, _cx: &mut Cx<()>) -> bool {
+        self.approve
+    }
+
+    fn on_session_end(&mut self, _cx: &mut Cx<()>) {
+        self.log.push("session_end".to_string());
+    }
+
+    fn on_shutdown(&mut self, _cx: &mut Cx<()>, reason: ShutdownReason) {
+        self.log.push(format!("shutdown:{reason:?}"));
+    }
+}
+
+fn shutdown_order_app(approve: bool) -> (AppHost<ShutdownOrderApp>, UiTree, Arc<AtomicUsize>) {
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let (host, tree) = AppHost::new(ShutdownOrderApp {
+        approve,
+        log: Vec::new(),
+        dropped: Arc::clone(&dropped),
+        task: None,
+    });
+    (host, tree, dropped)
+}
+
+#[test]
+fn session_end_notifies_shutdown_once_and_cancels_tasks() {
+    let (mut host, mut tree, dropped) = shutdown_order_app(true);
+
+    host.on_session_end(&mut tree, SessionEndInfo::default());
+    assert_eq!(
+        host.app.log,
+        ["session_end"],
+        "on_session_end 只保存状态；on_shutdown 必须等最终清理阶段"
+    );
+    assert!(wait_for_task_state(|| dropped.load(Ordering::SeqCst) == 0));
+
+    host.on_shutdown(&mut tree);
+    assert_eq!(host.app.log, ["session_end", "shutdown:SessionEnd"]);
+    assert!(wait_for_task_state(|| dropped.load(Ordering::SeqCst) == 1));
+
+    // 后续终止收尾或关闭审批不得重复触发 on_shutdown。
+    host.on_shutdown(&mut tree);
+    assert!(host.on_close_request(&mut tree));
+    assert_eq!(host.app.log, ["session_end", "shutdown:SessionEnd"]);
+}
+
+#[test]
+fn approved_close_reports_reason_and_veto_keeps_shutdown_hook_pending() {
+    let (mut host, mut tree, dropped) = shutdown_order_app(false);
+
+    assert!(!host.on_close_request(&mut tree));
+    assert!(host.app.log.is_empty(), "否决关闭不得调用 on_shutdown");
+    assert!(wait_for_task_state(|| dropped.load(Ordering::SeqCst) == 0));
+
+    host.app.approve = true;
+    assert!(host.on_close_request(&mut tree));
+    assert!(
+        host.app.log.is_empty(),
+        "批准关闭只记录原因，不得在审批钩子里提前调用 on_shutdown"
+    );
+    assert!(wait_for_task_state(|| dropped.load(Ordering::SeqCst) == 0));
+
+    host.on_shutdown(&mut tree);
+    assert_eq!(host.app.log, ["shutdown:CloseApproved"]);
+    assert!(wait_for_task_state(|| dropped.load(Ordering::SeqCst) == 1));
+
+    host.on_shutdown(&mut tree);
+    assert_eq!(host.app.log, ["shutdown:CloseApproved"]);
+}
+
+#[test]
+fn forced_termination_shutdown_uses_forced_reason() {
+    let (mut host, mut tree, dropped) = shutdown_order_app(false);
+    host.on_shutdown(&mut tree);
+    assert_eq!(host.app.log, ["shutdown:ForcedOrAbort"]);
+    assert!(wait_for_task_state(|| dropped.load(Ordering::SeqCst) == 1));
+}
+
+#[test]
+fn dropping_app_host_notifies_shutdown_once_with_forced_reason() {
+    struct DropShutdownApp {
+        log: Rc<std::cell::RefCell<Vec<ShutdownReason>>>,
+    }
+
+    impl App for DropShutdownApp {
+        type Msg = ();
+
+        fn update(&mut self, _msg: (), _cx: &mut Cx<()>) {}
+
+        fn view(&self) -> Element<()> {
+            text("drop-shutdown")
+        }
+
+        fn on_shutdown(&mut self, _cx: &mut Cx<()>, reason: ShutdownReason) {
+            self.log.borrow_mut().push(reason);
+        }
+    }
+
+    let log = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (host, _tree) = AppHost::new(DropShutdownApp {
+        log: Rc::clone(&log),
+    });
+    drop(host);
+    assert_eq!(*log.borrow(), [ShutdownReason::ForcedOrAbort]);
+}
+
+struct GrabWidget {
+    id: String,
+    rect: Rect,
+    lost: Rc<Cell<u32>>,
+    moves: Rc<Cell<u32>>,
+}
+
+impl Widget for GrabWidget {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn measure(
+        &mut self,
+        _metrics: &dyn TextMetrics,
+        constraints: Constraints,
+        _cache: &mut LayoutCache,
+    ) -> Size {
+        constraints.constrain(Size::new(80.0, 40.0))
+    }
+
+    fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+        self.rect = rect;
+    }
+
+    fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        match event {
+            UiEvent::MouseDown { .. } => {
+                ctx.set_pointer_capture(self.id.clone());
+                EventResult::Handled
+            }
+            UiEvent::MouseMove { .. } => {
+                self.moves.set(self.moves.get() + 1);
+                EventResult::Handled
+            }
+            UiEvent::MouseUp { .. } => EventResult::Handled,
+            _ => EventResult::Ignored,
+        }
+    }
+
+    fn pointer_capture_lost(&mut self) {
+        self.lost.set(self.lost.get() + 1);
+    }
+
+    fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+}
+
+struct GrabApp {
+    lost: Rc<Cell<u32>>,
+    moves: Rc<Cell<u32>>,
+}
+
+impl App for GrabApp {
+    type Msg = ();
+
+    fn update(&mut self, _msg: (), _cx: &mut Cx<()>) {}
+
+    fn view(&self) -> Element<()> {
+        let lost = Rc::clone(&self.lost);
+        let moves = Rc::clone(&self.moves);
+        let grab = Element::custom(move |id| {
+            Box::new(GrabWidget {
+                id: id.to_string(),
+                rect: Rect::ZERO,
+                lost: Rc::clone(&lost),
+                moves: Rc::clone(&moves),
+            })
+        })
+        .id("grab")
+        .flex(FlexItem::width(80.0));
+        row(vec![grab, text("rest")])
+    }
+}
+
+#[test]
+fn deactivation_and_suspension_cancel_tree_pointer_capture() {
+    let lost = Rc::new(Cell::new(0));
+    let (mut host, mut tree) = AppHost::new(GrabApp {
+        lost: Rc::clone(&lost),
+        moves: Rc::new(Cell::new(0)),
+    });
+    tree.layout(Size::new(200.0, 100.0), &Metrics);
+
+    let grab = UiEvent::MouseDown {
+        pos: Pos::new(10.0, 10.0),
+        button: MouseButton::Left,
+        modifiers: Default::default(),
+    };
+    assert_eq!(tree.dispatch(&grab), EventResult::Handled);
+    assert!(tree.pointer_capture_loss_epoch().is_none());
+
+    host.on_lifecycle(&mut tree, LifecycleEvent::Deactivated);
+    assert_eq!(lost.get(), 1, "失活必须结束树内指针手势");
+
+    assert_eq!(tree.dispatch(&grab), EventResult::Handled);
+    host.on_lifecycle(&mut tree, LifecycleEvent::Suspended);
+    assert_eq!(lost.get(), 2, "挂起同样必须结束未完成的指针手势");
+
+    host.on_lifecycle(&mut tree, LifecycleEvent::Deactivated);
+    assert_eq!(lost.get(), 2, "没有活动捕获时重复失活不得重复通知");
+}
+
+#[test]
+fn rebuild_preserves_pointer_capture_by_stable_id() {
+    let lost = Rc::new(Cell::new(0));
+    let moves = Rc::new(Cell::new(0));
+    let (mut host, mut tree) = AppHost::new(GrabApp {
+        lost: Rc::clone(&lost),
+        moves: Rc::clone(&moves),
+    });
+    tree.layout(Size::new(200.0, 100.0), &Metrics);
+
+    let down = UiEvent::MouseDown {
+        pos: Pos::new(10.0, 10.0),
+        button: MouseButton::Left,
+        modifiers: Default::default(),
+    };
+    assert_eq!(tree.dispatch(&down), EventResult::Handled);
+
+    // 触发整树重建（`replace_root` + restore_state 路径）。
+    host.cx.request_redraw();
+    host.idle(&mut tree);
+    tree.layout(Size::new(200.0, 100.0), &Metrics);
+    assert_eq!(lost.get(), 0, "重建迁移捕获不得通知 lost");
+
+    // 指针已经移出控件矩形，但捕获仍应把 Move 交给重建后的同名控件。
+    let outside_move = UiEvent::MouseMove {
+        pos: Pos::new(150.0, 10.0),
+    };
+    assert_eq!(tree.dispatch(&outside_move), EventResult::Handled);
+    assert_eq!(moves.get(), 1, "新控件实例必须继承按稳定 id 迁移的捕获");
+
+    let up = UiEvent::MouseUp {
+        pos: Pos::new(150.0, 10.0),
+        button: MouseButton::Left,
+        modifiers: Default::default(),
+    };
+    assert_eq!(tree.dispatch(&up), EventResult::Handled);
+    assert_eq!(tree.dispatch(&outside_move), EventResult::Ignored);
+    assert_eq!(moves.get(), 1, "MouseUp 释放后越界移动不再交给旧捕获者");
+}
+
+/// 记录 `on_event` 收到的原始事件，并验证它不影响控件树分发。
+struct EventObserverApp {
+    seen: Rc<Cell<usize>>,
+    last_text: Rc<std::cell::RefCell<String>>,
+}
+
+impl App for EventObserverApp {
+    type Msg = ();
+
+    fn update(&mut self, _msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {}
+
+    fn view(&self) -> Element<Self::Msg> {
+        column(vec![text_input("hello", |_| ()).id("field")])
+    }
+
+    fn on_event(&mut self, event: &UiEvent, _cx: &mut Cx<Self::Msg>) -> EventResult {
+        self.seen.set(self.seen.get() + 1);
+        if let UiEvent::Text(text) = event {
+            self.last_text.replace(text.clone());
+        }
+        EventResult::Ignored
+    }
+}
+
+#[test]
+fn app_on_event_observes_raw_events_before_widget_dispatch() {
+    let seen = Rc::new(Cell::new(0));
+    let last_text = Rc::new(std::cell::RefCell::new(String::new()));
+    let (mut host, mut tree) = AppHost::new(EventObserverApp {
+        seen: Rc::clone(&seen),
+        last_text: Rc::clone(&last_text),
+    });
+    tree.layout(Size::new(240.0, 80.0), &Metrics);
+    tree.set_focus(Some("field".to_string()))
+        .expect("focus field");
+
+    let text = UiEvent::Text("x".to_string());
+    assert_eq!(host.event(&mut tree, &text), EventResult::Ignored);
+    assert_eq!(seen.get(), 1, "App::on_event 必须收到原始事件");
+    assert_eq!(&*last_text.borrow(), "x");
+
+    assert!(tree.dispatch(&text).is_handled(), "文本应被输入框消费");
+    assert_eq!(input_text(&mut tree, "field"), "hellox");
+    assert_eq!(
+        seen.get(),
+        1,
+        "直接调用 tree.dispatch 不应重复通知 Host 钩子"
+    );
+}
+
+struct EventHandlingApp {
+    calls: Rc<Cell<usize>>,
+}
+
+impl App for EventHandlingApp {
+    type Msg = ();
+
+    fn update(&mut self, _msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {}
+
+    fn view(&self) -> Element<Self::Msg> {
+        column(vec![text("body")])
+    }
+
+    fn on_event(&mut self, _event: &UiEvent, _cx: &mut Cx<Self::Msg>) -> EventResult {
+        self.calls.set(self.calls.get() + 1);
+        EventResult::Handled
+    }
+}
+
+#[test]
+fn app_on_event_handled_does_not_replace_widget_result() {
+    let calls = Rc::new(Cell::new(0));
+    let (mut host, mut tree) = AppHost::new(EventHandlingApp {
+        calls: Rc::clone(&calls),
+    });
+    tree.layout(Size::new(200.0, 80.0), &Metrics);
+
+    let tick = UiEvent::Tick;
+    assert_eq!(host.event(&mut tree, &tick), EventResult::Handled);
+    assert_eq!(calls.get(), 1);
+    assert_eq!(
+        tree.dispatch(&tick),
+        EventResult::Ignored,
+        "Host 的 Handled 只表示应用已观察，不改变控件树语义"
+    );
+}
+
+struct StateDrivenApp {
+    count: Option<State<u32>>,
+    builds: Rc<Cell<usize>>,
+}
+
+impl App for StateDrivenApp {
+    type Msg = ();
+
+    fn init(&mut self, cx: &mut Cx<Self::Msg>) {
+        self.count = Some(cx.use_state("count", 1u32));
+    }
+
+    fn update(&mut self, _msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {}
+
+    fn view(&self) -> Element<Self::Msg> {
+        self.builds.set(self.builds.get() + 1);
+        let count = self.count.as_ref().map(State::get).unwrap_or(0);
+        column(vec![text(format!("state={count}"))])
+    }
+}
+
+#[test]
+fn app_state_write_rebuilds_view_without_a_message() {
+    let builds = Rc::new(Cell::new(0));
+    let (mut host, mut tree) = AppHost::new(StateDrivenApp {
+        count: None,
+        builds: Rc::clone(&builds),
+    });
+    assert_eq!(label_text(&mut tree, "app/0"), "state=1");
+    let before = builds.get();
+
+    host.app.count.as_ref().expect("init created state").set(2);
+    assert_eq!(
+        builds.get(),
+        before,
+        "写入 State 本身不应同步重建，等下一次 idle"
+    );
+
+    host.idle(&mut tree);
+    assert_eq!(builds.get(), before + 1, "State 写入必须触发一次 view 重建");
+    assert_eq!(label_text(&mut tree, "app/0"), "state=2");
+
+    host.idle(&mut tree);
+    assert_eq!(builds.get(), before + 1, "无新变化时不得重复重建");
+}
+
+struct WindowEventApp {
+    seen: Rc<std::cell::RefCell<Vec<y901_runtime::WindowEvent>>>,
+    redraws: Rc<Cell<usize>>,
+}
+
+impl App for WindowEventApp {
+    type Msg = ();
+
+    fn update(&mut self, _msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {}
+
+    fn view(&self) -> Element<Self::Msg> {
+        column(vec![text("window")])
+    }
+
+    fn on_window_event(&mut self, event: y901_runtime::WindowEvent, cx: &mut Cx<Self::Msg>) {
+        self.seen.borrow_mut().push(event);
+        self.redraws.set(self.redraws.get() + 1);
+        cx.request_redraw();
+    }
+}
+
+#[test]
+fn app_host_forwards_window_events_to_app_hook() {
+    let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let redraws = Rc::new(Cell::new(0));
+    let (mut host, mut tree) = AppHost::new(WindowEventApp {
+        seen: Rc::clone(&seen),
+        redraws: Rc::clone(&redraws),
+    });
+    tree.layout(Size::new(200.0, 80.0), &Metrics);
+
+    host.on_window_event(
+        &mut tree,
+        y901_runtime::WindowEvent::StateChanged(y901_runtime::WindowState::Minimized),
+    );
+    host.on_window_event(&mut tree, y901_runtime::WindowEvent::ScaleChanged(1.25));
+
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            y901_runtime::WindowEvent::StateChanged(y901_runtime::WindowState::Minimized),
+            y901_runtime::WindowEvent::ScaleChanged(1.25),
+        ],
+        "窗口事件必须按平台顺序原样到达 App::on_window_event"
+    );
+    assert_eq!(redraws.get(), 2, "每次窗口事件都应允许应用请求重绘");
+
+    let rebuilds_before = redraws.get();
+    host.idle(&mut tree);
+    assert_eq!(
+        redraws.get(),
+        rebuilds_before,
+        "idle 只重建界面，不得重放窗口事件"
+    );
 }

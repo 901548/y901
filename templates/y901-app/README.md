@@ -100,13 +100,13 @@ cargo check --locked --target wasm32-unknown-unknown
 模板默认依赖如下：
 
 ```toml
-y901 = { path = "../../crates/y901", version = "0.14.0" }
+y901 = { path = "../../crates/y901", version = "0.15.0" }
 ```
 
 只有确认目标版本已经发布后，才把这一行换成对应的 crates.io 版本：
 
 ```toml
-y901 = "0.14.0"
+y901 = "0.15.0"
 ```
 
 `wasm-bindgen` 只用于 wasm 入口，继续保留在目标条件依赖中：

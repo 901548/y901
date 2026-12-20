@@ -96,6 +96,11 @@ pub struct ListView {
     prefix_dirty: bool,
 }
 
+/// 虚拟化列表的语义别名。
+///
+/// 与 [`ListView`] 完全等价：只渲染可见行窗口，不持有业务数据。
+pub type VirtualizedList = ListView;
+
 impl ListView {
     /// 无障碍名称（读屏器念的名字；空 = 不提供）。
     ///
@@ -1095,7 +1100,14 @@ impl Widget for ListView {
                 let was = self.hovered;
                 self.hovered = self.row_at(*pos);
                 if was != self.hovered {
-                    EventResult::Relayout
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            UiEvent::MouseLeave => {
+                if self.hovered.take().is_some() {
+                    EventResult::Redraw
                 } else {
                     EventResult::Ignored
                 }
@@ -1458,6 +1470,44 @@ mod tests {
             list.arranged_rows()
         );
         assert_eq!(list.children().len(), 0, "行不再是子节点（由回调画）");
+    }
+
+    #[test]
+    fn hover_move_requests_redraw_and_leave_clears_hover() {
+        let painted = Rc::new(Cell::new(0));
+        let mut list = big_list(painted);
+        layout_five_rows(&mut list);
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+
+        assert_eq!(
+            list.event(
+                &mut ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(10.0, 45.0),
+                }
+            ),
+            EventResult::Redraw,
+            "hover 只影响绘制，不应触发重新布局"
+        );
+        assert_eq!(
+            list.event(
+                &mut ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(10.0, 45.0),
+                }
+            ),
+            EventResult::Ignored,
+            "hover 未变化时不得重复标脏"
+        );
+        assert_eq!(
+            list.event(&mut ctx, &UiEvent::MouseLeave),
+            EventResult::Redraw,
+            "指针离开列表必须清除 hover"
+        );
+        assert_eq!(
+            list.event(&mut ctx, &UiEvent::MouseLeave),
+            EventResult::Ignored
+        );
     }
 
     #[test]

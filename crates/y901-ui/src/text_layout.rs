@@ -17,6 +17,7 @@ use crate::json::Json;
 use crate::proportional::ProportionalEngine;
 use crate::typography::{FontGeneration, TypographyStyle, TypographyStyleKey};
 use crate::widget::{TextCaret, TextDirection, TextGlyph, TextMetrics, TextRun};
+use crate::wrap::WrapMode;
 
 /// 行高策略。
 ///
@@ -71,6 +72,74 @@ pub enum LineBoxGeometry {
     Typography,
 }
 
+/// 控件级文本排版选项（对齐、首行缩进、段间距）。
+///
+/// 这些选项直接映射到 [`ProportionalEngine`] 的同名能力；默认值保持历史行为
+/// （左对齐、无缩进、无段间距）。缓存键包含全部字段，切换选项会正确 miss。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TextLayoutOptions {
+    /// 行内水平对齐。
+    pub align: TextAlign,
+    /// 每个段落首行的左缩进（逻辑像素，负数/非有限按 0）。
+    pub first_line_indent: f32,
+    /// 段与段之间的额外垂直间距（逻辑像素，负数/非有限按 0）。
+    pub paragraph_spacing: f32,
+    /// 段落基础方向；`Auto` 按 Unicode Bidi P2/P3 逐段判定（默认）。
+    pub direction: TextDirection,
+    /// 自动折行策略；默认 [`WrapMode::Word`]。
+    pub wrap_mode: WrapMode,
+}
+
+impl TextLayoutOptions {
+    /// 默认选项：左对齐、无缩进、无段间距。
+    pub const fn new() -> Self {
+        Self {
+            align: TextAlign::Left,
+            first_line_indent: 0.0,
+            paragraph_spacing: 0.0,
+            direction: TextDirection::Auto,
+            wrap_mode: WrapMode::Word,
+        }
+    }
+
+    /// 是否全部为默认值（用于跳过缓存键扩展）。
+    pub fn is_default(&self) -> bool {
+        *self == Self::new()
+    }
+
+    fn cache_key(&self) -> TextLayoutOptionsKey {
+        TextLayoutOptionsKey {
+            align: match self.align {
+                TextAlign::Left => 0,
+                TextAlign::Center => 1,
+                TextAlign::Right => 2,
+            },
+            first_line_indent: self.first_line_indent.to_bits(),
+            paragraph_spacing: self.paragraph_spacing.to_bits(),
+            direction: match self.direction {
+                TextDirection::Auto => 0,
+                TextDirection::Ltr => 1,
+                TextDirection::Rtl => 2,
+            },
+            wrap_mode: match self.wrap_mode {
+                WrapMode::Word => 0,
+                WrapMode::Character => 1,
+                WrapMode::NoWrap => 2,
+            },
+        }
+    }
+}
+
+/// [`TextLayoutOptions`] 的整数缓存键（避免 `f32` 不能 `Eq` 的问题）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TextLayoutOptionsKey {
+    align: u8,
+    first_line_indent: u32,
+    paragraph_spacing: u32,
+    direction: u8,
+    wrap_mode: u8,
+}
+
 /// 一段文本折行后的整体测量结果。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TextMeasurement {
@@ -82,6 +151,18 @@ pub struct TextMeasurement {
     pub line_count: usize,
     /// 第一行基线相对文本原点的 Y 偏移。
     pub first_baseline: f32,
+}
+
+/// 文本行在可用宽度内的水平对齐方式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextAlign {
+    /// 靠左（保持历史原点语义）。
+    #[default]
+    Left,
+    /// 居中；需要有限的正可用宽度。
+    Center,
+    /// 靠右；需要有限的正可用宽度。
+    Right,
 }
 
 /// 一个视觉行盒。
@@ -161,13 +242,14 @@ impl LaidOutText {
         bottom.is_finite().then_some(bottom)
     }
 
-    /// 单行的 layout bounds：`x ∈ [0, width]`，`y ∈ [top, top + height]`。
+    /// 单行的 layout bounds：`x ∈ [content_left, content_left + width]`，
+    /// `y ∈ [top, top + height]`。
     ///
     /// 这是行盒范围，不是 glyph ink bounds。
     pub fn line_layout_bounds(&self, index: usize) -> Option<Rect> {
         let line = self.lines.get(index)?;
         Some(Rect::new(
-            0.0,
+            line.content_left(),
             line.top,
             finite_non_negative(line.width),
             finite_non_negative(line.height),
@@ -253,6 +335,29 @@ impl LaidOutText {
 }
 
 impl LineBox {
+    /// 行内容在自身坐标系里的最左 X。
+    ///
+    /// 默认对齐返回 `0`；居中/右对齐时比例排版引擎会把 caret 与 glyph 的 X
+    /// 一起平移，因此无需添加字段即可恢复实际绘制起点。
+    pub fn content_left(&self) -> f32 {
+        let mut left = f32::INFINITY;
+        for caret in &self.carets {
+            if caret.x.is_finite() {
+                left = left.min(caret.x);
+            }
+        }
+        for glyph in &self.glyphs {
+            if glyph.x.is_finite() {
+                left = left.min(glyph.x);
+            }
+        }
+        if left.is_finite() {
+            left
+        } else {
+            0.0
+        }
+    }
+
     /// 把单个视觉行盒导出为稳定 JSON。
     ///
     /// `carets[].offset` 相对本行起点，`glyphs[].x/y` 相对行原点与基线；
@@ -406,6 +511,7 @@ struct TextLayoutCacheEntry {
     text: String,
     style: LayoutStyleKey,
     typography: Option<TypographyStyleKey>,
+    options: Option<TextLayoutOptionsKey>,
     width_bits: u32,
     scale_bits: u32,
     font_generation: FontGeneration,
@@ -461,7 +567,29 @@ impl TextLayoutCache {
         style: &TextStyle,
         max_width: f32,
     ) -> Arc<LaidOutText> {
-        self.layout_shared_inner(metrics, text, style, None, max_width)
+        self.layout_shared_inner(
+            metrics,
+            text,
+            style,
+            None,
+            TextLayoutOptions::new(),
+            max_width,
+        )
+    }
+
+    /// 返回带控件级排版选项的共享结果。
+    ///
+    /// 与 [`TextLayoutCache::layout_shared`] 的差别只有对齐/缩进/段间距：
+    /// 选项全为默认值时的输出与旧接口逐像素一致。
+    pub fn layout_shared_with_options<M: TextMetrics + ?Sized>(
+        &mut self,
+        metrics: &M,
+        text: &str,
+        style: &TextStyle,
+        options: TextLayoutOptions,
+        max_width: f32,
+    ) -> Arc<LaidOutText> {
+        self.layout_shared_inner(metrics, text, style, None, options, max_width)
     }
 
     /// 返回 Typography 样式下的共享排版结果。
@@ -480,7 +608,14 @@ impl TextLayoutCache {
         max_width: f32,
     ) -> Arc<LaidOutText> {
         let legacy_style = style.legacy_text_style();
-        self.layout_shared_inner(metrics, text, &legacy_style, Some(style), max_width)
+        self.layout_shared_inner(
+            metrics,
+            text,
+            &legacy_style,
+            Some(style),
+            TextLayoutOptions::new(),
+            max_width,
+        )
     }
 
     fn layout_shared_inner<M: TextMetrics + ?Sized>(
@@ -489,17 +624,20 @@ impl TextLayoutCache {
         text: &str,
         style: &TextStyle,
         typography_style: Option<&TypographyStyle>,
+        options: TextLayoutOptions,
         max_width: f32,
     ) -> Arc<LaidOutText> {
         let width = normalized_width(max_width);
         let style_key = LayoutStyleKey::from_style(style);
         let typography_key = typography_style.map(TypographyStyle::cache_key);
+        let options_key = (!options.is_default()).then(|| options.cache_key());
         let scale_bits = metrics.scale().to_bits();
         let font_generation = metrics.font_generation();
         if let Some(entry) = &self.entry {
             if entry.text == text
                 && entry.style == style_key
                 && entry.typography.as_ref() == typography_key.as_ref()
+                && entry.options == options_key
                 && entry.width_bits == width.to_bits()
                 && entry.scale_bits == scale_bits
                 && entry.font_generation == font_generation
@@ -514,11 +652,20 @@ impl TextLayoutCache {
                 .with_line_height(typography.line_height())
                 .with_typography_geometry();
         }
+        if !options.is_default() {
+            engine = engine
+                .with_align(options.align)
+                .with_first_line_indent(options.first_line_indent)
+                .with_paragraph_spacing(options.paragraph_spacing)
+                .with_direction(options.direction)
+                .with_wrap_mode(options.wrap_mode);
+        }
         let layout = engine.layout_shared(text, style, width);
         self.entry = Some(TextLayoutCacheEntry {
             text: text.to_string(),
             style: style_key,
             typography: typography_key,
+            options: options_key,
             width_bits: width.to_bits(),
             scale_bits,
             font_generation,
@@ -878,6 +1025,188 @@ fn finite_non_negative(value: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+/// 以布局坐标定义的矩形选区（两角）。
+///
+/// 这是矩形选区的**纯几何基础模型**：不绑定具体控件，也不直接持有文本。
+/// `anchor` 是开始拖拽的角，`focus` 是当前指针所在的角，顺序任意；所有查询
+/// 都会先规范化成轴对齐矩形。实际编辑调用方用 [`rectangular_selection_ranges`]
+/// 取得各行对应的字节区间，再交给 `TextBuffer` 或自己的多选区编辑器。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RectangularSelection {
+    /// 起点角（布局坐标）。
+    pub anchor: Pos,
+    /// 终点角（布局坐标）。
+    pub focus: Pos,
+}
+
+impl RectangularSelection {
+    /// 用两个布局坐标角构造矩形选区。
+    pub const fn new(anchor: Pos, focus: Pos) -> Self {
+        Self { anchor, focus }
+    }
+
+    /// 规范化后的轴对齐矩形（非有限坐标按 `0` 处理）。
+    pub fn bounds(self) -> Rect {
+        let ax = if self.anchor.x.is_finite() {
+            self.anchor.x
+        } else {
+            0.0
+        };
+        let ay = if self.anchor.y.is_finite() {
+            self.anchor.y
+        } else {
+            0.0
+        };
+        let fx = if self.focus.x.is_finite() {
+            self.focus.x
+        } else {
+            0.0
+        };
+        let fy = if self.focus.y.is_finite() {
+            self.focus.y
+        } else {
+            0.0
+        };
+        let x = ax.min(fx);
+        let y = ay.min(fy);
+        Rect::new(x, y, (ax - fx).abs(), (ay - fy).abs())
+    }
+}
+
+/// 矩形选区与各行盒相交的可见矩形。
+///
+/// 每个与选区纵向带相交的行盒至多产生一个矩形；矩形被裁剪到该行盒的
+/// `x ∈ [content_left, content_left + width]` 范围（居中/右对齐行会平移，
+/// 不能假设从 `0` 开始），因此不会凭空覆盖行外区域。空选区返回空列表。
+pub fn rectangular_selection_rects(
+    layout: &LaidOutText,
+    selection: RectangularSelection,
+) -> Vec<Rect> {
+    let bounds = selection.bounds();
+    if bounds.h <= 0.0 || bounds.w <= 0.0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for line in &layout.lines {
+        let top = line.top;
+        let bottom = line.top + line.height;
+        let y0 = bounds.y.max(top);
+        let y1 = bounds.bottom().min(bottom);
+        if y1 <= y0 {
+            continue;
+        }
+        let left = line.content_left();
+        let x0 = bounds.x.max(left);
+        let x1 = bounds.right().min(left + finite_non_negative(line.width));
+        if x1 <= x0 {
+            continue;
+        }
+        out.push(Rect::new(x0, y0, x1 - x0, y1 - y0));
+    }
+    out
+}
+
+/// 矩形选区覆盖到的原文 UTF-8 字节区间（按逻辑顺序、彼此不重叠）。
+///
+/// 以行盒的 caret 停靠点为准：一个簇的视觉跨度与矩形横向带正相交即视为
+/// 选中，跨度等于整簇，绝不切开字素簇。caret 列表不假定已经按逻辑偏移排序
+/// （混合 bidi 行可能由调用方按视觉顺序提供）；先按逻辑偏移稳定排序再去重，
+/// 每对相邻逻辑边界给出该簇的视觉跨度（`min..max`，兼容 RTL 递减 X）。
+/// 混合 bidi 行可能产生多个不连续区间；这些区间按逻辑字节升序返回，调用方
+/// 可逐个替换或高亮。
+pub fn rectangular_selection_ranges(
+    layout: &LaidOutText,
+    selection: RectangularSelection,
+) -> Vec<Range<usize>> {
+    let bounds = selection.bounds();
+    if bounds.h <= 0.0 || bounds.w <= 0.0 {
+        return Vec::new();
+    }
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for line in &layout.lines {
+        let top = line.top;
+        let bottom = line.top + line.height;
+        if bounds.bottom() <= top || bounds.y >= bottom {
+            continue;
+        }
+        let x0 = bounds.x;
+        let x1 = bounds.right();
+        let mut carets: Vec<TextCaret> = line
+            .carets
+            .iter()
+            .copied()
+            .filter(|caret| caret.x.is_finite())
+            .collect();
+        carets.sort_by_key(|caret| caret.offset);
+        carets.dedup_by_key(|caret| caret.offset);
+        let mut run_start: Option<usize> = None;
+        let mut run_end = 0usize;
+        for pair in carets.windows(2) {
+            let (left, right) = (pair[0], pair[1]);
+            let span_x0 = left.x.min(right.x);
+            let span_x1 = left.x.max(right.x);
+            let selected = span_x1 > x0 && span_x0 < x1;
+            let global_start = line.start.saturating_add(left.offset);
+            let global_end = line.start.saturating_add(right.offset);
+            if selected {
+                match run_start {
+                    Some(_) if run_end == global_start => run_end = global_end,
+                    Some(start) => {
+                        ranges.push(start..run_end);
+                        run_start = Some(global_start);
+                        run_end = global_end;
+                    }
+                    None => {
+                        run_start = Some(global_start);
+                        run_end = global_end;
+                    }
+                }
+            } else if let Some(start) = run_start.take() {
+                ranges.push(start..run_end);
+            }
+        }
+        if let Some(start) = run_start {
+            ranges.push(start..run_end);
+        }
+    }
+    ranges.sort_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if range.start >= range.end {
+            continue;
+        }
+        match merged.last_mut() {
+            Some(last) if last.end == range.start => last.end = range.end,
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+/// 选区变化（旧选区 → 新选区）需要重绘的脏矩形。
+///
+/// 旧选区与新选区都会进入绘制集合；先做几何并集，再向外扩到设备像素并
+/// 裁剪到 `clip`。这样半透明选区不会因重叠而重复混合，也不会漏掉被取消的
+/// 旧选区区域。
+pub fn selection_change_dirty_rects(
+    engine: &dyn TextLayoutEngine,
+    layout: &LaidOutText,
+    previous: Option<Range<usize>>,
+    current: Option<Range<usize>>,
+    clip: Rect,
+    scale: f32,
+) -> Vec<Rect> {
+    let mut rects = Vec::new();
+    if let Some(range) = previous {
+        rects.extend(engine.selection_rects(layout, range));
+    }
+    if let Some(range) = current {
+        rects.extend(engine.selection_rects(layout, range));
+    }
+    let paint = union_paint_rects(rects);
+    text_dirty_rects(layout, 0..0, None, &paint, &[], clip, scale)
 }
 
 /// 把任意矩形集合分解为几何并集上的互不重叠矩形。
@@ -1369,6 +1698,123 @@ mod tests {
     }
 
     #[test]
+    fn layout_options_are_part_of_the_cache_key() {
+        let metrics = mono();
+        let mut cache = TextLayoutCache::new();
+        let style = TextStyle::default();
+        let centered = TextLayoutOptions {
+            align: TextAlign::Center,
+            ..TextLayoutOptions::new()
+        };
+
+        let left = cache.layout_shared(&metrics, "abc", &style, 60.0);
+        let center = cache.layout_shared_with_options(&metrics, "abc", &style, centered, 60.0);
+        assert!(
+            !Arc::ptr_eq(&left, &center),
+            "对齐变化必须使缓存 miss，不能复用左对齐行盒"
+        );
+        assert_eq!(left.lines[0].content_left(), 0.0);
+        assert_eq!(
+            center.lines[0].content_left(),
+            15.0,
+            "30px 宽文本在 60px 容器里居中"
+        );
+
+        let again = cache.layout_shared_with_options(&metrics, "abc", &style, centered, 60.0);
+        assert!(Arc::ptr_eq(&center, &again), "相同选项必须命中");
+    }
+
+    #[test]
+    fn layout_options_indent_and_paragraph_spacing_reach_line_boxes() {
+        let metrics = mono();
+        let mut cache = TextLayoutCache::new();
+        let style = TextStyle::default();
+        let options = TextLayoutOptions {
+            align: TextAlign::Left,
+            first_line_indent: 12.0,
+            paragraph_spacing: 6.0,
+            ..TextLayoutOptions::new()
+        };
+        let layout = cache.layout_shared_with_options(&metrics, "abc\ndef", &style, options, 80.0);
+        assert_eq!(layout.lines.len(), 2);
+        assert_eq!(layout.lines[0].content_left(), 12.0, "首段首行缩进");
+        assert_eq!(layout.lines[1].content_left(), 12.0, "第二段首行也缩进");
+        assert_eq!(
+            layout.lines[1].top - layout.lines[0].top,
+            16.0 + 6.0,
+            "段间距必须进入行推进"
+        );
+    }
+
+    #[test]
+    fn layout_options_direction_and_wrap_mode_are_honored() {
+        let metrics = mono();
+        let mut cache = TextLayoutCache::new();
+        let style = TextStyle::default();
+
+        let rtl = TextLayoutOptions {
+            direction: TextDirection::Rtl,
+            ..TextLayoutOptions::new()
+        };
+        let rtl_layout = cache.layout_shared_with_options(&metrics, "abc", &style, rtl, 80.0);
+        assert_eq!(
+            rtl_layout.lines[0].direction,
+            TextDirection::Rtl,
+            "显式 RTL 段落方向必须进入行盒"
+        );
+
+        let word = TextLayoutOptions::new();
+        let word_layout = cache.layout_shared_with_options(&metrics, "ab cd", &style, word, 16.0);
+        assert!(
+            word_layout.lines.len() >= 2,
+            "默认 Word 模式必须按词折行：{word_layout:?}"
+        );
+
+        let no_wrap = TextLayoutOptions {
+            wrap_mode: WrapMode::NoWrap,
+            ..TextLayoutOptions::new()
+        };
+        let no_wrap_layout =
+            cache.layout_shared_with_options(&metrics, "ab cd", &style, no_wrap, 16.0);
+        assert_eq!(no_wrap_layout.lines.len(), 1, "NoWrap 不得自动折行");
+        assert_eq!(no_wrap_layout.lines[0].width, 50.0);
+    }
+
+    #[test]
+    fn layout_options_direction_and_wrap_mode_are_part_of_the_cache_key() {
+        let metrics = mono();
+        let mut cache = TextLayoutCache::new();
+        let style = TextStyle::default();
+        let word = TextLayoutOptions::new();
+        let character = TextLayoutOptions {
+            wrap_mode: WrapMode::Character,
+            ..TextLayoutOptions::new()
+        };
+        let word_layout = cache.layout_shared_with_options(&metrics, "ab cd", &style, word, 16.0);
+        let character_layout =
+            cache.layout_shared_with_options(&metrics, "ab cd", &style, character, 16.0);
+        assert!(
+            !Arc::ptr_eq(&word_layout, &character_layout),
+            "仅 wrap_mode 不同也必须 miss"
+        );
+
+        let ltr = TextLayoutOptions {
+            direction: TextDirection::Ltr,
+            ..TextLayoutOptions::new()
+        };
+        let rtl = TextLayoutOptions {
+            direction: TextDirection::Rtl,
+            ..TextLayoutOptions::new()
+        };
+        let ltr_layout = cache.layout_shared_with_options(&metrics, "abc", &style, ltr, 80.0);
+        let rtl_layout = cache.layout_shared_with_options(&metrics, "abc", &style, rtl, 80.0);
+        assert!(
+            !Arc::ptr_eq(&ltr_layout, &rtl_layout),
+            "仅 direction 不同也必须 miss"
+        );
+    }
+
+    #[test]
     fn typography_cache_invalidates_on_weight_and_style_but_not_repeated_style() {
         use std::cell::Cell;
 
@@ -1737,5 +2183,170 @@ mod tests {
             text_dirty_rects(&layout, 0..1, None, &[], &[], clip, 1.0).len(),
             1
         );
+    }
+
+    #[test]
+    fn rectangular_selection_rects_and_ranges_cross_lines() {
+        let carets = (0..=4)
+            .map(|index| TextCaret {
+                offset: index,
+                x: index as f32 * 10.0,
+            })
+            .collect::<Vec<_>>();
+        let line = |top: f32, start: usize| LineBox {
+            start,
+            end: start + 4,
+            top,
+            width: 40.0,
+            height: 10.0,
+            baseline: top + 8.0,
+            carets: carets.clone(),
+            glyphs: Vec::new(),
+            direction: TextDirection::Ltr,
+            runs: Vec::new(),
+        };
+        let layout = LaidOutText {
+            lines: vec![line(0.0, 0), line(10.0, 5), line(20.0, 10)],
+            size: Size::new(40.0, 30.0),
+            max_width: 40.0,
+            text_len: 14,
+        };
+        let selection = RectangularSelection::new(Pos::new(30.0, 25.0), Pos::new(10.0, 5.0));
+        assert_eq!(
+            selection.bounds(),
+            Rect::new(10.0, 5.0, 20.0, 20.0),
+            "两角顺序任意，bounds 必须先规范化"
+        );
+        assert_eq!(
+            rectangular_selection_rects(&layout, selection),
+            vec![
+                Rect::new(10.0, 5.0, 20.0, 5.0),
+                Rect::new(10.0, 10.0, 20.0, 10.0),
+                Rect::new(10.0, 20.0, 20.0, 5.0),
+            ]
+        );
+        assert_eq!(
+            rectangular_selection_ranges(&layout, selection),
+            vec![1..3, 6..8, 11..13],
+            "矩形列带必须精确映射为每行对应的整簇字节区间"
+        );
+
+        // 零宽/零高选区不产生任何高亮或文本范围。
+        let empty = RectangularSelection::new(Pos::new(10.0, 5.0), Pos::new(10.0, 20.0));
+        assert!(rectangular_selection_rects(&layout, empty).is_empty());
+        assert!(rectangular_selection_ranges(&layout, empty).is_empty());
+    }
+
+    #[test]
+    fn rectangular_selection_rects_clip_to_shifted_content_left() {
+        let line = LineBox {
+            start: 0,
+            end: 4,
+            top: 0.0,
+            width: 40.0,
+            height: 10.0,
+            baseline: 8.0,
+            carets: vec![
+                TextCaret { offset: 0, x: 60.0 },
+                TextCaret {
+                    offset: 4,
+                    x: 100.0,
+                },
+            ],
+            glyphs: Vec::new(),
+            direction: TextDirection::Ltr,
+            runs: Vec::new(),
+        };
+        let layout = geometry_layout(vec![line], 10.0, 4);
+
+        let inside = RectangularSelection::new(Pos::new(50.0, 0.0), Pos::new(80.0, 10.0));
+        assert_eq!(
+            rectangular_selection_rects(&layout, inside),
+            vec![Rect::new(60.0, 0.0, 20.0, 10.0)],
+            "居中/右对齐行必须从 content_left 起裁剪，不能当作 x=0 起"
+        );
+
+        let outside = RectangularSelection::new(Pos::new(110.0, 0.0), Pos::new(130.0, 10.0));
+        assert!(
+            rectangular_selection_rects(&layout, outside).is_empty(),
+            "行右边缘之外不得凭空出现选区矩形"
+        );
+    }
+
+    #[test]
+    fn rectangular_selection_ranges_accept_visual_order_carets_and_rtl_spans() {
+        // 纯 RTL 行的视觉停靠点按逻辑偏移降序到达；必须以逻辑偏移排序后再配对。
+        let line = LineBox {
+            start: 0,
+            end: 4,
+            top: 0.0,
+            width: 40.0,
+            height: 10.0,
+            baseline: 8.0,
+            carets: vec![
+                TextCaret { offset: 4, x: 10.0 },
+                TextCaret { offset: 2, x: 30.0 },
+                TextCaret { offset: 0, x: 50.0 },
+            ],
+            glyphs: Vec::new(),
+            direction: TextDirection::Rtl,
+            runs: Vec::new(),
+        };
+        let layout = geometry_layout(vec![line], 10.0, 4);
+
+        let choose_first = RectangularSelection::new(Pos::new(35.0, 0.0), Pos::new(45.0, 10.0));
+        assert_eq!(
+            rectangular_selection_ranges(&layout, choose_first),
+            vec![0..2],
+            "RTL 递减 X 的簇必须按逻辑偏移给出精确字节区间"
+        );
+
+        let choose_second = RectangularSelection::new(Pos::new(5.0, 0.0), Pos::new(20.0, 10.0));
+        assert_eq!(
+            rectangular_selection_ranges(&layout, choose_second),
+            vec![2..4]
+        );
+
+        let boundary_only = RectangularSelection::new(Pos::new(30.0, 0.0), Pos::new(40.0, 10.0));
+        assert_eq!(
+            rectangular_selection_ranges(&layout, boundary_only),
+            vec![0..2],
+            "半开区间 [30,40) 不得同时命中在 x=30 结束的前一个簇"
+        );
+
+        let both = RectangularSelection::new(Pos::new(25.0, 0.0), Pos::new(35.0, 10.0));
+        assert_eq!(
+            rectangular_selection_ranges(&layout, both),
+            vec![0..4],
+            "相邻逻辑簇同时命中时合并为一个连续区间"
+        );
+    }
+
+    #[test]
+    fn selection_change_dirty_rects_cover_old_and_new_selection() {
+        let metrics = mono();
+        let engine = ProportionalEngine::new(&metrics);
+        let layout = engine.layout("abcd\nefgh", &TextStyle::default(), 100.0);
+        let clip = Rect::new(0.0, 0.0, 50.0, 40.0);
+        let dirty =
+            selection_change_dirty_rects(&engine, &layout, Some(0..2), Some(5..7), clip, 1.0);
+
+        let covers = |target: Rect| dirty.iter().any(|rect| rect.contains_rect(target));
+        assert!(covers(Rect::new(0.0, 0.0, 20.0, 16.0)), "旧选区必须重绘");
+        assert!(
+            covers(Rect::new(0.0, 16.0, 20.0, 16.0)),
+            "新选区必须重绘：{dirty:?}"
+        );
+        assert_eq!(
+            dirty,
+            vec![Rect::new(0.0, 0.0, 20.0, 32.0)],
+            "同列的旧/新选区几何并集应合并为单一非重叠矩形"
+        );
+
+        // 取消选区（新为 None）仍必须擦掉旧选区。
+        let cleared = selection_change_dirty_rects(&engine, &layout, Some(0..2), None, clip, 1.0);
+        assert!(cleared
+            .iter()
+            .any(|rect| rect.contains_rect(Rect::new(0.0, 0.0, 20.0, 16.0))));
     }
 }

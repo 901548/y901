@@ -12,7 +12,10 @@
   版本一致的 wasm-bindgen CLI。显式 `$env:WASM_BINDGEN` 版本不符会硬失败；
   自动发现也只会选择版本精确匹配的候选。
 
-  体积门禁：只有 `-Profile release` 执行 release bundle hard budget。
+  体积门禁：只有 `-Profile release` 执行 release bundle hard budget：
+  www/pkg ≤ 1.5 MiB、www/pkg-a11y ≤ 1.75 MiB、www/pkg-shaping ≤ 2.25 MiB、
+  www/pkg-webgl ≤ 1.5 MiB。超限硬失败；`-DevTools` 不得与 `-Profile release`
+  组合，避免调试导出混入发布产物。
   默认 `dev` 仅用于本地调试；它会报告实际大小并明确打印
   `SKIP_RELEASE_BUDGET` 警告，不能作为发布证据。
 
@@ -49,6 +52,18 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
+
+if ($Profile -eq 'release' -and $DevTools) {
+    throw "不能用 -Profile release 搭配 -DevTools：调试导出只能存在于 dev/测试构建中。"
+}
+
+# 实测值（Rust 1.92 / opt-level=z / 去除 name+producers 段）与 20-30% 回归余量。
+$releaseSizeBudgets = [ordered]@{
+    'www/pkg'        = 1.5 * 1MB
+    'www/pkg-a11y'   = 1.75 * 1MB
+    'www/pkg-shaping' = 2.25 * 1MB
+    'www/pkg-webgl'  = 1.5 * 1MB
+}
 
 # Browser bundles compete on download size, not native release throughput.
 # Keep native release at its default optimization while making every wasm
@@ -405,10 +420,36 @@ if ($EditableMirror) { $bundleSizes += "www/pkg-a11y-editable=$editableSize" }
 if ($Shaping) { $bundleSizes += "www/pkg-shaping=$shapingSize" }
 if ($WebGl) { $bundleSizes += "www/pkg-webgl=$webglSize" }
 
-if ($Profile -eq 'release' -and $DevTools) {
-    Write-Output '[web-build] WARNING: -DevTools 构建包含 Web 调试导出，不能作为发布产物。'
-}
 Write-Output ("[web-build] bundle 大小：{0}" -f ($bundleSizes -join '; '))
+
+if ($Profile -eq 'release') {
+    $builtBundles = [ordered]@{ 'www/pkg' = $size }
+    if ($A11y) { $builtBundles['www/pkg-a11y'] = $a11ySize }
+    if ($Shaping) { $builtBundles['www/pkg-shaping'] = $shapingSize }
+    if ($WebGl) { $builtBundles['www/pkg-webgl'] = $webglSize }
+
+    $budgetViolations = @()
+    foreach ($bundle in $builtBundles.Keys) {
+        if (-not $releaseSizeBudgets.Contains($bundle)) { continue }
+        $limit = [int64]$releaseSizeBudgets[$bundle]
+        $actual = [int64]$builtBundles[$bundle]
+        Write-Output ("[web-build] budget {0}: {1:N0} / {2:N0} B" -f $bundle, $actual, $limit)
+        if ($actual -gt $limit) {
+            $budgetViolations += ("{0}: {1:N0} B > {2:N0} B" -f $bundle, $actual, $limit)
+        }
+    }
+    if ($EditableMirror) {
+        Write-Output '[web-build] NOTE: www/pkg-a11y-editable 为实验性包，不在 release 预算矩阵内'
+    }
+    if ($budgetViolations.Count -gt 0) {
+        throw ("release wasm 体积超预算：{0}" -f ($budgetViolations -join '; '))
+    }
+    Write-Output '[web-build] release 体积门禁通过'
+}
+else {
+    Write-Output '[web-build] SKIP_RELEASE_BUDGET: dev 构建仅报告大小，不能作为发布证据'
+}
+
 Write-Output '页面入口：www/index.html（刷新浏览器即可，注意 index.html 里的 ?v= 缓存参数）'
 if ($A11y) {
     Write-Output '无障碍入口：www/a11y-form.html'

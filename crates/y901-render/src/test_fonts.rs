@@ -16,6 +16,17 @@ pub(crate) const TRADITIONAL_CHINESE: &[u8] =
     include_bytes!("../testdata/fonts/NotoSansTC-test.ttf");
 pub(crate) const EMOJI_SEQUENCES: &[u8] =
     include_bytes!("../testdata/fonts/NotoEmojiSequences-test.ttf");
+pub(crate) const ARABIC_MEEM: &[u8] =
+    include_bytes!("../testdata/fonts/DejaVuSansArabicMeem-test.ttf");
+pub(crate) const ARABIC_RA: &[u8] = include_bytes!("../testdata/fonts/DejaVuSansArabicRa-test.ttf");
+pub(crate) const DEVANAGARI_KA: &[u8] =
+    include_bytes!("../testdata/fonts/NotoSansDevanagariKa-test.ttf");
+pub(crate) const EMOJI_FAMILY_NO_ZWJ: &[u8] =
+    include_bytes!("../testdata/fonts/NotoEmojiFamilyNoZwj-test.ttf");
+/// Two-face TrueType collection built from `DejaVuSans.ttf` (face 0) and
+/// `DejaVuSansMono.ttf` (face 1).  The collection header and table directory
+/// feed the same `ttf_parser`/`rustybuzz` collection path used for OTC fonts.
+pub(crate) const COLLECTION: &[u8] = include_bytes!("../testdata/fonts/DejaVu-test.ttc");
 
 pub(crate) fn latin() -> Vec<u8> {
     LATIN.to_vec()
@@ -51,6 +62,26 @@ pub(crate) fn traditional_chinese() -> Vec<u8> {
 
 pub(crate) fn emoji_sequences() -> Vec<u8> {
     EMOJI_SEQUENCES.to_vec()
+}
+
+pub(crate) fn arabic_meem() -> Vec<u8> {
+    ARABIC_MEEM.to_vec()
+}
+
+pub(crate) fn arabic_ra() -> Vec<u8> {
+    ARABIC_RA.to_vec()
+}
+
+pub(crate) fn devanagari_ka() -> Vec<u8> {
+    DEVANAGARI_KA.to_vec()
+}
+
+pub(crate) fn emoji_family_no_zwj() -> Vec<u8> {
+    EMOJI_FAMILY_NO_ZWJ.to_vec()
+}
+
+pub(crate) fn collection() -> Vec<u8> {
+    COLLECTION.to_vec()
 }
 
 pub(crate) fn fixture_dir() -> PathBuf {
@@ -93,7 +124,7 @@ mod tests {
             );
             checked += 1;
         }
-        assert_eq!(checked, 9, "SHA256SUMS must cover all font payloads");
+        assert_eq!(checked, 14, "SHA256SUMS must cover all font payloads");
     }
 
     #[test]
@@ -197,5 +228,67 @@ mod tests {
                 ch as u32
             );
         }
+
+        assert_eq!(
+            ttf_parser::fonts_in_collection(COLLECTION),
+            Some(2),
+            "DejaVu-test.ttc must be a two-face collection"
+        );
+        let face_zero = ttf_parser::Face::parse(COLLECTION, 0).expect("TTC face 0");
+        let face_one = ttf_parser::Face::parse(COLLECTION, 1).expect("TTC face 1");
+        assert!(face_zero.glyph_index('A').is_some());
+        assert!(face_one.glyph_index('A').is_some());
+        assert_ne!(
+            face_zero.glyph_hor_advance(face_zero.glyph_index('A').expect("A")),
+            face_one.glyph_hor_advance(face_one.glyph_index('A').expect("A")),
+            "face 0 (Sans) and face 1 (Mono) must be distinct outlines/metrics"
+        );
+        assert!(ttf_parser::Face::parse(COLLECTION, 2).is_err());
+
+        let arabic_meem =
+            ttf_parser::Face::parse(ARABIC_MEEM, 0).expect("parse Arabic meem subset");
+        assert!(arabic_meem.glyph_index('\u{0645}').is_some());
+        for ch in ['\u{0631}', '\u{062D}', '\u{0628}', '\u{0627}', 'A'] {
+            assert!(
+                arabic_meem.glyph_index(ch).is_none(),
+                "Arabic meem subset must not cover U+{:04X}",
+                ch as u32
+            );
+        }
+
+        let arabic_ra = ttf_parser::Face::parse(ARABIC_RA, 0).expect("parse Arabic ra subset");
+        assert!(arabic_ra.glyph_index('\u{0631}').is_some());
+        for ch in ['\u{0645}', 'A'] {
+            assert!(
+                arabic_ra.glyph_index(ch).is_none(),
+                "Arabic ra subset must not cover U+{:04X}",
+                ch as u32
+            );
+        }
+
+        let devanagari_ka =
+            ttf_parser::Face::parse(DEVANAGARI_KA, 0).expect("parse Devanagari ka subset");
+        assert!(devanagari_ka.glyph_index('क').is_some());
+        for ch in ['ष', 'ा', 'ि', '्', 'ं', 'A'] {
+            assert!(
+                devanagari_ka.glyph_index(ch).is_none(),
+                "Devanagari ka subset must not cover U+{:04X}",
+                ch as u32
+            );
+        }
+
+        let emoji_no_zwj =
+            ttf_parser::Face::parse(EMOJI_FAMILY_NO_ZWJ, 0).expect("parse family no-ZWJ subset");
+        for ch in ['\u{1F468}', '\u{1F469}', '\u{1F467}', '\u{1F466}'] {
+            assert!(
+                emoji_no_zwj.glyph_index(ch).is_some(),
+                "family subset must cover U+{:04X}",
+                ch as u32
+            );
+        }
+        assert!(
+            emoji_no_zwj.glyph_index('\u{200D}').is_none(),
+            "family subset intentionally omits ZWJ so sequence shaping fails"
+        );
     }
 }

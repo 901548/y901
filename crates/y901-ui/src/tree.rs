@@ -9,7 +9,9 @@ use std::sync::Arc;
 use crate::fasthash::{fast_map, FastMap};
 use web_time::{Duration, Instant};
 
-use crate::event::{EventPhase, MouseButton, PointerCapture};
+use crate::event::{
+    DispatchOutcome, EventPhase, FocusSource, MouseButton, PointerCapture, PointerId, PointerKind,
+};
 use crate::event::{EventResult, UiEvent};
 use crate::geometry::{Pos, Rect, Size};
 use crate::widget::{
@@ -592,6 +594,17 @@ struct CaptureState {
     target: String,
     path: Vec<usize>,
     button: Option<MouseButton>,
+    pointer: PointerId,
+    kind: PointerKind,
+}
+
+/// 非模态浮层点外关闭后的一次"吞掉配对抬起"守卫。
+///
+/// 按指针身份区分：额外的触摸指针不会误吞鼠标的配对抬起。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DismissGuard {
+    pointer: PointerId,
+    button: MouseButton,
 }
 
 /// 平台尚未确认的一次失效捕获。
@@ -603,6 +616,30 @@ struct PendingPointerCaptureLoss {
     epoch: u64,
     owner: CaptureOwner,
     target: String,
+}
+
+/// 一个显式焦点作用域。
+///
+/// 作用域把 Tab 遍历与 `set_focus` 限制在 `root_id` 对应的主树子树内；
+/// 进入时记录当时的焦点，退出时尽量恢复。`root` 只是 `root_id` 的路径缓存，
+/// 结构变化后会按 id 重新解析。
+#[derive(Clone, Debug)]
+struct FocusScope {
+    name: String,
+    root_id: String,
+    root: Vec<usize>,
+    previous_focus: Option<String>,
+}
+
+/// 一次控件间拖放会话。
+///
+/// 只保存**身份与载荷**；指针位置来自事件，目标由每次移动重新命中。
+/// 会话不拥有指针捕获——源控件仍自行捕获指针，树只在会话结束时清理状态。
+struct DragSession {
+    pointer: PointerId,
+    payload: crate::event::DragPayload,
+    source: String,
+    target: Option<String>,
 }
 
 impl Popup {
@@ -971,20 +1008,37 @@ pub struct UiTree {
     command_generation: u64,
     /// 布局记忆化 + 脏传播。
     cache: crate::layout::LayoutCache,
+    /// 上一轮布局使用的度量身份（DPI 缩放 + 字体代次）。
+    ///
+    /// 视口不变但缩放/字体变化时，旧布局缓存不能继续命中；同时整棵树
+    /// 的绘制结果都失效，必须整窗重绘。`None` = 尚未布局过。
+    layout_metric_identity: Option<crate::layout::MetricIdentity>,
     /// 本帧待重绘区域。
     dirty: DirtyRegion,
     /// 框架统一维护的悬停节点。
     hovered: Option<String>,
-    /// 指针捕获：owner 决定路径相对主树还是浮层。
-    capture: Option<CaptureState>,
+    /// 指针捕获表：每个指针至多一条；owner 决定路径相对主树还是浮层。
+    captures: Vec<CaptureState>,
+    /// 活动中的控件间拖放会话（至多一个）。
+    drag: Option<DragSession>,
+    /// 最近一次位置事件的客户区坐标（拖放会话建立时用来派发 `DragStart`）。
+    pointer_pos: Option<Pos>,
     /// 非模态浮层点外关闭后，吞掉配对 MouseUp，避免穿透背景。
-    dismiss_guard: Option<MouseButton>,
+    dismiss_guards: Vec<DismissGuard>,
     /// 当前按住按钮；捕获请求发生在 MouseDown 时用它记录按钮。
     pointer_button: Option<MouseButton>,
+    /// 当前焦点的来源（键盘/指针/程序化）；无焦点时为 `None`。
+    focus_source: Option<FocusSource>,
+    /// 当前焦点是否应显示焦点环（`:focus-visible`）。
+    focus_visible: bool,
+    /// 最近一次事件派发是否有处理器取消了默认动作。
+    last_dispatch_default_prevented: bool,
     /// 绘制/命中顺序（按层稳定排序）。
     paint_order: Vec<PaintEntry>,
     /// 最上层 Modal 的路径（焦点作用域 + 点击吞噬判定）。
     modal_root: Option<Vec<usize>>,
+    /// 显式焦点作用域栈（最内层在末尾）。Modal 存在时 Modal 优先。
+    focus_scopes: Vec<FocusScope>,
     /// 焦点节点路径缓存（键盘事件零分配）。
     focus_path: Option<Vec<usize>>,
     /// 复用的事件路径缓冲，避免每次鼠标移动都分配。
@@ -1007,7 +1061,7 @@ pub struct UiTree {
     deferred_popup_requests: Vec<crate::widget::PopupRequest>,
     /// 避免延迟浮层操作在嵌套焦点事务中递归重入。
     flushing_popup_ops: bool,
-    /// Tab 遍历顺序（前序、只含 focusable，受 Modal 作用域限制）。
+    /// Tab 遍历顺序（前序、只含 focusable，受 Modal 与显式焦点作用域限制）。
     focus_order: Vec<Vec<usize>>,
     /// Tab 到边界时是否回绕。默认 `true`；Web 安装时置 `false`。
     tab_wrap: bool,
@@ -1412,14 +1466,21 @@ impl UiTree {
             pending: Vec::new(),
             command_generation: 0,
             cache: crate::layout::LayoutCache::new(),
+            layout_metric_identity: None,
             // 首帧必须整窗绘制
             dirty: DirtyRegion::full(),
             hovered: None,
-            capture: None,
-            dismiss_guard: None,
+            captures: Vec::new(),
+            drag: None,
+            pointer_pos: None,
+            dismiss_guards: Vec::new(),
             pointer_button: None,
+            focus_source: None,
+            focus_visible: true,
+            last_dispatch_default_prevented: false,
             paint_order: Vec::new(),
             modal_root: None,
+            focus_scopes: Vec::new(),
             focus_path: None,
             path_buf: Vec::new(),
             target_buf: String::new(),
@@ -1589,26 +1650,23 @@ impl UiTree {
     /// 会制造新冲突的子树。初始根树和 `root_mut()` 可以绕过这些入口，
     /// 因此开发者诊断面板可调用本方法检查现有冲突。
     pub fn duplicate_ids(&self) -> Vec<String> {
-        fn walk(
-            node: &dyn Widget,
-            seen: &mut std::collections::HashSet<String>,
-            out: &mut Vec<String>,
-        ) {
-            let id = node.id();
-            if !seen.insert(id.to_string()) && !out.iter().any(|known| known == id) {
-                out.push(id.to_string());
-            }
-            for child in node.children() {
-                walk(child.as_ref(), seen, out);
-            }
-        }
-
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
-        walk(self.root.as_ref(), &mut seen, &mut out);
+        collect_duplicate_ids(self.root.as_ref(), &mut seen, &mut out);
         for popup in &self.popups {
-            walk(popup.widget.as_ref(), &mut seen, &mut out);
+            collect_duplicate_ids(popup.widget.as_ref(), &mut seen, &mut out);
         }
+        out
+    }
+
+    /// 只检查一棵尚未挂载的控件子树的重复 id。
+    ///
+    /// 用途：`AppHost` 在 `replace_root` 之前预检新树，避免重复 id panic
+    /// 时旧树已经被卸载。顺序按首次发现，结果稳定。
+    pub fn duplicate_ids_in(root: &dyn Widget) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        collect_duplicate_ids(root, &mut seen, &mut out);
         out
     }
 
@@ -1690,10 +1748,10 @@ impl UiTree {
     /// 浮层内部的可聚焦控件 id（前序，与树内 `rebuild_focus_order` 同一契约）。
     fn popup_focus_ids(popup: &Popup) -> Vec<String> {
         fn walk(node: &dyn Widget, out: &mut Vec<String>) {
-            if !node.is_open() {
+            if !node.is_open() || node.is_disabled() {
                 return;
             }
-            if node.focusable() && !node.is_disabled() {
+            if node.focusable() {
                 out.push(node.id().to_string());
             }
             for c in node.children() {
@@ -1708,11 +1766,10 @@ impl UiTree {
     /// 浮层内是否至少有一个打开且可聚焦的控件。
     fn popup_wants_focus(popup: &Popup) -> bool {
         fn walk(node: &dyn Widget) -> bool {
-            if !node.is_open() {
+            if !node.is_open() || node.is_disabled() {
                 return false;
             }
-            (node.focusable() && !node.is_disabled())
-                || node.children().iter().any(|child| walk(child.as_ref()))
+            node.focusable() || node.children().iter().any(|child| walk(child.as_ref()))
         }
         walk(popup.widget.as_ref())
     }
@@ -1726,16 +1783,18 @@ impl UiTree {
         if !path_is_open_in(root, &path) {
             return false;
         }
-        node_at_path_in(root, &path).is_some_and(|node| node.focusable() && !node.is_disabled())
+        if path_has_disabled(root, &path) {
+            return false;
+        }
+        node_at_path_in(root, &path).is_some_and(|node| node.focusable())
     }
 
     /// 主树或浮层里的 id 当前是否可作为焦点目标。
     fn target_is_focusable(&self, id: &str) -> bool {
         if let Some(path) = self.find_path(id) {
             return path_is_open_in(self.root.as_ref(), &path)
-                && self
-                    .node_at_ref(&path)
-                    .is_some_and(|node| node.focusable() && !node.is_disabled());
+                && !path_has_disabled(self.root.as_ref(), &path)
+                && self.node_at_ref(&path).is_some_and(|node| node.focusable());
         }
         self.popup_index_of(id)
             .is_some_and(|index| Self::popup_target_is_focusable(&self.popups[index], id))
@@ -1750,7 +1809,7 @@ impl UiTree {
 
     /// 不进入浮层栈的背景焦点候选；用于 `prev_focus` 失效后的安全重接。
     fn first_background_focus_target(&self) -> Option<String> {
-        let scope = self.modal_root.clone().unwrap_or_default();
+        let scope = self.active_focus_scope_path().unwrap_or_default();
         self.focusable_ids_in_scope(&scope).into_iter().next()
     }
 
@@ -1798,14 +1857,22 @@ impl UiTree {
     }
 
     /// 解析一次捕获请求。主树优先，其次才是打开中的浮层。
-    fn resolve_capture(&self, id: &str) -> Option<CaptureState> {
+    fn resolve_capture(
+        &self,
+        id: &str,
+        pointer: PointerId,
+        kind: PointerKind,
+        button: Option<MouseButton>,
+    ) -> Option<CaptureState> {
         if let Some(path) = self.find_path(id) {
             if path_is_open_in(self.root.as_ref(), &path) {
                 return Some(CaptureState {
                     owner: CaptureOwner::Main,
                     target: id.to_string(),
                     path,
-                    button: self.pointer_button,
+                    button,
+                    pointer,
+                    kind,
                 });
             }
             return None;
@@ -1821,8 +1888,31 @@ impl UiTree {
             owner: CaptureOwner::Popup(popup.id.clone()),
             target: id.to_string(),
             path,
-            button: self.pointer_button,
+            button,
+            pointer,
+            kind,
         })
+    }
+
+    /// 某个指针当前的捕获。
+    fn capture_for(&self, pointer: PointerId) -> Option<&CaptureState> {
+        self.captures.iter().find(|cap| cap.pointer == pointer)
+    }
+
+    /// 原生浮层栈等消费者只关心"当前主导指针"时的捕获视图。
+    ///
+    /// 鼠标优先；没有鼠标捕获时回退到第一条（最早建立的）指针捕获。
+    fn primary_capture(&self) -> Option<&CaptureState> {
+        self.capture_for(PointerId::MOUSE)
+            .or_else(|| self.captures.first())
+    }
+
+    fn set_capture(&mut self, cap: CaptureState) {
+        if let Some(slot) = self.captures.iter_mut().find(|c| c.pointer == cap.pointer) {
+            *slot = cap;
+        } else {
+            self.captures.push(cap);
+        }
     }
 
     /// 捕获是否仍有效。路径和 id 必须同时匹配，防止布局增删后指向邻居。
@@ -1838,6 +1928,7 @@ impl UiTree {
                     }
                 }
                 path_is_open_in(self.root.as_ref(), &cap.path)
+                    && !path_has_disabled(self.root.as_ref(), &cap.path)
                     && node_at_path_in(self.root.as_ref(), &cap.path)
                         .is_some_and(|node| node.id() == cap.target)
             }
@@ -1861,23 +1952,20 @@ impl UiTree {
                 }
                 let popup = &self.popups[index];
                 path_is_open_in(popup.widget.as_ref(), &cap.path)
+                    && !path_has_disabled(popup.widget.as_ref(), &cap.path)
                     && node_at_path_in(popup.widget.as_ref(), &cap.path)
                         .is_some_and(|node| node.id() == cap.target)
             }
         }
     }
 
-    /// 清空捕获，不通知控件。用于正常 MouseUp/显式 release。
-    fn clear_pointer_capture(&mut self) {
-        self.capture = None;
+    /// 清空某个指针的捕获，不通知控件。用于正常抬起/显式释放。
+    fn clear_pointer_capture_for(&mut self, pointer: PointerId) {
+        self.captures.retain(|cap| cap.pointer != pointer);
     }
 
-    /// 清空捕获并通知仍存活的目标：关闭浮层、卸载节点、非法捕获回收都走这里。
-    fn clear_pointer_capture_lost(&mut self) {
-        self.pending_pointer_capture_loss = None;
-        let Some(cap) = self.capture.take() else {
-            return;
-        };
+    /// 对单个捕获调用仍存活目标的 `pointer_capture_lost`。
+    fn notify_capture_lost_in(&mut self, cap: &CaptureState) {
         match &cap.owner {
             CaptureOwner::Main => {
                 if let Some(path) = self.find_path(&cap.target) {
@@ -1897,6 +1985,59 @@ impl UiTree {
                 }
             }
         }
+    }
+
+    /// 清空全部捕获并通知仍存活的目标：窗口失活、卸载节点、非法捕获回收都走这里。
+    fn clear_pointer_capture_lost(&mut self) {
+        self.cancel_drag_if_any();
+        self.pending_pointer_capture_loss = None;
+        let captures = std::mem::take(&mut self.captures);
+        for cap in &captures {
+            self.notify_capture_lost_in(cap);
+        }
+    }
+
+    /// 清空某个指针的捕获并通知其目标。
+    fn clear_pointer_capture_lost_for(&mut self, pointer: PointerId) {
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|drag| drag.pointer == pointer)
+        {
+            self.cancel_drag_if_any();
+        }
+        self.pending_pointer_capture_loss = None;
+        let Some(index) = self.captures.iter().position(|cap| cap.pointer == pointer) else {
+            return;
+        };
+        let cap = self.captures.remove(index);
+        self.notify_capture_lost_in(&cap);
+    }
+
+    /// 取消活动中的拖放会话：先通知当前目标 `DragLeave`，再通知源 `DragEnd`。
+    ///
+    /// 幂等：没有会话时什么都不做。会话状态先取出再派发，避免回调里再次触发
+    /// 取消时重入。
+    fn cancel_drag_if_any(&mut self) {
+        let Some(session) = self.drag.take() else {
+            return;
+        };
+        if let Some(target) = session.target.clone() {
+            let event = UiEvent::DragLeave {
+                payload: session.payload.clone(),
+            };
+            let _ = self.dispatch_to(&target, &event);
+        }
+        let event = UiEvent::DragEnd {
+            payload: session.payload,
+            dropped: false,
+        };
+        let _ = self.dispatch_to(&session.source, &event);
+    }
+
+    /// 当前是否有活动的控件间拖放会话（诊断/测试用）。
+    pub fn drag_active(&self) -> bool {
+        self.drag.is_some()
     }
 
     /// 清空 hover 并沿现有 MouseLeave 路径通知旧目标及祖先。
@@ -1920,61 +2061,78 @@ impl UiTree {
 
     /// 布局重建后重新解析捕获路径；目标消失则按 lost 清理。
     fn refresh_capture_after_layout(&mut self) {
-        let Some(mut cap) = self.capture.clone() else {
-            return;
-        };
-        let path = match &cap.owner {
-            CaptureOwner::Main => self.find_path(&cap.target),
-            CaptureOwner::Popup(id) => self
-                .popups
-                .iter()
-                .find(|popup| popup.id == *id && popup.widget.is_open())
-                .and_then(|popup| find_path_in(popup.widget.as_ref(), &cap.target)),
-        };
-        let Some(path) = path else {
-            self.clear_pointer_capture_lost();
-            return;
-        };
-        cap.path = path;
-        if !self.capture_is_valid(&cap) {
-            self.clear_pointer_capture_lost();
+        if self.captures.is_empty() {
             return;
         }
-        self.capture = Some(cap);
+        let captures = std::mem::take(&mut self.captures);
+        let mut kept = Vec::with_capacity(captures.len());
+        for mut cap in captures {
+            let path = match &cap.owner {
+                CaptureOwner::Main => self.find_path(&cap.target),
+                CaptureOwner::Popup(id) => self
+                    .popups
+                    .iter()
+                    .find(|popup| popup.id == *id && popup.widget.is_open())
+                    .and_then(|popup| find_path_in(popup.widget.as_ref(), &cap.target)),
+            };
+            let Some(path) = path else {
+                self.notify_capture_lost_in(&cap);
+                continue;
+            };
+            cap.path = path;
+            if self.capture_is_valid(&cap) {
+                kept.push(cap);
+            } else {
+                self.notify_capture_lost_in(&cap);
+            }
+        }
+        self.captures = kept;
     }
 
-    /// 关闭浮层前通知其内部的捕获目标。必须在移除控件前调用。
+    /// 关闭浮层前通知其内部的所有捕获目标。必须在移除控件前调用。
     fn notify_popup_capture_lost(&mut self, popup_id: &str) {
-        let owns = self
-            .capture
-            .as_ref()
-            .is_some_and(|cap| matches!(&cap.owner, CaptureOwner::Popup(id) if id == popup_id));
-        if !owns {
-            return;
+        let mut lost = Vec::new();
+        let mut kept = Vec::with_capacity(self.captures.len());
+        for cap in self.captures.drain(..) {
+            if matches!(&cap.owner, CaptureOwner::Popup(id) if id == popup_id) {
+                lost.push(cap);
+            } else {
+                kept.push(cap);
+            }
         }
-        let Some(cap) = self.capture.take() else {
+        self.captures = kept;
+        if lost.is_empty() {
             return;
         };
         let Some(index) = self.popups.iter().position(|popup| popup.id == popup_id) else {
             return;
         };
-        if let Some(node) = find_in_mut(self.popups[index].widget.as_mut(), &cap.target) {
-            node.pointer_capture_lost();
+        for cap in &lost {
+            if let Some(node) = find_in_mut(self.popups[index].widget.as_mut(), &cap.target) {
+                node.pointer_capture_lost();
+            }
         }
     }
 
     /// 关闭操作收尾：模态切换或捕获目标失效时，最后再清一次。
     fn sanitize_capture_after_close(&mut self, closed_id: &str, was_modal: bool) {
-        let Some(cap) = self.capture.clone() else {
+        if self.captures.is_empty() {
             return;
-        };
-        let invalid = match &cap.owner {
-            CaptureOwner::Popup(id) => id == closed_id || !self.capture_is_valid(&cap),
-            CaptureOwner::Main => was_modal || !self.capture_is_valid(&cap),
-        };
-        if invalid {
-            self.clear_pointer_capture_lost();
         }
+        let captures = std::mem::take(&mut self.captures);
+        let mut kept = Vec::with_capacity(captures.len());
+        for cap in captures {
+            let invalid = match &cap.owner {
+                CaptureOwner::Popup(id) => id == closed_id || !self.capture_is_valid(&cap),
+                CaptureOwner::Main => was_modal || !self.capture_is_valid(&cap),
+            };
+            if invalid {
+                self.notify_capture_lost_in(&cap);
+            } else {
+                kept.push(cap);
+            }
+        }
+        self.captures = kept;
     }
 
     /// 输入入口的兜底：`is_open=false` 的浮层按正常关闭路径拆除。
@@ -2025,7 +2183,8 @@ impl UiTree {
             }
         } as usize;
         let target = ids[next].clone();
-        self.set_focus(Some(target)).is_ok()
+        self.set_focus_with_source(Some(target), FocusSource::Keyboard)
+            .is_ok()
     }
 
     /// 在非模态（或当前顶层）浮层内移动焦点，绝不落到主树。
@@ -2042,7 +2201,8 @@ impl UiTree {
             return false;
         };
         let target = ids[next].clone();
-        self.set_focus(Some(target)).is_ok()
+        self.set_focus_with_source(Some(target), FocusSource::Keyboard)
+            .is_ok()
     }
 
     /// 创建一个绑定到 `owner` 的状态：**改值就自动标脏那个控件**。
@@ -2303,9 +2463,12 @@ impl UiTree {
     /// 关闭全部浮层，返回关了几个。
     pub fn close_all_popups(&mut self) -> usize {
         let n = self.popups.len();
-        if n > 0 {
-            self.layout_requested = true;
+        if n == 0 {
+            // 没有浮层时必须是纯 no-op：不能因为调用者“顺手关一下”就清掉
+            // 主树里正在进行的指针捕获或焦点。
+            return 0;
         }
+        self.layout_requested = true;
         // 最早弹出的那个记录了"弹出前的焦点"，它才是要还回去的目标。
         let restore = self.popups.first().and_then(|p| p.prev_focus.clone());
         let focused_popup = self.focus.as_deref().and_then(|focus| {
@@ -2375,11 +2538,7 @@ impl UiTree {
                 closed += 1;
             }
         }
-        if self
-            .capture
-            .as_ref()
-            .is_some_and(|cap| !self.capture_is_valid(cap))
-        {
+        if self.captures.iter().any(|cap| !self.capture_is_valid(cap)) {
             self.clear_pointer_capture_lost();
         }
         if closed > 0 {
@@ -2419,16 +2578,15 @@ impl UiTree {
             return;
         }
 
-        // 主树里的模态子树同样构成焦点作用域。
-        if let Some(scope) = self.modal_root.clone() {
+        // 主树里的模态子树与显式焦点作用域同样限制背景焦点恢复。
+        if let Some(scope) = self.active_focus_scope_path() {
             let mut candidates = Vec::new();
             if let Some(id) = prev.as_deref() {
                 if let Some(path) = self.find_path(id) {
-                    if path.starts_with(scope.as_slice())
+                    if path.starts_with(&scope)
                         && path_is_open_in(self.root.as_ref(), &path)
-                        && self
-                            .node_at_ref(&path)
-                            .is_some_and(|node| node.focusable() && !node.is_disabled())
+                        && !path_has_disabled(self.root.as_ref(), &path)
+                        && self.node_at_ref(&path).is_some_and(|node| node.focusable())
                     {
                         candidates.push(id.to_string());
                     }
@@ -2633,10 +2791,13 @@ impl UiTree {
     /// 的参数；旧 epoch 或普通有效捕获都不能被它清除。
     pub fn pointer_capture_loss_epoch(&self) -> Option<u64> {
         let pending = self.pending_pointer_capture_loss.as_ref()?;
-        let capture = self.capture.as_ref()?;
-        (!self.capture_is_valid(capture)
-            && pending.owner == capture.owner
-            && pending.target == capture.target)
+        self.captures
+            .iter()
+            .any(|cap| {
+                !self.capture_is_valid(cap)
+                    && pending.owner == cap.owner
+                    && pending.target == cap.target
+            })
             .then_some(pending.epoch)
     }
 
@@ -2646,14 +2807,10 @@ impl UiTree {
     /// 待确认状态。真正的清理只在 [`Self::acknowledge_pointer_capture_lost`]
     /// 或平台直接调用 [`Self::notify_pointer_capture_lost`] 时执行。
     fn refresh_pointer_capture_loss_epoch(&mut self) -> Option<u64> {
-        let Some(capture) = self.capture.as_ref() else {
+        let Some(capture) = self.captures.iter().find(|cap| !self.capture_is_valid(cap)) else {
             self.pending_pointer_capture_loss = None;
             return None;
         };
-        if self.capture_is_valid(capture) {
-            self.pending_pointer_capture_loss = None;
-            return None;
-        }
         if let Some(pending) = self.pending_pointer_capture_loss.as_ref() {
             if pending.owner == capture.owner && pending.target == capture.target {
                 return Some(pending.epoch);
@@ -2779,7 +2936,7 @@ impl UiTree {
         layers: &[NativePopupLayer],
         modal_present: bool,
     ) -> PopupPointerOwner {
-        match self.capture.as_ref() {
+        match self.primary_capture() {
             None => PopupPointerOwner::Main,
             Some(capture) if !self.capture_is_valid(capture) => PopupPointerOwner::Lost,
             Some(capture) => match &capture.owner {
@@ -2916,7 +3073,10 @@ impl UiTree {
     /// - 卸载旧主树（递归 `on_unmount` / `release_textures`），挂载新树；
     /// - 清空节点索引、绘制/命中顺序、焦点路径与布局缓存，并请求下一次布局和整窗重绘；
     /// - 记录替换前的焦点 id；若新主树里存在同 id 且可聚焦、未禁用、路径打开，
-    ///   则重新派发 `Focus(true)` 恢复焦点。
+    ///   则重新派发 `Focus(true)` 恢复焦点；
+    /// - 记录替换前主树的指针捕获；若新主树里存在同 id 且未禁用、路径打开的目标，
+    ///   则把捕获迁移到新节点，不触发 `pointer_capture_lost`。目标消失或被禁用时
+    ///   才按丢失处理并通知旧控件。
     /// - 作废旧树尚未消费的命令：合成 `Focus(false)`、旧树卸载等产生的命令仍归旧代，
     ///   新树挂载前切换到新代；仅新树后续产生的命令可被 runtime 消费。
     ///
@@ -2925,10 +3085,51 @@ impl UiTree {
     /// **v1 限制**：所有浮层（popups）会在替换时关闭并清空，不迁移浮层及其内部
     /// 控件状态。需要保留浮层时，应先自行保存其状态，再在替换后重新打开。
     pub fn replace_root(&mut self, root: Box<dyn Widget>) -> bool {
+        self.replace_root_with_states_internal(root, None)
+    }
+
+    /// 用新主树替换当前根控件，并在恢复焦点**之前**迁移控件内部状态。
+    ///
+    /// 与 [`Self::replace_root`] 的唯一差异：`states`（通常来自
+    /// [`Self::save_widget_states`]）会在新树挂载后立即恢复，因此自定义控件
+    /// 在 `Focus(true)` 处理器里看到的已经是迁移后的内部状态。
+    pub fn replace_root_with_widget_states(
+        &mut self,
+        root: Box<dyn Widget>,
+        states: WidgetStateMap,
+    ) -> bool {
+        self.replace_root_with_states_internal(root, Some(states))
+    }
+
+    fn replace_root_with_states_internal(
+        &mut self,
+        root: Box<dyn Widget>,
+        states: Option<WidgetStateMap>,
+    ) -> bool {
         let previous_focus = self.focus.clone();
 
         // 浮层不在主树里，v1 直接关闭；关闭过程会清理捕获、IME 与焦点引用。
         self.close_all_popups();
+
+        // 主树内正在进行的拖拽 / 指针捕获按稳定 id 迁移到新树：同 key 的控件
+        // 在逻辑上是同一交互目标，整树重建不应粗暴打断手势。旧树里目标不存在
+        // 或新树里目标被禁用/关闭时才走 lost 路径。
+        let mut preserved_captures = Vec::new();
+        for cap in std::mem::take(&mut self.captures) {
+            if !matches!(cap.owner, CaptureOwner::Main) {
+                self.notify_capture_lost_in(&cap);
+                continue;
+            }
+            let path = find_path_in(root.as_ref(), &cap.target).filter(|path| {
+                path_is_open_in(root.as_ref(), path)
+                    && node_at_path_in(root.as_ref(), path)
+                        .is_some_and(|node| node.id() == cap.target && !node.is_disabled())
+            });
+            match path {
+                Some(path) => preserved_captures.push((cap, path)),
+                None => self.notify_capture_lost_in(&cap),
+            }
+        }
 
         // 旧焦点若仍在主树里，先通知控件失焦，再拆除旧树。
         if let Some(focus) = self.focus.clone() {
@@ -2936,13 +3137,19 @@ impl UiTree {
                 let _ = self.send_focus_without_followups(&focus, false);
             }
         }
-        self.clear_pointer_capture_lost();
+        if !preserved_captures.is_empty() {
+            // 不通知旧控件：捕获按 id 迁移到新树中的对应控件。
+            self.pending_pointer_capture_loss = None;
+        } else {
+            self.pointer_button = None;
+        }
         self.focus = None;
         self.focus_path = None;
+        self.focus_source = None;
+        self.focus_visible = true;
         self.pending_focus_blurs.clear();
         self.hovered = None;
-        self.pointer_button = None;
-        self.dismiss_guard = None;
+        self.dismiss_guards.clear();
         self.pending_pointer_capture_loss = None;
         self.relayout_from = None;
         self.clear_pending_ime();
@@ -2986,10 +3193,32 @@ impl UiTree {
 
         self.layout_requested = true;
         self.dirty = DirtyRegion::full();
+        self.sync_focus_scopes();
         self.rebuild_focus_order();
 
-        previous_focus
-            .is_some_and(|id| self.target_is_focusable(&id) && self.set_focus(Some(id)).is_ok())
+        if let Some(states) = states {
+            self.restore_widget_states(states);
+        }
+
+        let restored_focus = previous_focus
+            .is_some_and(|id| self.target_is_focusable(&id) && self.set_focus(Some(id)).is_ok());
+
+        for (mut cap, path) in preserved_captures {
+            cap.path = path;
+            if self.capture_is_valid(&cap) {
+                self.set_capture(cap);
+            } else {
+                // 新树结构（如新出现的模态门禁）让迁移不再合法：此时旧节点
+                // 已卸载，只需通知新节点丢失并清空手势。
+                let pointer = cap.pointer;
+                self.notify_capture_lost_in(&cap);
+                if self.capture_for(pointer).is_none() && pointer == PointerId::MOUSE {
+                    self.pointer_button = None;
+                }
+            }
+        }
+
+        restored_focus
     }
 
     /// 保存主树中所有控件声明的可迁移内部状态。
@@ -3052,6 +3281,20 @@ impl UiTree {
         self.focus.as_deref()
     }
 
+    /// 当前焦点的来源（指针 / 键盘 / 程序化）；无焦点时返回 `None`。
+    ///
+    /// 用于实现 `:focus-visible` 语义与调试：键盘遍历会显示焦点环，
+    /// 指针点击引发的聚焦默认不显示，程序化聚焦显示。
+    pub fn focus_source(&self) -> Option<FocusSource> {
+        self.focus.as_ref()?;
+        self.focus_source
+    }
+
+    /// 当前焦点是否应显示焦点环（`:focus-visible`）。
+    pub fn focus_visible(&self) -> bool {
+        self.focus.is_some() && self.focus_visible
+    }
+
     /// 路径上所有祖先（含根、含自身）是否都处于 open 状态。
     ///
     /// 输入：从根开始的子节点下标路径（`find_path` 的返回值）。
@@ -3070,18 +3313,29 @@ impl UiTree {
     ///   就能阻止焦点离开（例如表单未填完）；
     /// - `Focus(true)` 再发给新节点，同样可否决（例如目标暂不可用）。
     ///
-    /// Modal 打开时，焦点被限制在 Modal 子树内。
+    /// Modal 或显式焦点作用域打开时，主树焦点被限制在对应子树内。
     ///
     /// # 错误
     ///
     /// - [`FocusError::NotFound`]：目标 id 不存在；
     /// - [`FocusError::NotFocusable`]：目标不可聚焦、已禁用或属于关闭的浮层；
-    /// - [`FocusError::Vetoed`]：旧焦点、新目标或 Modal 作用域拒绝了这次变更。
+    /// - [`FocusError::Vetoed`]：旧焦点、新目标、Modal 或焦点作用域拒绝了这次变更。
     pub fn set_focus(&mut self, id: Option<String>) -> Result<(), FocusError> {
+        self.set_focus_with_source(id, FocusSource::Programmatic)
+    }
+
+    fn set_focus_with_source(
+        &mut self,
+        id: Option<String>,
+        source: FocusSource,
+    ) -> Result<(), FocusError> {
         if self.in_focus_change {
             return Err(FocusError::Vetoed); // 焦点事件里再改焦点：直接拒绝，防重入
         }
         self.normalize_modal_root();
+        if !self.focus_scopes.is_empty() && self.sync_focus_scopes() {
+            self.rebuild_focus_order();
+        }
         // 模态浮层不在主树里，不能依赖 `modal_root`。存在模态浮层时，
         // 任何主树或其他浮层上的焦点请求都必须拒绝，否则会把焦点抢回背景，
         // 而键盘派发仍只允许模态层，形成“模态打开但键盘失效”的状态。
@@ -3105,13 +3359,13 @@ impl UiTree {
                 if !Self::popup_target_is_focusable(&self.popups[idx], target) {
                     return Err(FocusError::NotFocusable);
                 }
-                return self.apply_focus_change(id);
+                return self.apply_focus_change(id, source);
             }
             let Some(path) = self.find_path(target) else {
                 return Err(FocusError::NotFound);
             };
-            if let Some(scope) = self.modal_root.as_ref() {
-                if !path.starts_with(scope.as_slice()) {
+            if let Some(scope) = self.active_focus_scope_path() {
+                if !path.starts_with(&scope) {
                     return Err(FocusError::Vetoed);
                 }
             }
@@ -3124,11 +3378,11 @@ impl UiTree {
             let Some(widget) = self.node_at_ref(&path) else {
                 return Err(FocusError::NotFound);
             };
-            if !widget.focusable() || widget.is_disabled() {
+            if !widget.focusable() || path_has_disabled(self.root.as_ref(), &path) {
                 return Err(FocusError::NotFocusable);
             }
         }
-        self.apply_focus_change(id)
+        self.apply_focus_change(id, source)
     }
 
     /// 清理已经关闭/不再是模态的旧 `modal_root`。
@@ -3154,8 +3408,32 @@ impl UiTree {
     /// 真正改焦点：给旧节点发 `Focus(false)`、给新节点发 `Focus(true)`。
     ///
     /// 输入：目标 id（`None` = 取消焦点）。返回：焦点是否提交成功。
-    fn apply_focus_change(&mut self, id: Option<String>) -> Result<(), FocusError> {
+    fn apply_focus_change(
+        &mut self,
+        id: Option<String>,
+        source: FocusSource,
+    ) -> Result<(), FocusError> {
         if self.focus == id {
+            if id.is_some() {
+                let previous_source = self.focus_source;
+                let visible = source.shows_focus_ring();
+                let visibility_changed = self.focus_visible != visible;
+                self.focus_source = Some(source);
+                if visibility_changed {
+                    self.focus_visible = visible;
+                    if let Some(current) = self.focus.clone() {
+                        self.in_focus_change = true;
+                        let allowed = self.send_focus(&current, true);
+                        self.in_focus_change = false;
+                        if !allowed {
+                            self.focus_source = previous_source;
+                            self.focus_visible = !visible;
+                            return Err(FocusError::Vetoed);
+                        }
+                        self.invalidate(&current);
+                    }
+                }
+            }
             return Ok(());
         }
 
@@ -3163,6 +3441,8 @@ impl UiTree {
         // Focus(true) 处理器里提交一份新的候选，不会被这次清理误删。
         self.clear_pending_ime();
         let previous = self.focus.clone();
+        let previous_source = self.focus_source;
+        let previous_visible = self.focus_visible;
         self.in_focus_change = true;
         let mut blur_allowed = true;
 
@@ -3172,6 +3452,10 @@ impl UiTree {
         let mut focus_allowed = true;
         if blur_allowed {
             if let Some(new) = id.clone() {
+                // `Focus(true)` 处理器读 `EventCtx::is_focus_visible()`：先写入
+                // 本次事务的目标可见性，若被否决再回滚。
+                self.focus_source = Some(source);
+                self.focus_visible = source.shows_focus_ring();
                 focus_allowed = self.send_focus(&new, true);
             }
         }
@@ -3181,6 +3465,8 @@ impl UiTree {
         // `UiTree.focus` 字段而让控件的 `focused` 镜像停在 false。
         let mut rollback_failed = false;
         if blur_allowed && !focus_allowed {
+            self.focus_source = previous_source;
+            self.focus_visible = previous_visible;
             if let Some(old) = previous.as_deref() {
                 rollback_failed = !self.send_focus(old, true);
             }
@@ -3192,9 +3478,13 @@ impl UiTree {
             // 回滚自身也被 veto：旧控件已经明确拒绝重新获得焦点，树不能再
             // 保留一个"框架说聚焦、控件镜像却是 false"的旧 id。清空焦点，
             // 让下一次 `set_focus` 可以从干净状态重新开始。
+            self.focus_source = previous_source;
+            self.focus_visible = previous_visible;
             if rollback_failed {
                 self.focus = None;
                 self.focus_path = None;
+                self.focus_source = None;
+                self.focus_visible = true;
             }
             if let Some(old) = previous.as_deref() {
                 self.invalidate(old);
@@ -3208,6 +3498,11 @@ impl UiTree {
 
         self.focus = id;
         self.focus_path = self.focus.as_deref().and_then(|f| self.find_path(f));
+        self.focus_source = self.focus.as_ref().map(|_| source);
+        self.focus_visible = self
+            .focus
+            .as_ref()
+            .is_none_or(|_| source.shows_focus_ring());
         // 焦点变化会改变旧节点的 `State::Focused` 外观与新节点的外观/光标；
         // 两者都必须进入脏区。只把 `Redraw` 返回给上层是不够的：像 Tab 遍历
         // 这样的框架内焦点移动不会再命中某个控件，也就没有别的标脏来源；
@@ -3283,6 +3578,14 @@ impl UiTree {
     /// 响应式失效队列（组件在 on_mount 里会拿到它）。
     pub fn invalidation(&self) -> crate::signal::Invalidation {
         self.invalidation_queue.clone()
+    }
+
+    /// 安装/清除 Signal/State 失效队列的唤醒钩子（宿主注入事件循环唤醒）。
+    ///
+    /// 钩子在队列从空变非空时调用一次；宿主应只在里面做"唤醒事件循环"这类
+    /// 轻量操作，不得重入 `UiTree`。`None` 表示清除。
+    pub fn set_wake_hook(&self, hook: Option<std::rc::Rc<dyn Fn()>>) {
+        self.invalidation_queue.set_wake_hook(hook);
     }
 
     /// 取一个**线程安全**的标脏句柄，交给后台任务。
@@ -3364,8 +3667,15 @@ impl UiTree {
     /// 为什么需要它：主循环只在 `need_layout`（来自 `EventResult::Relayout` 或窗口尺寸
     /// 变化）时调 layout。没有这个标志，Host 在 `command()` 里 `add_node` 之后
     /// 这一帧不会重排——新节点会带着旧矩形被画出来，直到下一次窗口 resize。
+    ///
+    /// 若响应式失效队列（`Signal` / `State`）里还有待处理项，会先就地 drain：
+    /// 这些变化没有经过事件或命令，主循环无法从 `EventResult` 得知需要重排。
+    /// drain 会把节点标脏、登记语义检查并置 `layout_requested`，因此这里返回 `true`。
     #[doc(hidden)]
     pub fn take_layout_request(&mut self) -> bool {
+        if !self.invalidation_queue.is_empty() {
+            self.drain_invalidation();
+        }
         std::mem::take(&mut self.layout_requested)
     }
 
@@ -3527,9 +3837,10 @@ impl UiTree {
         let parent_path = path[..path.len() - 1].to_vec();
         let index = path[path.len() - 1];
 
-        let capture_inside = self.capture.as_ref().is_some_and(|cap| {
-            matches!(&cap.owner, CaptureOwner::Main) && cap.path.starts_with(&path)
-        });
+        let capture_inside = self
+            .captures
+            .iter()
+            .any(|cap| matches!(&cap.owner, CaptureOwner::Main) && cap.path.starts_with(&path));
 
         let mut removed = {
             let Some(parent) = self.node_at_mut(&parent_path) else {
@@ -3548,11 +3859,41 @@ impl UiTree {
         // 同 id 将来若被复用，不能继承旧实例的哈希快照（否则会假 bump）
         forget_recursive(removed.as_ref(), self);
         if capture_inside {
-            if let Some(cap) = self.capture.take() {
+            let mut lost = Vec::new();
+            let mut kept = Vec::with_capacity(self.captures.len());
+            for cap in self.captures.drain(..) {
+                if matches!(&cap.owner, CaptureOwner::Main) && cap.path.starts_with(&path) {
+                    lost.push(cap);
+                } else {
+                    kept.push(cap);
+                }
+            }
+            self.captures = kept;
+            for cap in &lost {
                 if let Some(node) = find_in_mut(removed.as_mut(), &cap.target) {
                     node.pointer_capture_lost();
                 }
             }
+        }
+        // 同层删除会让后续兄弟的子索引前移：重算剩余主树捕获的路径，
+        // 避免捕获仍指向旧下标而落到邻居身上。
+        let capture_count = self.captures.len();
+        let mut path_updates = Vec::new();
+        for index in 0..capture_count {
+            if matches!(self.captures[index].owner, CaptureOwner::Main) {
+                let target = self.captures[index].target.clone();
+                path_updates.push((index, self.find_path(&target)));
+            }
+        }
+        let mut stale = Vec::new();
+        for (index, path) in path_updates.into_iter().rev() {
+            match path {
+                Some(path) => self.captures[index].path = path,
+                None => stale.push(self.captures.remove(index)),
+            }
+        }
+        for cap in &stale {
+            self.notify_capture_lost_in(cap);
         }
         let mut releases = Vec::new();
         unmount_recursive(removed, &mut releases);
@@ -3568,9 +3909,16 @@ impl UiTree {
         if self.focus_path.as_ref().map(inside).unwrap_or(false) {
             self.focus = None;
             self.focus_path = None;
+        } else if self.focus.is_some() {
+            // 同层删节点会让后续兄弟的路径前移；焦点还在树上时立即重算，
+            // 避免后续焦点操作继续拿着旧路径指向邻居。
+            self.focus_path = self.focus.as_deref().and_then(|id| self.find_path(id));
         }
         if self.hovered.as_deref() == Some(id) {
             self.hovered = None;
+        }
+        if !self.focus_scopes.is_empty() && self.sync_focus_scopes() {
+            self.rebuild_focus_order();
         }
 
         self.cache.mark_dirty(&parent_id);
@@ -3603,6 +3951,9 @@ impl UiTree {
         if need_full {
             self.dirty = DirtyRegion::full();
         }
+        // Signal/State 变化不经过 dispatch/command，不会自然得到 EventResult::Relayout；
+        // 必须显式请求本帧重排，否则尺寸变化要等到下一次偶然重绘才会反映。
+        self.layout_requested = true;
         ids.len()
     }
 
@@ -3718,7 +4069,8 @@ impl UiTree {
         let Some(id) = self.node_at_ref(&path).map(|n| n.id().to_string()) else {
             return false;
         };
-        self.set_focus(Some(id)).is_ok()
+        self.set_focus_with_source(Some(id), FocusSource::Keyboard)
+            .is_ok()
     }
 
     /// Shift+Tab 遍历；等价于 [`Self::focus_next`]`(-1)`。
@@ -3766,8 +4118,9 @@ impl UiTree {
     /// `pending_steps` 是本次事件前已排队、尚未 dispatch 的净 Tab 步数：
     /// `+1` 表示一次 Tab，`-1` 表示一次 Shift+Tab；本次方向再由 `shift` 叠加。
     pub fn tab_route(&self, shift: bool, ctrl: bool, pending_steps: i32) -> TabRoute {
-        let modal = self.live_modal_root().is_some() || self.top_modal_popup_index().is_some();
-        if modal && !ctrl {
+        let trapped =
+            self.active_focus_scope_path().is_some() || self.top_modal_popup_index().is_some();
+        if trapped && !ctrl {
             return TabRoute::Traverse;
         }
         if !ctrl
@@ -3984,15 +4337,16 @@ impl UiTree {
 
         out
     }
-    /// Modal 打开时，若当前焦点不在作用域内，自动聚焦第一个可聚焦节点。
-    fn enforce_modal_focus(&mut self) {
-        let Some(scope) = self.modal_root.clone() else {
+    /// 当前焦点不在最内层作用域（Modal 或显式焦点作用域）内时，自动聚焦
+    /// 作用域中的第一个可聚焦节点。
+    fn enforce_focus_scope(&mut self) {
+        let Some(scope) = self.active_focus_scope_path() else {
             return;
         };
         let inside = self
             .focus_path
             .as_ref()
-            .map(|p| p.starts_with(scope.as_slice()))
+            .map(|p| p.starts_with(&scope))
             .unwrap_or(false);
         if inside {
             return;
@@ -4007,16 +4361,21 @@ impl UiTree {
 
     /// 在 `scope` 子树里找第一个 `focusable()` 的节点路径。
     fn first_focusable_in(&self, scope: &[usize], use_scope: bool) -> Option<Vec<usize>> {
-        fn walk(node: &dyn Widget, path: &mut Vec<usize>) -> Option<Vec<usize>> {
+        fn walk(
+            node: &dyn Widget,
+            path: &mut Vec<usize>,
+            disabled_ancestor: bool,
+        ) -> Option<Vec<usize>> {
             if !node.is_open() {
                 return None;
             }
-            if node.focusable() && !node.is_disabled() {
+            let disabled = disabled_ancestor || node.is_disabled();
+            if !disabled && node.focusable() {
                 return Some(path.clone());
             }
             for (i, child) in node.children().iter().enumerate() {
                 path.push(i);
-                if let Some(found) = walk(child.as_ref(), path) {
+                if let Some(found) = walk(child.as_ref(), path, disabled) {
                     return Some(found);
                 }
                 path.pop();
@@ -4030,7 +4389,7 @@ impl UiTree {
         } else {
             Vec::new()
         };
-        walk(start, &mut path)
+        walk(start, &mut path, false)
     }
     /// 整树布局。
     ///
@@ -4057,6 +4416,9 @@ impl UiTree {
         self.ink_margin = crate::widget::ink_margin_for(metrics, &crate::TextStyle::default());
         // 响应式：Signal 变过的节点先标脏，再进布局
         self.drain_invalidation();
+        // 本次 layout 立即满足刚 drain 出来的重排请求；若后续帧还有新变化，
+        // 队列会再次置位（见 `drain_invalidation` / `take_layout_request`）。
+        self.layout_requested = false;
         // Signal 与 dispatch 触及的节点在此统一比对语义面（方案 1'，一帧一次）
         self.refresh_semantics();
         // **容差比较**：视口尺寸只要没真正变化就不算变化。
@@ -4070,6 +4432,14 @@ impl UiTree {
         if viewport_changed {
             self.cache.mark_dirty(self.root.id());
             self.dirty = DirtyRegion::full();
+        }
+        // **度量身份也是布局输入**：DPI 缩放或字体代次变化时，即使视口尺寸
+        // 完全不变，旧尺寸/旧行盒也不能继续命中。整树标脏并整窗重绘。
+        let metric_identity = crate::layout::MetricIdentity::from_metrics(metrics);
+        if self.layout_metric_identity != Some(metric_identity) {
+            self.cache.mark_all_dirty();
+            self.dirty = DirtyRegion::full();
+            self.layout_metric_identity = Some(metric_identity);
         }
         self.viewport = viewport;
         // 布局前后的 rect 对比：控件收缩/内容变短时，**旧 rect 也要重绘**，
@@ -4197,7 +4567,7 @@ impl UiTree {
             }
         }
         let skipped = self.layout_stats().skipped;
-        let needs_focus_reconcile = self.focus.is_some() || !self.pending_focus_blurs.is_empty();
+        let mut focus_reconciled = false;
         if !skipped {
             // 用**备用缓冲**接住旧的索引表：`swap` 零分配，旧内容仍在 `old` 里，
             // `rebuild_indices` 往（已腾空的）`rects` 写新内容，随后两表对比。
@@ -4212,15 +4582,27 @@ impl UiTree {
             old.clear();
             self.spare = old; // 归还缓冲（保留容量），下一轮继续用
             self.reconcile_focus_after_structure();
-        } else if needs_focus_reconcile {
-            // 布局缓存可能因约束未变而整体跳过，但 DockLayout 等容器可以绕过
-            // `remove_node` 直接改 `children()`。此时索引没重建，`focus_path`
-            // 仍是旧路径；先按最新结构重算，再走同一套焦点校正。
-            self.focus_path = self.focus.as_deref().and_then(|f| self.find_path(f));
-            self.reconcile_focus_after_structure();
+            focus_reconciled = true;
+        } else {
+            let scopes_changed = if self.focus_scopes.is_empty() {
+                false
+            } else {
+                self.sync_focus_scopes()
+            };
+            if scopes_changed {
+                self.rebuild_focus_order();
+            }
+            if self.focus.is_some() || !self.pending_focus_blurs.is_empty() || scopes_changed {
+                // 布局缓存可能因约束未变而整体跳过，但 DockLayout 等容器可以绕过
+                // `remove_node` 直接改 `children()`。此时索引没重建，`focus_path`
+                // 仍是旧路径；先按最新结构重算，再走同一套焦点校正。
+                self.focus_path = self.focus.as_deref().and_then(|f| self.find_path(f));
+                self.reconcile_focus_after_structure();
+                focus_reconciled = true;
+            }
         }
-        if !skipped || needs_focus_reconcile {
-            self.enforce_modal_focus();
+        if !skipped || focus_reconciled {
+            self.enforce_focus_scope();
         }
 
         // **浮层子树也进 `rects`**（放最后：`rebuild_indices` 会清空整表）。
@@ -4332,6 +4714,7 @@ impl UiTree {
             path: &mut Vec<usize>,
             parent_entry: Option<usize>,
             inherited_clip: Option<Rect>,
+            disabled_ancestor: bool,
             out: &mut Outputs<'_>,
         ) {
             // 关闭的浮层整棵子树都不进索引（不画、不命中、不可聚焦）
@@ -4369,7 +4752,8 @@ impl UiTree {
             if node.is_modal() {
                 *out.modal_root = Some(path.clone());
             }
-            if node.focusable() && !node.is_disabled() {
+            let disabled = disabled_ancestor || node.is_disabled();
+            if node.focusable() && !disabled {
                 out.focus_order.push(path.clone());
             }
 
@@ -4400,7 +4784,14 @@ impl UiTree {
                     (None, None) => None,
                 };
                 path.push(i);
-                walk(child.as_ref(), path, Some(me), child_inherited, out);
+                walk(
+                    child.as_ref(),
+                    path,
+                    Some(me),
+                    child_inherited,
+                    disabled,
+                    out,
+                );
                 path.pop();
             }
         }
@@ -4415,12 +4806,20 @@ impl UiTree {
             default_ink: ink_default,
             metrics,
         };
-        walk(self.root.as_ref(), &mut path, None, None, &mut outputs);
+        walk(
+            self.root.as_ref(),
+            &mut path,
+            None,
+            None,
+            false,
+            &mut outputs,
+        );
 
-        // 焦点顺序与索引共用同一趟前序遍历。若存在模态作用域，只保留最后
-        // 一个模态子树内的路径 —— 与原先"从 modal_root 重新走一遍"完全等价。
-        if let Some(scope) = self.modal_root.as_ref() {
-            self.focus_order.retain(|path| path.starts_with(scope));
+        // 作用域根可能因同层增删改了路径，先按稳定 id 重解析并清理失效项。
+        self.sync_focus_scopes();
+        // 焦点顺序与索引共用同一趟前序遍历；只保留当前最内层作用域内的路径。
+        if let Some(scope) = self.active_focus_scope_path() {
+            self.focus_order.retain(|path| path.starts_with(&scope));
         }
         // **重解析索引路径缓存**：路径存的是子索引序列，任何同层增删都会让它
         // 指向别的节点（`focus()` / capture 仍报旧 id，事件却发给邻居）。
@@ -4506,29 +4905,35 @@ impl UiTree {
 
     /// 独立重建焦点顺序；仅用于模态作用域失效时的低频修复路径。
     fn rebuild_focus_order(&mut self) {
-        fn walk(node: &dyn Widget, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+        fn walk(
+            node: &dyn Widget,
+            path: &mut Vec<usize>,
+            disabled_ancestor: bool,
+            out: &mut Vec<Vec<usize>>,
+        ) {
             if !node.is_open() {
                 return;
             }
-            if node.focusable() && !node.is_disabled() {
+            let disabled = disabled_ancestor || node.is_disabled();
+            if node.focusable() && !disabled {
                 out.push(path.clone());
             }
             for (i, child) in node.children().iter().enumerate() {
                 path.push(i);
-                walk(child.as_ref(), path, out);
+                walk(child.as_ref(), path, disabled, out);
                 path.pop();
             }
         }
 
         let mut out: Vec<Vec<usize>> = Vec::new();
-        if let Some(scope) = self.modal_root.clone() {
+        if let Some(scope) = self.active_focus_scope_path() {
             if let Some(node) = self.node_at_ref(&scope) {
                 let mut path = scope.clone();
-                walk(node, &mut path, &mut out);
+                walk(node, &mut path, false, &mut out);
             }
         } else {
             let mut path = Vec::new();
-            walk(self.root.as_ref(), &mut path, &mut out);
+            walk(self.root.as_ref(), &mut path, false, &mut out);
         }
         self.focus_order = out;
     }
@@ -4905,6 +5310,189 @@ impl UiTree {
             .then_some(scope)
     }
 
+    /// 进入一个命名焦点作用域。
+    ///
+    /// `root_id` 必须位于主树且整条路径处于 open 状态；同名作用域不可重复压栈。
+    /// 作用域必须嵌套：若当前已有活动作用域或 Modal，`root_id` 必须位于其内部。
+    /// 进入后 Tab 遍历与主树内的 `set_focus` 都被限制在该子树内。若当前主树
+    /// 焦点不在作用域内，会移动到作用域内第一个可聚焦节点；没有可聚焦节点时
+    /// 清空焦点。焦点属于浮层时不强制迁移，浮层保留自己的焦点规则。
+    ///
+    /// 进入前的焦点会被保存，[`Self::pop_focus_scope`] 时优先恢复。
+    ///
+    /// 返回 `false` 表示参数无效或名称重复，树状态保持不变。
+    pub fn push_focus_scope(&mut self, name: impl Into<String>, root_id: &str) -> bool {
+        let name = name.into();
+        if name.is_empty() || self.focus_scopes.iter().any(|scope| scope.name == name) {
+            return false;
+        }
+        let Some(path) = self.find_path(root_id) else {
+            return false;
+        };
+        if !self.path_is_open(&path) {
+            return false;
+        }
+        if let Some(active) = self.active_focus_scope_path() {
+            if !path.starts_with(&active) {
+                return false;
+            }
+        }
+
+        let previous_focus = self.focus.clone();
+        self.focus_scopes.push(FocusScope {
+            name,
+            root_id: root_id.to_string(),
+            root: path,
+            previous_focus,
+        });
+        self.sync_focus_scopes();
+        self.rebuild_focus_order();
+        let inside = self
+            .focus
+            .as_deref()
+            .and_then(|id| self.find_path(id))
+            .is_some_and(|path| {
+                self.active_focus_scope_path()
+                    .is_some_and(|scope| path.starts_with(&scope))
+            });
+        if !inside {
+            self.contain_focus_in_active_scope();
+        }
+        true
+    }
+
+    /// 退出最近压入的焦点作用域，返回其名称。
+    ///
+    /// 优先恢复进入前的焦点；若该焦点已不可聚焦或不在剩余作用域内，则保持
+    /// 当前焦点（只要仍被剩余作用域允许），否则拉回剩余作用域中的第一个可聚焦节点。
+    pub fn pop_focus_scope(&mut self) -> Option<String> {
+        self.sync_focus_scopes();
+        let scope = self.focus_scopes.pop()?;
+        self.rebuild_focus_order();
+
+        let active = self.active_focus_scope_path();
+        let restored = scope.previous_focus.as_deref().is_some_and(|id| {
+            let allowed = active.as_ref().is_none_or(|scope| {
+                self.find_path(id)
+                    .is_some_and(|path| path.starts_with(scope))
+            });
+            allowed && self.target_is_focusable(id) && self.set_focus(Some(id.to_string())).is_ok()
+        });
+        if !restored {
+            self.contain_focus_in_active_scope();
+        }
+        Some(scope.name)
+    }
+
+    /// 当前最内层有效显式焦点作用域的名称（不含 Modal）。
+    pub fn active_focus_scope(&self) -> Option<&str> {
+        self.focus_scopes
+            .iter()
+            .rev()
+            .find(|scope| self.resolve_focus_scope_root(scope).is_some())
+            .map(|scope| scope.name.as_str())
+    }
+
+    /// 当前压栈的焦点作用域数量。
+    pub fn focus_scope_depth(&self) -> usize {
+        self.focus_scopes.len()
+    }
+
+    /// 当前生效的焦点门禁路径：Modal 与显式作用域中更内层的一个。
+    fn active_focus_scope_path(&self) -> Option<Vec<usize>> {
+        let modal = self.live_modal_root().map(<[usize]>::to_vec);
+        let explicit = self
+            .focus_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| self.resolve_focus_scope_root(scope));
+        match (modal, explicit) {
+            (Some(modal), Some(scope)) => {
+                // 显式作用域位于 Modal 内部时更严格；否则 Modal 仍拦住外部区域。
+                if scope.starts_with(&modal) {
+                    Some(scope)
+                } else {
+                    Some(modal)
+                }
+            }
+            (Some(modal), None) => Some(modal),
+            (None, Some(scope)) => Some(scope),
+            (None, None) => None,
+        }
+    }
+
+    fn resolve_focus_scope_root(&self, scope: &FocusScope) -> Option<Vec<usize>> {
+        if self
+            .node_at_ref(&scope.root)
+            .is_some_and(|node| node.id() == scope.root_id)
+            && self.path_is_open(&scope.root)
+        {
+            return Some(scope.root.clone());
+        }
+        let path = self.find_path(&scope.root_id)?;
+        self.path_is_open(&path).then_some(path)
+    }
+
+    /// 按 id 重新解析作用域路径，并丢弃根节点已消失或关闭的作用域。
+    ///
+    /// 返回：栈内容或任一缓存路径发生变化时为 `true`，调用方据此重建焦点顺序。
+    fn sync_focus_scopes(&mut self) -> bool {
+        let previous = std::mem::take(&mut self.focus_scopes);
+        let previous_len = previous.len();
+        let mut kept = Vec::with_capacity(previous_len);
+        let mut changed = false;
+        for mut scope in previous {
+            if let Some(path) = self.find_path(&scope.root_id) {
+                if self.path_is_open(&path) {
+                    if scope.root != path {
+                        scope.root = path;
+                        changed = true;
+                    }
+                    kept.push(scope);
+                } else {
+                    changed = true;
+                }
+            } else {
+                changed = true;
+            }
+        }
+        changed |= kept.len() != previous_len;
+        self.focus_scopes = kept;
+        changed
+    }
+
+    /// 焦点存在但落在当前作用域之外时，把它拉回作用域内；作用域内没有
+    /// 可聚焦节点时清空焦点。焦点属于浮层时不介入（浮层有独立焦点规则）。
+    fn contain_focus_in_active_scope(&mut self) {
+        let Some(scope) = self.active_focus_scope_path() else {
+            return;
+        };
+        if self
+            .focus
+            .as_deref()
+            .is_some_and(|id| self.popup_index_of(id).is_some())
+        {
+            return;
+        }
+        let inside = self
+            .focus
+            .as_deref()
+            .and_then(|id| self.find_path(id))
+            .is_some_and(|path| path.starts_with(&scope));
+        if inside {
+            return;
+        }
+        if let Some(path) = self.first_focusable_in(&scope, true) {
+            if let Some(id) = self.node_at_ref(&path).map(|node| node.id().to_string()) {
+                let _ = self.set_focus(Some(id));
+                return;
+            }
+        }
+        if self.focus.is_some() {
+            let _ = self.set_focus(None);
+        }
+    }
+
     /// 按 id 取矩形（来自最近一次 layout）。
     pub fn rect_of(&self, id: &str) -> Option<Rect> {
         self.nodes.get(&crate::layout::id_key(id)).map(|d| d.rect)
@@ -5242,6 +5830,41 @@ impl UiTree {
         let mut ctx = EventCtx::new(focus, self.viewport);
         ctx.scale = self.scale;
         ctx.double_click_window = self.double_click_window;
+        ctx.focus_visible = self.focus_visible;
+        ctx
+    }
+
+    /// 建立事件上下文，并写入本次事件的指针身份、设备类型与焦点来源。
+    fn event_ctx_for(&mut self, event: &UiEvent) -> EventCtx {
+        let mut ctx = self.event_ctx();
+        if let Some(pointer) = event.pointer_id() {
+            ctx.pointer_id = Some(pointer);
+            ctx.pointer_kind = event.pointer_kind().unwrap_or(PointerKind::Mouse);
+            ctx.pointer_button =
+                pointer_down_parts(event)
+                    .map(|(_, button)| button)
+                    .or(match event {
+                        UiEvent::MouseUp { button, .. } | UiEvent::PointerUp { button, .. } => {
+                            Some(*button)
+                        }
+                        _ => None,
+                    });
+        }
+        ctx.focus_source = match event {
+            UiEvent::MouseDown { .. }
+            | UiEvent::MouseUp { .. }
+            | UiEvent::MouseMove { .. }
+            | UiEvent::PointerDown { .. }
+            | UiEvent::PointerUp { .. }
+            | UiEvent::PointerMove { .. }
+            | UiEvent::PointerCancel { .. } => Some(FocusSource::Pointer),
+            UiEvent::Key { .. }
+            | UiEvent::KeyRepeat { .. }
+            | UiEvent::KeyUp { .. }
+            | UiEvent::Text(_)
+            | UiEvent::Compose(_) => Some(FocusSource::Keyboard),
+            _ => None,
+        };
         ctx
     }
 
@@ -5349,16 +5972,16 @@ impl UiTree {
     ///   不回调已不存在的实例。
     ///
     /// 平台丢失还必须结束本次指针手势，因此除 capture 外还会清空
-    /// `pointer_button`、`dismiss_guard`，并按现有 MouseMove 路径清理 hover、
+    /// `pointer_button`、`dismiss_guards`，并按现有 MouseMove 路径清理 hover、
     /// 向旧 hover 目标及祖先派发一次 `MouseLeave`。若 capture 已被其他清理
     /// 路径先摘掉、但仍残留按钮或 dismiss 守卫，也会一并收尾；此时返回值仍是
     /// `false`。完全没有手势状态时不做任何事。
     ///
     /// 本方法不改焦点、不要求先布局；后端在平台捕获丢失后调用，重复调用幂等。
     pub fn notify_pointer_capture_lost(&mut self) -> bool {
-        let had_capture = self.capture.is_some();
+        let had_capture = !self.captures.is_empty();
         let had_gesture =
-            had_capture || self.pointer_button.is_some() || self.dismiss_guard.is_some();
+            had_capture || self.pointer_button.is_some() || !self.dismiss_guards.is_empty();
         if !had_gesture {
             self.pending_pointer_capture_loss = None;
             return false;
@@ -5367,7 +5990,7 @@ impl UiTree {
             self.clear_pointer_capture_lost();
         }
         self.pointer_button = None;
-        self.dismiss_guard = None;
+        self.dismiss_guards.clear();
         self.clear_hover_with_leave();
         had_capture
     }
@@ -5403,22 +6026,37 @@ impl UiTree {
     ///
     /// 路径只解析一次，派发沿路径递归一趟，每个节点只访问一次。
     pub fn dispatch(&mut self, event: &UiEvent) -> EventResult {
-        if self.debug_trace.is_none() || !debug_trace_captures(event) {
-            return self.dispatch_impl(event, None);
-        }
-        let focus_before = self.focus.clone();
-        let commands_before = self.pending.len();
-        let mut shortcut_dispatch = None;
-        self.target_buf.clear();
-        let result = self.dispatch_impl(event, Some(&mut shortcut_dispatch));
-        self.record_debug_trace(
-            event,
-            focus_before,
-            commands_before,
+        self.dispatch_event(event).result
+    }
+
+    /// 事件入口：返回处理结果以及本次派发是否取消了默认动作。
+    ///
+    /// 与 [`Self::dispatch`] 的路由完全一致；额外暴露
+    /// [`DispatchOutcome::default_prevented`]，供宿主/平台层决定是否执行
+    /// 自身默认动作（例如浏览器滚动、右键菜单）。
+    pub fn dispatch_event(&mut self, event: &UiEvent) -> DispatchOutcome {
+        self.last_dispatch_default_prevented = false;
+        let result = if self.debug_trace.is_none() || !debug_trace_captures(event) {
+            self.dispatch_impl(event, None)
+        } else {
+            let focus_before = self.focus.clone();
+            let commands_before = self.pending.len();
+            let mut shortcut_dispatch = None;
+            self.target_buf.clear();
+            let result = self.dispatch_impl(event, Some(&mut shortcut_dispatch));
+            self.record_debug_trace(
+                event,
+                focus_before,
+                commands_before,
+                result,
+                shortcut_dispatch,
+            );
+            result
+        };
+        DispatchOutcome {
             result,
-            shortcut_dispatch,
-        );
-        result
+            default_prevented: self.last_dispatch_default_prevented,
+        }
     }
 
     fn dispatch_impl(
@@ -5430,26 +6068,53 @@ impl UiTree {
         // 按正常关闭路径拆掉，焦点、capture 与原生表面都不会继续悬挂。
         self.sweep_closed_popups();
 
-        // 新的 MouseDown 是新手势边界：旧捕获与上一次点外关闭的 dismiss 守卫
-        // 都不能跨过它。MouseUp 与守卫按钮配对时只消费掉，不再命中任何控件。
+        if let Some(pos) = positional_pos(event) {
+            self.pointer_pos = Some(pos);
+        }
+
+        // 拖放会话拥有本次指针手势：移动/抬起/Esc/PointerCancel 都先交给
+        // 会话处理，避免同时驱动源控件的普通拖拽逻辑与目标协商。
+        if self.drag.is_some() {
+            if let Some(result) = self.handle_drag_event(event) {
+                return result;
+            }
+        }
+
+        // 新的按下是新手势边界：该指针的旧捕获与上一次点外关闭的 dismiss 守卫
+        // 都不能跨过它。抬起与守卫配对时只消费掉，不再命中任何控件。
         match event {
-            UiEvent::MouseDown { button, .. } => {
-                self.dismiss_guard = None;
-                self.pointer_button = Some(*button);
-                if self.capture.is_some() {
-                    self.clear_pointer_capture_lost();
+            UiEvent::MouseDown { button, .. } | UiEvent::PointerDown { button, .. } => {
+                let pointer = event.pointer_id().unwrap_or(PointerId::MOUSE);
+                self.dismiss_guards.retain(|guard| guard.pointer != pointer);
+                if pointer == PointerId::MOUSE {
+                    self.pointer_button = Some(*button);
+                }
+                if self.capture_for(pointer).is_some() {
+                    self.clear_pointer_capture_lost_for(pointer);
                 }
             }
-            UiEvent::MouseUp { button, .. } => {
-                self.pointer_button = Some(*button);
-                if self.dismiss_guard == Some(*button) {
-                    self.dismiss_guard = None;
-                    self.clear_pointer_capture();
-                    self.pointer_button = None;
+            UiEvent::MouseUp { button, .. } | UiEvent::PointerUp { button, .. } => {
+                let pointer = event.pointer_id().unwrap_or(PointerId::MOUSE);
+                if pointer == PointerId::MOUSE {
+                    self.pointer_button = Some(*button);
+                }
+                if let Some(index) = self
+                    .dismiss_guards
+                    .iter()
+                    .position(|guard| guard.pointer == pointer && guard.button == *button)
+                {
+                    self.dismiss_guards.remove(index);
+                    self.clear_pointer_capture_for(pointer);
+                    if pointer == PointerId::MOUSE {
+                        self.pointer_button = None;
+                    }
                     return EventResult::Handled;
                 }
             }
             _ => {}
+        }
+        if let UiEvent::PointerCancel { pointer, kind, pos } = event {
+            return self.handle_pointer_cancel(*pointer, *kind, *pos);
         }
 
         // 模态浮层存在时：**键盘事件只走浮层**。
@@ -5511,17 +6176,26 @@ impl UiTree {
         // 非模态浮层只有命中时才接管；点在外部时 MouseDown 关闭全部浮层，
         // 其余位置事件继续落到主树。
         if let Some(pos) = positional_pos(event) {
-            if matches!(event, UiEvent::MouseMove { .. } | UiEvent::MouseUp { .. }) {
-                if let Some(cap) = self.capture.clone() {
+            if matches!(
+                event,
+                UiEvent::MouseMove { .. }
+                    | UiEvent::PointerMove { .. }
+                    | UiEvent::MouseUp { .. }
+                    | UiEvent::PointerUp { .. }
+            ) {
+                let pointer = event.pointer_id().unwrap_or(PointerId::MOUSE);
+                if let Some(cap) = self.capture_for(pointer).cloned() {
                     if self.capture_is_valid(&cap) {
                         let result = self.dispatch_capture(&cap, event);
-                        if matches!(event, UiEvent::MouseUp { .. }) {
-                            self.clear_pointer_capture();
-                            self.pointer_button = None;
+                        if is_pointer_up_event(event) {
+                            self.clear_pointer_capture_for(pointer);
+                            if pointer == PointerId::MOUSE {
+                                self.pointer_button = None;
+                            }
                         }
                         return result;
                     }
-                    self.clear_pointer_capture_lost();
+                    self.clear_pointer_capture_lost_for(pointer);
                 }
             }
 
@@ -5530,15 +6204,19 @@ impl UiTree {
                 if self.popups[index].rect.contains(pos) {
                     let result = self.dispatch_popup_positional(index, pos, event);
                     self.note_popup_dispatch(&popup_id, event, self.pointer_button);
-                    if matches!(event, UiEvent::MouseUp { .. }) {
-                        self.clear_pointer_capture();
-                        self.pointer_button = None;
+                    if let Some(pointer) = pointer_up_pointer(event) {
+                        self.clear_pointer_capture_for(pointer);
+                        if pointer == PointerId::MOUSE {
+                            self.pointer_button = None;
+                        }
                     }
                     return result;
                 }
-                if matches!(event, UiEvent::MouseUp { .. }) {
-                    self.clear_pointer_capture();
-                    self.pointer_button = None;
+                if let Some(pointer) = pointer_up_pointer(event) {
+                    self.clear_pointer_capture_for(pointer);
+                    if pointer == PointerId::MOUSE {
+                        self.pointer_button = None;
+                    }
                 }
                 return EventResult::Handled;
             }
@@ -5548,15 +6226,17 @@ impl UiTree {
                     let popup_id = self.popups[index].id.clone();
                     let result = self.dispatch_popup_positional(index, pos, event);
                     self.note_popup_dispatch(&popup_id, event, self.pointer_button);
-                    if matches!(event, UiEvent::MouseUp { .. }) {
-                        self.clear_pointer_capture();
-                        self.pointer_button = None;
+                    if let Some(pointer) = pointer_up_pointer(event) {
+                        self.clear_pointer_capture_for(pointer);
+                        if pointer == PointerId::MOUSE {
+                            self.pointer_button = None;
+                        }
                     }
                     return result;
                 }
-                if let UiEvent::MouseDown { button, .. } = event {
+                if let Some((pointer, button)) = pointer_down_parts(event) {
                     self.close_all_popups();
-                    self.dismiss_guard = Some(*button);
+                    self.arm_dismiss_guard(DismissGuard { pointer, button });
                     return EventResult::Handled;
                 }
             }
@@ -5609,20 +6289,27 @@ impl UiTree {
         let mut cached_hit: Option<Option<usize>> = None;
 
         // 悬停追踪：只让"旧节点 + 新节点"两块区域变脏。
-        if let UiEvent::MouseMove { pos } = event {
+        // 触摸没有悬停语义，不驱动 hover。
+        let hover_pos = match event {
+            UiEvent::MouseMove { pos } => Some(*pos),
+            UiEvent::PointerMove { pos, kind, .. } if kind.supports_hover() => Some(*pos),
+            _ => None,
+        };
+        if let Some(pos) = hover_pos {
             // 指针被捕获时不更新悬停：拖拽中鼠标会划过别的控件，
             // 若那时切换悬停目标，工具提示会在拖拽中闪现，且与
             // "按住期间所有移动都给捕获者"的语义矛盾。
-            if self.capture.is_none() {
+            let hover_pointer = event.pointer_id().unwrap_or(PointerId::MOUSE);
+            if self.capture_for(hover_pointer).is_none() {
                 // 复用后面的目标路径缓冲：同一事件稍后还要用它装命中路径，
                 // 这里先清空并复用容量。没有命中时保持空路径，但用 `had_new`
                 // 区分"根节点（空路径合法）"与"真的什么都没命中"。
                 let mut hover_path = std::mem::take(&mut self.path_buf);
                 hover_path.clear();
-                let raw_hit = self.raw_hit_index(*pos);
+                let raw_hit = self.raw_hit_index(pos);
                 cached_hit = Some(raw_hit);
                 let had_new = match raw_hit {
-                    Some(i) if self.modal_allows(*pos) => {
+                    Some(i) if self.modal_allows(pos) => {
                         self.path_of_into(i, &mut hover_path);
                         true
                     }
@@ -5677,9 +6364,13 @@ impl UiTree {
         let positional = matches!(
             event,
             UiEvent::Wheel { .. }
+                | UiEvent::Scroll { .. }
                 | UiEvent::MouseDown { .. }
                 | UiEvent::MouseUp { .. }
                 | UiEvent::MouseMove { .. }
+                | UiEvent::PointerDown { .. }
+                | UiEvent::PointerUp { .. }
+                | UiEvent::PointerMove { .. }
                 | UiEvent::FileDrop { .. }
         );
 
@@ -5689,9 +6380,13 @@ impl UiTree {
 
         let hit = match event {
             UiEvent::Wheel { pos, .. }
+            | UiEvent::Scroll { pos, .. }
             | UiEvent::MouseDown { pos, .. }
             | UiEvent::MouseUp { pos, .. }
             | UiEvent::MouseMove { pos, .. }
+            | UiEvent::PointerDown { pos, .. }
+            | UiEvent::PointerUp { pos, .. }
+            | UiEvent::PointerMove { pos, .. }
             | UiEvent::FileDrop { pos, .. } => {
                 let raw = cached_hit.unwrap_or_else(|| self.raw_hit_index(*pos));
                 if self.modal_allows(*pos) {
@@ -5742,23 +6437,60 @@ impl UiTree {
                 let index = self.open_popup_index_of(id)?;
                 let allowed = self
                     .top_modal_popup_index()
-                    .is_none_or(|modal| modal == index);
+                    .is_none_or(|modal| modal == index)
+                    && self.popups.get(index).is_some_and(|popup| {
+                        find_path_in(popup.widget.as_ref(), id)
+                            .is_some_and(|path| !path_has_disabled(popup.widget.as_ref(), &path))
+                    });
                 allowed.then_some((index, id.to_string()))
             })
         } else {
             None
         };
-        let routed = has_target || popup_focus.is_some();
 
-        let result = if let Some((index, id)) = popup_focus {
-            let mut ctx = self.event_ctx();
+        // P6.5 树级 disabled 门控：
+        // - 禁用节点及其整棵子树不接收交互事件；
+        // - 触碰禁用子树时事件被吞掉（Handled），不会穿透到同层或下层控件；
+        // - 滚轮/精确滚动是例外：截断到禁用节点之前的已启用祖先，外层滚动容器继续滚；
+        // - 键盘/文本/动作遇禁用焦点返回 Ignored，让应用级快捷键仍可兜底。
+        let mut disabled_consume = false;
+        let mut disabled_skip = false;
+        if has_target && is_disabled_gated_event(event) {
+            match enabled_path_prefix_before_disabled(self.root.as_ref(), &path) {
+                None => {
+                    if positional {
+                        disabled_consume = true;
+                    } else {
+                        disabled_skip = true;
+                    }
+                }
+                Some(prefix) if prefix < path.len() => {
+                    if positional && is_scroll_chain_event(event) {
+                        path.truncate(prefix);
+                    } else if positional {
+                        disabled_consume = true;
+                    } else {
+                        disabled_skip = true;
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        let routed = (has_target && !disabled_consume && !disabled_skip) || popup_focus.is_some();
+
+        let result = if disabled_consume {
+            EventResult::Handled
+        } else if disabled_skip {
+            EventResult::Ignored
+        } else if let Some((index, id)) = popup_focus {
+            let mut ctx = self.event_ctx_for(event);
             ctx.phase = EventPhase::Target;
             ctx.target = self.target_buf_for_id(&id);
             let result = self
                 .popups
                 .get_mut(index)
                 .and_then(|popup| find_in_mut(popup.widget.as_mut(), &id))
-                .map(|node| node.event(&mut ctx, event))
+                .map(|node| deliver_event(node, &mut ctx, event))
                 .unwrap_or(EventResult::Ignored);
             self.finish_dispatch(ctx, result)
         } else if has_target {
@@ -5775,10 +6507,12 @@ impl UiTree {
 
         self.path_buf = path;
 
-        // 鼠标抬起后无论如何都解捕获
-        if matches!(event, UiEvent::MouseUp { .. }) {
-            self.clear_pointer_capture();
-            self.pointer_button = None;
+        // 指针抬起后无论如何都解除该指针的捕获
+        if let Some(pointer) = pointer_up_pointer(event) {
+            self.clear_pointer_capture_for(pointer);
+            if pointer == PointerId::MOUSE {
+                self.pointer_button = None;
+            }
         }
 
         // 快捷键是焦点控件的兜底：编辑/导航手势先由控件消费，只有它明确
@@ -5809,13 +6543,319 @@ impl UiTree {
 
         result
     }
+
+    /// 处理 `PointerCancel`：结束该指针的手势，不合成任何 `MouseUp`。
+    ///
+    /// - 有捕获：沿捕获路径派发 `PointerCancel`（只有声明指针事件族的控件会
+    ///   直接收到）；传统控件改为收到一次 `pointer_capture_lost`。
+    /// - 无捕获：沿当前命中路径派发取消（同样只到指针感知控件）。
+    /// - 无论哪种情况，都清掉该指针的捕获、按钮记录与 dismiss 守卫；取消
+    ///   鼠标指针时还会清理悬停并派发 `MouseLeave`。
+    fn handle_pointer_cancel(
+        &mut self,
+        pointer: PointerId,
+        kind: PointerKind,
+        pos: Pos,
+    ) -> EventResult {
+        let event = UiEvent::PointerCancel { pointer, kind, pos };
+        let capture = self
+            .captures
+            .iter()
+            .position(|cap| cap.pointer == pointer)
+            .map(|index| self.captures.remove(index));
+        let had_capture = capture.is_some();
+        let mut result = EventResult::Ignored;
+        if let Some(cap) = capture {
+            let target_accepts = match &cap.owner {
+                CaptureOwner::Main => self
+                    .find(&cap.target)
+                    .is_some_and(|node| node.accepts_pointer_events()),
+                CaptureOwner::Popup(id) => self
+                    .popups
+                    .iter()
+                    .find(|popup| popup.id == *id && popup.widget.is_open())
+                    .and_then(|popup| find_in(popup.widget.as_ref(), &cap.target))
+                    .is_some_and(|node| node.accepts_pointer_events()),
+            };
+            let mut ctx = self.event_ctx_for(&event);
+            ctx.target = self.target_buf_for_id(&cap.target);
+            let delivered = match &cap.owner {
+                CaptureOwner::Main => {
+                    dispatch_rec(self.root.as_mut(), &cap.path, &mut ctx, &event).0
+                }
+                CaptureOwner::Popup(id) => self
+                    .open_popup_index_of(id)
+                    .map(|index| {
+                        dispatch_rec(
+                            self.popups[index].widget.as_mut(),
+                            &cap.path,
+                            &mut ctx,
+                            &event,
+                        )
+                        .0
+                    })
+                    .unwrap_or(EventResult::Ignored),
+            };
+            result = self.finish_dispatch(ctx, delivered);
+            if !target_accepts {
+                self.notify_capture_lost_in(&cap);
+            }
+        } else {
+            let popup_index = if let Some(index) = self.top_modal_popup_index() {
+                self.popups[index].rect.contains(pos).then_some(index)
+            } else {
+                self.popup_index_at(pos)
+            };
+            if let Some(index) = popup_index {
+                let popup = &self.popups[index];
+                let hit_id = deepest_at(popup.widget.as_ref(), pos)
+                    .map(|node| node.id().to_string())
+                    .unwrap_or_else(|| popup.id().to_string());
+                if let Some(path) = find_path_in(self.popups[index].widget.as_ref(), &hit_id) {
+                    let mut ctx = self.event_ctx_for(&event);
+                    ctx.target = self.target_buf_for_id(&hit_id);
+                    let delivered =
+                        dispatch_rec(self.popups[index].widget.as_mut(), &path, &mut ctx, &event).0;
+                    result = self.finish_dispatch(ctx, delivered);
+                }
+            } else if self.top_modal_popup_index().is_none() {
+                if let Some(index) = self.raw_hit_index(pos).filter(|_| self.modal_allows(pos)) {
+                    let mut path = Vec::new();
+                    self.path_of_into(index, &mut path);
+                    let mut ctx = self.event_ctx_for(&event);
+                    let target = self
+                        .node_at_ref(&path)
+                        .map(|node| node.id().to_string())
+                        .unwrap_or_default();
+                    ctx.target = self.target_buf_for_id(&target);
+                    let delivered = dispatch_rec(self.root.as_mut(), &path, &mut ctx, &event).0;
+                    result = self.finish_dispatch(ctx, delivered);
+                }
+            }
+        }
+
+        self.dismiss_guards.retain(|guard| guard.pointer != pointer);
+        if pointer == PointerId::MOUSE {
+            self.pointer_button = None;
+        }
+        if pointer == PointerId::MOUSE || kind.supports_hover() {
+            self.clear_hover_with_leave();
+        }
+        if had_capture {
+            result.merge(EventResult::Handled)
+        } else {
+            result
+        }
+    }
+
     /// 沿路径做三阶段派发：每个节点只访问一次，O(depth)。
     fn dispatch_path(&mut self, path: &[usize], event: &UiEvent) -> EventResult {
-        let mut ctx = self.event_ctx();
+        let mut ctx = self.event_ctx_for(event);
         ctx.target = self.target_buf_for_path(path);
 
         let (result, _stopped) = dispatch_rec(self.root.as_mut(), path, &mut ctx, event);
         self.finish_dispatch(ctx, result)
+    }
+
+    /// 拖放会话期间的输入路由。
+    ///
+    /// 返回 `Some(result)` 表示本事件已由会话消费（不再走普通命中/捕获路径）；
+    /// `None` 表示与拖放无关，继续走常规派发。
+    fn handle_drag_event(&mut self, event: &UiEvent) -> Option<EventResult> {
+        let pointer = self.drag.as_ref().map(|drag| drag.pointer)?;
+        match event {
+            UiEvent::MouseMove { pos } | UiEvent::PointerMove { pos, .. } => {
+                if event.pointer_id().unwrap_or(PointerId::MOUSE) != pointer {
+                    return None;
+                }
+                Some(self.update_drag_target(*pos, true))
+            }
+            UiEvent::MouseUp { pos, .. } | UiEvent::PointerUp { pos, .. } => {
+                if event.pointer_id().unwrap_or(PointerId::MOUSE) != pointer {
+                    return None;
+                }
+                Some(self.finish_drag(*pos))
+            }
+            UiEvent::PointerCancel {
+                pointer: cancelled,
+                kind,
+                pos,
+            } if *cancelled == pointer => {
+                self.cancel_drag_if_any();
+                // 交回常规取消路径：它会把 `PointerCancel` 送给指针感知的
+                // 源控件、对传统控件调用 `pointer_capture_lost`，并清理
+                // 捕获/按钮/悬停状态。
+                Some(self.handle_pointer_cancel(*cancelled, *kind, *pos))
+            }
+            UiEvent::Key {
+                key: crate::event::Key::Escape,
+                ..
+            }
+            | UiEvent::KeyRepeat {
+                key: crate::event::Key::Escape,
+                ..
+            } => {
+                // 只取消会话，**不**释放捕获：指针仍按着，释放会让随后的
+                // 抬起落到别的控件上，产生一次用户没有意图的点击。
+                self.cancel_drag_if_any();
+                Some(EventResult::Handled)
+            }
+            _ => None,
+        }
+    }
+
+    /// 指针移动：重新解析可接受目标，并在目标变化时派发 Leave/Enter。
+    ///
+    /// `notify_source = false` 用于会话刚建立时的首次协商：源控件此时才收到
+    /// `DragStart`，不需要再补一条同位置的 `DragMove`。
+    fn update_drag_target(&mut self, pos: Pos, notify_source: bool) -> EventResult {
+        let Some((source, payload)) = self
+            .drag
+            .as_ref()
+            .map(|session| (session.source.clone(), session.payload.clone()))
+        else {
+            return EventResult::Ignored;
+        };
+        let next = self.drop_target_at(pos, &payload);
+        let previous = self.drag.as_ref().and_then(|drag| drag.target.clone());
+        // 源控件不再收到普通 MouseMove，用 DragMove 让预览跟随指针。
+        let mut result = if notify_source {
+            self.dispatch_to(
+                &source,
+                &UiEvent::DragMove {
+                    payload: payload.clone(),
+                    pos,
+                },
+            )
+        } else {
+            EventResult::Ignored
+        };
+
+        if previous != next {
+            if let Some(old) = previous {
+                result = result.merge(self.dispatch_to(
+                    &old,
+                    &UiEvent::DragLeave {
+                        payload: payload.clone(),
+                    },
+                ));
+            }
+            if let Some(ref new) = next {
+                result = result.merge(self.dispatch_to(
+                    new,
+                    &UiEvent::DragEnter {
+                        payload: payload.clone(),
+                        pos,
+                    },
+                ));
+            }
+            if let Some(session) = self.drag.as_mut() {
+                session.target = next.clone();
+            }
+        }
+
+        if let Some(target) = &next {
+            result = result.merge(self.dispatch_to(target, &UiEvent::DragOver { payload, pos }));
+        }
+        result.merge(EventResult::Redraw)
+    }
+
+    /// 指针抬起：把 `Drop` 交给当前目标，然后结束会话。
+    fn finish_drag(&mut self, pos: Pos) -> EventResult {
+        let Some(session) = self.drag.take() else {
+            return EventResult::Ignored;
+        };
+        let payload = session.payload.clone();
+        // 抬起点可能与前一条 Move 不同：按最终位置重新解析目标。
+        let target = self.drop_target_at(pos, &payload);
+        let mut result = EventResult::Ignored;
+        let changed = target.as_deref() != session.target.as_deref();
+        if changed {
+            if let Some(old) = session.target.as_ref() {
+                result = result.merge(self.dispatch_to(
+                    old,
+                    &UiEvent::DragLeave {
+                        payload: payload.clone(),
+                    },
+                ));
+            }
+            if let Some(new) = target.as_ref() {
+                result = result.merge(self.dispatch_to(
+                    new,
+                    &UiEvent::DragEnter {
+                        payload: payload.clone(),
+                        pos,
+                    },
+                ));
+            }
+        }
+        // `Drop` 只有目标真正接受时才算放置成功；`Ignored` 表示业务拒绝
+        // （索引越界、权限不足等），源必须回滚。
+        let dropped = match &target {
+            Some(target) => self
+                .dispatch_to(
+                    target,
+                    &UiEvent::Drop {
+                        payload: payload.clone(),
+                        pos,
+                    },
+                )
+                .is_handled(),
+            None => false,
+        };
+        // 每个 `DragEnter` 都必须有配对的 `DragLeave`：会话结束后指针已经
+        // 不再"停在"目标上，目标据此清掉高亮/插入线。
+        if let Some(target) = target.as_ref() {
+            result = result.merge(self.dispatch_to(
+                target,
+                &UiEvent::DragLeave {
+                    payload: payload.clone(),
+                },
+            ));
+        }
+        result =
+            result.merge(self.dispatch_to(&session.source, &UiEvent::DragEnd { payload, dropped }));
+        // `DragEnd` 回调里源可以立刻发起下一次拖拽（例如"拖出后继续拖下一项"）。
+        // 那种情况下捕获已经属于新会话，不能按旧会话把它清掉。
+        let chained = self
+            .drag
+            .as_ref()
+            .is_some_and(|next| next.pointer == session.pointer);
+        if !chained {
+            self.clear_pointer_capture_for(session.pointer);
+            if session.pointer == PointerId::MOUSE {
+                self.pointer_button = None;
+            }
+        }
+        result.merge(EventResult::Redraw)
+    }
+
+    /// 找到位置 `pos` 下最近的、接受该载荷的拖放目标。
+    ///
+    /// 从最深命中节点向上冒泡：控件可以只声明 `drop_target` 而不改变命中
+    /// 形状。禁用/关闭节点跳过；浮层按现有模态/非模态规则参与。
+    fn drop_target_at(&self, pos: Pos, payload: &crate::event::DragPayload) -> Option<String> {
+        if !self.modal_allows(pos) {
+            return None;
+        }
+        if let Some(index) = self.popup_index_at(pos) {
+            let popup = self.popups.get(index)?;
+            let hit = deepest_at(popup.widget.as_ref(), pos)?;
+            // 浮层内同样从命中节点向浮层根冒泡，否则包在容器里的目标永远
+            // 收不到拖放（主树分支一直是这么做的）。
+            let path = find_path_in(popup.widget.as_ref(), hit.id())?;
+            return drop_target_along_path(popup.widget.as_ref(), &path, payload);
+        }
+        let hit_index = self.raw_hit_index(pos)?;
+        // 还原路径后从命中节点向上找第一个接受者。
+        let mut path = Vec::new();
+        let mut idx = hit_index;
+        while let Some(parent) = self.paint_order[idx].parent {
+            path.push(self.paint_order[idx].slot);
+            idx = parent;
+        }
+        path.reverse();
+        drop_target_along_path(self.root.as_ref(), &path, payload)
     }
 
     /// 把位置事件沿捕获 owner 自己的路径派发。
@@ -5824,7 +6864,8 @@ impl UiTree {
     /// `Popup` 根。即便指针已经移出控件/浮层矩形，也仍按 Capture → Target
     /// → Bubble 整条路径送达。
     fn dispatch_capture(&mut self, cap: &CaptureState, event: &UiEvent) -> EventResult {
-        let mut ctx = self.event_ctx();
+        let mut ctx = self.event_ctx_for(event);
+        ctx.pointer_kind = cap.kind;
         ctx.target = self.target_buf_for_id(&cap.target);
 
         let result = match &cap.owner {
@@ -5861,16 +6902,29 @@ impl UiTree {
         event: &UiEvent,
         button_hint: Option<MouseButton>,
     ) {
-        if matches!(event, UiEvent::MouseUp { .. }) {
+        if is_pointer_up_event(event) {
             return;
         }
-        let button = match event {
-            UiEvent::MouseDown { button, .. } => Some(*button),
-            _ => button_hint.or(self.pointer_button),
-        };
-        if button.is_some() && self.open_popup_index_of(popup_id).is_none() {
-            self.dismiss_guard = button;
+        let pointer_button = pointer_down_parts(event)
+            .map(|(pointer, button)| (pointer, Some(button)))
+            .unwrap_or_else(|| {
+                (
+                    event.pointer_id().unwrap_or(PointerId::MOUSE),
+                    button_hint.or(self.pointer_button),
+                )
+            });
+        if let (pointer, Some(button)) = pointer_button {
+            if self.open_popup_index_of(popup_id).is_none() {
+                self.arm_dismiss_guard(DismissGuard { pointer, button });
+            }
         }
+    }
+
+    fn arm_dismiss_guard(&mut self, guard: DismissGuard) {
+        self.dismiss_guards.retain(|existing| {
+            !(existing.pointer == guard.pointer && existing.button == guard.button)
+        });
+        self.dismiss_guards.push(guard);
     }
 
     /// 把位置事件派发给浮层子树内的最深命中控件。
@@ -5899,8 +6953,22 @@ impl UiTree {
         else {
             return EventResult::Ignored;
         };
+        let mut path = path;
+        if is_disabled_gated_event(event) {
+            match enabled_path_prefix_before_disabled(self.popups[index].widget.as_ref(), &path) {
+                None => return EventResult::Handled,
+                Some(prefix) if prefix < path.len() => {
+                    if is_scroll_chain_event(event) {
+                        path.truncate(prefix);
+                    } else {
+                        return EventResult::Handled;
+                    }
+                }
+                Some(_) => {}
+            }
+        }
 
-        let mut ctx = self.event_ctx();
+        let mut ctx = self.event_ctx_for(event);
         ctx.target = self.target_buf_for_id(&hit_id);
         let result = self
             .popups
@@ -5923,13 +6991,17 @@ impl UiTree {
 
     /// 只把事件投给路径末端（键盘/文本/动作/RPC）。
     fn dispatch_target_only(&mut self, path: &[usize], event: &UiEvent) -> EventResult {
+        // 直接定向投递（RPC / a11y 虚拟动作 / 命令路由）也必须服从同一 disabled 契约。
+        if is_disabled_gated_event(event) && path_has_disabled(self.root.as_ref(), path) {
+            return EventResult::Ignored;
+        }
         // 注意：空路径是合法的 —— 它表示根节点本身。
-        let mut ctx = self.event_ctx();
+        let mut ctx = self.event_ctx_for(event);
         ctx.phase = EventPhase::Target;
         ctx.target = self.target_buf_for_path(path);
 
         let result = match self.node_at_mut(path) {
-            Some(node) => node.event(&mut ctx, event),
+            Some(node) => deliver_event(node, &mut ctx, event),
             None => EventResult::Ignored,
         };
 
@@ -5940,15 +7012,26 @@ impl UiTree {
     ///
     /// RPC、命令路由、测试都走这里。
     pub fn dispatch_to(&mut self, id: &str, event: &UiEvent) -> EventResult {
-        if self.debug_trace.is_none() || !debug_trace_captures(event) {
-            return self.dispatch_to_impl(id, event);
+        self.dispatch_to_event(id, event).result
+    }
+
+    /// 把事件直接投递给指定节点，并返回默认动作取消状态。
+    pub fn dispatch_to_event(&mut self, id: &str, event: &UiEvent) -> DispatchOutcome {
+        self.last_dispatch_default_prevented = false;
+        let result = if self.debug_trace.is_none() || !debug_trace_captures(event) {
+            self.dispatch_to_impl(id, event)
+        } else {
+            let focus_before = self.focus.clone();
+            let commands_before = self.pending.len();
+            self.target_buf.clear();
+            let result = self.dispatch_to_impl(id, event);
+            self.record_debug_trace(event, focus_before, commands_before, result, None);
+            result
+        };
+        DispatchOutcome {
+            result,
+            default_prevented: self.last_dispatch_default_prevented,
         }
-        let focus_before = self.focus.clone();
-        let commands_before = self.pending.len();
-        self.target_buf.clear();
-        let result = self.dispatch_to_impl(id, event);
-        self.record_debug_trace(event, focus_before, commands_before, result, None);
-        result
     }
 
     fn dispatch_to_impl(&mut self, id: &str, event: &UiEvent) -> EventResult {
@@ -6007,14 +7090,14 @@ impl UiTree {
         let Some(popup_id) = self.popups.get(index).map(|p| p.id().to_string()) else {
             return EventResult::Ignored;
         };
-        let mut ctx = self.event_ctx();
+        let mut ctx = self.event_ctx_for(event);
         ctx.phase = EventPhase::Target;
         ctx.target = self.target_buf_for_id(id);
         let result = self
             .popups
             .get_mut(index)
             .and_then(|popup| find_in_mut(popup.widget.as_mut(), id))
-            .map(|node| node.event(&mut ctx, event))
+            .map(|node| deliver_event(node, &mut ctx, event))
             .unwrap_or(EventResult::Ignored);
         let merged = self.finish_dispatch(ctx, result);
         // 与 `dispatch` 的浮层分支一致：控件自己关闭后，浮层要跟着摘掉。
@@ -6055,7 +7138,10 @@ impl UiTree {
         if let Some(focus) = ctx.focus.take() {
             self.focus_buf = Some(focus);
         }
-        let merged = ctx.finish(result);
+        let mut merged = ctx.finish(result);
+        if ctx.default_prevented {
+            self.last_dispatch_default_prevented = true;
+        }
         // 搬走而不是 clone：目标 id 已经在这场事件里构造过一次，再复制一遍
         // 会让每次 MouseMove 多一次堆分配。只有动画请求需要额外持有时才复制。
         let target = std::mem::take(&mut ctx.target);
@@ -6114,7 +7200,8 @@ impl UiTree {
 
         if followups {
             if let Some(want) = ctx.focus_request.clone() {
-                let _ = self.set_focus(Some(want));
+                let source = ctx.focus_source.unwrap_or(FocusSource::Programmatic);
+                let _ = self.set_focus_with_source(Some(want), source);
             }
 
             // 组件在事件里提交的浮层请求：到这里才真正构造 + 挂载。
@@ -6155,33 +7242,61 @@ impl UiTree {
             self.pending_semantic.insert(target.clone());
         }
 
+        let capture_pointer = ctx.pointer_id.unwrap_or(PointerId::MOUSE);
+        let capture_kind = ctx.pointer_kind;
+        let capture_button = ctx.pointer_button.or_else(|| {
+            (capture_pointer == PointerId::MOUSE)
+                .then_some(self.pointer_button)
+                .flatten()
+        });
         match ctx.pointer_capture.take() {
             Some(PointerCapture::Capture(id)) => {
                 // 路径在捕获时就解析好，后续 MouseMove 不再查找、不再分配。
                 // 非法目标（已关闭浮层/关闭子树/禁用节点）必须拒绝，不能留下
                 // 一个永远收不到有效目标事件、却会拦截其他命中的悬空捕获。
-                if let Some(cap) = self.resolve_capture(&id) {
+                if let Some(cap) =
+                    self.resolve_capture(&id, capture_pointer, capture_kind, capture_button)
+                {
                     if self.capture_is_valid(&cap) {
-                        self.capture = Some(cap);
+                        self.set_capture(cap);
                     } else {
-                        self.clear_pointer_capture_lost();
+                        self.clear_pointer_capture_lost_for(capture_pointer);
                     }
                 } else {
-                    self.clear_pointer_capture_lost();
+                    self.clear_pointer_capture_lost_for(capture_pointer);
                 }
             }
             Some(PointerCapture::Release) => {
                 // 只允许当前事件的目标释放自己的捕获；冒泡链上的祖先或其他
                 // 控件不能误放别人的拖拽。
                 if self
-                    .capture
-                    .as_ref()
+                    .capture_for(capture_pointer)
                     .is_some_and(|cap| cap.target == target)
                 {
-                    self.clear_pointer_capture();
+                    self.clear_pointer_capture_for(capture_pointer);
                 }
             }
             None => {}
+        }
+
+        // 控件请求发起拖放：同一时刻只允许一个会话；已有会话时忽略新请求，
+        // 源控件仍会收到自己的捕获回调，不会出现两个手势争抢指针。
+        if let Some(payload) = ctx.drag_start.take() {
+            if self.drag.is_none() {
+                let pointer = capture_pointer;
+                let pos = self.pointer_pos.unwrap_or_else(|| Pos::new(0.0, 0.0));
+                self.drag = Some(DragSession {
+                    pointer,
+                    payload: payload.clone(),
+                    source: target.clone(),
+                    target: None,
+                });
+                let _ = self.dispatch_to(&target, &UiEvent::DragStart { payload, pos });
+                // 手势起点可能已经在某个目标上（例如从列表拖到同一行的
+                // 放置区）：立刻做一次协商，目标不必等到第一次 Move 才
+                // 收到 Enter/Over。
+                merged = merged.merge(self.update_drag_target(pos, false));
+            }
         }
 
         // 归还 `EventCtx::target` 的容量，供下一次派发复用。
@@ -6201,7 +7316,7 @@ impl UiTree {
     }
 
     fn dispatch_broadcast(&mut self, event: &UiEvent) -> EventResult {
-        let mut ctx = self.event_ctx();
+        let mut ctx = self.event_ctx_for(event);
         ctx.phase = EventPhase::Target;
         let mut acc = EventResult::Ignored;
         let mut rects = std::mem::take(&mut self.broadcast_rects);
@@ -7215,15 +8330,28 @@ fn debug_event_category(event: &UiEvent) -> &'static str {
         UiEvent::Compose(_) => "composition",
         UiEvent::FileDrop { .. } => "fileDrop",
         UiEvent::Wheel { .. } => "wheel",
+        UiEvent::Scroll { .. } => "scroll",
         UiEvent::MouseDown { .. } => "mouseDown",
         UiEvent::MouseEnter => "mouseEnter",
         UiEvent::MouseLeave => "mouseLeave",
         UiEvent::MouseUp { .. } => "mouseUp",
         UiEvent::MouseMove { .. } => "mouseMove",
+        UiEvent::PointerDown { .. } => "pointerDown",
+        UiEvent::PointerMove { .. } => "pointerMove",
+        UiEvent::PointerUp { .. } => "pointerUp",
+        UiEvent::PointerCancel { .. } => "pointerCancel",
         UiEvent::Focus(_) => "focus",
         UiEvent::Resize => "resize",
         UiEvent::Tick => "tick",
         UiEvent::Action { .. } => "action",
+        UiEvent::SetTextSelection { .. } => "setTextSelection",
+        UiEvent::DragStart { .. } => "dragStart",
+        UiEvent::DragMove { .. } => "dragMove",
+        UiEvent::DragEnter { .. } => "dragEnter",
+        UiEvent::DragOver { .. } => "dragOver",
+        UiEvent::DragLeave { .. } => "dragLeave",
+        UiEvent::Drop { .. } => "drop",
+        UiEvent::DragEnd { .. } => "dragEnd",
     }
 }
 
@@ -7292,10 +8420,10 @@ fn translate_virtual(
 
 fn focusable_ids(node: &dyn Widget) -> Vec<String> {
     fn walk(node: &dyn Widget, out: &mut Vec<String>) {
-        if !node.is_open() {
+        if !node.is_open() || node.is_disabled() {
             return;
         }
-        if node.focusable() && !node.is_disabled() {
+        if node.focusable() {
             out.push(node.id().to_string());
         }
         for child in node.children() {
@@ -7333,6 +8461,64 @@ fn path_is_open_in(root: &dyn Widget, path: &[usize]) -> bool {
     true
 }
 
+/// 事件是否受树级 disabled 门控。
+///
+/// Hover 类事件（`MouseMove` / `MouseEnter` / `MouseLeave`）**不**在门控内：
+/// 禁用控件仍需能显示 Tooltip 来说明禁用原因，控件自身可选择忽略 hover 视效。
+/// Focus / Resize / Tick 等生命周期广播同样不受门控。
+fn is_disabled_gated_event(event: &UiEvent) -> bool {
+    matches!(
+        event,
+        UiEvent::MouseDown { .. }
+            | UiEvent::MouseUp { .. }
+            | UiEvent::PointerDown { .. }
+            | UiEvent::PointerUp { .. }
+            | UiEvent::PointerCancel { .. }
+            | UiEvent::Wheel { .. }
+            | UiEvent::Scroll { .. }
+            | UiEvent::FileDrop { .. }
+            | UiEvent::Key { .. }
+            | UiEvent::KeyRepeat { .. }
+            | UiEvent::KeyUp { .. }
+            | UiEvent::Text(_)
+            | UiEvent::Compose(_)
+            | UiEvent::Action { .. }
+            | UiEvent::Drop { .. }
+    )
+}
+
+/// 滚动类事件遇到禁用节点时允许继续送达到已启用的祖先（滚动链）。
+fn is_scroll_chain_event(event: &UiEvent) -> bool {
+    matches!(event, UiEvent::Wheel { .. } | UiEvent::Scroll { .. })
+}
+
+/// 返回路径中第一个禁用节点之前的"已启用前缀长度"（以 `path` 元素计）。
+///
+/// - `None`：根节点自身被禁用，没有任何可接收事件的已启用祖先；
+/// - `Some(n)`：`path[..n]` 是禁用节点之前的已启用祖先；`n == path.len()`
+///   表示整条路径都未禁用。
+fn enabled_path_prefix_before_disabled(root: &dyn Widget, path: &[usize]) -> Option<usize> {
+    if root.is_disabled() {
+        return None;
+    }
+    let mut node = root;
+    for (depth, &index) in path.iter().enumerate() {
+        let Some(child) = node.children().get(index) else {
+            return Some(path.len());
+        };
+        if child.is_disabled() {
+            return Some(depth);
+        }
+        node = child.as_ref();
+    }
+    Some(path.len())
+}
+
+/// 路径（含根与末端）上是否存在禁用节点。
+fn path_has_disabled(root: &dyn Widget, path: &[usize]) -> bool {
+    enabled_path_prefix_before_disabled(root, path).is_none_or(|prefix| prefix < path.len())
+}
+
 fn popup_contains_target(popup: &Popup, id: &str) -> bool {
     popup.id() == id || find_in(popup.widget.as_ref(), id).is_some()
 }
@@ -7342,9 +8528,85 @@ fn positional_pos(event: &UiEvent) -> Option<Pos> {
         UiEvent::MouseDown { pos, .. }
         | UiEvent::MouseUp { pos, .. }
         | UiEvent::MouseMove { pos }
+        | UiEvent::PointerDown { pos, .. }
+        | UiEvent::PointerUp { pos, .. }
+        | UiEvent::PointerMove { pos, .. }
+        | UiEvent::PointerCancel { pos, .. }
         | UiEvent::Wheel { pos, .. }
+        | UiEvent::Scroll { pos, .. }
         | UiEvent::FileDrop { pos, .. } => Some(*pos),
+        UiEvent::DragStart { pos, .. }
+        | UiEvent::DragEnter { pos, .. }
+        | UiEvent::DragOver { pos, .. }
+        | UiEvent::Drop { pos, .. } => Some(*pos),
         _ => None,
+    }
+}
+
+/// 按下类事件的（指针身份, 按钮）投影。
+fn pointer_down_parts(event: &UiEvent) -> Option<(PointerId, MouseButton)> {
+    match event {
+        UiEvent::MouseDown { button, .. } => Some((PointerId::MOUSE, *button)),
+        UiEvent::PointerDown {
+            pointer, button, ..
+        } => Some((*pointer, *button)),
+        _ => None,
+    }
+}
+
+/// 抬起类事件的指针身份。
+fn pointer_up_pointer(event: &UiEvent) -> Option<PointerId> {
+    match event {
+        UiEvent::MouseUp { .. } => Some(PointerId::MOUSE),
+        UiEvent::PointerUp { pointer, .. } => Some(*pointer),
+        _ => None,
+    }
+}
+
+fn is_pointer_up_event(event: &UiEvent) -> bool {
+    pointer_up_pointer(event).is_some()
+}
+
+/// 把事件送进单个控件。
+///
+/// 声明 [`Widget::accepts_pointer_events`] 的控件直接收到 `Pointer*`；
+/// 其余控件收到树翻译出的传统 `Mouse*`，保持既有控件无需修改即可处理
+/// 触摸/手写笔/多指针输入。`PointerCancel` 不翻译成 `MouseUp`：传统控件
+/// 通过 `pointer_capture_lost` 收尾，避免把手势取消误判为点击完成。
+fn deliver_event(node: &mut dyn Widget, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+    if !event.is_pointer_event() || node.accepts_pointer_events() {
+        return node.event(ctx, event);
+    }
+    match event {
+        UiEvent::PointerDown {
+            pos,
+            button,
+            modifiers,
+            ..
+        } => node.event(
+            ctx,
+            &UiEvent::MouseDown {
+                pos: *pos,
+                button: *button,
+                modifiers: *modifiers,
+            },
+        ),
+        UiEvent::PointerMove { pos, .. } => node.event(ctx, &UiEvent::MouseMove { pos: *pos }),
+        UiEvent::PointerUp {
+            pos,
+            button,
+            modifiers,
+            ..
+        } => node.event(
+            ctx,
+            &UiEvent::MouseUp {
+                pos: *pos,
+                button: *button,
+                modifiers: *modifiers,
+            },
+        ),
+        UiEvent::PointerCancel { .. } => EventResult::Ignored,
+        _ => node.event(ctx, event),
     }
 }
 
@@ -7353,6 +8615,38 @@ fn find_in<'a>(node: &'a dyn Widget, id: &str) -> Option<&'a dyn Widget> {
         return Some(node);
     }
     node.children().iter().find_map(|c| find_in(c.as_ref(), id))
+}
+
+/// 节点自身是否是接受该载荷的拖放目标。
+fn drop_target_in(node: &dyn Widget, payload: &crate::event::DragPayload) -> Option<String> {
+    if node.is_disabled() || !node.is_open() {
+        return None;
+    }
+    node.drop_target()
+        .filter(|target| target.accepts(payload))
+        .map(|_| node.id().to_string())
+}
+
+/// 沿根到命中节点的路径从深到浅找第一个接受者。
+///
+/// `path` 是相对 `root` 的子槽位序列（与 `UiTree::find_path` 一致）。
+fn drop_target_along_path(
+    root: &dyn Widget,
+    path: &[usize],
+    payload: &crate::event::DragPayload,
+) -> Option<String> {
+    // 先按路径下到命中节点，再从命中节点向上回溯。
+    let mut chain: Vec<&dyn Widget> = vec![root];
+    let mut current = root;
+    for &slot in path {
+        let child = current.children().get(slot)?;
+        current = child.as_ref();
+        chain.push(current);
+    }
+    chain
+        .iter()
+        .rev()
+        .find_map(|node| drop_target_in(*node, payload))
 }
 
 fn find_path_in(node: &dyn Widget, id: &str) -> Option<Vec<usize>> {
@@ -7402,7 +8696,7 @@ fn broadcast(
     }
     let wants = !is_tick || node.wants_tick();
     let r = if wants {
-        node.event(ctx, event)
+        deliver_event(node, ctx, event)
     } else {
         EventResult::Ignored
     };
@@ -7471,7 +8765,7 @@ fn dispatch_rec(
     // 末端：Target
     if rest.is_empty() {
         ctx.phase = EventPhase::Target;
-        let r = node.event(ctx, event);
+        let r = deliver_event(node, ctx, event);
         let stop = ctx.stop_propagation || (r.is_handled() && !ctx.propagate);
         if r.needs_relayout() {
             ctx.relayout_from = Some(node.id().to_string());
@@ -7481,7 +8775,7 @@ fn dispatch_rec(
 
     // 进入：Capture
     ctx.phase = EventPhase::Capture;
-    let mut result = node.event(ctx, event);
+    let mut result = deliver_event(node, ctx, event);
     if ctx.stop_propagation {
         return (result, true);
     }
@@ -7507,7 +8801,7 @@ fn dispatch_rec(
 
     // 返回：Bubble
     ctx.phase = EventPhase::Bubble;
-    let r = node.event(ctx, event);
+    let r = deliver_event(node, ctx, event);
     result = result.merge(r);
     // 冒泡阶段的返回也可能要求重排（滚动容器就是在冒泡里处理滚轮的），
     // 这里再记一次"请求者"，否则脏区会标到命中目标（某一行）身上。
@@ -7755,15 +9049,45 @@ fn patch_is_empty(patch: &crate::json::Json) -> bool {
     matches!(patch, crate::json::Json::Obj(map) if map.is_empty())
 }
 
+/// 树销毁时同样完成控件生命周期收尾（根树 + 浮层）。
+///
+/// 移除/替换路径会显式调用 `unmount_recursive`；直接丢弃整棵树时也必须让
+/// 控件看到 `release_textures` / `on_unmount`，否则依赖卸载钩子注销订阅或释放
+/// 外部资源的控件会泄漏。若当前已处于 panic 展开中，则跳过钩子避免二次展开。
+impl Drop for UiTree {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let mut releases = Vec::new();
+        unmount_recursive_ref(self.root.as_mut(), &mut releases);
+        for popup in std::mem::take(&mut self.popups) {
+            unmount_recursive(popup.widget, &mut releases);
+        }
+    }
+}
+
 /// 递归调用卸载钩子：先释放子树资源，再释放自己。
 fn unmount_recursive(mut node: Box<dyn Widget>, releases: &mut Vec<crate::image::TextureId>) {
-    if let Some(children) = node.children_mut() {
+    if let Some(children) = node.children_mut_for_traversal() {
         let taken: Vec<Box<dyn Widget>> = std::mem::take(children);
         for child in taken {
             unmount_recursive(child, releases);
         }
     }
     // 先收集纹理所有权，再走卸载钩子（资源回收要在对象消失前记下）
+    node.release_textures(releases);
+    node.on_unmount();
+}
+
+/// `Drop` 路径无法移动 `Box<dyn Widget>`，但仍按同一后序规则遍历并调用钩子。
+fn unmount_recursive_ref(node: &mut dyn Widget, releases: &mut Vec<crate::image::TextureId>) {
+    if let Some(children) = node.children_mut_for_traversal() {
+        let taken: Vec<Box<dyn Widget>> = std::mem::take(children);
+        for child in taken {
+            unmount_recursive(child, releases);
+        }
+    }
     node.release_textures(releases);
     node.on_unmount();
 }
@@ -7884,6 +9208,20 @@ fn collect_ids(node: &dyn Widget) -> Vec<String> {
         out.extend(collect_ids(child.as_ref()));
     }
     out
+}
+
+fn collect_duplicate_ids(
+    node: &dyn Widget,
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    let id = node.id();
+    if !seen.insert(id.to_string()) && !out.iter().any(|known| known == id) {
+        out.push(id.to_string());
+    }
+    for child in node.children() {
+        collect_duplicate_ids(child.as_ref(), seen, out);
+    }
 }
 
 /// 把子树里每个 id 从所有 revision 相关 map 里清掉，并吊销布局缓存条目。
@@ -8129,6 +9467,72 @@ mod dirty_clip_tests {
         let mut sink = RecordingCtx::new(200.0, 100.0);
         tree.render(&mut sink);
         tree
+    }
+
+    /// 只改度量身份（DPI/字体代次），视口保持不变。
+    struct MetricIdentityProbe {
+        scale: f32,
+        generation: crate::FontGeneration,
+    }
+
+    impl crate::widget::TextMetrics for MetricIdentityProbe {
+        fn measure_text(&self, text: &str, style: &crate::TextStyle) -> Size {
+            let px = style.size.unwrap_or(16.0);
+            Size::new(text.chars().count() as f32 * px * 0.5, px)
+        }
+        fn line_height(&self, style: &crate::TextStyle) -> f32 {
+            style.size.unwrap_or(16.0)
+        }
+        fn scale(&self) -> f32 {
+            self.scale
+        }
+        fn font_generation(&self) -> crate::FontGeneration {
+            self.generation
+        }
+    }
+
+    #[test]
+    fn metric_identity_change_relayouts_and_marks_the_whole_viewport_dirty() {
+        let mut tree = tree_with_box();
+        let viewport = Size::new(200.0, 100.0);
+        let baseline = MetricIdentityProbe {
+            scale: 1.0,
+            generation: crate::FontGeneration::legacy(1),
+        };
+        tree.layout(viewport, &baseline);
+        assert!(tree.dirty().is_full(), "首次布局必须整窗重绘");
+        tree.render(&mut RecordingCtx::new(200.0, 100.0));
+        assert!(tree.dirty().is_empty(), "渲染后脏区应清空");
+
+        let scaled = MetricIdentityProbe {
+            scale: 2.0,
+            generation: crate::FontGeneration::legacy(1),
+        };
+        tree.layout(viewport, &scaled);
+        assert!(
+            !tree.layout_stats().skipped,
+            "DPI 变化后即使视口不变也不能跳过布局"
+        );
+        assert!(
+            tree.dirty().is_full(),
+            "度量身份变化必须整窗重绘，不能只更新局部"
+        );
+        tree.render(&mut RecordingCtx::new(200.0, 100.0));
+
+        let regenerated = MetricIdentityProbe {
+            scale: 2.0,
+            generation: crate::FontGeneration::legacy(2),
+        };
+        tree.layout(viewport, &regenerated);
+        assert!(!tree.layout_stats().skipped, "字体代次变化后也不能跳过布局");
+        assert!(tree.dirty().is_full());
+        tree.render(&mut RecordingCtx::new(200.0, 100.0));
+
+        tree.layout(viewport, &regenerated);
+        assert!(
+            tree.layout_stats().skipped,
+            "身份稳定后同一视口必须恢复 O(1) 跳过"
+        );
     }
 
     // ---- T1：子标脏后，父背景必须在脏区内被重画 ----
@@ -10343,6 +11747,2944 @@ mod root_state_tests {
             probe(&mut tree, "field").value,
             5,
             "类型不匹配的状态不得改动控件"
+        );
+    }
+
+    #[test]
+    fn signal_invalidation_requests_layout_and_wakes_on_transition() {
+        let mut tree = tree_with_probe(1);
+        tree.layout(Size::new(200.0, 100.0), &Metrics);
+        let _ = tree.take_layout_request();
+
+        let wakes = Rc::new(Cell::new(0));
+        let wakes_hook = Rc::clone(&wakes);
+        tree.set_wake_hook(Some(Rc::new(move || {
+            wakes_hook.set(wakes_hook.get() + 1);
+        })));
+
+        let queue = tree.invalidation();
+        let signal = crate::signal::Signal::new(1i32);
+        signal.subscribe("field", queue);
+        assert!(signal.set(2));
+        assert_eq!(wakes.get(), 1, "队列由空变非空时应唤醒宿主");
+        assert!(tree.take_layout_request(), "Signal 变化必须请求重排");
+        assert!(!tree.take_layout_request(), "请求只消费一次");
+
+        // `take_layout_request` 已经 drain 过失效队列；再次变化应重新唤醒。
+        assert!(signal.set(3));
+        assert_eq!(wakes.get(), 2);
+        assert!(tree.take_layout_request());
+
+        // 直接调用 layout() 会消费自身 drain 出的请求，不能泄漏到下一帧。
+        assert!(signal.set(4));
+        tree.layout(Size::new(200.0, 100.0), &Metrics);
+        assert!(!tree.take_layout_request());
+    }
+}
+
+#[cfg(test)]
+mod pointer_capture_tests {
+    use super::*;
+    use crate::event::{EventResult, Modifiers, ScrollDelta, ScrollSource, UiEvent};
+    use crate::layout::LayoutCache;
+    use crate::Constraints;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    struct Mono;
+
+    impl TextMetrics for Mono {
+        fn measure_text(&self, text: &str, _style: &crate::TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &crate::TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Observed {
+        phase: EventPhase,
+        event: UiEvent,
+        pointer_id: Option<PointerId>,
+        pointer_kind: PointerKind,
+        focus_visible: bool,
+        focus_source: Option<FocusSource>,
+        default_prevented: bool,
+    }
+
+    struct ProbeSpec {
+        id: &'static str,
+        rect: Rect,
+        pointer_aware: bool,
+        focusable: bool,
+        request_focus: bool,
+        grab: bool,
+        release_on_move: bool,
+        prevent_default: bool,
+    }
+
+    impl ProbeSpec {
+        fn new(id: &'static str, rect: Rect) -> Self {
+            Self {
+                id,
+                rect,
+                pointer_aware: false,
+                focusable: false,
+                request_focus: false,
+                grab: false,
+                release_on_move: false,
+                prevent_default: false,
+            }
+        }
+
+        fn pointer_aware(mut self) -> Self {
+            self.pointer_aware = true;
+            self
+        }
+
+        fn focusable(mut self) -> Self {
+            self.focusable = true;
+            self
+        }
+
+        fn request_focus(mut self) -> Self {
+            self.request_focus = true;
+            self
+        }
+
+        fn grab(mut self) -> Self {
+            self.grab = true;
+            self
+        }
+
+        fn release_on_move(mut self) -> Self {
+            self.release_on_move = true;
+            self
+        }
+
+        fn prevent_default(mut self) -> Self {
+            self.prevent_default = true;
+            self
+        }
+    }
+
+    struct ProbeNode {
+        id: &'static str,
+        rect: Rect,
+        pointer_aware: bool,
+        focusable: bool,
+        request_focus: bool,
+        grab: bool,
+        release_on_move: bool,
+        prevent_default: bool,
+        disabled: Rc<Cell<bool>>,
+        log: Rc<RefCell<Vec<Observed>>>,
+        lost: Rc<Cell<u32>>,
+    }
+
+    impl Widget for ProbeNode {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn focusable(&self) -> bool {
+            self.focusable
+        }
+
+        fn is_disabled(&self) -> bool {
+            self.disabled.get()
+        }
+
+        fn accepts_pointer_events(&self) -> bool {
+            self.pointer_aware
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(self.rect.w, self.rect.h))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            if rect.w > 0.0 && rect.h > 0.0 {
+                self.rect = rect;
+            }
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+            self.log.borrow_mut().push(Observed {
+                phase: ctx.phase,
+                event: event.clone(),
+                pointer_id: ctx.pointer_id(),
+                pointer_kind: ctx.pointer_kind(),
+                focus_visible: ctx.is_focus_visible(),
+                focus_source: ctx.focus_source(),
+                default_prevented: ctx.is_default_prevented(),
+            });
+            if self.disabled.get() {
+                return EventResult::Ignored;
+            }
+            let target = ctx.is_target();
+            match event {
+                UiEvent::MouseDown { pos, .. } | UiEvent::PointerDown { pos, .. }
+                    if target && self.rect.contains(*pos) =>
+                {
+                    if self.prevent_default {
+                        ctx.prevent_default();
+                    }
+                    if self.request_focus {
+                        ctx.request_focus(self.id.to_string());
+                    }
+                    if self.grab {
+                        ctx.set_pointer_capture(self.id.to_string());
+                    }
+                    EventResult::Handled
+                }
+                UiEvent::MouseMove { .. } | UiEvent::PointerMove { .. } if target => {
+                    if self.release_on_move {
+                        ctx.release_pointer_capture();
+                    }
+                    EventResult::Handled
+                }
+                UiEvent::MouseUp { .. }
+                | UiEvent::PointerUp { .. }
+                | UiEvent::PointerCancel { .. }
+                    if target =>
+                {
+                    EventResult::Handled
+                }
+                _ => EventResult::Ignored,
+            }
+        }
+
+        fn pointer_capture_lost(&mut self) {
+            self.lost.set(self.lost.get() + 1);
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    struct ProbeHandle {
+        log: Rc<RefCell<Vec<Observed>>>,
+        lost: Rc<Cell<u32>>,
+    }
+
+    fn make_probe(spec: &ProbeSpec) -> (Box<dyn Widget>, ProbeHandle) {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let lost = Rc::new(Cell::new(0));
+        let disabled = Rc::new(Cell::new(false));
+        let handle = ProbeHandle {
+            log: Rc::clone(&log),
+            lost: Rc::clone(&lost),
+        };
+        let widget = Box::new(ProbeNode {
+            id: spec.id,
+            rect: spec.rect,
+            pointer_aware: spec.pointer_aware,
+            focusable: spec.focusable,
+            request_focus: spec.request_focus,
+            grab: spec.grab,
+            release_on_move: spec.release_on_move,
+            prevent_default: spec.prevent_default,
+            disabled,
+            log,
+            lost,
+        });
+        (widget, handle)
+    }
+
+    struct CaptureNode {
+        id: &'static str,
+        rect: Rect,
+        grab_on_down: bool,
+        disabled: Rc<Cell<bool>>,
+        log: Rc<RefCell<Vec<&'static str>>>,
+        lost: Rc<Cell<u32>>,
+    }
+
+    impl Widget for CaptureNode {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn is_disabled(&self) -> bool {
+            self.disabled.get()
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(self.rect.w, self.rect.h))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            if rect.w > 0.0 && rect.h > 0.0 {
+                self.rect = rect;
+            }
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+            match event {
+                UiEvent::MouseDown { .. } => {
+                    self.log.borrow_mut().push("down");
+                    if self.grab_on_down {
+                        // 故意不检查 disabled：由树负责拒绝非法捕获。
+                        ctx.set_pointer_capture(self.id.to_string());
+                    }
+                    EventResult::Handled
+                }
+                UiEvent::MouseUp { .. } => {
+                    self.log.borrow_mut().push("up");
+                    EventResult::Handled
+                }
+                UiEvent::MouseMove { .. } => {
+                    self.log.borrow_mut().push("move");
+                    EventResult::Handled
+                }
+                UiEvent::Scroll { .. } => {
+                    self.log.borrow_mut().push("scroll");
+                    EventResult::Handled
+                }
+                _ => EventResult::Ignored,
+            }
+        }
+
+        fn pointer_capture_lost(&mut self) {
+            self.lost.set(self.lost.get() + 1);
+            self.log.borrow_mut().push("lost");
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    struct CaptureStage {
+        id: &'static str,
+        kids: Vec<Box<dyn Widget>>,
+        rects: Vec<(&'static str, Rect)>,
+        rect: Rect,
+        prevent_default_on_capture: bool,
+        disabled: Rc<Cell<bool>>,
+        log: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl CaptureStage {
+        fn new(kids: Vec<Box<dyn Widget>>, rects: Vec<(&'static str, Rect)>) -> Self {
+            Self {
+                id: "stage",
+                kids,
+                rects,
+                rect: Rect::ZERO,
+                prevent_default_on_capture: false,
+                disabled: Rc::new(Cell::new(false)),
+                log: Rc::new(RefCell::new(Vec::new())),
+            }
+        }
+    }
+
+    impl Widget for CaptureStage {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn accepts_pointer_events(&self) -> bool {
+            true
+        }
+
+        fn is_disabled(&self) -> bool {
+            self.disabled.get()
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(200.0, 120.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, metrics: &dyn TextMetrics, cache: &mut LayoutCache) {
+            self.rect = rect;
+            for kid in &mut self.kids {
+                if let Some((_, target)) = self.rects.iter().find(|(id, _)| *id == kid.id()) {
+                    kid.arrange(*target, metrics, cache);
+                }
+            }
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn children(&self) -> &[Box<dyn Widget>] {
+            &self.kids
+        }
+
+        fn children_mut(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
+            Some(&mut self.kids)
+        }
+
+        fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+            if self.prevent_default_on_capture
+                && ctx.phase == EventPhase::Capture
+                && matches!(event, UiEvent::PointerDown { .. })
+            {
+                ctx.prevent_default();
+            }
+            match event {
+                UiEvent::MouseDown { .. } => self.log.borrow_mut().push("down"),
+                UiEvent::Wheel { .. } => self.log.borrow_mut().push("wheel"),
+                UiEvent::Scroll { .. } => self.log.borrow_mut().push("scroll"),
+                _ => {}
+            }
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    struct NodeHandle {
+        log: Rc<RefCell<Vec<&'static str>>>,
+        lost: Rc<Cell<u32>>,
+        disabled: Rc<Cell<bool>>,
+    }
+
+    fn build_tree(specs: &[(&'static str, Rect, bool, bool)]) -> (UiTree, Vec<NodeHandle>) {
+        let (root, handles) = build_stage(specs);
+        (UiTree::new(root), handles)
+    }
+
+    fn build_stage(
+        specs: &[(&'static str, Rect, bool, bool)],
+    ) -> (Box<dyn Widget>, Vec<NodeHandle>) {
+        let (stage, handles) = build_stage_with_controls(specs);
+        (stage, handles)
+    }
+
+    fn build_stage_with_controls(
+        specs: &[(&'static str, Rect, bool, bool)],
+    ) -> (Box<CaptureStage>, Vec<NodeHandle>) {
+        let mut handles = Vec::new();
+        let mut kids: Vec<Box<dyn Widget>> = Vec::new();
+        let mut rects = Vec::new();
+        for &(id, rect, grab_on_down, disabled) in specs {
+            let log = Rc::new(RefCell::new(Vec::new()));
+            let lost = Rc::new(Cell::new(0));
+            let disabled = Rc::new(Cell::new(disabled));
+            handles.push(NodeHandle {
+                log: Rc::clone(&log),
+                lost: Rc::clone(&lost),
+                disabled: Rc::clone(&disabled),
+            });
+            kids.push(Box::new(CaptureNode {
+                id,
+                rect,
+                grab_on_down,
+                disabled,
+                log,
+                lost,
+            }));
+            rects.push((id, rect));
+        }
+        (Box::new(CaptureStage::new(kids, rects)), handles)
+    }
+
+    fn build_probe_tree_with(
+        specs: &[ProbeSpec],
+        prevent_default_on_capture: bool,
+    ) -> (UiTree, Vec<ProbeHandle>) {
+        let mut handles = Vec::new();
+        let mut kids: Vec<Box<dyn Widget>> = Vec::new();
+        let mut rects = Vec::new();
+        for spec in specs {
+            let (widget, handle) = make_probe(spec);
+            handles.push(handle);
+            kids.push(widget);
+            rects.push((spec.id, spec.rect));
+        }
+        let mut stage = CaptureStage::new(kids, rects);
+        stage.prevent_default_on_capture = prevent_default_on_capture;
+        (UiTree::new(Box::new(stage)), handles)
+    }
+
+    fn build_probe_tree(specs: &[ProbeSpec]) -> (UiTree, Vec<ProbeHandle>) {
+        build_probe_tree_with(specs, false)
+    }
+
+    fn mouse_down_at(pos: Pos) -> UiEvent {
+        UiEvent::MouseDown {
+            pos,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    fn mouse_up_at(pos: Pos) -> UiEvent {
+        UiEvent::MouseUp {
+            pos,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    fn pointer_down_at(pointer: PointerId, kind: PointerKind, pos: Pos) -> UiEvent {
+        UiEvent::PointerDown {
+            pointer,
+            kind,
+            pos,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    fn pointer_move_at(pointer: PointerId, kind: PointerKind, pos: Pos) -> UiEvent {
+        UiEvent::PointerMove { pointer, kind, pos }
+    }
+
+    fn pointer_up_at(pointer: PointerId, kind: PointerKind, pos: Pos) -> UiEvent {
+        UiEvent::PointerUp {
+            pointer,
+            kind,
+            pos,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    fn pointer_cancel_at(pointer: PointerId, kind: PointerKind, pos: Pos) -> UiEvent {
+        UiEvent::PointerCancel { pointer, kind, pos }
+    }
+
+    fn last_focus_visibility(log: &Rc<RefCell<Vec<Observed>>>, focused: bool) -> Option<bool> {
+        log.borrow()
+            .iter()
+            .rev()
+            .find(|observed| matches!(observed.event, UiEvent::Focus(on) if on == focused))
+            .map(|observed| observed.focus_visible)
+    }
+
+    #[test]
+    fn capture_routes_move_and_up_outside_target_until_release() {
+        let (mut tree, nodes) = build_tree(&[
+            ("grab", Rect::new(0.0, 0.0, 40.0, 40.0), true, false),
+            ("other", Rect::new(100.0, 0.0, 60.0, 40.0), false, false),
+        ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+
+        assert_eq!(
+            tree.dispatch(&mouse_down_at(Pos::new(10.0, 10.0))),
+            EventResult::Handled
+        );
+        assert_eq!(
+            tree.primary_capture().map(|cap| cap.target.as_str()),
+            Some("grab")
+        );
+
+        assert_eq!(
+            tree.dispatch(&UiEvent::MouseMove {
+                pos: Pos::new(120.0, 10.0)
+            }),
+            EventResult::Handled
+        );
+        assert_eq!(
+            tree.dispatch(&mouse_up_at(Pos::new(120.0, 10.0))),
+            EventResult::Handled
+        );
+        assert!(tree.primary_capture().is_none(), "MouseUp 必须自动释放捕获");
+        assert!(tree.pointer_button.is_none());
+
+        assert_eq!(
+            tree.dispatch(&UiEvent::MouseMove {
+                pos: Pos::new(120.0, 10.0)
+            }),
+            EventResult::Handled
+        );
+
+        assert_eq!(
+            *nodes[0].log.borrow(),
+            vec!["down", "move", "up"],
+            "捕获期间越界的 Move/Up 必须交给捕获者"
+        );
+        assert_eq!(*nodes[1].log.borrow(), vec!["move"]);
+        assert_eq!(nodes[0].lost.get(), 0);
+    }
+
+    #[test]
+    fn capture_rejects_disabled_target() {
+        let (mut tree, nodes) = build_tree(&[
+            ("grab", Rect::new(0.0, 0.0, 40.0, 40.0), true, true),
+            ("other", Rect::new(100.0, 0.0, 60.0, 40.0), false, false),
+        ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+
+        assert_eq!(
+            tree.dispatch(&mouse_down_at(Pos::new(10.0, 10.0))),
+            EventResult::Handled
+        );
+        assert!(
+            tree.primary_capture().is_none(),
+            "禁用节点不能成为指针捕获目标"
+        );
+        assert_eq!(nodes[0].lost.get(), 0, "未建立捕获时不得回调 lost");
+
+        assert_eq!(
+            tree.dispatch(&UiEvent::MouseMove {
+                pos: Pos::new(120.0, 10.0)
+            }),
+            EventResult::Handled
+        );
+        assert_eq!(*nodes[1].log.borrow(), vec!["move"]);
+        assert!(
+            nodes[0].log.borrow().is_empty(),
+            "禁用节点不得收到 MouseDown，事件由树级门控吞掉"
+        );
+    }
+
+    #[test]
+    fn disabled_subtree_blocks_interaction_but_preserves_hover() {
+        let (stage, nodes) =
+            build_stage_with_controls(&[("child", Rect::new(0.0, 0.0, 40.0, 40.0), false, false)]);
+        let stage_disabled = Rc::clone(&stage.disabled);
+        let stage_log = Rc::clone(&stage.log);
+        let mut tree = UiTree::new(stage as Box<dyn Widget>);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+
+        stage_disabled.set(true);
+        assert_eq!(
+            tree.dispatch(&mouse_down_at(Pos::new(10.0, 10.0))),
+            EventResult::Handled,
+            "禁用子树吞掉按下，不穿透"
+        );
+        assert_eq!(
+            tree.dispatch(&mouse_up_at(Pos::new(10.0, 40.0))),
+            EventResult::Handled
+        );
+        assert_eq!(
+            tree.dispatch(&pointer_down_at(
+                PointerId::new(7),
+                PointerKind::Touch,
+                Pos::new(10.0, 10.0),
+            )),
+            EventResult::Handled
+        );
+        assert_eq!(
+            tree.dispatch(&UiEvent::Wheel {
+                delta: 120.0,
+                pos: Pos::new(10.0, 10.0),
+                mods: Modifiers::default(),
+            }),
+            EventResult::Handled,
+            "根节点自身禁用时滚轮不得穿透"
+        );
+        assert_eq!(
+            tree.dispatch(&UiEvent::FileDrop {
+                paths: Vec::new(),
+                files: Vec::new(),
+                pos: Pos::new(10.0, 10.0),
+            }),
+            EventResult::Handled
+        );
+
+        // Hover 不在门控内：Tooltip 仍可解释禁用原因。
+        tree.dispatch(&UiEvent::MouseMove {
+            pos: Pos::new(10.0, 10.0),
+        });
+        assert_eq!(
+            *nodes[0].log.borrow(),
+            vec!["move"],
+            "禁用子树只接收 hover，不接收交互事件"
+        );
+        assert!(
+            stage_log.borrow().is_empty(),
+            "禁用根自身不得接收到按下/滚动"
+        );
+    }
+
+    #[test]
+    fn disabled_child_blocks_pointer_but_wheel_reaches_enabled_ancestor() {
+        let (stage, nodes) = build_stage_with_controls(&[
+            ("disabled", Rect::new(0.0, 0.0, 40.0, 40.0), false, true),
+            ("sibling", Rect::new(100.0, 0.0, 60.0, 40.0), false, false),
+        ]);
+        let stage_log = Rc::clone(&stage.log);
+        let mut tree = UiTree::new(stage);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+
+        assert_eq!(
+            tree.dispatch(&mouse_down_at(Pos::new(10.0, 10.0))),
+            EventResult::Handled
+        );
+        assert_eq!(
+            tree.dispatch(&mouse_up_at(Pos::new(10.0, 10.0))),
+            EventResult::Handled
+        );
+        assert!(
+            nodes[0].log.borrow().is_empty(),
+            "禁用子节点不得收到按下/抬起"
+        );
+        assert!(
+            stage_log.borrow().is_empty(),
+            "禁用子节点上的按下不得冒泡给祖先"
+        );
+
+        assert_eq!(
+            tree.dispatch(&UiEvent::Wheel {
+                delta: 120.0,
+                pos: Pos::new(10.0, 10.0),
+                mods: Modifiers::default(),
+            }),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            tree.dispatch(&UiEvent::Scroll {
+                delta: ScrollDelta::vertical(24.0),
+                pos: Pos::new(10.0, 10.0),
+                source: ScrollSource::Wheel,
+            }),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            *stage_log.borrow(),
+            vec!["wheel", "scroll"],
+            "滚轮/精确滚动必须沿滚动链到达已启用祖先"
+        );
+        assert!(
+            nodes[0].log.borrow().is_empty(),
+            "禁用子节点自身仍不得接收滚动事件"
+        );
+
+        // 同层启用控件不受影响。
+        assert_eq!(
+            tree.dispatch(&mouse_down_at(Pos::new(120.0, 10.0))),
+            EventResult::Handled
+        );
+        assert_eq!(*nodes[1].log.borrow(), vec!["down"]);
+    }
+
+    #[test]
+    fn disabled_ancestor_excludes_descendant_from_focus_and_capture() {
+        let (stage, nodes) = build_stage_with_controls(&[
+            ("grab", Rect::new(0.0, 0.0, 40.0, 40.0), true, false),
+            ("other", Rect::new(100.0, 0.0, 60.0, 40.0), false, false),
+        ]);
+        let stage_disabled = Rc::clone(&stage.disabled);
+        let mut tree = UiTree::new(stage);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+
+        assert_eq!(
+            tree.dispatch(&mouse_down_at(Pos::new(10.0, 10.0))),
+            EventResult::Handled
+        );
+        assert_eq!(
+            tree.primary_capture().map(|cap| cap.target.as_str()),
+            Some("grab")
+        );
+
+        stage_disabled.set(true);
+        assert_eq!(
+            tree.dispatch(&UiEvent::MouseMove {
+                pos: Pos::new(120.0, 10.0)
+            }),
+            EventResult::Handled,
+            "hover 仍送达已启用后代，用于 Tooltip"
+        );
+        assert!(tree.primary_capture().is_none());
+        assert_eq!(nodes[0].lost.get(), 1, "祖先禁用必须通知捕获丢失");
+        assert_eq!(*nodes[0].log.borrow(), vec!["down", "lost"]);
+        assert_eq!(*nodes[1].log.borrow(), vec!["move"]);
+    }
+
+    #[test]
+    fn disabled_ancestor_blocks_focus_for_descendant() {
+        let (probe, _handle) = make_probe(&ProbeSpec {
+            id: "field",
+            rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+            pointer_aware: false,
+            focusable: true,
+            request_focus: false,
+            grab: false,
+            release_on_move: false,
+            prevent_default: false,
+        });
+        let stage = CaptureStage::new(
+            vec![probe],
+            vec![("field", Rect::new(0.0, 0.0, 40.0, 40.0))],
+        );
+        let stage_disabled = Rc::clone(&stage.disabled);
+        stage_disabled.set(true);
+        let mut tree = UiTree::new(Box::new(stage));
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+
+        assert_eq!(tree.focus_order_len(), 0, "禁用祖先的子树不进 Tab 顺序");
+        assert_eq!(
+            tree.set_focus(Some("field".to_string())),
+            Err(FocusError::NotFocusable)
+        );
+        assert_eq!(tree.focus(), None);
+
+        stage_disabled.set(false);
+        tree.mark_layout_dirty("stage");
+        tree.request_layout();
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        assert_eq!(tree.focus_order_len(), 1);
+        assert_eq!(tree.set_focus(Some("field".to_string())), Ok(()));
+        assert_eq!(tree.focus(), Some("field"));
+    }
+
+    #[test]
+    fn capture_is_revoked_when_target_becomes_disabled() {
+        let (mut tree, nodes) = build_tree(&[
+            ("grab", Rect::new(0.0, 0.0, 40.0, 40.0), true, false),
+            ("other", Rect::new(100.0, 0.0, 60.0, 40.0), false, false),
+        ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+
+        assert_eq!(
+            tree.dispatch(&mouse_down_at(Pos::new(10.0, 10.0))),
+            EventResult::Handled
+        );
+        assert!(tree.primary_capture().is_some());
+
+        nodes[0].disabled.set(true);
+        assert_eq!(
+            tree.dispatch(&UiEvent::MouseMove {
+                pos: Pos::new(120.0, 10.0)
+            }),
+            EventResult::Handled
+        );
+
+        assert!(tree.primary_capture().is_none());
+        assert_eq!(nodes[0].lost.get(), 1, "禁用化必须通知捕获丢失");
+        assert_eq!(
+            *nodes[0].log.borrow(),
+            vec!["down", "lost"],
+            "失效目标不得再收到 Move"
+        );
+        assert_eq!(*nodes[1].log.borrow(), vec!["move"]);
+    }
+
+    #[test]
+    fn notify_pointer_capture_lost_ends_gesture_and_clears_hover() {
+        let (mut tree, nodes) = build_tree(&[
+            ("grab", Rect::new(0.0, 0.0, 40.0, 40.0), true, false),
+            ("other", Rect::new(100.0, 0.0, 60.0, 40.0), false, false),
+        ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+
+        assert_eq!(
+            tree.dispatch(&UiEvent::MouseMove {
+                pos: Pos::new(10.0, 10.0)
+            }),
+            EventResult::Handled
+        );
+        assert_eq!(tree.hovered.as_deref(), Some("grab"));
+        assert_eq!(
+            tree.dispatch(&mouse_down_at(Pos::new(10.0, 10.0))),
+            EventResult::Handled
+        );
+        assert!(tree.primary_capture().is_some());
+
+        assert!(tree.notify_pointer_capture_lost());
+        assert!(tree.primary_capture().is_none());
+        assert!(tree.pointer_button.is_none());
+        assert!(tree.hovered.is_none());
+        assert_eq!(nodes[0].lost.get(), 1);
+        assert!(!tree.notify_pointer_capture_lost(), "重复调用必须幂等");
+        assert_eq!(nodes[0].lost.get(), 1);
+
+        // 手势结束后普通命中恢复。
+        let before = nodes[1].log.borrow().len();
+        assert_eq!(
+            tree.dispatch(&UiEvent::MouseMove {
+                pos: Pos::new(120.0, 10.0)
+            }),
+            EventResult::Handled
+        );
+        assert_eq!(nodes[1].log.borrow().len(), before + 1);
+    }
+
+    #[test]
+    fn removing_capture_target_notifies_lost_and_clears_capture() {
+        let (mut tree, nodes) = build_tree(&[
+            ("grab", Rect::new(0.0, 0.0, 40.0, 40.0), true, false),
+            ("other", Rect::new(100.0, 0.0, 60.0, 40.0), false, false),
+        ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        assert_eq!(
+            tree.dispatch(&mouse_down_at(Pos::new(10.0, 10.0))),
+            EventResult::Handled
+        );
+
+        assert!(tree.remove_node("grab"));
+        assert!(tree.primary_capture().is_none());
+        assert_eq!(nodes[0].lost.get(), 1, "卸载前必须通知捕获丢失");
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+
+        assert_eq!(
+            tree.dispatch(&UiEvent::MouseMove {
+                pos: Pos::new(120.0, 10.0)
+            }),
+            EventResult::Handled
+        );
+        assert_eq!(*nodes[1].log.borrow(), vec!["move"]);
+    }
+
+    #[test]
+    fn layout_refresh_keeps_valid_capture_and_revokes_newly_disabled() {
+        let (mut tree, nodes) = build_tree(&[
+            ("grab", Rect::new(0.0, 0.0, 40.0, 40.0), true, false),
+            ("other", Rect::new(100.0, 0.0, 60.0, 40.0), false, false),
+        ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        assert_eq!(
+            tree.dispatch(&mouse_down_at(Pos::new(10.0, 10.0))),
+            EventResult::Handled
+        );
+
+        tree.layout(Size::new(220.0, 120.0), &Mono);
+        assert_eq!(
+            tree.primary_capture().map(|cap| cap.target.as_str()),
+            Some("grab")
+        );
+        assert_eq!(nodes[0].lost.get(), 0);
+
+        nodes[0].disabled.set(true);
+        tree.layout(Size::new(240.0, 120.0), &Mono);
+        assert!(tree.primary_capture().is_none());
+        assert_eq!(
+            nodes[0].lost.get(),
+            1,
+            "布局校正发现目标禁用时必须按 lost 清理"
+        );
+    }
+
+    #[test]
+    fn scroll_still_uses_hit_testing_during_pointer_capture() {
+        let (mut tree, nodes) = build_tree(&[
+            ("grab", Rect::new(0.0, 0.0, 40.0, 40.0), true, false),
+            ("other", Rect::new(100.0, 0.0, 60.0, 40.0), false, false),
+        ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        assert_eq!(
+            tree.dispatch(&mouse_down_at(Pos::new(10.0, 10.0))),
+            EventResult::Handled
+        );
+
+        let scroll = UiEvent::Scroll {
+            delta: ScrollDelta::vertical(24.0),
+            pos: Pos::new(120.0, 10.0),
+            source: ScrollSource::Wheel,
+        };
+        assert_eq!(tree.dispatch(&scroll), EventResult::Handled);
+        assert_eq!(
+            *nodes[1].log.borrow(),
+            vec!["scroll"],
+            "滚轮不是拖拽手势，不应被捕获者劫持"
+        );
+        assert_eq!(
+            *nodes[0].log.borrow(),
+            vec!["down"],
+            "捕获者只接收指针 Move/Up"
+        );
+    }
+
+    #[test]
+    fn replace_root_migrates_capture_to_matching_new_node() {
+        let (mut tree, old_nodes) = build_tree(&[
+            ("grab", Rect::new(0.0, 0.0, 40.0, 40.0), true, false),
+            ("other", Rect::new(100.0, 0.0, 60.0, 40.0), false, false),
+        ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        assert_eq!(
+            tree.dispatch(&mouse_down_at(Pos::new(10.0, 10.0))),
+            EventResult::Handled
+        );
+        assert!(tree.primary_capture().is_some());
+
+        let (new_root, new_nodes) = build_stage(&[
+            ("grab", Rect::new(0.0, 0.0, 40.0, 40.0), true, false),
+            ("other", Rect::new(100.0, 0.0, 60.0, 40.0), false, false),
+        ]);
+        assert!(!tree.replace_root(new_root));
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+
+        assert_eq!(
+            tree.primary_capture().map(|cap| cap.target.as_str()),
+            Some("grab"),
+            "稳定 id 相同的捕获必须跨整树重建保留"
+        );
+        assert_eq!(
+            tree.primary_capture().map(|cap| cap.path.clone()),
+            Some(vec![0]),
+            "迁移后的路径必须指向新树节点"
+        );
+        assert_eq!(
+            old_nodes[0].lost.get(),
+            0,
+            "捕获被迁移时旧实例不得收到 lost"
+        );
+
+        assert_eq!(
+            tree.dispatch(&UiEvent::MouseMove {
+                pos: Pos::new(120.0, 10.0)
+            }),
+            EventResult::Handled
+        );
+        assert_eq!(*new_nodes[0].log.borrow(), vec!["move"]);
+        assert_eq!(*new_nodes[1].log.borrow(), Vec::<&'static str>::new());
+
+        assert_eq!(
+            tree.dispatch(&mouse_up_at(Pos::new(120.0, 10.0))),
+            EventResult::Handled
+        );
+        assert!(tree.primary_capture().is_none());
+    }
+
+    #[test]
+    fn replace_root_notifies_lost_when_new_target_is_missing_or_disabled() {
+        let (mut tree, old_nodes) = build_tree(&[
+            ("grab", Rect::new(0.0, 0.0, 40.0, 40.0), true, false),
+            ("other", Rect::new(100.0, 0.0, 60.0, 40.0), false, false),
+        ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        assert_eq!(
+            tree.dispatch(&mouse_down_at(Pos::new(10.0, 10.0))),
+            EventResult::Handled
+        );
+
+        let (missing_root, _) =
+            build_stage(&[("other", Rect::new(100.0, 0.0, 60.0, 40.0), false, false)]);
+        assert!(!tree.replace_root(missing_root));
+        assert!(tree.primary_capture().is_none());
+        assert_eq!(
+            old_nodes[0].lost.get(),
+            1,
+            "新树缺少目标时必须通知旧捕获丢失"
+        );
+
+        // 重新建立捕获，再替换为“同 id 但禁用”的新树。
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        let (second_root, _) = build_stage(&[
+            ("grab", Rect::new(0.0, 0.0, 40.0, 40.0), true, false),
+            ("other", Rect::new(100.0, 0.0, 60.0, 40.0), false, false),
+        ]);
+        tree.replace_root(second_root);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        assert_eq!(
+            tree.dispatch(&mouse_down_at(Pos::new(10.0, 10.0))),
+            EventResult::Handled
+        );
+        assert!(tree.primary_capture().is_some());
+
+        let (disabled_root, _) = build_stage(&[
+            ("grab", Rect::new(0.0, 0.0, 40.0, 40.0), true, true),
+            ("other", Rect::new(100.0, 0.0, 60.0, 40.0), false, false),
+        ]);
+        tree.replace_root(disabled_root);
+        assert!(tree.primary_capture().is_none());
+    }
+
+    #[test]
+    fn pointer_aware_receives_pointer_events_and_legacy_receives_mouse_translation() {
+        let (mut tree, nodes) = build_probe_tree(&[
+            ProbeSpec::new("pointer", Rect::new(0.0, 0.0, 40.0, 40.0)).pointer_aware(),
+            ProbeSpec::new("legacy", Rect::new(60.0, 0.0, 40.0, 40.0)),
+        ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        let touch = PointerId::new(7);
+
+        assert_eq!(
+            tree.dispatch(&pointer_down_at(
+                touch,
+                PointerKind::Touch,
+                Pos::new(10.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        {
+            let log = nodes[0].log.borrow();
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].phase, EventPhase::Target);
+            assert!(matches!(
+                log[0].event,
+                UiEvent::PointerDown { pointer, kind: PointerKind::Touch, .. }
+                    if pointer == touch
+            ));
+            assert_eq!(log[0].pointer_id, Some(touch));
+            assert_eq!(log[0].pointer_kind, PointerKind::Touch);
+        }
+
+        assert_eq!(
+            tree.dispatch(&pointer_up_at(
+                touch,
+                PointerKind::Touch,
+                Pos::new(10.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert!(matches!(
+            nodes[0].log.borrow().last().unwrap().event,
+            UiEvent::PointerUp { pointer, .. } if pointer == touch
+        ));
+
+        assert_eq!(
+            tree.dispatch(&pointer_down_at(
+                touch,
+                PointerKind::Touch,
+                Pos::new(70.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        {
+            let log = nodes[1].log.borrow();
+            assert_eq!(log.len(), 1);
+            assert!(matches!(
+                log[0].event,
+                UiEvent::MouseDown {
+                    button: MouseButton::Left,
+                    ..
+                }
+            ));
+            assert_eq!(log[0].pointer_id, Some(touch));
+            assert_eq!(log[0].pointer_kind, PointerKind::Touch);
+        }
+
+        assert_eq!(
+            tree.dispatch(&UiEvent::MouseMove {
+                pos: Pos::new(5.0, 5.0)
+            }),
+            EventResult::Handled
+        );
+        {
+            let log = nodes[0].log.borrow();
+            let last = log.last().unwrap();
+            assert!(matches!(last.event, UiEvent::MouseMove { .. }));
+            assert_eq!(last.pointer_id, Some(PointerId::MOUSE));
+            assert_eq!(last.pointer_kind, PointerKind::Mouse);
+        }
+    }
+
+    #[test]
+    fn two_pointers_keep_independent_captures_and_routing() {
+        let (mut tree, nodes) = build_probe_tree(&[
+            ProbeSpec::new("a", Rect::new(0.0, 0.0, 40.0, 40.0))
+                .pointer_aware()
+                .grab(),
+            ProbeSpec::new("b", Rect::new(100.0, 0.0, 40.0, 40.0))
+                .pointer_aware()
+                .grab(),
+        ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        let first = PointerId::new(11);
+        let second = PointerId::new(12);
+
+        assert_eq!(
+            tree.dispatch(&pointer_down_at(
+                first,
+                PointerKind::Touch,
+                Pos::new(10.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert_eq!(
+            tree.dispatch(&pointer_down_at(
+                second,
+                PointerKind::Touch,
+                Pos::new(110.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert_eq!(
+            tree.capture_for(first).map(|cap| cap.target.as_str()),
+            Some("a")
+        );
+        assert_eq!(
+            tree.capture_for(second).map(|cap| cap.target.as_str()),
+            Some("b")
+        );
+
+        assert_eq!(
+            tree.dispatch(&pointer_move_at(
+                first,
+                PointerKind::Touch,
+                Pos::new(110.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert_eq!(
+            tree.dispatch(&pointer_move_at(
+                second,
+                PointerKind::Touch,
+                Pos::new(10.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert_eq!(
+            tree.dispatch(&pointer_up_at(
+                first,
+                PointerKind::Touch,
+                Pos::new(110.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert!(tree.capture_for(first).is_none());
+        assert_eq!(
+            tree.capture_for(second).map(|cap| cap.target.as_str()),
+            Some("b")
+        );
+
+        assert_eq!(
+            tree.dispatch(&pointer_move_at(
+                second,
+                PointerKind::Touch,
+                Pos::new(160.0, 30.0)
+            )),
+            EventResult::Handled
+        );
+        assert_eq!(
+            tree.dispatch(&pointer_up_at(
+                second,
+                PointerKind::Touch,
+                Pos::new(160.0, 30.0)
+            )),
+            EventResult::Handled
+        );
+        assert!(tree.captures.is_empty());
+
+        let first_log = nodes[0].log.borrow();
+        assert_eq!(first_log.len(), 3);
+        assert!(matches!(first_log[0].event, UiEvent::PointerDown { .. }));
+        assert!(matches!(first_log[1].event, UiEvent::PointerMove { .. }));
+        assert!(matches!(first_log[2].event, UiEvent::PointerUp { .. }));
+        assert!(first_log
+            .iter()
+            .all(|entry| entry.pointer_id == Some(first)));
+
+        let second_log = nodes[1].log.borrow();
+        assert_eq!(second_log.len(), 4);
+        assert_eq!(
+            second_log
+                .iter()
+                .filter(|entry| matches!(entry.event, UiEvent::PointerMove { .. }))
+                .count(),
+            2
+        );
+        assert!(second_log
+            .iter()
+            .all(|entry| entry.pointer_id == Some(second)));
+    }
+
+    #[test]
+    fn explicit_release_after_move_only_clears_current_pointer_capture() {
+        let (mut tree, nodes) = build_probe_tree(&[
+            ProbeSpec::new("a", Rect::new(0.0, 0.0, 40.0, 40.0))
+                .pointer_aware()
+                .grab()
+                .release_on_move(),
+            ProbeSpec::new("b", Rect::new(100.0, 0.0, 40.0, 40.0))
+                .pointer_aware()
+                .grab(),
+        ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        let first = PointerId::new(21);
+        let second = PointerId::new(22);
+
+        tree.dispatch(&pointer_down_at(
+            first,
+            PointerKind::Pen,
+            Pos::new(10.0, 10.0),
+        ));
+        tree.dispatch(&pointer_down_at(
+            second,
+            PointerKind::Touch,
+            Pos::new(110.0, 10.0),
+        ));
+        assert_eq!(tree.captures.len(), 2);
+
+        assert_eq!(
+            tree.dispatch(&pointer_move_at(
+                first,
+                PointerKind::Pen,
+                Pos::new(170.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert!(tree.capture_for(first).is_none());
+        assert_eq!(
+            tree.capture_for(second).map(|cap| cap.target.as_str()),
+            Some("b")
+        );
+
+        assert_eq!(
+            tree.dispatch(&pointer_move_at(
+                second,
+                PointerKind::Touch,
+                Pos::new(170.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert!(tree.capture_for(second).is_some());
+        assert_eq!(
+            tree.dispatch(&pointer_up_at(
+                second,
+                PointerKind::Touch,
+                Pos::new(170.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert!(tree.captures.is_empty());
+        assert_eq!(nodes[0].log.borrow().len(), 2);
+        assert_eq!(nodes[1].log.borrow().len(), 3);
+    }
+
+    #[test]
+    fn pointer_cancel_ends_only_that_pointer_without_click_or_up() {
+        let (mut tree, nodes) = build_probe_tree(&[
+            ProbeSpec::new("aware", Rect::new(0.0, 0.0, 40.0, 40.0))
+                .pointer_aware()
+                .grab(),
+            ProbeSpec::new("legacy", Rect::new(60.0, 0.0, 40.0, 40.0)).grab(),
+        ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        let first = PointerId::new(31);
+        let second = PointerId::new(32);
+
+        tree.dispatch(&pointer_down_at(
+            first,
+            PointerKind::Touch,
+            Pos::new(10.0, 10.0),
+        ));
+        tree.dispatch(&pointer_down_at(
+            second,
+            PointerKind::Touch,
+            Pos::new(70.0, 10.0),
+        ));
+        assert_eq!(tree.captures.len(), 2);
+        assert_eq!(
+            tree.capture_for(second).map(|cap| cap.target.as_str()),
+            Some("legacy")
+        );
+
+        assert_eq!(
+            tree.dispatch(&pointer_cancel_at(
+                first,
+                PointerKind::Touch,
+                Pos::new(10.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert!(tree.capture_for(first).is_none());
+        assert_eq!(
+            tree.capture_for(second).map(|cap| cap.target.as_str()),
+            Some("legacy")
+        );
+        assert_eq!(nodes[0].lost.get(), 0);
+        {
+            let log = nodes[0].log.borrow();
+            assert_eq!(log.len(), 2);
+            assert!(
+                matches!(log[1].event, UiEvent::PointerCancel { pointer, .. } if pointer == first)
+            );
+            assert!(!log.iter().any(|entry| matches!(
+                entry.event,
+                UiEvent::PointerUp { .. } | UiEvent::MouseUp { .. }
+            )));
+        }
+
+        assert_eq!(
+            tree.dispatch(&pointer_cancel_at(
+                second,
+                PointerKind::Touch,
+                Pos::new(70.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert!(tree.captures.is_empty());
+        assert_eq!(nodes[1].lost.get(), 1);
+        {
+            let log = nodes[1].log.borrow();
+            assert_eq!(log.len(), 1);
+            assert!(matches!(log[0].event, UiEvent::MouseDown { .. }));
+            assert!(
+                !log.iter()
+                    .any(|entry| matches!(entry.event, UiEvent::MouseUp { .. })),
+                "取消不得合成为 MouseUp"
+            );
+        }
+    }
+
+    #[test]
+    fn window_deactivation_clears_all_pointer_captures() {
+        let (mut tree, nodes) = build_probe_tree(&[
+            ProbeSpec::new("a", Rect::new(0.0, 0.0, 40.0, 40.0))
+                .pointer_aware()
+                .grab(),
+            ProbeSpec::new("b", Rect::new(100.0, 0.0, 40.0, 40.0))
+                .pointer_aware()
+                .grab(),
+        ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        tree.dispatch(&pointer_down_at(
+            PointerId::new(41),
+            PointerKind::Touch,
+            Pos::new(10.0, 10.0),
+        ));
+        tree.dispatch(&pointer_down_at(
+            PointerId::new(42),
+            PointerKind::Touch,
+            Pos::new(110.0, 10.0),
+        ));
+        assert_eq!(tree.captures.len(), 2);
+
+        assert!(tree.notify_pointer_capture_lost());
+        assert!(tree.captures.is_empty());
+        assert_eq!(nodes[0].lost.get(), 1);
+        assert_eq!(nodes[1].lost.get(), 1);
+        assert!(tree.pointer_button.is_none());
+        assert!(tree.dismiss_guards.is_empty());
+        assert!(!tree.notify_pointer_capture_lost());
+        assert_eq!(nodes[0].lost.get(), 1);
+        assert_eq!(nodes[1].lost.get(), 1);
+    }
+
+    #[test]
+    fn removing_earlier_sibling_recomputes_remaining_capture_paths() {
+        let (mut tree, nodes) = build_probe_tree(&[
+            ProbeSpec::new("a", Rect::new(0.0, 0.0, 30.0, 40.0))
+                .pointer_aware()
+                .grab(),
+            ProbeSpec::new("b", Rect::new(40.0, 0.0, 30.0, 40.0))
+                .pointer_aware()
+                .grab(),
+            ProbeSpec::new("c", Rect::new(80.0, 0.0, 30.0, 40.0))
+                .pointer_aware()
+                .grab(),
+        ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        let first = PointerId::new(51);
+        let second = PointerId::new(52);
+        tree.dispatch(&pointer_down_at(
+            first,
+            PointerKind::Touch,
+            Pos::new(50.0, 10.0),
+        ));
+        tree.dispatch(&pointer_down_at(
+            second,
+            PointerKind::Touch,
+            Pos::new(90.0, 10.0),
+        ));
+        assert_eq!(tree.capture_for(first).unwrap().path, vec![1]);
+        assert_eq!(tree.capture_for(second).unwrap().path, vec![2]);
+
+        assert!(tree.remove_node("a"));
+        assert_eq!(tree.capture_for(first).unwrap().path, vec![0]);
+        assert_eq!(tree.capture_for(second).unwrap().path, vec![1]);
+        assert_eq!(nodes[0].lost.get(), 0);
+        assert_eq!(nodes[1].lost.get(), 0);
+        assert_eq!(nodes[2].lost.get(), 0);
+
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        assert_eq!(
+            tree.dispatch(&pointer_move_at(
+                first,
+                PointerKind::Touch,
+                Pos::new(190.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert_eq!(
+            tree.dispatch(&pointer_move_at(
+                second,
+                PointerKind::Touch,
+                Pos::new(190.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert_eq!(nodes[1].log.borrow().len(), 2);
+        assert_eq!(nodes[2].log.borrow().len(), 2);
+    }
+
+    #[test]
+    fn prevent_default_from_capture_reports_outcome_without_stopping_delivery() {
+        let (mut tree, nodes) = build_probe_tree_with(
+            &[ProbeSpec::new("target", Rect::new(0.0, 0.0, 40.0, 40.0)).pointer_aware()],
+            true,
+        );
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        let pointer = PointerId::new(61);
+
+        let outcome = tree.dispatch_event(&pointer_down_at(
+            pointer,
+            PointerKind::Touch,
+            Pos::new(10.0, 10.0),
+        ));
+        assert_eq!(outcome.result, EventResult::Handled);
+        assert!(outcome.default_prevented);
+        {
+            let log = nodes[0].log.borrow();
+            assert_eq!(log.len(), 1);
+            assert!(log[0].default_prevented);
+        }
+
+        let outcome = tree.dispatch_event(&pointer_move_at(
+            pointer,
+            PointerKind::Touch,
+            Pos::new(10.0, 10.0),
+        ));
+        assert_eq!(outcome.result, EventResult::Handled);
+        assert!(!outcome.default_prevented);
+
+        let (mut tree, nodes) =
+            build_probe_tree(&[ProbeSpec::new("target", Rect::new(0.0, 0.0, 40.0, 40.0))
+                .pointer_aware()
+                .prevent_default()]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        let outcome = tree.dispatch_event(&pointer_down_at(
+            pointer,
+            PointerKind::Touch,
+            Pos::new(10.0, 10.0),
+        ));
+        assert_eq!(outcome.result, EventResult::Handled);
+        assert!(outcome.default_prevented);
+        {
+            let log = nodes[0].log.borrow();
+            assert_eq!(log.len(), 1);
+            assert!(!log[0].default_prevented);
+        }
+    }
+
+    #[test]
+    fn focus_visibility_tracks_pointer_keyboard_and_programmatic_sources() {
+        let (mut tree, nodes) = build_probe_tree(&[
+            ProbeSpec::new("first", Rect::new(0.0, 0.0, 40.0, 40.0))
+                .pointer_aware()
+                .focusable()
+                .request_focus(),
+            ProbeSpec::new("second", Rect::new(60.0, 0.0, 40.0, 40.0))
+                .pointer_aware()
+                .focusable()
+                .request_focus(),
+        ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        let pointer = PointerId::new(71);
+
+        assert_eq!(
+            tree.dispatch(&pointer_down_at(
+                pointer,
+                PointerKind::Mouse,
+                Pos::new(10.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert_eq!(tree.focus(), Some("first"));
+        assert_eq!(tree.focus_source(), Some(FocusSource::Pointer));
+        assert!(!tree.focus_visible());
+        assert_eq!(last_focus_visibility(&nodes[0].log, true), Some(false));
+
+        assert!(tree.set_focus(Some("first".to_string())).is_ok());
+        assert_eq!(tree.focus_source(), Some(FocusSource::Programmatic));
+        assert!(tree.focus_visible());
+        assert_eq!(last_focus_visibility(&nodes[0].log, true), Some(true));
+
+        assert_eq!(
+            tree.dispatch(&pointer_down_at(
+                pointer,
+                PointerKind::Mouse,
+                Pos::new(10.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert_eq!(tree.focus_source(), Some(FocusSource::Pointer));
+        assert!(!tree.focus_visible());
+        assert_eq!(last_focus_visibility(&nodes[0].log, true), Some(false));
+
+        assert!(tree.set_focus(Some("first".to_string())).is_ok());
+        assert!(tree.focus_visible());
+        let tab = UiEvent::Key {
+            key: crate::event::Key::Tab,
+            modifiers: Modifiers::default(),
+        };
+        assert_eq!(tree.dispatch(&tab), EventResult::Redraw);
+        assert_eq!(tree.focus(), Some("second"));
+        assert_eq!(tree.focus_source(), Some(FocusSource::Keyboard));
+        assert!(tree.focus_visible());
+        assert_eq!(last_focus_visibility(&nodes[1].log, true), Some(true));
+
+        assert_eq!(
+            tree.dispatch(&pointer_down_at(
+                PointerId::new(72),
+                PointerKind::Mouse,
+                Pos::new(70.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert_eq!(tree.focus_source(), Some(FocusSource::Pointer));
+        assert!(!tree.focus_visible());
+        assert_eq!(last_focus_visibility(&nodes[1].log, true), Some(false));
+
+        assert!(tree.set_focus(None).is_ok());
+        assert_eq!(tree.focus(), None);
+        assert_eq!(tree.focus_source(), None);
+        assert!(!tree.focus_visible());
+        assert!(tree.set_focus(Some("first".to_string())).is_ok());
+        assert_eq!(tree.focus_source(), Some(FocusSource::Programmatic));
+        assert!(tree.focus_visible());
+        assert_eq!(last_focus_visibility(&nodes[0].log, true), Some(true));
+    }
+
+    #[test]
+    fn pointer_cancel_without_capture_routes_to_open_popup() {
+        let (mut tree, main_nodes) =
+            build_probe_tree(&[
+                ProbeSpec::new("main", Rect::new(0.0, 0.0, 40.0, 40.0)).pointer_aware()
+            ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+
+        let (popup, popup_handle) =
+            make_probe(&ProbeSpec::new("popup", Rect::new(0.0, 0.0, 60.0, 30.0)).pointer_aware());
+        assert!(tree.open_popup(popup, Rect::new(10.0, 60.0, 80.0, 30.0)));
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        let popup_rect = tree.popups[0].rect;
+        assert!(!popup_rect.is_empty());
+        let pos = Pos::new(popup_rect.x + 5.0, popup_rect.y + 5.0);
+        let pointer = PointerId::new(81);
+
+        assert_eq!(
+            tree.dispatch(&pointer_down_at(pointer, PointerKind::Touch, pos)),
+            EventResult::Handled
+        );
+        assert!(tree.captures.is_empty());
+        assert!(main_nodes[0].log.borrow().is_empty());
+        assert!(matches!(
+            popup_handle.log.borrow()[0].event,
+            UiEvent::PointerDown { .. }
+        ));
+
+        assert_eq!(
+            tree.dispatch(&pointer_cancel_at(pointer, PointerKind::Touch, pos)),
+            EventResult::Handled
+        );
+        assert!(main_nodes[0].log.borrow().is_empty());
+        assert!(popup_handle
+            .log
+            .borrow()
+            .iter()
+            .any(|entry| matches!(entry.event, UiEvent::PointerCancel { .. })));
+    }
+
+    #[test]
+    fn hover_only_for_hover_capable_pointer_and_cancel_clears_pen_hover() {
+        let (mut tree, nodes) =
+            build_probe_tree(&[
+                ProbeSpec::new("hover", Rect::new(0.0, 0.0, 40.0, 40.0)).pointer_aware()
+            ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        let touch = PointerId::new(91);
+        let pen = PointerId::new(92);
+
+        tree.dispatch(&pointer_move_at(
+            touch,
+            PointerKind::Touch,
+            Pos::new(10.0, 10.0),
+        ));
+        assert!(tree.hovered.is_none());
+
+        tree.dispatch(&pointer_move_at(
+            pen,
+            PointerKind::Pen,
+            Pos::new(10.0, 10.0),
+        ));
+        assert_eq!(tree.hovered.as_deref(), Some("hover"));
+
+        assert_eq!(
+            tree.dispatch(&pointer_cancel_at(
+                pen,
+                PointerKind::Pen,
+                Pos::new(10.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert!(tree.hovered.is_none());
+        assert!(nodes[0].log.borrow().iter().any(
+            |entry| matches!(entry.event, UiEvent::PointerCancel { pointer, .. } if pointer == pen)
+        ));
+    }
+
+    #[test]
+    fn dismiss_guard_is_scoped_per_pointer() {
+        let (mut tree, main_nodes) =
+            build_probe_tree(&[
+                ProbeSpec::new("main", Rect::new(0.0, 0.0, 40.0, 40.0)).pointer_aware()
+            ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        let (popup, _popup_handle) =
+            make_probe(&ProbeSpec::new("popup", Rect::new(0.0, 0.0, 60.0, 30.0)).pointer_aware());
+        assert!(tree.open_popup(popup, Rect::new(100.0, 50.0, 60.0, 30.0)));
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        assert!(!tree.popups[0].rect.contains(Pos::new(10.0, 10.0)));
+
+        let first = PointerId::new(101);
+        let second = PointerId::new(102);
+        assert_eq!(
+            tree.dispatch(&pointer_down_at(
+                first,
+                PointerKind::Mouse,
+                Pos::new(10.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert!(tree.popups.is_empty());
+        assert!(tree
+            .dismiss_guards
+            .iter()
+            .any(|guard| guard.pointer == first));
+        assert!(main_nodes[0].log.borrow().is_empty());
+
+        assert_eq!(
+            tree.dispatch(&pointer_down_at(
+                second,
+                PointerKind::Mouse,
+                Pos::new(10.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert!(tree
+            .dismiss_guards
+            .iter()
+            .any(|guard| guard.pointer == first));
+        assert_eq!(
+            tree.dispatch(&pointer_up_at(
+                second,
+                PointerKind::Mouse,
+                Pos::new(10.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert_eq!(main_nodes[0].log.borrow().len(), 2);
+
+        assert_eq!(
+            tree.dispatch(&pointer_up_at(
+                first,
+                PointerKind::Mouse,
+                Pos::new(10.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert_eq!(
+            main_nodes[0].log.borrow().len(),
+            2,
+            "第一根指针的配对抬起必须被点外关闭守卫吞掉"
+        );
+        assert!(tree.dismiss_guards.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod focus_scope_tests {
+    use super::*;
+    use crate::event::{EventResult, Key, Modifiers};
+    use crate::layout::LayoutCache;
+    use crate::Constraints;
+
+    struct Metrics;
+
+    impl TextMetrics for Metrics {
+        fn measure_text(&self, text: &str, _style: &crate::TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &crate::TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    struct ScopeNode {
+        id: &'static str,
+        kids: Vec<Box<dyn Widget>>,
+        rect: Rect,
+        focusable: bool,
+        modal: bool,
+        open: bool,
+    }
+
+    impl ScopeNode {
+        fn new(id: &'static str, focusable: bool, modal: bool, kids: Vec<Box<dyn Widget>>) -> Self {
+            Self {
+                id,
+                kids,
+                rect: Rect::ZERO,
+                focusable,
+                modal,
+                open: true,
+            }
+        }
+    }
+
+    impl Widget for ScopeNode {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn focusable(&self) -> bool {
+            self.focusable
+        }
+
+        fn is_modal(&self) -> bool {
+            self.modal
+        }
+
+        fn is_open(&self) -> bool {
+            self.open
+        }
+
+        fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+            Some(self)
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(120.0, 40.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, metrics: &dyn TextMetrics, cache: &mut LayoutCache) {
+            self.rect = rect;
+            for (index, child) in self.kids.iter_mut().enumerate() {
+                child.arrange(
+                    Rect::new(
+                        rect.x + 8.0,
+                        rect.y + 8.0 + index as f32 * 24.0,
+                        (rect.w - 16.0).max(1.0),
+                        20.0,
+                    ),
+                    metrics,
+                    cache,
+                );
+            }
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn children(&self) -> &[Box<dyn Widget>] {
+            &self.kids
+        }
+
+        fn children_mut(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
+            Some(&mut self.kids)
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    fn leaf(id: &'static str) -> Box<dyn Widget> {
+        Box::new(ScopeNode::new(id, true, false, Vec::new()))
+    }
+
+    fn scoped_tree() -> UiTree {
+        let root = ScopeNode::new(
+            "root",
+            false,
+            false,
+            vec![
+                leaf("outside-a"),
+                Box::new(ScopeNode::new(
+                    "panel",
+                    false,
+                    false,
+                    vec![
+                        leaf("inner-a"),
+                        Box::new(ScopeNode::new(
+                            "group",
+                            false,
+                            false,
+                            vec![leaf("deep-a"), leaf("deep-b")],
+                        )),
+                        leaf("inner-b"),
+                    ],
+                )),
+                leaf("outside-b"),
+            ],
+        );
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+        tree
+    }
+
+    fn modal_tree() -> UiTree {
+        let root = ScopeNode::new(
+            "root",
+            false,
+            false,
+            vec![
+                leaf("outside-a"),
+                leaf("outside-b"),
+                Box::new(ScopeNode::new(
+                    "dialog",
+                    false,
+                    true,
+                    vec![leaf("dialog-a"), leaf("dialog-b")],
+                )),
+            ],
+        );
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+        tree
+    }
+
+    fn scoped_dialog_tree() -> UiTree {
+        let root = ScopeNode::new(
+            "root",
+            false,
+            false,
+            vec![
+                leaf("outside-a"),
+                Box::new(ScopeNode::new(
+                    "panel",
+                    false,
+                    false,
+                    vec![
+                        leaf("inner-a"),
+                        Box::new(ScopeNode::new(
+                            "dialog",
+                            false,
+                            false,
+                            vec![leaf("dialog-a"), leaf("dialog-b")],
+                        )),
+                        leaf("inner-b"),
+                    ],
+                )),
+                leaf("outside-b"),
+            ],
+        );
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+        tree
+    }
+
+    fn focus_order_ids(tree: &UiTree) -> Vec<String> {
+        tree.focus_order
+            .iter()
+            .filter_map(|path| tree.node_at_ref(path).map(|node| node.id().to_string()))
+            .collect()
+    }
+
+    fn set_open(tree: &mut UiTree, id: &str, open: bool) {
+        tree.find_mut(id)
+            .and_then(|node| node.as_any_mut())
+            .and_then(|node| node.downcast_mut::<ScopeNode>())
+            .expect("ScopeNode")
+            .open = open;
+    }
+
+    fn set_modal(tree: &mut UiTree, id: &str, modal: bool) {
+        tree.find_mut(id)
+            .and_then(|node| node.as_any_mut())
+            .and_then(|node| node.downcast_mut::<ScopeNode>())
+            .expect("ScopeNode")
+            .modal = modal;
+    }
+
+    fn relayout(tree: &mut UiTree) {
+        tree.mark_layout_dirty("root");
+        tree.request_layout();
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+    }
+
+    fn tab_event(shift: bool) -> UiEvent {
+        UiEvent::Key {
+            key: Key::Tab,
+            modifiers: Modifiers {
+                shift,
+                ..Modifiers::default()
+            },
+        }
+    }
+
+    #[test]
+    fn focus_scope_confines_focus_and_tab_traversal() {
+        let mut tree = scoped_tree();
+        assert_eq!(
+            focus_order_ids(&tree),
+            vec![
+                "outside-a",
+                "inner-a",
+                "deep-a",
+                "deep-b",
+                "inner-b",
+                "outside-b"
+            ]
+        );
+        assert!(tree.set_focus(Some("outside-b".to_string())).is_ok());
+
+        assert!(tree.push_focus_scope("panel", "panel"));
+        assert_eq!(tree.active_focus_scope(), Some("panel"));
+        assert_eq!(tree.focus_scope_depth(), 1);
+        assert_eq!(
+            tree.focus(),
+            Some("inner-a"),
+            "进入作用域时焦点应迁移到第一个可聚焦节点"
+        );
+        assert_eq!(
+            focus_order_ids(&tree),
+            vec!["inner-a", "deep-a", "deep-b", "inner-b"]
+        );
+        assert_eq!(
+            tree.set_focus(Some("outside-a".to_string())),
+            Err(FocusError::Vetoed)
+        );
+        assert_eq!(tree.focus(), Some("inner-a"));
+        assert_eq!(tree.tab_route(false, false, 0), TabRoute::Traverse);
+        assert!(tree.tab_consumed(false, false));
+
+        assert_eq!(tree.dispatch(&tab_event(false)), EventResult::Redraw);
+        assert_eq!(tree.focus(), Some("deep-a"));
+        assert_eq!(tree.dispatch(&tab_event(false)), EventResult::Redraw);
+        assert_eq!(tree.focus(), Some("deep-b"));
+        assert_eq!(tree.dispatch(&tab_event(false)), EventResult::Redraw);
+        assert_eq!(tree.focus(), Some("inner-b"));
+        assert_eq!(
+            tree.dispatch(&tab_event(false)),
+            EventResult::Redraw,
+            "作用域边界必须回绕，不得逃出子树"
+        );
+        assert_eq!(tree.focus(), Some("inner-a"));
+        assert_eq!(tree.dispatch(&tab_event(true)), EventResult::Redraw);
+        assert_eq!(tree.focus(), Some("inner-b"));
+
+        assert!(!tree.push_focus_scope("panel", "panel"));
+        assert!(!tree.push_focus_scope("", "panel"));
+        assert!(!tree.push_focus_scope("missing", "missing"));
+        assert_eq!(tree.focus_scope_depth(), 1);
+        assert_eq!(tree.active_focus_scope(), Some("panel"));
+    }
+
+    #[test]
+    fn nested_focus_scopes_trap_deepest_scope_and_restore_stack() {
+        let mut tree = scoped_tree();
+        assert!(tree.set_focus(Some("outside-b".to_string())).is_ok());
+        assert!(tree.push_focus_scope("panel", "panel"));
+        assert_eq!(tree.focus(), Some("inner-a"));
+
+        assert!(tree.set_focus(Some("deep-b".to_string())).is_ok());
+        assert!(tree.push_focus_scope("group", "group"));
+        assert_eq!(tree.active_focus_scope(), Some("group"));
+        assert_eq!(tree.focus_scope_depth(), 2);
+        assert_eq!(
+            focus_order_ids(&tree),
+            vec!["deep-a", "deep-b"],
+            "内层作用域应进一步收窄 Tab 顺序"
+        );
+        assert_eq!(
+            tree.set_focus(Some("inner-b".to_string())),
+            Err(FocusError::Vetoed),
+            "外层作用域内的兄弟节点仍在内层作用域之外"
+        );
+        assert_eq!(
+            tree.set_focus(Some("outside-b".to_string())),
+            Err(FocusError::Vetoed)
+        );
+        assert!(
+            !tree.push_focus_scope("sibling", "inner-b"),
+            "显式作用域必须嵌套在当前活动作用域内"
+        );
+        assert_eq!(tree.active_focus_scope(), Some("group"));
+        assert_eq!(tree.focus_scope_depth(), 2);
+
+        assert!(tree.focus_next(1));
+        assert_eq!(tree.focus(), Some("deep-a"));
+        assert!(tree.focus_next(1));
+        assert_eq!(tree.focus(), Some("deep-b"));
+        assert!(tree.focus_next(1));
+        assert_eq!(tree.focus(), Some("deep-a"), "内层作用域同样回绕");
+
+        assert_eq!(tree.pop_focus_scope(), Some("group".to_string()));
+        assert_eq!(tree.active_focus_scope(), Some("panel"));
+        assert_eq!(tree.focus_scope_depth(), 1);
+        assert_eq!(
+            tree.focus(),
+            Some("deep-b"),
+            "退出内层作用域应恢复进入前的焦点"
+        );
+        assert_eq!(
+            focus_order_ids(&tree),
+            vec!["inner-a", "deep-a", "deep-b", "inner-b"]
+        );
+
+        assert!(tree.set_focus(Some("inner-b".to_string())).is_ok());
+        assert_eq!(
+            tree.set_focus(Some("outside-b".to_string())),
+            Err(FocusError::Vetoed)
+        );
+        assert_eq!(tree.pop_focus_scope(), Some("panel".to_string()));
+        assert_eq!(tree.active_focus_scope(), None);
+        assert_eq!(tree.focus_scope_depth(), 0);
+        assert_eq!(
+            tree.focus(),
+            Some("outside-b"),
+            "退出最外层作用域应恢复进入前的焦点"
+        );
+        assert_eq!(focus_order_ids(&tree).len(), 6);
+        assert_eq!(tree.pop_focus_scope(), None);
+    }
+
+    #[test]
+    fn focus_scope_pop_falls_back_when_previous_focus_disappeared() {
+        let mut tree = scoped_tree();
+        assert!(tree.set_focus(Some("outside-a".to_string())).is_ok());
+        assert!(tree.push_focus_scope("panel", "panel"));
+        assert_eq!(tree.focus(), Some("inner-a"));
+        assert!(tree.remove_node("outside-a"));
+
+        assert_eq!(tree.pop_focus_scope(), Some("panel".to_string()));
+        assert_eq!(tree.active_focus_scope(), None);
+        assert_eq!(tree.focus_scope_depth(), 0);
+        assert_eq!(
+            tree.focus(),
+            Some("inner-a"),
+            "旧焦点已不存在时保持当前仍有效的焦点"
+        );
+    }
+
+    #[test]
+    fn focus_scope_tracks_reorder_and_drops_removed_or_closed_roots() {
+        let mut tree = scoped_tree();
+        assert!(tree.set_focus(Some("outside-a".to_string())).is_ok());
+        assert!(tree.push_focus_scope("panel", "panel"));
+        assert!(tree.set_focus(Some("inner-b".to_string())).is_ok());
+
+        assert!(tree.remove_node("outside-a"));
+        assert_eq!(tree.active_focus_scope(), Some("panel"));
+        assert_eq!(
+            tree.focus_scopes[0].root,
+            vec![0],
+            "同层增删后作用域路径必须按 id 重解析"
+        );
+        assert_eq!(
+            tree.set_focus(Some("outside-b".to_string())),
+            Err(FocusError::Vetoed)
+        );
+        assert_eq!(tree.focus(), Some("inner-b"));
+
+        set_open(&mut tree, "panel", false);
+        relayout(&mut tree);
+        assert_eq!(tree.active_focus_scope(), None);
+        assert_eq!(tree.focus_scope_depth(), 0);
+        assert_eq!(tree.focus(), None);
+        assert_eq!(focus_order_ids(&tree), vec!["outside-b"]);
+
+        set_open(&mut tree, "panel", true);
+        relayout(&mut tree);
+        assert_eq!(
+            tree.active_focus_scope(),
+            None,
+            "关闭的根不能在被重新打开后复活旧作用域"
+        );
+        assert_eq!(
+            focus_order_ids(&tree),
+            vec!["inner-a", "deep-a", "deep-b", "inner-b", "outside-b"]
+        );
+
+        assert!(tree.push_focus_scope("panel-again", "panel"));
+        assert_eq!(tree.focus(), Some("inner-a"));
+        assert!(tree.remove_node("panel"));
+        assert_eq!(tree.active_focus_scope(), None);
+        assert_eq!(tree.focus_scope_depth(), 0);
+        assert_eq!(tree.focus(), None);
+    }
+
+    #[test]
+    fn modal_scope_takes_priority_over_explicit_focus_scopes() {
+        let mut tree = modal_tree();
+        assert_eq!(
+            tree.focus(),
+            Some("dialog-a"),
+            "模态打开后应自动聚焦模态内第一个节点"
+        );
+        assert!(
+            !tree.push_focus_scope("outside", "outside-a"),
+            "模态存在时不能在模态外建立焦点作用域"
+        );
+        assert_eq!(tree.active_focus_scope(), None);
+
+        assert!(tree.push_focus_scope("dialog-scope", "dialog"));
+        assert_eq!(tree.active_focus_scope(), Some("dialog-scope"));
+        assert_eq!(tree.focus(), Some("dialog-a"));
+        assert_eq!(
+            tree.set_focus(Some("outside-b".to_string())),
+            Err(FocusError::Vetoed)
+        );
+        assert!(tree.set_focus(Some("dialog-b".to_string())).is_ok());
+        assert_eq!(tree.pop_focus_scope(), Some("dialog-scope".to_string()));
+        assert_eq!(tree.active_focus_scope(), None);
+        assert_eq!(tree.focus(), Some("dialog-a"));
+        assert_eq!(
+            tree.set_focus(Some("outside-a".to_string())),
+            Err(FocusError::Vetoed),
+            "显式作用域退出后 Modal 仍然限制背景焦点"
+        );
+    }
+
+    #[test]
+    fn nested_modal_remains_stricter_and_explicit_scope_resumes_after_close() {
+        let mut tree = scoped_dialog_tree();
+        assert!(tree.set_focus(Some("outside-a".to_string())).is_ok());
+        assert!(tree.push_focus_scope("panel", "panel"));
+        assert_eq!(tree.focus(), Some("inner-a"));
+
+        set_modal(&mut tree, "dialog", true);
+        relayout(&mut tree);
+        assert_eq!(tree.focus(), Some("dialog-a"));
+        assert!(tree.push_focus_scope("dialog-scope", "dialog"));
+        assert_eq!(tree.active_focus_scope(), Some("dialog-scope"));
+        assert_eq!(tree.focus(), Some("dialog-a"));
+        assert_eq!(
+            tree.set_focus(Some("inner-b".to_string())),
+            Err(FocusError::Vetoed)
+        );
+        assert_eq!(tree.pop_focus_scope(), Some("dialog-scope".to_string()));
+        assert_eq!(tree.active_focus_scope(), Some("panel"));
+        assert_eq!(tree.focus(), Some("dialog-a"));
+        assert_eq!(
+            tree.set_focus(Some("inner-b".to_string())),
+            Err(FocusError::Vetoed),
+            "Modal 即使已退出显式 dialog-scope 仍应拦截主树其它节点"
+        );
+
+        set_modal(&mut tree, "dialog", false);
+        relayout(&mut tree);
+        assert_eq!(tree.active_focus_scope(), Some("panel"));
+        assert!(
+            tree.set_focus(Some("inner-b".to_string())).is_ok(),
+            "Modal 关闭后外层显式作用域应重新生效"
+        );
+        assert_eq!(
+            tree.set_focus(Some("outside-a".to_string())),
+            Err(FocusError::Vetoed)
+        );
+    }
+
+    #[test]
+    fn replace_root_preserves_scope_by_stable_root_id_and_drops_missing_scope() {
+        let mut tree = scoped_tree();
+        assert!(tree.set_focus(Some("outside-a".to_string())).is_ok());
+        assert!(tree.push_focus_scope("panel", "panel"));
+        assert!(tree.set_focus(Some("inner-b".to_string())).is_ok());
+
+        let replacement = ScopeNode::new(
+            "root",
+            false,
+            false,
+            vec![
+                Box::new(ScopeNode::new(
+                    "panel",
+                    false,
+                    false,
+                    vec![
+                        leaf("inner-a"),
+                        Box::new(ScopeNode::new(
+                            "group",
+                            false,
+                            false,
+                            vec![leaf("deep-a"), leaf("deep-b")],
+                        )),
+                        leaf("inner-b"),
+                    ],
+                )),
+                leaf("outside-b"),
+            ],
+        );
+        assert!(tree.replace_root(Box::new(replacement)));
+        assert_eq!(tree.active_focus_scope(), Some("panel"));
+        assert_eq!(
+            tree.focus_scopes[0].root,
+            vec![0],
+            "整树替换后应按稳定 root_id 重新解析作用域路径"
+        );
+        assert_eq!(tree.focus(), Some("inner-b"));
+        assert_eq!(
+            tree.set_focus(Some("outside-b".to_string())),
+            Err(FocusError::Vetoed)
+        );
+        relayout(&mut tree);
+        assert_eq!(tree.active_focus_scope(), Some("panel"));
+        assert_eq!(tree.focus(), Some("inner-b"));
+
+        let missing = ScopeNode::new("root", false, false, vec![leaf("outside-b")]);
+        assert!(!tree.replace_root(Box::new(missing)));
+        assert_eq!(tree.active_focus_scope(), None);
+        assert_eq!(tree.focus_scope_depth(), 0);
+        assert_eq!(tree.focus(), None);
+        assert!(tree.set_focus(Some("outside-b".to_string())).is_ok());
+    }
+
+    #[test]
+    fn focus_scope_without_focusable_nodes_clears_and_restores_focus() {
+        let root = ScopeNode::new(
+            "root",
+            false,
+            false,
+            vec![
+                leaf("outside-a"),
+                Box::new(ScopeNode::new(
+                    "empty",
+                    false,
+                    false,
+                    vec![Box::new(ScopeNode::new(
+                        "empty-child",
+                        false,
+                        false,
+                        Vec::new(),
+                    ))],
+                )),
+            ],
+        );
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+        assert!(tree.set_focus(Some("outside-a".to_string())).is_ok());
+
+        assert!(tree.push_focus_scope("empty", "empty"));
+        assert_eq!(tree.active_focus_scope(), Some("empty"));
+        assert_eq!(tree.focus(), None);
+        assert!(focus_order_ids(&tree).is_empty());
+        assert_eq!(
+            tree.set_focus(Some("outside-a".to_string())),
+            Err(FocusError::Vetoed)
+        );
+        assert_eq!(
+            tree.set_focus(Some("empty-child".to_string())),
+            Err(FocusError::NotFocusable)
+        );
+
+        assert_eq!(tree.pop_focus_scope(), Some("empty".to_string()));
+        assert_eq!(tree.active_focus_scope(), None);
+        assert_eq!(tree.focus(), Some("outside-a"));
+    }
+}
+
+#[cfg(test)]
+mod drag_drop_tests {
+    use super::*;
+    use crate::event::{
+        DragPayload, DropTarget, EventResult, Key, Modifiers, MouseButton, UiEvent,
+    };
+    use crate::layout::LayoutCache;
+    use crate::widget::{EventCtx, RenderCtx};
+    use crate::Constraints;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    struct Mono;
+
+    impl TextMetrics for Mono {
+        fn measure_text(&self, text: &str, _style: &crate::TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &crate::TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    type Log = Rc<RefCell<Vec<String>>>;
+
+    fn push(log: &Log, entry: impl Into<String>) {
+        log.borrow_mut().push(entry.into());
+    }
+
+    /// 拖拽源：按下即捕获指针，第一次移动时发起会话。
+    struct SourceNode {
+        id: &'static str,
+        rect: Rect,
+        kind: &'static str,
+        value: u32,
+        started: Rc<Cell<bool>>,
+        log: Log,
+    }
+
+    impl Widget for SourceNode {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(self.rect.w, self.rect.h))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            if rect.w > 0.0 && rect.h > 0.0 {
+                self.rect = rect;
+            }
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+            match event {
+                UiEvent::MouseDown { pos, .. } if self.rect.contains(*pos) => {
+                    push(&self.log, "source:down");
+                    ctx.set_pointer_capture(self.id);
+                    EventResult::Handled
+                }
+                UiEvent::MouseMove { .. } => {
+                    push(&self.log, "source:move");
+                    if !self.started.replace(true) {
+                        ctx.begin_drag(DragPayload::new(self.kind, self.value));
+                    }
+                    EventResult::Handled
+                }
+                UiEvent::MouseUp { .. } => {
+                    push(&self.log, "source:up");
+                    EventResult::Handled
+                }
+                UiEvent::DragStart { .. } => {
+                    push(&self.log, "source:start");
+                    EventResult::Handled
+                }
+                UiEvent::DragMove { .. } => {
+                    push(&self.log, "source:drag-move");
+                    EventResult::Handled
+                }
+                UiEvent::DragEnd { dropped, .. } => {
+                    push(
+                        &self.log,
+                        if *dropped {
+                            "source:end:dropped"
+                        } else {
+                            "source:end:cancelled"
+                        },
+                    );
+                    EventResult::Handled
+                }
+                _ => EventResult::Ignored,
+            }
+        }
+
+        fn pointer_capture_lost(&mut self) {
+            push(&self.log, "source:lost");
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    /// 容器兼放置目标：`accepts = None` 时只当容器。
+    struct DropNode {
+        id: &'static str,
+        rect: Rect,
+        kids: Vec<Box<dyn Widget>>,
+        rects: Vec<(&'static str, Rect)>,
+        accepts: Option<&'static str>,
+        accept_drop: bool,
+        disabled: Rc<Cell<bool>>,
+        log: Log,
+    }
+
+    impl DropNode {
+        fn root(log: &Log, kids: Vec<Box<dyn Widget>>, rects: Vec<(&'static str, Rect)>) -> Self {
+            Self {
+                id: "root",
+                rect: Rect::ZERO,
+                kids,
+                rects,
+                accepts: None,
+                accept_drop: true,
+                disabled: Rc::new(Cell::new(false)),
+                log: Rc::clone(log),
+            }
+        }
+
+        fn target(id: &'static str, rect: Rect, accepts: &'static str, log: &Log) -> Self {
+            Self {
+                id,
+                rect,
+                kids: Vec::new(),
+                rects: Vec::new(),
+                accepts: Some(accepts),
+                accept_drop: true,
+                disabled: Rc::new(Cell::new(false)),
+                log: Rc::clone(log),
+            }
+        }
+
+        fn container(
+            id: &'static str,
+            rect: Rect,
+            accepts: Option<&'static str>,
+            kids: Vec<Box<dyn Widget>>,
+            rects: Vec<(&'static str, Rect)>,
+            log: &Log,
+        ) -> Self {
+            Self {
+                id,
+                rect,
+                kids,
+                rects,
+                accepts,
+                accept_drop: true,
+                disabled: Rc::new(Cell::new(false)),
+                log: Rc::clone(log),
+            }
+        }
+    }
+
+    impl Widget for DropNode {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn is_disabled(&self) -> bool {
+            self.disabled.get()
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(200.0, 120.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, metrics: &dyn TextMetrics, cache: &mut LayoutCache) {
+            self.rect = rect;
+            for kid in &mut self.kids {
+                if let Some((_, target)) = self.rects.iter().find(|(id, _)| *id == kid.id()) {
+                    kid.arrange(*target, metrics, cache);
+                }
+            }
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn children(&self) -> &[Box<dyn Widget>] {
+            &self.kids
+        }
+
+        fn children_mut(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
+            Some(&mut self.kids)
+        }
+
+        fn drop_target(&self) -> Option<DropTarget> {
+            self.accepts.map(DropTarget::accepting)
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+            match event {
+                UiEvent::DragEnter { payload, .. } => {
+                    push(&self.log, format!("{}:enter:{}", self.id, payload.kind));
+                    EventResult::Handled
+                }
+                UiEvent::DragOver { .. } => {
+                    push(&self.log, format!("{}:over", self.id));
+                    EventResult::Handled
+                }
+                UiEvent::DragLeave { .. } => {
+                    push(&self.log, format!("{}:leave", self.id));
+                    EventResult::Handled
+                }
+                UiEvent::Drop { payload, .. } => {
+                    assert_eq!(
+                        payload.downcast_ref::<u32>(),
+                        Some(&7),
+                        "载荷本体必须原样送达目标"
+                    );
+                    push(&self.log, format!("{}:drop", self.id));
+                    if self.accept_drop {
+                        EventResult::Handled
+                    } else {
+                        EventResult::Ignored
+                    }
+                }
+                _ => EventResult::Ignored,
+            }
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    fn source(rect: Rect, log: &Log) -> (Box<dyn Widget>, Rc<Cell<bool>>) {
+        let started = Rc::new(Cell::new(false));
+        (
+            Box::new(SourceNode {
+                id: "source",
+                rect,
+                kind: "item",
+                value: 7,
+                started: Rc::clone(&started),
+                log: Rc::clone(log),
+            }),
+            started,
+        )
+    }
+
+    fn mouse_down(pos: Pos) -> UiEvent {
+        UiEvent::MouseDown {
+            pos,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    fn mouse_move(pos: Pos) -> UiEvent {
+        UiEvent::MouseMove { pos }
+    }
+
+    fn mouse_up(pos: Pos) -> UiEvent {
+        UiEvent::MouseUp {
+            pos,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    fn entries(log: &Log) -> Vec<String> {
+        log.borrow().clone()
+    }
+
+    #[test]
+    fn drag_session_delivers_drop_to_accepting_target() {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let (source, started) = source(Rect::new(0.0, 0.0, 40.0, 40.0), &log);
+        let root = DropNode::root(
+            &log,
+            vec![
+                source,
+                Box::new(DropNode::target(
+                    "target",
+                    Rect::new(100.0, 0.0, 60.0, 40.0),
+                    "item",
+                    &log,
+                )),
+            ],
+            vec![
+                ("source", Rect::new(0.0, 0.0, 40.0, 40.0)),
+                ("target", Rect::new(100.0, 0.0, 60.0, 40.0)),
+            ],
+        );
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+
+        tree.dispatch(&mouse_down(Pos::new(10.0, 10.0)));
+        assert_eq!(
+            tree.primary_capture().map(|cap| cap.target.as_str()),
+            Some("source")
+        );
+        assert!(!tree.drag_active(), "仅按下不应建立拖放会话");
+
+        tree.dispatch(&mouse_move(Pos::new(20.0, 20.0)));
+        assert!(started.get());
+        assert!(tree.drag_active());
+
+        tree.dispatch(&mouse_move(Pos::new(120.0, 10.0)));
+        assert_eq!(
+            tree.drag.as_ref().and_then(|drag| drag.target.as_deref()),
+            Some("target")
+        );
+
+        tree.dispatch(&mouse_up(Pos::new(120.0, 10.0)));
+        assert!(!tree.drag_active(), "抬起后会话必须结束");
+        assert!(tree.primary_capture().is_none(), "会话结束必须释放捕获");
+
+        let log = entries(&log);
+        assert_eq!(
+            log,
+            vec![
+                "source:down",
+                "source:move",
+                "source:start",
+                "source:drag-move",
+                "target:enter:item",
+                "target:over",
+                "target:drop",
+                "target:leave",
+                "source:end:dropped",
+            ]
+        );
+    }
+
+    #[test]
+    fn drag_ignores_target_with_wrong_payload_kind() {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let (source, _) = source(Rect::new(0.0, 0.0, 40.0, 40.0), &log);
+        let root = DropNode::root(
+            &log,
+            vec![
+                source,
+                Box::new(DropNode::target(
+                    "target",
+                    Rect::new(100.0, 0.0, 60.0, 40.0),
+                    "other",
+                    &log,
+                )),
+            ],
+            vec![
+                ("source", Rect::new(0.0, 0.0, 40.0, 40.0)),
+                ("target", Rect::new(100.0, 0.0, 60.0, 40.0)),
+            ],
+        );
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+
+        tree.dispatch(&mouse_down(Pos::new(10.0, 10.0)));
+        tree.dispatch(&mouse_move(Pos::new(20.0, 20.0)));
+        tree.dispatch(&mouse_move(Pos::new(120.0, 10.0)));
+        assert!(tree.drag.as_ref().is_some_and(|drag| drag.target.is_none()));
+        tree.dispatch(&mouse_up(Pos::new(120.0, 10.0)));
+
+        let log = entries(&log);
+        assert!(
+            log.iter().all(|entry| !entry.starts_with("target:")),
+            "类型不匹配的目标不应收到任何拖放事件：{log:?}"
+        );
+        assert_eq!(log.last().map(String::as_str), Some("source:end:cancelled"));
+    }
+
+    #[test]
+    fn drag_bubbles_past_disabled_target_to_enabled_ancestor() {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let (source, _) = source(Rect::new(10.0, 10.0, 40.0, 40.0), &log);
+        let mut inner = DropNode::target("inner", Rect::new(100.0, 10.0, 60.0, 40.0), "item", &log);
+        inner.disabled = Rc::new(Cell::new(true));
+        let outer = DropNode::container(
+            "outer",
+            Rect::new(90.0, 0.0, 90.0, 60.0),
+            Some("item"),
+            vec![Box::new(inner)],
+            vec![("inner", Rect::new(100.0, 10.0, 60.0, 40.0))],
+            &log,
+        );
+        let root = DropNode::root(
+            &log,
+            vec![source, Box::new(outer)],
+            vec![
+                ("source", Rect::new(10.0, 10.0, 40.0, 40.0)),
+                ("outer", Rect::new(90.0, 0.0, 90.0, 60.0)),
+            ],
+        );
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+
+        tree.dispatch(&mouse_down(Pos::new(20.0, 20.0)));
+        tree.dispatch(&mouse_move(Pos::new(25.0, 25.0)));
+        tree.dispatch(&mouse_move(Pos::new(120.0, 20.0)));
+        tree.dispatch(&mouse_up(Pos::new(120.0, 20.0)));
+
+        let log = entries(&log);
+        assert!(
+            log.iter().all(|entry| !entry.starts_with("inner:")),
+            "禁用目标必须被跳过：{log:?}"
+        );
+        assert!(log.iter().any(|entry| entry == "outer:enter:item"));
+        assert!(log.iter().any(|entry| entry == "outer:drop"));
+        assert_eq!(log.last().map(String::as_str), Some("source:end:dropped"));
+    }
+
+    #[test]
+    fn drag_rejected_drop_reports_cancelled_to_source() {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let (source, _) = source(Rect::new(0.0, 0.0, 40.0, 40.0), &log);
+        let mut target =
+            DropNode::target("target", Rect::new(100.0, 0.0, 60.0, 40.0), "item", &log);
+        target.accept_drop = false;
+        let root = DropNode::root(
+            &log,
+            vec![source, Box::new(target)],
+            vec![
+                ("source", Rect::new(0.0, 0.0, 40.0, 40.0)),
+                ("target", Rect::new(100.0, 0.0, 60.0, 40.0)),
+            ],
+        );
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+
+        tree.dispatch(&mouse_down(Pos::new(10.0, 10.0)));
+        tree.dispatch(&mouse_move(Pos::new(20.0, 20.0)));
+        tree.dispatch(&mouse_move(Pos::new(120.0, 10.0)));
+        tree.dispatch(&mouse_up(Pos::new(120.0, 10.0)));
+
+        let log = entries(&log);
+        assert!(log.iter().any(|entry| entry == "target:drop"));
+        assert_eq!(
+            log.last().map(String::as_str),
+            Some("source:end:cancelled"),
+            "业务拒绝放置时源必须回滚"
+        );
+        assert!(tree.primary_capture().is_none());
+    }
+
+    #[test]
+    fn escape_cancels_drag_and_keeps_pointer_capture() {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let (source, _) = source(Rect::new(0.0, 0.0, 40.0, 40.0), &log);
+        let root = DropNode::root(
+            &log,
+            vec![
+                source,
+                Box::new(DropNode::target(
+                    "target",
+                    Rect::new(100.0, 0.0, 60.0, 40.0),
+                    "item",
+                    &log,
+                )),
+            ],
+            vec![
+                ("source", Rect::new(0.0, 0.0, 40.0, 40.0)),
+                ("target", Rect::new(100.0, 0.0, 60.0, 40.0)),
+            ],
+        );
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+
+        tree.dispatch(&mouse_down(Pos::new(10.0, 10.0)));
+        tree.dispatch(&mouse_move(Pos::new(20.0, 20.0)));
+        tree.dispatch(&mouse_move(Pos::new(120.0, 10.0)));
+
+        assert_eq!(
+            tree.dispatch(&UiEvent::Key {
+                key: Key::Escape,
+                modifiers: Modifiers::default(),
+            }),
+            EventResult::Handled
+        );
+        assert!(!tree.drag_active());
+        assert!(
+            tree.primary_capture().is_some(),
+            "Esc 只结束会话，指针仍按着时不能释放捕获"
+        );
+
+        tree.dispatch(&mouse_up(Pos::new(120.0, 10.0)));
+        let log = entries(&log);
+        assert!(log.iter().any(|entry| entry == "target:leave"));
+        assert_eq!(log.last().map(String::as_str), Some("source:up"));
+        assert!(
+            log.iter().all(|entry| entry != "source:end:dropped"),
+            "取消的手势不得报告成功放置"
+        );
+    }
+
+    #[test]
+    fn pointer_cancel_ends_drag_and_clears_capture() {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let (source, _) = source(Rect::new(0.0, 0.0, 40.0, 40.0), &log);
+        let root = DropNode::root(
+            &log,
+            vec![
+                source,
+                Box::new(DropNode::target(
+                    "target",
+                    Rect::new(100.0, 0.0, 60.0, 40.0),
+                    "item",
+                    &log,
+                )),
+            ],
+            vec![
+                ("source", Rect::new(0.0, 0.0, 40.0, 40.0)),
+                ("target", Rect::new(100.0, 0.0, 60.0, 40.0)),
+            ],
+        );
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+
+        tree.dispatch(&mouse_down(Pos::new(10.0, 10.0)));
+        tree.dispatch(&mouse_move(Pos::new(20.0, 20.0)));
+        tree.dispatch(&mouse_move(Pos::new(120.0, 10.0)));
+
+        tree.dispatch(&UiEvent::PointerCancel {
+            pointer: PointerId::MOUSE,
+            kind: PointerKind::Mouse,
+            pos: Pos::new(120.0, 10.0),
+        });
+        assert!(!tree.drag_active());
+        assert!(tree.primary_capture().is_none());
+        assert!(tree.pointer_button.is_none());
+
+        let log = entries(&log);
+        assert!(log.iter().any(|entry| entry == "target:leave"));
+        assert!(log.iter().any(|entry| entry == "source:end:cancelled"));
+        assert!(log.iter().any(|entry| entry == "source:lost"));
+        assert!(log.iter().all(|entry| entry != "target:drop"));
+    }
+
+    #[test]
+    fn drag_start_negotiates_target_under_initial_pointer() {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let (source, _) = source(Rect::new(10.0, 10.0, 40.0, 40.0), &log);
+        let container = DropNode::container(
+            "container",
+            Rect::new(0.0, 0.0, 200.0, 120.0),
+            Some("item"),
+            vec![source],
+            vec![("source", Rect::new(10.0, 10.0, 40.0, 40.0))],
+            &log,
+        );
+        let root = DropNode::root(
+            &log,
+            vec![Box::new(container)],
+            vec![("container", Rect::new(0.0, 0.0, 200.0, 120.0))],
+        );
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+
+        tree.dispatch(&mouse_down(Pos::new(20.0, 20.0)));
+        // 只在源控件内部移动：起点就落在接受载荷的祖先上，必须立刻协商。
+        tree.dispatch(&mouse_move(Pos::new(25.0, 25.0)));
+
+        let log = entries(&log);
+        assert_eq!(
+            log,
+            vec![
+                "source:down",
+                "source:move",
+                "source:start",
+                "container:enter:item",
+                "container:over",
+            ],
+            "会话建立时必须立即对当前指针下的目标派发 Enter/Over"
+        );
+        assert_eq!(
+            tree.drag.as_ref().and_then(|drag| drag.target.as_deref()),
+            Some("container")
         );
     }
 }

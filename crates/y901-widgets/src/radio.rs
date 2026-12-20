@@ -45,6 +45,8 @@ pub struct RadioGroup {
     change_command: Option<Command>,
     rect: Rect,
     focused: bool,
+    hovered: Option<usize>,
+    pressed: Option<usize>,
     /// 最近一次布局的 DPI 缩放；虚拟单选项的几何必须与真实行一致。
     scale: f32,
     flex: FlexItem,
@@ -64,6 +66,8 @@ impl RadioGroup {
             change_command: None,
             rect: Rect::ZERO,
             focused: false,
+            hovered: None,
+            pressed: None,
             scale: 1.0,
             flex: FlexItem::default(),
         }
@@ -161,6 +165,19 @@ impl RadioGroup {
         Rect::new(r.x, r.y + (r.h - d) * 0.5, d, d)
     }
 
+    /// 位置命中的行下标；越界或不在控件内返回 `None`。
+    fn row_at(&self, pos: Pos, scale: f32) -> Option<usize> {
+        if !self.rect.contains(pos) {
+            return None;
+        }
+        let row = ((pos.y - self.rect.y) / self.row_h(scale)).floor();
+        if row < 0.0 {
+            return None;
+        }
+        let index = row as usize;
+        (index < self.options.len()).then_some(index)
+    }
+
     /// 画一个圆环（外圆填边框色，内圆填底色）。
     ///
     /// 为什么不用 `stroke_round_rect`：那个接口的圆角半径语义是"矩形圆角"，
@@ -233,24 +250,65 @@ impl Widget for RadioGroup {
         self.rect
     }
 
+    fn pointer_capture_lost(&mut self) {
+        self.pressed = None;
+    }
+
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         if self.disabled {
             return EventResult::Ignored;
         }
         match event {
-            UiEvent::MouseDown { pos, .. } => {
-                if !self.rect.contains(*pos) {
+            UiEvent::MouseDown {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } => {
+                let Some(index) = self.row_at(*pos, ctx.scale()) else {
                     return EventResult::Ignored;
-                }
+                };
                 ctx.request_focus(self.id.clone());
-                let row = ((pos.y - self.rect.y) / self.row_h(ctx.scale())).floor();
-                if row >= 0.0 {
-                    let i = row as usize;
-                    if i < self.options.len() && self.select_from_input(ctx, i) {
-                        return EventResult::Handled;
-                    }
+                self.hovered = Some(index);
+                self.pressed = Some(index);
+                ctx.set_pointer_capture(self.id.clone());
+                EventResult::Redraw
+            }
+            UiEvent::MouseMove { pos } => {
+                let hovered = self.row_at(*pos, ctx.scale());
+                if hovered == self.hovered {
+                    EventResult::Ignored
+                } else {
+                    self.hovered = hovered;
+                    EventResult::Redraw
                 }
-                EventResult::Ignored
+            }
+            UiEvent::MouseLeave => {
+                let was_hovered = self.hovered.take().is_some();
+                let was_pressed = self.pressed.take().is_some();
+                if was_pressed {
+                    ctx.release_pointer_capture();
+                }
+                if was_hovered || was_pressed {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            UiEvent::MouseUp { pos, button, .. } => {
+                let Some(index) = self.pressed.take() else {
+                    return EventResult::Ignored;
+                };
+                ctx.release_pointer_capture();
+                let scale = ctx.scale();
+                self.hovered = self.row_at(*pos, scale);
+                if *button == y901_ui::MouseButton::Left
+                    && self.hovered == Some(index)
+                    && self.select_from_input(ctx, index)
+                {
+                    EventResult::Handled
+                } else {
+                    EventResult::Redraw
+                }
             }
             UiEvent::Focus(focused) => {
                 self.focused = *focused;
@@ -307,6 +365,8 @@ impl Widget for RadioGroup {
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
+        let hover_bg = ctx.theme().style(Role::LIST_ITEM, State::Hovered).bg;
+        let press_bg = ctx.theme().style(Role::LIST_ITEM, State::Pressed).bg;
         let state = if self.disabled {
             State::Disabled
         } else if self.focused {
@@ -323,6 +383,12 @@ impl Widget for RadioGroup {
         let style = TextStyle::fg(normal.fg);
 
         for i in 0..self.options.len() {
+            let row = self.row_rect(i, ctx.scale());
+            if self.pressed == Some(i) {
+                ctx.fill_rect(row, press_bg);
+            } else if self.hovered == Some(i) {
+                ctx.fill_rect(row, hover_bg);
+            }
             let dot = self.dot_rect(i, ctx.scale());
             Self::draw_ring(ctx, dot, border, normal.bg, 2.0);
             if self.selected == Some(i) {
@@ -331,7 +397,6 @@ impl Widget for RadioGroup {
                 let c = Rect::new(dot.x + (dot.w - d) * 0.5, dot.y + (dot.h - d) * 0.5, d, d);
                 ctx.fill_round_rect(c, normal.fg, d * 0.5);
             }
-            let row = self.row_rect(i, ctx.scale());
             let tx = dot.right() + gap(ctx.scale());
             let ty = row.y + (row.h - ctx.line_height(&style)) * 0.5;
             ctx.draw_text(Pos::new(tx, ty), &self.options[i], &style);
@@ -550,10 +615,23 @@ mod tests {
                     modifiers: Modifiers::default(),
                 }
             ),
-            EventResult::Ignored
+            EventResult::Redraw
         );
         assert!(same_ctx.commands.is_empty());
         assert!(changes.borrow().is_empty());
+        let mut same_up_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            g.event(
+                &mut same_up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(20.0, 8.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(same_up_ctx.commands.is_empty());
 
         // 鼠标选中第 1 行。
         let mut mouse_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
@@ -566,11 +644,25 @@ mod tests {
                     modifiers: Modifiers::default(),
                 }
             ),
+            EventResult::Redraw
+        );
+        assert_eq!(g.selected(), Some(0), "按下不得提前改变选中项");
+        assert!(mouse_ctx.commands.is_empty());
+        let mut mouse_up_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            g.event(
+                &mut mouse_up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(20.0, 28.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
             EventResult::Handled
         );
         assert_eq!(g.selected(), Some(1));
         assert_eq!(*changes.borrow(), vec![1]);
-        assert_index_command(&mouse_ctx, 1);
+        assert_index_command(&mouse_up_ctx, 1);
 
         // 方向键选中第 2 行。
         let mut key_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
@@ -625,5 +717,46 @@ mod tests {
             assert!(ctx.commands.is_empty());
         }
         assert_eq!(*changes.borrow(), vec![1, 2, 0]);
+    }
+
+    #[test]
+    fn disabled_radio_group_ignores_pointer_keyboard_and_selection_action() {
+        let mut g =
+            RadioGroup::new("r", vec!["a".into(), "b".into(), "c".into()], Some(0)).disabled(true);
+        g.rect = Rect::new(0.0, 0.0, 120.0, 60.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+
+        for event in [
+            UiEvent::MouseDown {
+                pos: Pos::new(20.0, 28.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            UiEvent::MouseUp {
+                pos: Pos::new(20.0, 28.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            UiEvent::MouseMove {
+                pos: Pos::new(20.0, 28.0),
+            },
+            UiEvent::MouseLeave,
+            UiEvent::Key {
+                key: Key::Down,
+                modifiers: Modifiers::default(),
+            },
+            UiEvent::Action {
+                name: "select".to_string(),
+                args: y901_ui::Json::obj().set("index", 2),
+            },
+        ] {
+            assert_eq!(g.event(&mut ctx, &event), EventResult::Ignored);
+        }
+        assert_eq!(g.selected(), Some(0));
+        assert!(ctx.pointer_capture.is_none());
+        assert!(ctx.focus_request.is_none());
+        assert!(ctx.commands.is_empty());
+        assert!(g.is_disabled());
+        assert!(g.semantics().disabled);
     }
 }

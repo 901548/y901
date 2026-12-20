@@ -8,7 +8,7 @@
 #   powershell -NoProfile -File scripts/check-consumer.ps1                 # 测 crates.io 最新已发布版
 #   powershell -NoProfile -File scripts/check-consumer.ps1 -Version 0.2.5  # 指定版本
 #   powershell -NoProfile -File scripts/check-consumer.ps1 -Offline        # 用本地 cargo 缓存
-#   powershell -NoProfile -File scripts/check-consumer.ps1 -PathRoot F:\Y901
+#   powershell -NoProfile -File scripts/check-consumer.ps1 -PathRoot <worktree>
 #                                                                          # 测未发布工作树（path 依赖）
 #
 # 矩阵：

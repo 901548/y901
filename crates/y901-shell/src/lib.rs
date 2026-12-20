@@ -13,8 +13,8 @@
 //! | 平台 | 后端 | 状态 |
 //! |---|---|---|
 //! | Windows | `y901-backend-win32`（D3D11 + 纯 CPU 软渲染 + Win32 窗口/事件/IME） | ✅ 完整 |
-//! | Linux | `y901-backend-x11`（X11 窗口/事件/IME/XDND + 自研字体引擎） | ✅ Xvfb 验收；真实桌面待手验 |
-//! | macOS | 无后端，见 `docs/CROSS_PLATFORM_PLAN.md` | ❌ 未开始 |
+//! | Linux | `y901-backend-x11`（X11 窗口/事件/IME/XDND + 自研字体引擎） | ✅ X11 后端；真实桌面手验按 `docs/PLATFORMS.md` 记录 |
+//! | macOS | 无后端，设计评估见 `docs/design/macos-backend.md` | ❌ 未实现 |
 //! | Web | `y901-backend-web`（wasm32、canvas、隐藏 input IME） | ✅ 核心交互机器验收；Tier 3 |
 //!
 //! 未实现的平台不会 panic，而是返回 `Err("请看文档")`——这样 CI 能在任意平台
@@ -46,6 +46,39 @@ pub use widget_clipboard::WidgetClipboard;
 pub use y901_runtime::session::{
     SessionError, SessionEvent, SessionHandle, WindowId, WindowRequest,
 };
+
+/// 查询当前平台的系统主题偏好（深色 / 高对比度）。
+///
+/// 各平台的探测方式不同，且都是**尽力而为**：
+/// - Windows：`AppsUseLightTheme` 注册表值 + `SPI_GETHIGHCONTRAST`；
+/// - Linux/X11：`Y901_SYSTEM_THEME` / `GTK_THEME` 环境变量；
+/// - Web (wasm32)：`prefers-color-scheme` 与 `forced-colors` 媒体查询；
+/// - 其它平台：返回浅色、非高对比度。
+///
+/// 与 [`y901_ui::theme::Theme::resolve`] 组合可得到具体主题：
+///
+/// ```no_run
+/// let system = y901_shell::system_theme();
+/// let theme = y901_ui::theme::Theme::resolve(y901_ui::theme::ThemeMode::System, system);
+/// ```
+pub fn system_theme() -> y901_ui::theme::SystemTheme {
+    #[cfg(target_os = "windows")]
+    {
+        y901_backend_win32::system_theme()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        y901_backend_x11::system_theme()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        y901_backend_web::system_theme()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_arch = "wasm32")))]
+    {
+        y901_ui::theme::SystemTheme::LIGHT
+    }
+}
 
 /// 原生桌面开发者诊断入口（feature `desktop-debug`）。
 ///
@@ -221,7 +254,7 @@ impl PlatformRuntime for UnsupportedRuntime {
     ) -> Result<(), String> {
         Err(format!(
             "当前平台（{} {}）尚未实现后端；\
-             已完成 Windows，Linux/X11 与 macOS 见 docs/CROSS_PLATFORM_PLAN.md 的 S2/S4",
+             当前支持 Windows/Win32、Linux/X11 与 Web/wasm32，见 docs/PLATFORMS.md",
             std::env::consts::OS,
             std::env::consts::ARCH
         ))

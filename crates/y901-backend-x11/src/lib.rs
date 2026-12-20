@@ -33,6 +33,9 @@ pub mod conn;
 pub mod decode;
 /// X11 请求与事件的编码。
 pub mod encode;
+#[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
+mod font_locator;
 #[cfg(unix)]
 /// 可选 EGL/GLES3 GPU 渲染后端（内部模块）。
 mod gpu;
@@ -175,8 +178,12 @@ pub mod event_code {
     pub const DESTROY_NOTIFY: u8 = 17;
     /// `UnmapNotify`
     pub const UNMAP_NOTIFY: u8 = 18;
+    /// `MapNotify`
+    pub const MAP_NOTIFY: u8 = 19;
     /// `ConfigureNotify`
     pub const CONFIGURE_NOTIFY: u8 = 22;
+    /// `PropertyNotify`
+    pub const PROPERTY_NOTIFY: u8 = 28;
     /// `ClientMessage`
     pub const CLIENT_MESSAGE: u8 = 33;
     /// `SelectionClear`
@@ -185,6 +192,8 @@ pub mod event_code {
     pub const SELECTION_REQUEST: u8 = 30;
     /// `SelectionNotify`
     pub const SELECTION_NOTIFY: u8 = 31;
+    /// `MappingNotify`（键盘映射/修饰键映射变化）
+    pub const MAPPING_NOTIFY: u8 = 34;
 }
 
 /// 将 `n` 向上对齐到 4 字节的倍数。
@@ -226,4 +235,89 @@ pub fn get_u16(b: &[u8], off: usize) -> Option<u16> {
 pub fn get_u32(b: &[u8], off: usize) -> Option<u32> {
     b.get(off..off + 4)
         .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+/// 把环境变量里的主题偏好解析为 [`y901_ui::theme::SystemTheme`]。
+///
+/// X11 本身没有跨桌面统一的主题查询协议；这里只做确定性、可覆盖的
+/// 尽力而为读取：
+///
+/// - `Y901_SYSTEM_THEME`：显式覆盖，支持 `dark` / `light` /
+///   `high-contrast`（大小写不敏感，连字符与下划线等价）；
+/// - `GTK_THEME`：常见 GTK 桌面设置，如 `Adwaita:dark`、`HighContrast`。
+///
+/// 两者都无法判定时返回浅色、非高对比度，不 panic。
+pub fn parse_system_theme(
+    explicit: Option<&str>,
+    gtk_theme: Option<&str>,
+) -> y901_ui::theme::SystemTheme {
+    let normalized = |value: &str| value.trim().to_ascii_lowercase().replace('_', "-");
+    if let Some(value) = explicit {
+        match normalized(value).as_str() {
+            "dark" => {
+                return y901_ui::theme::SystemTheme {
+                    dark: true,
+                    high_contrast: false,
+                }
+            }
+            "light" => return y901_ui::theme::SystemTheme::LIGHT,
+            "high-contrast" | "highcontrast" | "hc" => {
+                return y901_ui::theme::SystemTheme {
+                    dark: false,
+                    high_contrast: true,
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(gtk) = gtk_theme else {
+        return y901_ui::theme::SystemTheme::LIGHT;
+    };
+    let gtk = normalized(gtk);
+    let high_contrast = gtk.contains("highcontrast") || gtk.contains("high-contrast");
+    let dark = gtk.contains("dark") || gtk.contains(":dark");
+    y901_ui::theme::SystemTheme {
+        dark,
+        high_contrast,
+    }
+}
+
+/// 查询当前 Linux/X11 会话的主题偏好（尽力而为，规则见 [`parse_system_theme`]）。
+pub fn system_theme() -> y901_ui::theme::SystemTheme {
+    parse_system_theme(
+        std::env::var("Y901_SYSTEM_THEME").ok().as_deref(),
+        std::env::var("GTK_THEME").ok().as_deref(),
+    )
+}
+
+#[cfg(test)]
+mod system_theme_tests {
+    use super::parse_system_theme;
+
+    #[test]
+    fn explicit_override_wins() {
+        assert!(parse_system_theme(Some("dark"), Some("Adwaita")).dark);
+        assert!(!parse_system_theme(Some("LIGHT"), Some("Adwaita:dark")).dark);
+        assert!(parse_system_theme(Some("high_contrast"), None).high_contrast);
+    }
+
+    #[test]
+    fn gtk_theme_is_inspected_conservatively() {
+        let dark = parse_system_theme(None, Some("Adwaita:dark"));
+        assert!(dark.dark);
+        assert!(!dark.high_contrast);
+        let contrast = parse_system_theme(None, Some("HighContrast"));
+        assert!(contrast.high_contrast);
+        assert!(!contrast.dark);
+        let unknown = parse_system_theme(None, Some("Adwaita"));
+        assert!(!unknown.dark);
+        assert!(!unknown.high_contrast);
+    }
+
+    #[test]
+    fn missing_environment_falls_back_to_light() {
+        let theme = parse_system_theme(None, None);
+        assert!(!theme.dark);
+        assert!(!theme.high_contrast);
+    }
 }

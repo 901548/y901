@@ -11,12 +11,12 @@ keywords = ["gui", "win32", "d3d11", "directwrite"]
 categories = ["gui", "os"]
 
 [dependencies]
-y901-core = { path = "../y901-core", version = "0.14.0" }
-y901-ui = { path = "../y901-ui", version = "0.14.0" }
-y901-runtime = { path = "../y901-runtime", version = "0.14.0" }
-y901-render = { path = "../y901-render", version = "0.14.0" }
+y901-core = { path = "../y901-core", version = "0.15.0" }
+y901-ui = { path = "../y901-ui", version = "0.15.0" }
+y901-runtime = { path = "../y901-runtime", version = "0.15.0" }
+y901-render = { path = "../y901-render", version = "0.15.0" }
 # 无障碍桥（UIA）。可选：默认不拉 accesskit。
-y901-a11y = { path = "../y901-a11y", version = "0.14.0", optional = true }
+y901-a11y = { path = "../y901-a11y", version = "0.15.0", optional = true }
 
 # Win32 APIs must not participate in wasm workspace checks. The crate itself is
 # already `#![cfg(windows)]`, but Cargo still resolves and builds unconditional
@@ -27,7 +27,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security",
     "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
@@ -35,7 +37,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
-y901-widgets = { path = "../y901-widgets", version = "0.14.0" }
+y901-widgets = { path = "../y901-widgets", version = "0.15.0" }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows = { version = "0.62", features = [
@@ -47,6 +49,7 @@ windows = { version = "0.62", features = [
 
 [package.metadata.docs.rs]
 default-target = "x86_64-pc-windows-msvc"
+features = ["a11y", "shaping", "desktop-debug"]
 
 [features]
 # 给窗口挂 UIA 无障碍树。开启后 Window::push_a11y 才存在。

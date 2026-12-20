@@ -303,6 +303,39 @@ fn selection_spans_preserve_graphemes_and_disjoint_bidi_runs() {
 }
 
 #[test]
+fn ligature_inner_grapheme_selection_covers_full_ligature() {
+    let backend = backend();
+    let style = TextStyle::default();
+    let text = "fi";
+    let direct = backend
+        .shaped_line_full_directional(text, &style, TextDirection::Auto)
+        .expect("shaped backend line");
+    assert_eq!(
+        direct
+            .glyphs
+            .iter()
+            .map(|glyph| glyph.offset)
+            .collect::<Vec<_>>(),
+        vec![0],
+        "前置：真实 shaping 必须把 fi 合并成一个字形"
+    );
+    assert_eq!(
+        direct
+            .carets
+            .iter()
+            .map(|caret| (caret.offset, caret.x))
+            .collect::<Vec<_>>(),
+        vec![(0, 0.0), (1, 10.078125), (2, 10.078125)],
+        "连字内的第二个字素没有独立视觉宽度"
+    );
+
+    let runs = BidiParagraph::new(text, TextDirection::Auto).runs_for_line(0..text.len());
+    for (start, end) in [(0, 1), (1, 2), (0, 2)] {
+        assert_selection(&backend, text, &runs, start, end, &[(0.0, 10.078125)]);
+    }
+}
+
+#[test]
 fn split_grapheme_keeps_visual_runs_without_inner_hit_stop() {
     let backend = backend();
     let text = "\u{0600}\u{0627}";

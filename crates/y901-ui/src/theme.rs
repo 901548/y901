@@ -61,6 +61,283 @@ pub struct Style {
     pub caret: Color,
 }
 
+/// 间距刻度（逻辑像素，组件按 DPI 缩放后使用）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpacingTokens {
+    /// 最小间距。
+    pub xs: f32,
+    /// 紧凑间距。
+    pub sm: f32,
+    /// 默认间距。
+    pub md: f32,
+    /// 宽松间距。
+    pub lg: f32,
+    /// 分区间距。
+    pub xl: f32,
+}
+
+impl SpacingTokens {
+    /// 默认 4/8/12/16/24 刻度。
+    pub const DEFAULT: Self = Self {
+        xs: 4.0,
+        sm: 8.0,
+        md: 12.0,
+        lg: 16.0,
+        xl: 24.0,
+    };
+}
+
+/// 圆角刻度（逻辑像素）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RadiusTokens {
+    /// 小圆角。
+    pub sm: f32,
+    /// 默认圆角。
+    pub md: f32,
+    /// 大圆角。
+    pub lg: f32,
+}
+
+impl RadiusTokens {
+    /// 默认圆角刻度。
+    pub const DEFAULT: Self = Self {
+        sm: 2.0,
+        md: 4.0,
+        lg: 8.0,
+    };
+}
+
+/// 边框宽度令牌（逻辑像素）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BorderTokens {
+    /// 常态边框宽度。
+    pub width: f32,
+    /// 焦点/高对比边框宽度。
+    pub emphasis: f32,
+}
+
+impl BorderTokens {
+    /// 默认边框宽度。
+    pub const DEFAULT: Self = Self {
+        width: 1.0,
+        emphasis: 2.0,
+    };
+}
+
+/// 阴影令牌（逻辑像素，alpha 为 0..=1）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowTokens {
+    /// 垂直偏移。
+    pub offset_y: f32,
+    /// 模糊半径。
+    pub blur: f32,
+    /// 阴影不透明度。
+    pub alpha: f32,
+}
+
+impl ShadowTokens {
+    /// 默认阴影。
+    pub const DEFAULT: Self = Self {
+        offset_y: 2.0,
+        blur: 8.0,
+        alpha: 0.28,
+    };
+}
+
+/// 控件尺寸与内距令牌（逻辑像素）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ControlMetrics {
+    /// 标准控件高度。
+    pub height: f32,
+    /// 水平内距。
+    pub padding_x: f32,
+    /// 垂直内距。
+    pub padding_y: f32,
+    /// 控件组间距。
+    pub gap: f32,
+    /// 图标尺寸。
+    pub icon_size: f32,
+}
+
+impl ControlMetrics {
+    /// 默认控件度量。
+    pub const DEFAULT: Self = Self {
+        height: 32.0,
+        padding_x: 12.0,
+        padding_y: 6.0,
+        gap: 8.0,
+        icon_size: 16.0,
+    };
+}
+
+/// 焦点环令牌。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FocusRing {
+    /// 环宽。
+    pub width: f32,
+    /// 环与控件边缘的间距。
+    pub offset: f32,
+    /// 环颜色。
+    pub color: Color,
+}
+
+impl FocusRing {
+    /// 默认焦点环。
+    pub const DEFAULT: Self = Self {
+        width: 2.0,
+        offset: 2.0,
+        color: Color::rgba(0.38, 0.66, 1.0, 1.0),
+    };
+}
+
+/// 字体刻度令牌（逻辑像素）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TypographyTokens {
+    /// 正文尺寸。
+    pub body_size: f32,
+    /// 标签尺寸。
+    pub label_size: f32,
+    /// 辅助说明尺寸。
+    pub caption_size: f32,
+    /// 行高。
+    pub line_height: f32,
+}
+
+impl TypographyTokens {
+    /// 默认字体刻度。
+    pub const DEFAULT: Self = Self {
+        body_size: 14.0,
+        label_size: 12.0,
+        caption_size: 11.0,
+        line_height: 20.0,
+    };
+}
+
+/// 完整主题令牌：间距、圆角、边框、阴影、控件度量、焦点环与字体刻度。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThemeTokens {
+    /// 间距刻度。
+    pub spacing: SpacingTokens,
+    /// 圆角刻度。
+    pub radius: RadiusTokens,
+    /// 边框宽度。
+    pub border: BorderTokens,
+    /// 阴影。
+    pub shadow: ShadowTokens,
+    /// 控件度量。
+    pub control: ControlMetrics,
+    /// 焦点环。
+    pub focus_ring: FocusRing,
+    /// 字体刻度。
+    pub typography: TypographyTokens,
+    /// 禁用态整体不透明度（0..=1）。
+    pub disabled_opacity: f32,
+}
+
+impl ThemeTokens {
+    /// 默认令牌。
+    pub const DEFAULT: Self = Self {
+        spacing: SpacingTokens::DEFAULT,
+        radius: RadiusTokens::DEFAULT,
+        border: BorderTokens::DEFAULT,
+        shadow: ShadowTokens::DEFAULT,
+        control: ControlMetrics::DEFAULT,
+        focus_ring: FocusRing::DEFAULT,
+        typography: TypographyTokens::DEFAULT,
+        disabled_opacity: 0.45,
+    };
+
+    /// 高对比令牌：更粗边框、更大焦点环与更高的禁用可读性。
+    pub const HIGH_CONTRAST: Self = Self {
+        spacing: SpacingTokens::DEFAULT,
+        radius: RadiusTokens {
+            sm: 1.0,
+            md: 2.0,
+            lg: 4.0,
+        },
+        border: BorderTokens {
+            width: 2.0,
+            emphasis: 3.0,
+        },
+        shadow: ShadowTokens {
+            offset_y: 0.0,
+            blur: 0.0,
+            alpha: 0.0,
+        },
+        control: ControlMetrics::DEFAULT,
+        focus_ring: FocusRing {
+            width: 3.0,
+            offset: 2.0,
+            color: Color::rgba(1.0, 0.86, 0.18, 1.0),
+        },
+        typography: TypographyTokens::DEFAULT,
+        disabled_opacity: 0.65,
+    };
+
+    /// 禁用态不透明度并夹到 0..=1。
+    pub const fn disabled_alpha(self) -> f32 {
+        if self.disabled_opacity < 0.0 {
+            0.0
+        } else if self.disabled_opacity > 1.0 {
+            1.0
+        } else {
+            self.disabled_opacity
+        }
+    }
+}
+
+/// 主题变体。用于诊断与 System 模式解析。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeVariant {
+    /// 暗色。
+    Dark,
+    /// 浅色。
+    Light,
+    /// 高对比暗色。
+    HighContrast,
+}
+
+/// 应用请求的主题模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeMode {
+    /// 固定暗色。
+    #[default]
+    Dark,
+    /// 固定浅色。
+    Light,
+    /// 高对比。
+    HighContrast,
+    /// 跟随系统（由调用方传入系统状态）。
+    System,
+}
+
+/// 平台报告的当前系统主题状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SystemTheme {
+    /// 系统当前是否为暗色。
+    pub dark: bool,
+    /// 系统是否启用高对比/强制对比模式。
+    pub high_contrast: bool,
+}
+
+impl SystemTheme {
+    /// 系统浅色。
+    pub const LIGHT: Self = Self {
+        dark: false,
+        high_contrast: false,
+    };
+    /// 系统暗色。
+    pub const DARK: Self = Self {
+        dark: true,
+        high_contrast: false,
+    };
+    /// 系统高对比。
+    pub const HIGH_CONTRAST: Self = Self {
+        dark: true,
+        high_contrast: true,
+    };
+}
+
 impl Style {
     /// 只给前景与背景，其余取中性默认值——最常用的构造入口。
     pub const fn new(fg: Color, bg: Color) -> Self {
@@ -115,11 +392,82 @@ impl Style {
 pub struct Theme {
     slots: [&'static str; Theme::SLOTS],
     table: [[Style; State::COUNT]; Theme::SLOTS],
+    tokens: ThemeTokens,
+    variant: ThemeVariant,
 }
 
 impl Theme {
     /// 槽位数。新增角色必须落在这几个槽里，否则会被折叠到 panel。
     pub const SLOTS: usize = 8;
+
+    /// 当前主题的完整设计令牌。
+    pub const fn tokens(&self) -> &ThemeTokens {
+        &self.tokens
+    }
+
+    /// 当前主题变体。
+    pub const fn variant(&self) -> ThemeVariant {
+        self.variant
+    }
+
+    /// 是否高对比主题。
+    pub const fn is_high_contrast(&self) -> bool {
+        matches!(self.variant, ThemeVariant::HighContrast)
+    }
+
+    /// 替换全部设计令牌（返回新主题，不修改原值）。
+    pub const fn with_tokens(mut self, tokens: ThemeTokens) -> Self {
+        self.tokens = tokens;
+        self
+    }
+
+    /// 按角色/状态覆盖单个颜色槽位（返回新主题）。
+    ///
+    /// `State::Selected` 没有独立列，传入时忽略并保持派生语义；请覆盖
+    /// `Normal` / `Pressed` 来影响选中态。
+    pub fn with_role_style(mut self, role: Role, state: State, style: Style) -> Self {
+        let Some(state_index) = state.table_index() else {
+            return self;
+        };
+        let slot = self.slot_index(role);
+        self.table[slot][state_index] = style;
+        self
+    }
+
+    /// 按槽位下标覆盖单个状态样式；越界下标安全忽略。
+    pub fn with_slot_style(mut self, slot: usize, state: State, style: Style) -> Self {
+        let Some(state_index) = state.table_index() else {
+            return self;
+        };
+        if let Some(row) = self.table.get_mut(slot) {
+            row[state_index] = style;
+        }
+        self
+    }
+
+    /// 根据应用模式与系统状态解析出实际主题。
+    pub const fn resolve(mode: ThemeMode, system: SystemTheme) -> Theme {
+        match mode {
+            ThemeMode::Dark => Theme::DARK,
+            ThemeMode::Light => Theme::LIGHT,
+            ThemeMode::HighContrast => Theme::HIGH_CONTRAST,
+            ThemeMode::System => {
+                if system.high_contrast {
+                    Theme::HIGH_CONTRAST
+                } else if system.dark {
+                    Theme::DARK
+                } else {
+                    Theme::LIGHT
+                }
+            }
+        }
+    }
+
+    /// 浅色主题别名（与模块级 [`LIGHT`] 等价）。
+    pub const LIGHT: Theme = crate::theme::LIGHT;
+
+    /// 高对比主题别名。
+    pub const HIGH_CONTRAST: Theme = crate::theme::HIGH_CONTRAST;
 
     /// **弱化文字色**：比 `text` 暗、比 `border` 亮，用于说明文字 / 状态栏。
     ///
@@ -188,6 +536,61 @@ impl Theme {
         }
     }
 
+    /// 语义角色到视觉槽位的固定别名。
+    ///
+    /// 常量表和运行期实例表必须共用这一份映射，避免两个入口对同一角色
+    /// 给出不同槽位。返回 `None` 时再由槽位名表解析。
+    const fn visual_alias(role: Role) -> Option<usize> {
+        let name = role.0;
+        if str_eq(name, "switch")
+            || str_eq(name, "slider")
+            || str_eq(name, "checkbox")
+            || str_eq(name, "tab")
+        {
+            return Some(1); // button 槽
+        }
+        if str_eq(name, "alert") || str_eq(name, "group") || str_eq(name, "status") {
+            return Some(0); // panel 槽
+        }
+        if str_eq(name, "table")
+            || str_eq(name, "tree")
+            || str_eq(name, "tree_item")
+            || str_eq(name, "row")
+            || str_eq(name, "cell")
+            || str_eq(name, "grid_cell")
+            || str_eq(name, "column_header")
+        {
+            return Some(4); // list 槽（表格/树一直用这个槽取色）
+        }
+        if str_eq(name, "combobox") {
+            return Some(2); // text_input 槽（下拉框一直按输入框配色）
+        }
+        if str_eq(name, "number_input") {
+            return Some(2); // text_input 槽（数值框与文本框共用配色）
+        }
+        if str_eq(name, "progress")
+            || str_eq(name, "menu")
+            || str_eq(name, "splitter")
+            || str_eq(name, "tab_list")
+            || str_eq(name, "tooltip")
+        {
+            return Some(0); // panel 槽
+        }
+        if str_eq(name, "radio_group") {
+            return Some(1); // button 槽
+        }
+        if str_eq(name, "menu_bar") {
+            return Some(4); // list 槽
+        }
+        if str_eq(name, "listbox") {
+            return Some(4); // list 槽
+        }
+        if str_eq(name, "option") {
+            return Some(6); // list_item 槽
+        }
+        None
+    }
+
     /// 把任意角色映射到槽位；未知角色落到 "panel"。
     ///
     /// # 语义角色 → 视觉槽位的别名
@@ -203,56 +606,10 @@ impl Theme {
     /// | `switch` / `slider` / `checkbox` | `button` |
     /// | `alert` / `group` / `status` | `panel` |
     pub const fn slot(role: Role) -> usize {
+        if let Some(slot) = Self::visual_alias(role) {
+            return slot;
+        }
         let name = role.0;
-        // 语义别名先查（"读屏器念对"与"配色不变"两件事都要成立）。
-        if str_eq(name, "switch")
-            || str_eq(name, "slider")
-            || str_eq(name, "checkbox")
-            || str_eq(name, "tab")
-        {
-            return 1; // button 槽
-        }
-        if str_eq(name, "alert") || str_eq(name, "group") || str_eq(name, "status") {
-            return 0; // panel 槽
-        }
-        if str_eq(name, "table")
-            || str_eq(name, "tree")
-            || str_eq(name, "tree_item")
-            || str_eq(name, "row")
-            || str_eq(name, "cell")
-            || str_eq(name, "grid_cell")
-        {
-            return 4; // list 槽（表格/树一直用这个槽取色）
-        }
-        if str_eq(name, "column_header") {
-            return 4; // list 槽
-        }
-        if str_eq(name, "combobox") {
-            return 2; // text_input 槽（下拉框一直按输入框配色）
-        }
-        if str_eq(name, "number_input") {
-            return 2; // text_input 槽（数值框与文本框共用配色）
-        }
-        if str_eq(name, "progress")
-            || str_eq(name, "menu")
-            || str_eq(name, "splitter")
-            || str_eq(name, "tab_list")
-            || str_eq(name, "tooltip")
-        {
-            return 0; // panel 槽
-        }
-        if str_eq(name, "radio_group") {
-            return 1; // button 槽
-        }
-        if str_eq(name, "menu_bar") {
-            return 4; // list 槽
-        }
-        if str_eq(name, "listbox") {
-            return 4; // list 槽
-        }
-        if str_eq(name, "option") {
-            return 6; // list_item 槽
-        }
         // Role 是开放字符串，只能线性比对（8 次 str 比较，可忽略）
         let mut i = 0;
         while i < Theme::SLOTS {
@@ -292,39 +649,10 @@ impl Theme {
     /// 与 [`Theme::slot`] 的区别：那个用编译期常量表（可在 const 上下文用），
     /// 这个用实例里的 `slots`（能看到运行期改名）。`style()` 走这一个。
     pub fn slot_index(&self, role: Role) -> usize {
+        if let Some(slot) = Self::visual_alias(role) {
+            return slot;
+        }
         let name = role.0;
-        // 与 `Theme::slot` 的语义别名保持一致（否则"编译期查表"与"运行期查表"会分叉）。
-        if name == "switch" || name == "slider" || name == "checkbox" {
-            return 1;
-        }
-        if name == "alert" || name == "group" || name == "status" {
-            return 0;
-        }
-        if name == "table"
-            || name == "tree"
-            || name == "tree_item"
-            || name == "row"
-            || name == "cell"
-            || name == "grid_cell"
-            || name == "column_header"
-        {
-            return 4; // list 槽
-        }
-        if name == "combobox" {
-            return 2; // text_input 槽
-        }
-        if name == "number_input" {
-            return 2; // text_input 槽
-        }
-        if name == "progress" || name == "menu" || name == "splitter" {
-            return 0; // panel 槽
-        }
-        if name == "radio_group" {
-            return 1; // button 槽
-        }
-        if name == "menu_bar" {
-            return 4; // list 槽
-        }
         let mut i = 0;
         while i < Theme::SLOTS {
             if self.slots[i] == name {
@@ -559,10 +887,12 @@ impl Theme {
                 ),
             ],
         ],
+        tokens: ThemeTokens::DEFAULT,
+        variant: ThemeVariant::Dark,
     };
 }
 
-/// 高对比主题：证明"换肤"是真的（组件不持有任何颜色）。
+/// 浅色主题：证明"换肤"是真的（组件不持有任何颜色）。
 pub const LIGHT: Theme = Theme {
     slots: [
         "panel",
@@ -741,6 +1071,83 @@ pub const LIGHT: Theme = Theme {
             ),
         ],
     ],
+    tokens: ThemeTokens::DEFAULT,
+    variant: ThemeVariant::Light,
+};
+
+/// 在高对比暗色主题下提亮前景与边框、压暗背景，并提高禁用态可读性。
+const fn high_contrast_table() -> [[Style; State::COUNT]; Theme::SLOTS] {
+    let mut table = Theme::DARK.table;
+    let mut slot = 0;
+    while slot < Theme::SLOTS {
+        let mut state = 0;
+        while state < State::COUNT {
+            let mut style = table[slot][state];
+
+            if style.fg.a > 0.0 {
+                let floor = if state == 4 { 0.72 } else { 0.94 };
+                style.fg = Color::rgba(
+                    if style.fg.r < floor {
+                        floor
+                    } else {
+                        style.fg.r
+                    },
+                    if style.fg.g < floor {
+                        floor
+                    } else {
+                        style.fg.g
+                    },
+                    if style.fg.b < floor {
+                        floor
+                    } else {
+                        style.fg.b
+                    },
+                    style.fg.a,
+                );
+            }
+
+            if slot == 5 {
+                // 滚动条滑块：使用高对比前景，而不是沿用暗色低对比滑块。
+                let thumb = if state == 4 { 0.64 } else { 0.92 };
+                style.bg = Color::rgba(thumb, thumb, thumb, style.bg.a);
+            } else if style.bg.a > 0.0 {
+                // 压暗表面并保留轻微层次差，避免背景色纹理干扰文字。
+                let scale = if state == 4 { 0.55 } else { 0.35 };
+                style.bg = Color::rgba(
+                    style.bg.r * scale,
+                    style.bg.g * scale,
+                    style.bg.b * scale,
+                    style.bg.a,
+                );
+            }
+
+            if slot != 3 && slot != 5 && style.bg.a > 0.0 {
+                let border = if state == 4 {
+                    0.70
+                } else if slot == 2 || state == 3 {
+                    1.0
+                } else {
+                    0.86
+                };
+                style.border = Color::rgba(border, border, border, 1.0);
+            }
+
+            style.selection = Color::rgba(0.20, 0.46, 0.95, 1.0);
+            style.caret = Color::rgba(1.0, 0.86, 0.18, 1.0);
+            table[slot][state] = style;
+            state += 1;
+        }
+        slot += 1;
+    }
+    table
+}
+
+/// 高对比暗色主题：更亮前景、更粗强调边框与更清晰的焦点环。
+pub const HIGH_CONTRAST: Theme = Theme {
+    slots: Theme::DARK.slots,
+    table: high_contrast_table(),
+    tokens: ThemeTokens::HIGH_CONTRAST,
+    variant: ThemeVariant::HighContrast,
 };
 
 /// `const` 环境下的字符串比较。
@@ -836,6 +1243,45 @@ mod tests {
         assert!(!Role::BUTTON.is_text_editing());
     }
 
+    #[test]
+    fn const_and_instance_slot_mapping_agree_for_all_semantic_aliases() {
+        let roles = [
+            Role::SWITCH,
+            Role::SLIDER,
+            Role::CHECKBOX,
+            Role::TAB,
+            Role::ALERT,
+            Role::GROUP,
+            Role::STATUS,
+            Role::TABLE,
+            Role::TREE,
+            Role::TREE_ITEM,
+            Role::ROW,
+            Role::CELL,
+            Role::GRID_CELL,
+            Role::COLUMN_HEADER,
+            Role::COMBOBOX,
+            Role::NUMBER_INPUT,
+            Role::PROGRESS,
+            Role::MENU,
+            Role::SPLITTER,
+            Role::TAB_LIST,
+            Role::TOOLTIP,
+            Role::RADIO_GROUP,
+            Role::MENU_BAR,
+            Role::LISTBOX,
+            Role::OPTION,
+        ];
+        for role in roles {
+            assert_eq!(
+                Theme::slot(role),
+                Theme::DARK.slot_index(role),
+                "编译期与运行期槽位映射分叉：{}",
+                role.0
+            );
+        }
+    }
+
     /// **列表项 hover 必须与面板 hover 不同** —— 否则菜单/下拉的 hover 高亮看不见。
     ///
     /// 只断言"不等于"，不锁死具体数值（配色可调）。
@@ -866,5 +1312,131 @@ mod tests {
         let pressed = Theme::DARK.style(Role::BUTTON, State::Pressed).bg;
         assert_ne!(normal, hovered);
         assert_ne!(hovered, pressed);
+    }
+
+    #[test]
+    fn theme_variants_and_tokens_match_constants() {
+        assert_eq!(Theme::DARK.variant(), ThemeVariant::Dark);
+        assert_eq!(LIGHT.variant(), ThemeVariant::Light);
+        assert_eq!(HIGH_CONTRAST.variant(), ThemeVariant::HighContrast);
+        assert_eq!(Theme::DARK.tokens(), &ThemeTokens::DEFAULT);
+        assert_eq!(Theme::LIGHT.tokens(), &ThemeTokens::DEFAULT);
+        assert_eq!(Theme::HIGH_CONTRAST.tokens(), &ThemeTokens::HIGH_CONTRAST);
+        assert!(!Theme::DARK.is_high_contrast());
+        assert!(!Theme::LIGHT.is_high_contrast());
+        assert!(Theme::HIGH_CONTRAST.is_high_contrast());
+    }
+
+    #[test]
+    fn with_role_style_and_tokens_return_modified_copies() {
+        let custom = Style::new(
+            Color::rgba(0.1, 0.2, 0.3, 1.0),
+            Color::rgba(0.9, 0.8, 0.7, 1.0),
+        );
+        let original = Theme::DARK.style(Role::BUTTON, State::Hovered);
+        let themed = Theme::DARK.with_role_style(Role::BUTTON, State::Hovered, custom);
+
+        assert_eq!(
+            themed.style(Role::BUTTON, State::Hovered),
+            custom,
+            "覆盖后的角色/状态必须命中自定义样式"
+        );
+        assert_eq!(
+            Theme::DARK.style(Role::BUTTON, State::Hovered),
+            original,
+            "原主题不可被修改"
+        );
+
+        let selected_before = Theme::DARK.style(Role::BUTTON, State::Selected);
+        let ignored = Theme::DARK.with_role_style(Role::BUTTON, State::Selected, custom);
+        assert_eq!(
+            ignored.style(Role::BUTTON, State::Selected),
+            selected_before,
+            "Selected 是派生列，覆盖必须被忽略"
+        );
+
+        let mut tokens = ThemeTokens::DEFAULT;
+        tokens.disabled_opacity = 2.5;
+        let retuned = Theme::DARK.with_tokens(tokens);
+        assert_eq!(retuned.tokens().disabled_opacity, 2.5);
+        assert_eq!(retuned.tokens().disabled_alpha(), 1.0);
+        tokens.disabled_opacity = -1.0;
+        assert_eq!(tokens.disabled_alpha(), 0.0);
+        assert_eq!(Theme::DARK.tokens(), &ThemeTokens::DEFAULT);
+    }
+
+    #[test]
+    fn with_slot_style_ignores_out_of_bounds_slot() {
+        let custom = Style::new(Color::WHITE, Color::BLACK);
+        let themed = Theme::DARK.with_slot_style(Theme::SLOTS, State::Normal, custom);
+        assert_eq!(themed, Theme::DARK);
+    }
+
+    #[test]
+    fn resolve_supports_fixed_and_system_modes() {
+        assert_eq!(
+            Theme::resolve(ThemeMode::Dark, SystemTheme::LIGHT).variant(),
+            ThemeVariant::Dark
+        );
+        assert_eq!(
+            Theme::resolve(ThemeMode::Light, SystemTheme::DARK).variant(),
+            ThemeVariant::Light
+        );
+        assert_eq!(
+            Theme::resolve(ThemeMode::HighContrast, SystemTheme::LIGHT).variant(),
+            ThemeVariant::HighContrast
+        );
+        assert_eq!(
+            Theme::resolve(ThemeMode::System, SystemTheme::LIGHT).variant(),
+            ThemeVariant::Light
+        );
+        assert_eq!(
+            Theme::resolve(ThemeMode::System, SystemTheme::DARK).variant(),
+            ThemeVariant::Dark
+        );
+        assert_eq!(
+            Theme::resolve(ThemeMode::System, SystemTheme::HIGH_CONTRAST).variant(),
+            ThemeVariant::HighContrast
+        );
+    }
+
+    fn relative_luminance(color: Color) -> f32 {
+        0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b
+    }
+
+    fn contrast_ratio(a: Color, b: Color) -> f32 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (light, dark) = if la >= lb { (la, lb) } else { (lb, la) };
+        (light + 0.05) / (dark + 0.05)
+    }
+
+    #[test]
+    fn high_contrast_improves_text_and_disabled_readability() {
+        for state in [State::Normal, State::Hovered, State::Disabled] {
+            let normal = Theme::DARK.style(Role::PANEL, state);
+            let high = Theme::HIGH_CONTRAST.style(Role::PANEL, state);
+            assert!(
+                contrast_ratio(high.fg, high.bg) > contrast_ratio(normal.fg, normal.bg),
+                "高对比主题必须提高 {:?} 状态的前景/背景对比度",
+                state
+            );
+        }
+
+        let disabled_dark = Theme::DARK.style(Role::BUTTON, State::Disabled).fg;
+        let disabled_high = Theme::HIGH_CONTRAST.style(Role::BUTTON, State::Disabled).fg;
+        assert!(
+            relative_luminance(disabled_high) > relative_luminance(disabled_dark),
+            "高对比主题必须提高禁用态文字亮度"
+        );
+        assert_eq!(
+            Theme::HIGH_CONTRAST
+                .tokens()
+                .focus_ring
+                .width
+                .partial_cmp(&Theme::DARK.tokens().focus_ring.width),
+            Some(std::cmp::Ordering::Greater),
+            "高对比主题必须使用更宽的焦点环"
+        );
     }
 }

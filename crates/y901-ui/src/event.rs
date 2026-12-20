@@ -115,6 +115,157 @@ pub enum MouseButton {
     Middle,
 }
 
+/// 指针身份。
+///
+/// 一个窗口内稳定、跨帧复用；鼠标主指针固定为 [`PointerId::MOUSE`]，
+/// 触摸/手写笔等额外指针由平台分配非零 id。捕获、取消和手势所有权都按
+/// 这个身份区分，因此两根手指同时按住不会互相覆盖。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PointerId(u64);
+
+impl PointerId {
+    /// 鼠标主指针；传统 `Mouse*` 事件也归一化到它。
+    pub const MOUSE: Self = Self(0);
+
+    /// 用平台分配的原始 id 构造。
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// 原始 id。
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
+impl Default for PointerId {
+    fn default() -> Self {
+        Self::MOUSE
+    }
+}
+
+/// 指针设备类型。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PointerKind {
+    /// 鼠标（默认）。
+    #[default]
+    Mouse,
+    /// 触摸屏。
+    Touch,
+    /// 手写笔。
+    Pen,
+}
+
+impl PointerKind {
+    /// 是否具有悬停能力（鼠标与手写笔通常有，触摸没有）。
+    pub const fn supports_hover(self) -> bool {
+        matches!(self, Self::Mouse | Self::Pen)
+    }
+}
+
+/// 焦点变化来源。
+///
+/// 用于 `:focus-visible` 语义：键盘遍历与程序化聚焦显示焦点环，指针按下
+/// 引发的聚焦默认不显示（文本插入符仍由控件自己的 `focused` 状态决定）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FocusSource {
+    /// 指针输入（点击/触摸）引发的聚焦。
+    Pointer,
+    /// 键盘遍历（Tab / Shift+Tab 等）引发的聚焦。
+    Keyboard,
+    /// 应用代码、RPC 或无障碍动作引发的聚焦。
+    Programmatic,
+}
+
+impl FocusSource {
+    /// 该来源是否应让焦点环可见。
+    pub const fn shows_focus_ring(self) -> bool {
+        !matches!(self, Self::Pointer)
+    }
+}
+
+/// 控件间拖放的数据。
+///
+/// 与 [`UiEvent::FileDrop`] 的区别：`FileDrop` 表示**外部**文件进入窗口；
+/// 本类型表示窗口**内部**的拖拽手势（列表项重排、看板卡片、树节点移动等）。
+///
+/// 设计约束：
+/// - 只在 UI 线程内传递；`data` 额外要求 `Send + Sync`，便于应用把它
+///   放进跨线程任务而不触发 lint；
+/// - 必须提供稳定的 `kind`，目标控件据此决定是否接受（例如 `"list-item"`）；
+/// - 携带的 `data` 是**任意类型**，只有源与目标约定的代码能解读；
+/// - `Clone` 是必要的：一次会话里树会多次把同一 payload 送给不同目标。
+#[derive(Clone)]
+pub struct DragPayload {
+    /// 载荷类型标识（应用自定义，例如 `"list-item"` / `"tab"`）。
+    pub kind: String,
+    /// 载荷本体（源控件与目标控件约定的私有类型）。
+    pub data: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl DragPayload {
+    /// 构造载荷。
+    pub fn new<T: std::any::Any + Send + Sync + 'static>(kind: impl Into<String>, data: T) -> Self {
+        Self {
+            kind: kind.into(),
+            data: std::sync::Arc::new(data),
+        }
+    }
+
+    /// 尝试把载荷解码成具体类型；类型不匹配返回 `None`。
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        self.data.downcast_ref::<T>()
+    }
+}
+
+impl std::fmt::Debug for DragPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DragPayload")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for DragPayload {
+    /// 只比较类型标识：载荷本体是任意 `Any`，没有通用相等语义。
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+    }
+}
+
+/// 控件的放置目标声明。
+///
+/// 默认 `None`：控件不接收拖放事件。返回 `Some` 时树会在拖拽经过该控件时
+/// 派发 `DragEnter` / `DragOver` / `DragLeave` / `Drop`。
+///
+/// `accepts` 只做**类型协商**；真正的业务校验（索引范围、权限等）应在
+/// `Drop` 里做，并返回 `Ignored` 拒绝本次放置。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DropTarget {
+    /// 接受的载荷类型（与 [`DragPayload::kind`] 精确匹配）。
+    pub accepts: Vec<String>,
+}
+
+impl DropTarget {
+    /// 接受指定类型。
+    pub fn accepting(kind: impl Into<String>) -> Self {
+        Self {
+            accepts: vec![kind.into()],
+        }
+    }
+
+    /// 追加一个可接受类型。
+    pub fn also(mut self, kind: impl Into<String>) -> Self {
+        self.accepts.push(kind.into());
+        self
+    }
+
+    /// 是否接受该载荷。
+    pub fn accepts(&self, payload: &DragPayload) -> bool {
+        self.accepts.iter().any(|kind| kind == &payload.kind)
+    }
+}
+
 /// 浏览器文件拖放能提供的文件元数据。
 ///
 /// 桌面后端能给出真实绝对路径，浏览器出于安全模型**只给 `File` 元数据**，
@@ -128,6 +279,64 @@ pub struct DroppedFile {
     pub size: u64,
     /// MIME 类型；浏览器可能给空串（未知类型）。
     pub mime: String,
+}
+
+/// 滚动输入的来源。
+///
+/// 事件模型只区分语义来源，不绑定具体平台 API；平台层负责把滚轮、
+/// 触控板、触摸拖动、键盘与程序调用翻译成同一套 [`ScrollDelta`]。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrollSource {
+    /// 传统滚轮（离散档位）。
+    #[default]
+    Wheel,
+    /// 触控板双指滚动（通常为精确像素增量）。
+    Trackpad,
+    /// 触摸拖动（通常为精确像素增量）。
+    Touch,
+    /// 键盘滚动（方向键 / PageUp / PageDown 等）。
+    Keyboard,
+    /// 代码或无障碍动作触发的程序化滚动。
+    Programmatic,
+}
+
+impl ScrollSource {
+    /// 是否通常提供连续的像素级增量（触控板 / 触摸）。
+    pub const fn is_precise(self) -> bool {
+        matches!(self, Self::Trackpad | Self::Touch)
+    }
+}
+
+/// 滚动增量（逻辑像素）。
+///
+/// 方向与 [`UiEvent::Wheel`] 一致：`y > 0` 表示向文档顶部滚动
+/// （滚动容器的 `offset` 减小），`x > 0` 表示向内容左侧滚动。
+/// 非有限值视为无滚动。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScrollDelta {
+    /// 水平方向增量（像素）。
+    pub x: f32,
+    /// 垂直方向增量（像素）。
+    pub y: f32,
+}
+
+impl ScrollDelta {
+    /// 构造滚动增量（逻辑像素）。
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+
+    /// 仅垂直方向的滚动增量。
+    pub const fn vertical(y: f32) -> Self {
+        Self { x: 0.0, y }
+    }
+
+    /// 两个方向都没有有效增量时返回 `true`。
+    pub fn is_zero(self) -> bool {
+        let x = if self.x.is_finite() { self.x } else { 0.0 };
+        let y = if self.y.is_finite() { self.y } else { 0.0 };
+        x == 0.0 && y == 0.0
+    }
 }
 
 /// 框架事件。
@@ -186,6 +395,19 @@ pub enum UiEvent {
         /// 滚轮时的修饰键（Ctrl+滚轮常用来缩放）。
         mods: Modifiers,
     },
+    /// 统一滚动输入：滚轮、触控板、触摸拖动等的像素级增量。
+    ///
+    /// 与 [`UiEvent::Wheel`] 相比，它显式携带 [`ScrollSource`] 与二维
+    /// [`ScrollDelta`]，供滚动容器统一处理精确输入；旧后端仍可继续发送
+    /// `Wheel`，两个事件在 `ScrollView` 中具有一致的滚动方向。
+    Scroll {
+        /// 滚动增量（逻辑像素；`y > 0` 向顶部滚动）。
+        delta: ScrollDelta,
+        /// 事件发生位置（客户区坐标），决定命中哪个滚动容器。
+        pos: Pos,
+        /// 输入来源。
+        source: ScrollSource,
+    },
     /// 鼠标按下。
     MouseDown {
         /// 按下位置（客户区坐标）。
@@ -217,6 +439,59 @@ pub enum UiEvent {
         /// 当前位置。
         pos: Pos,
     },
+    /// 指针按下（鼠标/触摸/手写笔的统一事件族）。
+    ///
+    /// 与 [`UiEvent::MouseDown`] 的关系：`MouseDown` 只表达主鼠标指针的传统
+    /// 输入；`PointerDown` 携带 [`PointerId`] 与 [`PointerKind`]，是规范指针
+    /// 输入。没有声明 `Widget::accepts_pointer_events` 的控件会收到树翻译后的
+    /// `MouseDown`，因此既有控件无需修改即可兼容。
+    PointerDown {
+        /// 指针身份。
+        pointer: PointerId,
+        /// 设备类型。
+        kind: PointerKind,
+        /// 按下位置（客户区坐标）。
+        pos: Pos,
+        /// 按下的键；触摸按主键（[`MouseButton::Left`]）处理。
+        button: MouseButton,
+        /// 按下时的修饰键。
+        modifiers: Modifiers,
+    },
+    /// 指针移动。
+    PointerMove {
+        /// 指针身份。
+        pointer: PointerId,
+        /// 设备类型。
+        kind: PointerKind,
+        /// 当前位置。
+        pos: Pos,
+    },
+    /// 指针抬起。
+    PointerUp {
+        /// 指针身份。
+        pointer: PointerId,
+        /// 设备类型。
+        kind: PointerKind,
+        /// 抬起位置。
+        pos: Pos,
+        /// 抬起的键。
+        button: MouseButton,
+        /// 抬起时的修饰键。
+        modifiers: Modifiers,
+    },
+    /// 指针被取消（系统手势、窗口失活、设备断开）。
+    ///
+    /// 取消**不会**合成 `MouseUp`：树会清掉该指针的捕获并通知捕获持有者
+    /// [`crate::Widget::pointer_capture_lost`]，因此不会把半截拖拽/按压误判为
+    /// 完成点击。支持指针事件族的控件会直接收到本事件。
+    PointerCancel {
+        /// 指针身份。
+        pointer: PointerId,
+        /// 设备类型。
+        kind: PointerKind,
+        /// 取消时的最后已知位置。
+        pos: Pos,
+    },
     /// 获得/失去焦点。
     Focus(bool),
     /// 视口尺寸变化。
@@ -231,11 +506,150 @@ pub enum UiEvent {
         /// 动作参数。
         args: crate::json::Json,
     },
+    /// 设置文本选区/光标（无障碍平台动作）。
+    ///
+    /// 偏移是**相对控件当前文本的 UTF-8 字节偏移**，不是 UTF-16 或字符索引。
+    /// 只有无障碍桥在把平台 `SetTextSelection` 动作解码后才会发送；普通输入、
+    /// IME、鼠标拖拽仍走各自的既有路径。接收控件必须把越界值收敛到文本末尾，
+    /// 并把落在字素内部的偏移吸附到合法边界，不得直接切片。
+    SetTextSelection {
+        /// 选区锚点（UTF-8 字节偏移）。
+        anchor: usize,
+        /// 选区活动端/光标（UTF-8 字节偏移）。
+        focus: usize,
+    },
     /// IME 组合串变化（预编辑文字）。空串表示组合结束。
     ///
     /// 组合串**不是**已提交的输入：组件应把它画成临时覆盖层，
     /// 绝不能写进正文。
     Compose(String),
+    /// 拖拽开始：源控件接受了指针拖拽手势。
+    ///
+    /// 由树在源控件调用 [`EventCtx::begin_drag`](crate::widget::EventCtx::begin_drag)
+    /// 后派发，携带本次会话的数据与拖拽位置。只有声明了 `drop_target` 的
+    /// 控件会收到后续 `DragEnter` / `DragOver` / `DragLeave`。
+    DragStart {
+        /// 本次拖拽的数据（只在内存中传递，不序列化）。
+        payload: DragPayload,
+        /// 当前指针位置（客户区坐标）。
+        pos: Pos,
+    },
+    /// 拖拽过程中指针移动，**只发给源控件**。
+    ///
+    /// 会话期间源控件不再收到普通 `MouseMove`（手势已由拖放会话接管），
+    /// 需要跟随指针绘制预览的源控件必须用本事件更新位置。
+    DragMove {
+        /// 本次拖拽的数据。
+        payload: DragPayload,
+        /// 当前指针位置（客户区坐标）。
+        pos: Pos,
+    },
+    /// 指针进入了一个可放置目标。
+    DragEnter {
+        /// 拖拽数据。
+        payload: DragPayload,
+        /// 进入位置。
+        pos: Pos,
+    },
+    /// 指针在可放置目标内移动。
+    DragOver {
+        /// 拖拽数据。
+        payload: DragPayload,
+        /// 当前位置。
+        pos: Pos,
+    },
+    /// 指针离开可放置目标（进入别的目标或离开全部目标）。
+    DragLeave {
+        /// 拖拽数据。
+        payload: DragPayload,
+    },
+    /// 指针在目标上松开：目标可以接受或拒绝。
+    Drop {
+        /// 拖拽数据。
+        payload: DragPayload,
+        /// 松开位置。
+        pos: Pos,
+    },
+    /// 拖拽会话结束，只派发给源控件。
+    ///
+    /// 每个 `DragStart` 都恰好对应一次 `DragEnd`：
+    /// - `dropped = true`：目标接受了 `Drop`，源可以提交移动/删除；
+    /// - `dropped = false`：按 Esc、窗口失活、源控件消失或目标拒绝，
+    ///   源必须回滚预览状态。
+    ///
+    /// 取消**不会**再派发 `Drop`：目标不得把半截手势误判为放置完成。
+    DragEnd {
+        /// 结束的拖拽数据。
+        payload: DragPayload,
+        /// 目标是否接受了本次放置。
+        dropped: bool,
+    },
+}
+
+impl UiEvent {
+    /// 事件所属的指针身份。
+    ///
+    /// 传统 `MouseDown/MouseMove/MouseUp` 归一化到 [`PointerId::MOUSE`]；
+    /// `Pointer*` 返回携带的身份；其余事件返回 `None`。
+    pub fn pointer_id(&self) -> Option<PointerId> {
+        match self {
+            Self::MouseDown { .. } | Self::MouseMove { .. } | Self::MouseUp { .. } => {
+                Some(PointerId::MOUSE)
+            }
+            Self::PointerDown { pointer, .. }
+            | Self::PointerMove { pointer, .. }
+            | Self::PointerUp { pointer, .. }
+            | Self::PointerCancel { pointer, .. } => Some(*pointer),
+            _ => None,
+        }
+    }
+
+    /// 事件的指针设备类型；非指针事件返回 `None`。
+    pub fn pointer_kind(&self) -> Option<PointerKind> {
+        match self {
+            Self::MouseDown { .. } | Self::MouseMove { .. } | Self::MouseUp { .. } => {
+                Some(PointerKind::Mouse)
+            }
+            Self::PointerDown { kind, .. }
+            | Self::PointerMove { kind, .. }
+            | Self::PointerUp { kind, .. }
+            | Self::PointerCancel { kind, .. } => Some(*kind),
+            _ => None,
+        }
+    }
+
+    /// 是否属于规范指针事件族（`Pointer*`）。
+    pub fn is_pointer_event(&self) -> bool {
+        matches!(
+            self,
+            Self::PointerDown { .. }
+                | Self::PointerMove { .. }
+                | Self::PointerUp { .. }
+                | Self::PointerCancel { .. }
+        )
+    }
+
+    /// 位置类事件（指针/滚轮/拖放）的客户区坐标。
+    pub fn position(&self) -> Option<Pos> {
+        match self {
+            Self::Wheel { pos, .. }
+            | Self::Scroll { pos, .. }
+            | Self::FileDrop { pos, .. }
+            | Self::MouseDown { pos, .. }
+            | Self::MouseUp { pos, .. }
+            | Self::MouseMove { pos }
+            | Self::PointerDown { pos, .. }
+            | Self::PointerMove { pos, .. }
+            | Self::PointerUp { pos, .. }
+            | Self::PointerCancel { pos, .. }
+            | Self::DragStart { pos, .. }
+            | Self::DragMove { pos, .. }
+            | Self::DragEnter { pos, .. }
+            | Self::DragOver { pos, .. }
+            | Self::Drop { pos, .. } => Some(*pos),
+            _ => None,
+        }
+    }
 }
 
 /// 事件所处的路由阶段。
@@ -293,4 +707,19 @@ impl EventResult {
     pub fn needs_relayout(self) -> bool {
         self == EventResult::Relayout
     }
+}
+
+/// 一次事件派发的完整结果。
+///
+/// `result` 与旧 [`UiTree::dispatch`](crate::UiTree::dispatch) 的返回值一致；
+/// `default_prevented` 表示捕获/目标/冒泡任一阶段调用过
+/// [`EventCtx::prevent_default`](crate::widget::EventCtx::prevent_default)。
+/// 平台层据此决定是否执行宿主默认动作（例如浏览器滚动/右键菜单），
+/// 框架自身不解释默认动作内容。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DispatchOutcome {
+    /// 处理结果（是否 Handled / 需要 Redraw / Relayout）。
+    pub result: EventResult,
+    /// 默认动作是否被取消。
+    pub default_prevented: bool,
 }

@@ -79,7 +79,7 @@ pub use badge::{Badge, BadgeKind};
 pub use button::Button;
 pub use checkbox::Checkbox;
 pub use clipboard::{Clipboard, MemoryClipboard, NullClipboard};
-pub use combo_box::ComboBox;
+pub use combo_box::{ComboBox, Select};
 pub use command_palette::{CommandPalette, PaletteCommand};
 pub use context_menu::ContextMenu;
 pub use date_picker::{Date, DatePicker};
@@ -87,7 +87,7 @@ pub use dock::{DockLayout, DockSide, DockState};
 pub use image::Image;
 pub use label::{parse_color, TextLabel};
 pub use list::VerticalList;
-pub use list_view::{ListView, RowPainter};
+pub use list_view::{ListView, RowPainter, VirtualizedList};
 pub use overlay::{Dialog, Menu};
 pub use popover::Popover;
 pub use progress::ProgressBar;
@@ -185,7 +185,10 @@ pub use menu_bar::{MenuBar, MenuEntry};
 pub use number_input::NumberInput;
 pub use spinner::Spinner;
 pub use switch::Switch;
-pub use table::{CellEditState, SortOrder, Table, TableCellEdit, TableColumn};
+pub use table::{
+    CellEditState, DataGrid, SortOrder, Table, TableCellEdit, TableColumn, VirtualizedTable,
+};
+pub use text_input::SearchField;
 pub use toast::{
     Toast, ToastAction, ToastId, ToastKind, ToastQueue, DEFAULT_MAX_QUEUE, DEFAULT_MAX_VISIBLE,
     DEFAULT_TIMEOUT,
@@ -197,9 +200,274 @@ pub use toast::{
 /// 也塞进作用域，容易与业务自己的同名类型撞车。这里只放"画界面几乎必用"的那批。
 pub mod prelude {
     pub use crate::{
-        Accordion, Badge, Button, Checkbox, ComboBox, CommandPalette, Date, DatePicker, DockLayout,
-        DockSide, DockState, Form, FormField, Image, ProgressBar, RadioGroup, ScrollView, Slider,
-        Spinner, StatusBar, Switch, Table, Tabs, TextInput, TextLabel, Toast, ToastAction,
-        ToastKind, ToastQueue, Tooltip, VerticalList,
+        Accordion, Badge, Button, Checkbox, ComboBox, CommandPalette, DataGrid, Date, DatePicker,
+        DockLayout, DockSide, DockState, Form, FormField, Image, ListView, ProgressBar, RadioGroup,
+        ScrollView, SearchField, Select, Slider, Spinner, StatusBar, Switch, Table, Tabs,
+        TextInput, TextLabel, Toast, ToastAction, ToastKind, ToastQueue, Tooltip, VerticalList,
+        VirtualizedList, VirtualizedTable,
     };
+}
+
+#[cfg(test)]
+mod semantic_alias_tests {
+    use super::*;
+    use y901_ui::{Role, Widget};
+
+    #[test]
+    fn aliases_preserve_underlying_control_contracts() {
+        let select = Select::new("select", vec!["A", "B"]).selected(Some(1));
+        assert_eq!(select.id(), "select");
+        assert_eq!(select.selected_index(), Some(1));
+        assert_eq!(select.role(), y901_ui::Role::COMBOBOX);
+
+        let search = SearchField::new("search").with_text("query");
+        assert_eq!(search.id(), "search");
+        assert_eq!(search.text(), "query");
+
+        let list = VirtualizedList::new("virtual-list", 24.0);
+        assert_eq!(list.id(), "virtual-list");
+        assert_eq!(list.role(), Role::LIST);
+
+        let table = VirtualizedTable::new("virtual-table");
+        let grid: DataGrid = Table::new("grid");
+        assert_eq!(table.id(), "virtual-table");
+        assert_eq!(grid.id(), "grid");
+        assert_eq!(table.role(), Role::TABLE);
+        assert_eq!(grid.role(), Role::TABLE);
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_contract_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use y901_ui::image::TextureId;
+    use y901_ui::layout::LayoutCache;
+    use y901_ui::{
+        Axis, Color, Constraints, EventCtx, EventResult, Flex, Rect, RenderCtx, Size, TextMetrics,
+        UiEvent, UiTree, Widget,
+    };
+
+    struct LifecycleProbe {
+        id: &'static str,
+        rect: Rect,
+        unmounts: Rc<Cell<usize>>,
+        releases: Rc<Cell<usize>>,
+    }
+
+    impl LifecycleProbe {
+        fn new(id: &'static str, unmounts: Rc<Cell<usize>>, releases: Rc<Cell<usize>>) -> Self {
+            Self {
+                id,
+                rect: Rect::ZERO,
+                unmounts,
+                releases,
+            }
+        }
+    }
+
+    impl Widget for LifecycleProbe {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn measure(
+            &mut self,
+            _m: &dyn TextMetrics,
+            c: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            c.constrain(Size::new(80.0, 40.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, _m: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, _event: &UiEvent) -> EventResult {
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, ctx: &mut dyn RenderCtx) {
+            ctx.fill_rect(self.rect, Color::WHITE);
+        }
+
+        fn release_textures(&mut self, out: &mut Vec<TextureId>) {
+            self.releases.set(self.releases.get() + 1);
+            out.push(TextureId(42));
+        }
+
+        fn on_unmount(&mut self) {
+            self.unmounts.set(self.unmounts.get() + 1);
+        }
+    }
+
+    fn counters() -> (Rc<Cell<usize>>, Rc<Cell<usize>>) {
+        (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)))
+    }
+
+    #[test]
+    fn scroll_view_child_unmounts_and_releases_once_on_tree_drop() {
+        let (unmounts, releases) = counters();
+        let scroll = ScrollView::new(
+            "scroll",
+            Box::new(LifecycleProbe::new(
+                "child",
+                Rc::clone(&unmounts),
+                Rc::clone(&releases),
+            )),
+        );
+        let tree = UiTree::new(Box::new(scroll));
+        assert_eq!(unmounts.get(), 0);
+        drop(tree);
+        assert_eq!(unmounts.get(), 1, "ScrollView 子节点必须恰好卸载一次");
+        assert_eq!(releases.get(), 1, "ScrollView 子节点必须恰好释放一次纹理");
+    }
+
+    #[test]
+    fn scroll_view_child_unmounts_once_on_remove_node() {
+        let (unmounts, releases) = counters();
+        let root = Flex::row("root").push(Box::new(ScrollView::new(
+            "scroll",
+            Box::new(LifecycleProbe::new(
+                "child",
+                Rc::clone(&unmounts),
+                Rc::clone(&releases),
+            )),
+        )));
+        let mut tree = UiTree::new(Box::new(root));
+        assert!(tree.remove_node("scroll"));
+        assert_eq!(unmounts.get(), 1);
+        assert_eq!(releases.get(), 1);
+        assert!(!tree.remove_node("scroll"));
+        assert_eq!(unmounts.get(), 1, "重复 remove_node 不得再次触发卸载");
+        assert_eq!(releases.get(), 1);
+    }
+
+    #[test]
+    fn split_view_children_unmount_once_when_popup_closes() {
+        let (left_unmounts, left_releases) = counters();
+        let (right_unmounts, right_releases) = counters();
+        let mut tree = UiTree::new(Box::new(LifecycleProbe::new(
+            "root",
+            Rc::new(Cell::new(0)),
+            Rc::new(Cell::new(0)),
+        )));
+        let split = SplitView::new(
+            "split-popup",
+            Axis::Horizontal,
+            Box::new(LifecycleProbe::new(
+                "left",
+                Rc::clone(&left_unmounts),
+                Rc::clone(&left_releases),
+            )),
+            Box::new(LifecycleProbe::new(
+                "right",
+                Rc::clone(&right_unmounts),
+                Rc::clone(&right_releases),
+            )),
+        );
+        assert!(tree.open_popup(Box::new(split), Rect::ZERO));
+        assert_eq!(left_unmounts.get(), 0);
+        assert!(tree.close_popup("split-popup"));
+        assert_eq!(left_unmounts.get(), 1);
+        assert_eq!(left_releases.get(), 1);
+        assert_eq!(right_unmounts.get(), 1);
+        assert_eq!(right_releases.get(), 1);
+        drop(tree);
+        assert_eq!(
+            left_unmounts.get(),
+            1,
+            "关闭后的浮层不得在 Tree Drop 时重卸载"
+        );
+        assert_eq!(right_unmounts.get(), 1);
+    }
+
+    #[test]
+    fn split_view_children_unmount_once_on_tree_drop_with_open_popup() {
+        let (left_unmounts, left_releases) = counters();
+        let (right_unmounts, right_releases) = counters();
+        let mut tree = UiTree::new(Box::new(LifecycleProbe::new(
+            "root",
+            Rc::new(Cell::new(0)),
+            Rc::new(Cell::new(0)),
+        )));
+        let split = SplitView::new(
+            "split-open",
+            Axis::Vertical,
+            Box::new(LifecycleProbe::new(
+                "top",
+                Rc::clone(&left_unmounts),
+                Rc::clone(&left_releases),
+            )),
+            Box::new(LifecycleProbe::new(
+                "bottom",
+                Rc::clone(&right_unmounts),
+                Rc::clone(&right_releases),
+            )),
+        );
+        assert!(tree.open_popup(Box::new(split), Rect::ZERO));
+        drop(tree);
+        assert_eq!(left_unmounts.get(), 1);
+        assert_eq!(left_releases.get(), 1);
+        assert_eq!(right_unmounts.get(), 1);
+        assert_eq!(right_releases.get(), 1);
+    }
+}
+
+#[cfg(test)]
+mod contract_conformance_tests {
+    use super::*;
+    use y901_ui::Widget;
+
+    /// P6.5 契约矩阵中的一条硬性不变量：`is_disabled()` 必须与
+    /// `semantics().disabled` 一致，且交互控件必须暴露非空标签。
+    fn assert_disabled_contract(widget: &dyn Widget) {
+        let semantics = widget.semantics();
+        assert!(semantics.exposed_to_ai, "{} 必须对外暴露语义", widget.id());
+        assert_eq!(
+            semantics.disabled,
+            widget.is_disabled(),
+            "{} 的 is_disabled 与语义 disabled 不一致",
+            widget.id()
+        );
+        assert!(
+            !semantics.label.trim().is_empty(),
+            "{} 缺少可读标签",
+            widget.id()
+        );
+    }
+
+    #[test]
+    fn basic_controls_report_disabled_state_through_one_contract() {
+        assert_disabled_contract(&Button::new("cfg.button", "保存").disabled(true));
+        assert_disabled_contract(&Checkbox::new("cfg.check", "启用", false).disabled(true));
+        assert_disabled_contract(
+            &Switch::new("cfg.switch", false)
+                .label("模式")
+                .disabled(true),
+        );
+        assert_disabled_contract(&Slider::new("cfg.slider", 0.5).label("音量").disabled(true));
+        assert_disabled_contract(&TextInput::new("cfg.input").label("名称").disabled(true));
+        assert_disabled_contract(&TextArea::new("cfg.area").label("备注").disabled(true));
+        assert_disabled_contract(
+            &ComboBox::new("cfg.combo", vec!["A", "B"])
+                .label("选项")
+                .disabled(true),
+        );
+    }
+
+    #[test]
+    fn search_field_keeps_the_text_input_contract() {
+        let field = SearchField::new("cfg.search").label("搜索");
+        assert_eq!(field.role(), y901_ui::Role::TEXT_INPUT);
+        assert!(field.focusable());
+        assert_eq!(field.semantics().label, "搜索");
+        assert!(!field.is_disabled());
+    }
 }

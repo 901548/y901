@@ -185,6 +185,7 @@ fn finish_termination(tree: &mut UiTree, host: &mut dyn Host) {
     drain_commands_to_host(tree, host);
     let _ = tree.dispatch(&UiEvent::Tick);
     drain_commands_to_host(tree, host);
+    host.on_shutdown(tree);
 }
 
 /// 一次事件循环生命周期内只允许尝试一次确定性终止收尾。
@@ -376,6 +377,16 @@ fn frame_step_inner<W: WindowBackend>(
             }
             RawEvent::SessionEnd { info } => {
                 session_end = Some(*info);
+                had_work = true;
+                continue;
+            }
+            RawEvent::Lifecycle { event } => {
+                host.on_lifecycle(tree, *event);
+                had_work = true;
+                continue;
+            }
+            RawEvent::Window { event } => {
+                host.on_window_event(tree, *event);
                 had_work = true;
                 continue;
             }
@@ -2284,5 +2295,188 @@ mod effective_stats_tests {
             tree.debug_trace_enabled(),
             "runtime 关闭 Inspector 后必须恢复外部预先开启的 trace"
         );
+    }
+
+    #[test]
+    fn lifecycle_events_reach_host_and_shutdown_runs_on_termination() {
+        use super::frame_step;
+        use crate::window::{RenderOutcome, WindowBackend};
+        use crate::{EventResult, Host, LifecycleEvent, RawEvent};
+        use std::time::Duration;
+        use y901_ui::theme::Theme;
+        use y901_ui::{Command, Flex, UiTree};
+
+        struct LifecycleWindow;
+
+        impl WindowBackend for LifecycleWindow {
+            fn wait_events(&mut self, _wait_ms: u32) -> Option<Vec<RawEvent>> {
+                None
+            }
+
+            fn viewport(&self) -> (u32, u32) {
+                (100, 100)
+            }
+
+            fn relayout(&mut self, _tree: &mut UiTree) {}
+
+            fn render(&mut self, _tree: &mut UiTree) -> Result<RenderOutcome, String> {
+                Ok(RenderOutcome::Skipped)
+            }
+
+            fn set_theme(&mut self, _theme: Theme) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct LifecycleHost {
+            events: Vec<LifecycleEvent>,
+            shutdowns: usize,
+        }
+
+        impl Host for LifecycleHost {
+            fn idle(&mut self, _tree: &mut UiTree) {}
+
+            fn command(&mut self, _tree: &mut UiTree, _cmd: Command) -> bool {
+                false
+            }
+
+            fn event(&mut self, _tree: &mut UiTree, _ev: &y901_ui::UiEvent) -> EventResult {
+                EventResult::Ignored
+            }
+
+            fn on_lifecycle(&mut self, _tree: &mut UiTree, event: LifecycleEvent) {
+                self.events.push(event);
+            }
+
+            fn on_shutdown(&mut self, _tree: &mut UiTree) {
+                self.shutdowns += 1;
+            }
+        }
+
+        let mut window = LifecycleWindow;
+        let mut tree = UiTree::new(Box::new(Flex::column("root")));
+        let mut host = LifecycleHost::default();
+
+        frame_step(
+            &mut window,
+            &mut tree,
+            &mut host,
+            &[
+                RawEvent::Lifecycle {
+                    event: LifecycleEvent::Deactivated,
+                },
+                RawEvent::Lifecycle {
+                    event: LifecycleEvent::Suspended,
+                },
+            ],
+            Duration::ZERO,
+        )
+        .expect("lifecycle frame");
+        assert_eq!(
+            host.events,
+            [LifecycleEvent::Deactivated, LifecycleEvent::Suspended]
+        );
+        assert_eq!(host.shutdowns, 0, "普通生命周期事件不得触发关闭");
+
+        frame_step(
+            &mut window,
+            &mut tree,
+            &mut host,
+            &[RawEvent::Close],
+            Duration::ZERO,
+        )
+        .expect("close frame");
+        assert_eq!(
+            host.shutdowns, 1,
+            "批准关闭后必须调用一次 Host::on_shutdown"
+        );
+    }
+}
+
+#[cfg(test)]
+mod window_event_tests {
+    use super::frame_step;
+    use crate::window::{RenderOutcome, WindowBackend};
+    use crate::{EventResult, Host, RawEvent, WindowEvent, WindowState};
+    use std::time::Duration;
+    use y901_ui::theme::Theme;
+    use y901_ui::{Command, Flex, UiTree};
+
+    struct ProbeWindow;
+
+    impl WindowBackend for ProbeWindow {
+        fn wait_events(&mut self, _wait_ms: u32) -> Option<Vec<RawEvent>> {
+            None
+        }
+
+        fn viewport(&self) -> (u32, u32) {
+            (100, 100)
+        }
+
+        fn relayout(&mut self, _tree: &mut UiTree) {}
+
+        fn render(&mut self, _tree: &mut UiTree) -> Result<RenderOutcome, String> {
+            Ok(RenderOutcome::Skipped)
+        }
+
+        fn set_theme(&mut self, _theme: Theme) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct ProbeHost {
+        window_events: Vec<WindowEvent>,
+        dispatched: usize,
+    }
+
+    impl Host for ProbeHost {
+        fn idle(&mut self, _tree: &mut UiTree) {}
+
+        fn command(&mut self, _tree: &mut UiTree, _cmd: Command) -> bool {
+            false
+        }
+
+        fn event(&mut self, _tree: &mut UiTree, _ev: &y901_ui::UiEvent) -> EventResult {
+            self.dispatched += 1;
+            EventResult::Ignored
+        }
+
+        fn on_window_event(&mut self, _tree: &mut UiTree, event: WindowEvent) {
+            self.window_events.push(event);
+        }
+    }
+
+    #[test]
+    fn window_events_reach_host_without_entering_widget_dispatch() {
+        let mut window = ProbeWindow;
+        let mut tree = UiTree::new(Box::new(Flex::column("root")));
+        let mut host = ProbeHost::default();
+        let events = [
+            RawEvent::Window {
+                event: WindowEvent::Moved { x: 12, y: 34 },
+            },
+            RawEvent::Window {
+                event: WindowEvent::StateChanged(WindowState::Maximized),
+            },
+            RawEvent::Window {
+                event: WindowEvent::ScaleChanged(1.5),
+            },
+        ];
+
+        frame_step(&mut window, &mut tree, &mut host, &events, Duration::ZERO)
+            .expect("window event frame");
+
+        assert_eq!(
+            host.window_events,
+            vec![
+                WindowEvent::Moved { x: 12, y: 34 },
+                WindowEvent::StateChanged(WindowState::Maximized),
+                WindowEvent::ScaleChanged(1.5),
+            ],
+            "窗口事件必须按顺序原样交给 Host::on_window_event"
+        );
+        assert_eq!(host.dispatched, 0, "窗口事件不得进入控件命中/冒泡模型");
     }
 }

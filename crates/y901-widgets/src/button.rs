@@ -30,6 +30,8 @@ pub struct Button {
     selected: bool,
     /// 是否拥有键盘焦点（Tab 切过来时为 true）。
     focused: bool,
+    /// 焦点环是否可见（`:focus-visible`）：指针点击聚焦为 false，键盘/程序化聚焦为 true。
+    focus_visible: bool,
     /// 外部注入的样式（`None` = 走主题）。按值持有，零分配。
     style: Option<crate::style::WidgetStyle>,
     /// 单条文本排版快照：measure / min-content / render 共用。
@@ -57,6 +59,7 @@ impl Button {
             pressed: false,
             selected: false,
             focused: false,
+            focus_visible: false,
             style: None,
             layout_cache: TextLayoutCache::new(),
         }
@@ -131,9 +134,9 @@ impl Button {
             .layout_shared(metrics, &self.label, &style, 0.0)
     }
 
-    fn padded_size(layout: &LaidOutText) -> Size {
+    fn padded_size(layout: &LaidOutText, scale: f32) -> Size {
         // 左右各 12px、上下各 4px 内边距。
-        Size::new(layout.size.w + 24.0, layout.size.h + 8.0)
+        Size::new(layout.size.w + 24.0 * scale, layout.size.h + 8.0 * scale)
     }
 }
 
@@ -183,7 +186,7 @@ impl Widget for Button {
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
         let layout = self.layout(metrics);
-        c.constrain(Self::padded_size(&layout))
+        c.constrain(Self::padded_size(&layout, metrics.scale()))
     }
 
     fn min_content_size(
@@ -191,7 +194,7 @@ impl Widget for Button {
         metrics: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        Self::padded_size(&self.layout(metrics))
+        Self::padded_size(&self.layout(metrics), metrics.scale())
     }
 
     fn max_content_size(
@@ -199,7 +202,7 @@ impl Widget for Button {
         metrics: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        Self::padded_size(&self.layout(metrics))
+        Self::padded_size(&self.layout(metrics), metrics.scale())
     }
 
     fn arrange(
@@ -215,6 +218,10 @@ impl Widget for Button {
         self.rect
     }
 
+    fn pointer_capture_lost(&mut self) {
+        self.pressed = false;
+    }
+
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         if self.disabled {
             return EventResult::Ignored;
@@ -224,6 +231,20 @@ impl Widget for Button {
                 let was = self.hovered;
                 self.hovered = self.inside(*pos);
                 if was != self.hovered {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            UiEvent::MouseLeave => {
+                let was_hovered = self.hovered;
+                let was_pressed = self.pressed;
+                self.hovered = false;
+                self.pressed = false;
+                if was_pressed {
+                    ctx.release_pointer_capture();
+                }
+                if was_hovered || was_pressed {
                     EventResult::Redraw
                 } else {
                     EventResult::Ignored
@@ -248,22 +269,32 @@ impl Widget for Button {
                 key: y901_ui::Key::Enter | y901_ui::Key::Char(' '),
                 ..
             } => EventResult::Handled,
-            UiEvent::MouseDown { pos, .. } if self.inside(*pos) => {
+            UiEvent::MouseDown {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } if self.inside(*pos) => {
                 self.pressed = true;
+                self.hovered = true;
                 ctx.request_focus(self.id.clone());
+                ctx.set_pointer_capture(self.id.clone());
                 EventResult::Redraw
             }
-            UiEvent::MouseUp { pos, .. } => {
+            UiEvent::MouseUp { pos, button, .. } => {
                 let was_pressed = self.pressed;
                 self.pressed = false;
-                if was_pressed && self.inside(*pos) {
+                if !was_pressed {
+                    return EventResult::Ignored;
+                }
+                ctx.release_pointer_capture();
+                let inside = self.inside(*pos);
+                self.hovered = inside;
+                if *button == y901_ui::MouseButton::Left && inside {
                     // 只发意图，不关心谁处理、处理什么
                     ctx.emit_app(self.command.clone(), self.args.clone());
                     EventResult::Redraw
-                } else if was_pressed {
-                    EventResult::Redraw
                 } else {
-                    EventResult::Ignored
+                    EventResult::Redraw
                 }
             }
             UiEvent::Action { name, .. } if name == "click" => {
@@ -271,10 +302,12 @@ impl Widget for Button {
                 EventResult::Redraw
             }
             UiEvent::Focus(focused) => {
-                if self.focused == *focused {
+                let visible = *focused && ctx.is_focus_visible();
+                if self.focused == *focused && self.focus_visible == visible {
                     EventResult::Ignored
                 } else {
                     self.focused = *focused;
+                    self.focus_visible = visible;
                     EventResult::Redraw
                 }
             }
@@ -310,13 +343,13 @@ impl Widget for Button {
             Some(style) if style.has_bg() => {
                 style.paint_bg(ctx, self.rect);
                 style.paint_border(ctx, self.rect);
-                style.paint_focus(ctx, self.rect, self.focused);
+                style.paint_focus(ctx, self.rect, self.focused && self.focus_visible);
             }
             _ => {
                 ctx.fill_rect(self.rect, s.bg);
-                // 主题路径下的键盘焦点：用 fg 色画一圈（无样式注入时也能看出焦点）
-                if self.focused && state == State::Focused {
-                    ctx.stroke_round_rect(self.rect, s.fg, 2.0, 0.0);
+                // 主题路径下的键盘焦点：宽度/颜色来自主题焦点环令牌。
+                if self.focused && self.focus_visible && state == State::Focused {
+                    crate::style::paint_focus_ring(ctx, self.rect, 0.0);
                 }
             }
         }
@@ -403,6 +436,41 @@ mod tests {
         }
     }
 
+    struct ScaledShapedMetrics(f32);
+
+    impl TextMetrics for ScaledShapedMetrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 90.0, 16.0 * self.0)
+        }
+
+        fn shaped_line_full_directional(
+            &self,
+            text: &str,
+            _style: &TextStyle,
+            _direction: TextDirection,
+        ) -> Option<ShapedLineLayout> {
+            Some(ShapedLineLayout {
+                width: text.chars().count() as f32 * 7.0 * self.0,
+                carets: vec![
+                    TextCaret { offset: 0, x: 0.0 },
+                    TextCaret {
+                        offset: text.len(),
+                        x: text.chars().count() as f32 * 7.0 * self.0,
+                    },
+                ],
+                glyphs: Vec::new(),
+            })
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0 * self.0
+        }
+
+        fn scale(&self) -> f32 {
+            self.0
+        }
+    }
+
     fn measure(button: &mut Button) -> Size {
         let mut cache = y901_ui::layout::LayoutCache::new();
         button.measure(
@@ -418,6 +486,22 @@ mod tests {
         let size = measure(&mut button);
         assert_eq!(size.w, 4.0 * 7.0 + 24.0, "必须用 shaped 宽度，不是单元格宽");
         assert_eq!(size.h, 16.0 + 8.0);
+    }
+
+    #[test]
+    fn button_padding_scales_with_dpi() {
+        let mut button = Button::new("save", "Save");
+        let metrics = ScaledShapedMetrics(2.0);
+        let mut cache = y901_ui::layout::LayoutCache::new();
+        let size = button.measure(
+            &metrics,
+            Constraints::loose(Size::new(2000.0, 2000.0)),
+            &mut cache,
+        );
+        assert_eq!(size.w, 4.0 * 14.0 + 48.0);
+        assert_eq!(size.h, 32.0 + 16.0);
+        assert_eq!(button.min_content_size(&metrics, &mut cache), size);
+        assert_eq!(button.max_content_size(&metrics, &mut cache), size);
     }
 
     #[test]
@@ -438,5 +522,261 @@ mod tests {
             button.height_for_width(&ShapedMetrics, 10.0, &mut cache),
             None
         );
+    }
+
+    #[test]
+    fn focus_ring_only_shows_for_focus_visible_sources() {
+        #[derive(Default)]
+        struct RingRecorder {
+            strokes: usize,
+        }
+
+        impl TextMetrics for RingRecorder {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 7.0, 16.0)
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        impl RenderCtx for RingRecorder {
+            fn size(&self) -> Size {
+                Size::new(200.0, 80.0)
+            }
+
+            fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {
+                self.strokes += 1;
+            }
+
+            fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+                text.chars().count() as f32 * 7.0
+            }
+
+            fn push_clip(&mut self, _rect: Rect) {}
+            fn pop_clip(&mut self) {}
+        }
+
+        let mut button = Button::new("save", "Save");
+        let mut cache = y901_ui::layout::LayoutCache::new();
+        let size = button.measure(
+            &RingRecorder::default(),
+            Constraints::loose(Size::new(1000.0, 1000.0)),
+            &mut cache,
+        );
+        button.arrange(
+            Rect::new(0.0, 0.0, size.w, size.h),
+            &RingRecorder::default(),
+            &mut cache,
+        );
+
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 80.0));
+        ctx.focus_visible = false;
+        assert_eq!(
+            button.event(&mut ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        let mut rec = RingRecorder::default();
+        button.render(&mut rec);
+        assert_eq!(rec.strokes, 0, "指针点击聚焦不得画焦点环");
+
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 80.0));
+        ctx.focus_visible = true;
+        assert_eq!(
+            button.event(&mut ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw,
+            "同一按钮再次聚焦、仅可见性变化也必须重绘"
+        );
+        let mut rec = RingRecorder::default();
+        button.render(&mut rec);
+        assert_eq!(rec.strokes, 1, "键盘/程序化聚焦必须画焦点环");
+
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 80.0));
+        assert_eq!(
+            button.event(&mut ctx, &UiEvent::Focus(false)),
+            EventResult::Redraw
+        );
+        let mut rec = RingRecorder::default();
+        button.render(&mut rec);
+        assert_eq!(rec.strokes, 0, "失焦后焦点环必须消失");
+    }
+
+    #[test]
+    fn button_uses_pointer_capture_and_commits_on_release_inside() {
+        let mut button = Button::new("save", "Save");
+        button.rect = Rect::new(10.0, 20.0, 80.0, 30.0);
+        let inside = Pos::new(30.0, 30.0);
+        let outside = Pos::new(200.0, 200.0);
+
+        let mut down_ctx = EventCtx::new(None, Size::new(300.0, 300.0));
+        assert_eq!(
+            button.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: inside,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                },
+            ),
+            EventResult::Redraw
+        );
+        assert!(button.pressed);
+        assert_eq!(down_ctx.focus_request.as_deref(), Some("save"));
+        assert_eq!(
+            down_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture("save".to_string()))
+        );
+        assert!(down_ctx.commands.is_empty(), "按下不得提前发命令");
+
+        let mut move_out_ctx = EventCtx::new(None, Size::new(300.0, 300.0));
+        assert_eq!(
+            button.event(&mut move_out_ctx, &UiEvent::MouseMove { pos: outside },),
+            EventResult::Redraw
+        );
+        assert!(!button.hovered);
+        assert!(button.pressed, "按住拖出仍保持按下直到松手或离开事件");
+        let mut up_out_ctx = EventCtx::new(None, Size::new(300.0, 300.0));
+        assert_eq!(
+            button.event(
+                &mut up_out_ctx,
+                &UiEvent::MouseUp {
+                    pos: outside,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                },
+            ),
+            EventResult::Redraw
+        );
+        assert!(!button.pressed);
+        assert!(up_out_ctx.commands.is_empty(), "拖出后松手不得发命令");
+        assert_eq!(
+            up_out_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+
+        let mut down_again = EventCtx::new(None, Size::new(300.0, 300.0));
+        button.event(
+            &mut down_again,
+            &UiEvent::MouseDown {
+                pos: inside,
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        let mut up_inside_ctx = EventCtx::new(None, Size::new(300.0, 300.0));
+        assert_eq!(
+            button.event(
+                &mut up_inside_ctx,
+                &UiEvent::MouseUp {
+                    pos: inside,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                },
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(up_inside_ctx.commands.len(), 1);
+        assert_eq!(
+            up_inside_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+    }
+
+    #[test]
+    fn button_mouse_leave_and_capture_loss_cancel_press() {
+        let mut button = Button::new("save", "Save");
+        button.rect = Rect::new(0.0, 0.0, 80.0, 30.0);
+        let mut down_ctx = EventCtx::new(None, Size::new(300.0, 300.0));
+        button.event(
+            &mut down_ctx,
+            &UiEvent::MouseDown {
+                pos: Pos::new(10.0, 10.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        let mut leave_ctx = EventCtx::new(None, Size::new(300.0, 300.0));
+        assert_eq!(
+            button.event(&mut leave_ctx, &UiEvent::MouseLeave),
+            EventResult::Redraw
+        );
+        assert!(!button.pressed);
+        assert!(!button.hovered);
+        assert_eq!(
+            leave_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+
+        let mut down_again = EventCtx::new(None, Size::new(300.0, 300.0));
+        button.event(
+            &mut down_again,
+            &UiEvent::MouseDown {
+                pos: Pos::new(10.0, 10.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        button.pointer_capture_lost();
+        assert!(!button.pressed, "捕获丢失后不得继续处于按下态");
+        let mut up_ctx = EventCtx::new(None, Size::new(300.0, 300.0));
+        assert_eq!(
+            button.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(10.0, 10.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert!(up_ctx.commands.is_empty());
+    }
+
+    #[test]
+    fn disabled_button_ignores_pointer_keyboard_and_action() {
+        let mut button = Button::new("save", "Save").disabled(true);
+        button.rect = Rect::new(0.0, 0.0, 80.0, 30.0);
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 300.0));
+        assert_eq!(
+            button.event(
+                &mut ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(10.0, 10.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            button.event(
+                &mut ctx,
+                &UiEvent::Key {
+                    key: y901_ui::Key::Enter,
+                    modifiers: Default::default(),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            button.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "click".to_string(),
+                    args: Json::Null,
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(ctx.pointer_capture, None);
+        assert!(ctx.commands.is_empty());
     }
 }

@@ -1,74 +1,103 @@
-# 平台支持
+# 平台支持矩阵
+
+本文区分**支持层级**、**本轮自动化验证**与**真实设备/读屏器验收**。编译通过
+不等于正式支持；历史 `v0.14.0` 的设备证据不能冒充当前版本的验收结果。
 
 ## 支持层级
 
-| Tier | 平台 | 后端 | 承诺 |
-|---|---|---|---|
-| T1 | Windows 10/11 x86_64 | Win32 + D3D11 | 参考平台，发布阻断 |
-| T2 | Linux x86_64 + X11 | X11 + 可选 EGL/GLES3 | 尽力支持 |
-| T3 | Web / wasm32 | Canvas 2D 或 WebGL2 | 演示与触达 |
-| 出范围 | macOS、原生 Wayland | 无 | 不承诺 |
+| Tier | 平台 | 后端 | 编译 / CI | 自动化测试 | 本轮真实运行 | 承诺 |
+|---|---|---|---|---|---|---|
+| T1 | Windows 10/11 x86_64 | Win32 + D3D11/WARP + 软件路径 | Windows CI 全 workspace check/clippy/tests | 单元、集成、golden、鲁棒性、shaping、UIA 功能单测 | 未做当前版本真机/GPU/Narrator 验收（NOT VERIFIED） | 参考平台，发布阻断 |
+| T2 | Linux x86_64 + X11 | X11 协议 + 可选 EGL/GLES3 + 软件上屏 | Linux CI check/clippy/tests | 单元、特征组合、零 C、wasm 同步检查 | 真实 X11/Orca/多屏未在本轮验证（NOT VERIFIED） | 尽力支持 |
+| T3 | Web / wasm32 | Canvas 2D 或可选 WebGL2 | wasm32 CI 编译 + feature 矩阵 + release bundle 预算 | 宿主端单元测试、导出检查、体积门禁 | 浏览器/IME/读屏器未在本轮验证（NOT VERIFIED） | 演示与触达 |
+| 不支持 | macOS | 无后端 | 不编译 | 无 | 未实现 | 不承诺（见设计说明） |
+| 不支持 | 原生 Wayland | 无后端 | 不编译 | 无 | 仅可通过 XWayland 运行 | 不承诺（见设计说明） |
+| 不支持 | Android / iOS | 无后端 | 不编译 | 无 | 未实现 | 不承诺 |
 
-Wayland 用户通过 XWayland 运行；这不是原生 Wayland 后端。
+Wayland 用户通过 XWayland 使用 T2 的 X11 后端；这不是原生 Wayland 后端。
 
-## Windows / Win32
+## Windows / Win32 + D3D11
 
-- 直接调用 Win32、Direct3D 11 和系统输入/IME 接口。
-- 默认构建不需要 Visual Studio、Windows SDK 或 C/C++ 编译器。
-- 产物依赖 VC++ 运行库；干净机器缺少该运行库时需安装 redistributable。
-- 支持 DPI、隐藏窗口、原生弹层、多窗口会话和桌面剪贴板。
-- 无可用 GPU 或 D3D11 初始化失败时可回退软件渲染。
+- 直接调用 Win32、Direct3D 11、系统输入/IME、DPI 与桌面剪贴板接口。
+- 默认构建不需要 Visual Studio、Windows SDK 或 C/C++ 编译器；生成的可执行文件运行时
+  依赖 VC++ 运行库，干净机器缺少该运行库时需要安装 redistributable。
+- 支持 DPI、隐藏窗口、原生弹层、多窗口会话和文件拖放。
+- 渲染优先级：D3D11 硬件设备 → WARP（`FeatureLevel 11/10_1/10_0`）是 D3D 内部
+  回退；CPU `SoftBackend` 只在显式配置或 `Y901_FORCE_SOFT` 时启用，**不是**
+  D3D11 初始化失败后的自动切换。设备丢失（device lost）会触发重建与资源重传。
+- DirectWrite fixture collection 使用项目内固定字体 bytes，仅测试可见；生产
+  自研引擎路径（shaped D3D、`Y901_FONT=self`、forced-soft、原生弹层与 DPI 重建）
+  使用 `DirectWriteFontLocator` 构建并发布仅含请求字族与 `FontPolicy` 回退字族的
+  catalog，失败时回退旧的 `resolve_font_path` / `platform_fallback_paths` 路径。
+  `Y901_FONT=legacy` 与未启用 `shaping` 的默认 D3D 路径保持 DirectWrite
+  `TextEngine`。
+- 已知缺口：文件对话框、原生系统通知、实时系统主题跟随（当前为快照）、完整
+  触摸/笔/Raw Input 未实现；文本 selection/caret 已通过共享 AccessKit 桥映射，
+  但真实 Narrator/UIA 验收未在本轮重跑。
 
 ## Linux / X11
 
-- 直接讲 X11 wire protocol；不链接 `libX11`、`xcb` 或 `xkbcommon`。
-- 不编译 C/C++ 源码。
-- 运行时按需加载系统 EGL/GLES3；加载失败时使用软件渲染 + MIT-SHM/PutImage。
-- 需要可连接的 X server。无桌面环境可用 Xvfb。
-- IME、多显示器、HiDPI 和剪贴板行为依赖系统 X server 和输入法配置。
-
-系统图形库属于部署依赖，不是 Y901 的构建期 C 依赖。
+- 直接实现 X11 wire protocol；构建期不链接 `libX11`、`xcb` 或 `xkbcommon`，不编译
+  C/C++ 源码。
+- 运行时 GPU 路径按需动态加载系统 `libX11.so.6`、`libEGL.so.1` 与
+  `libGLESv2.so.2`；缺少这些库时使用 CPU 软件上屏与 MIT-SHM/PutImage。
+- EGL/GLES3 首帧懒初始化；初始化或提交失败后当前会固定回退 CPU，不提供重新尝试
+  重建 GPU 路径的恢复状态机。
+- 需要可连接的 X server（无桌面环境可用 Xvfb）。剪贴板使用 X11 selection；
+  文件拖放仅接收端 copy；键盘支持基础 keysym/modifier 与 IBus 路径，完整 XKB、
+  死键和 Compose 仍有限。
+- DPI 启动时综合 XSettings、`Xft.dpi`、XRandR 与物理尺寸；运行期刷新保留 XRandR
+  输出信息，但逐窗口跨显示器 DPI 切换仍未完整验证。
+- 生产软后端启动时通过 `LinuxFontLocator`（`fontdb`）构建只含请求字族与策略
+  回退字族的 catalog；弹层与 DPI 缩放重建复用已枚举 face 和字体快照缓存。
+  目录失败时回退旧字体路径；系统字体后台热更新与真实 X11 运行验收仍未完成。
+- 已知缺口：真实 X11/Orca/AT-SPI 验收、完整 XKB、多屏硬件 DPI 与真实输入法
+  验收均为 **NOT VERIFIED**。
 
 ## Web / wasm32
 
-- 目标为 `wasm32-unknown-unknown`。
-- 默认路径是 CPU 软光栅 + Canvas 2D 局部更新。
-- 可选 `webgl` feature 使用 WebGL2 实例化绘制。
-- 使用 Pointer Events、隐藏 input IME、标准 Fullscreen API 和浏览器剪贴板权限模型。
-- 同页可创建多个 canvas/runtime。
-- 浏览器内不支持独立 OS 原生弹窗，也不支持 spawn 进程。
-
-Web 为 T3：可用性、性能和读屏体验不作为生产级承诺。
+- 目标为 `wasm32-unknown-unknown`；默认路径是 CPU 软光栅 + Canvas 2D 局部更新。
+- `webgl` feature（由 `y901`/`y901-shell` 转发）可启用 WebGL2 实例化绘制；无可用
+  上下文时回退 Canvas2D，并实现上下文丢失后的资源重建/重传路径。
+- 使用 Pointer Events、隐藏 input IME、Fullscreen API 和浏览器剪贴板权限模型。
+- 字体只接受调用方显式提供的 bytes 与可选 collection face index；不枚举系统字体，
+  不使用 CSS `FontFace` 匹配。
+- `scripts/web-build.ps1 -Profile release` 校验入口导出并执行 1.5–2.25 MiB 的
+  release wasm 体积硬预算；`-DevTools` 不得进入 release bundler。
+- Web 为 T3：不提供 OS 原生弹窗或 spawn 进程，剪贴板/全屏/IME 行为受浏览器安全
+  模型限制，真实浏览器读屏器/IME 验收未在本轮执行（NOT VERIFIED）。
 
 ## 构建矩阵
 
 ```powershell
-# Windows 主工作区
-cargo check --workspace --all-targets
+# Windows / 当前宿主
+cargo check --locked --workspace --all-targets
 
 # wasm32
-cargo check --workspace --all-targets --target wasm32-unknown-unknown
+cargo check --locked --workspace --all-targets --target wasm32-unknown-unknown
 
-# Linux / X11
-cargo check -p y901-backend-x11
+# Linux / X11 目标（工具链安装该 target 时）
+cargo check --locked --target x86_64-unknown-linux-gnu -p y901-backend-x11
 ```
 
-完整 Web 构建见 `WASM.md` 和 `runbooks/web.md`。
+完整 Web 构建见 [WASM.md](WASM.md) 与 [runbooks/web.md](runbooks/web.md)；
+X11 运行细节见 [runbooks/x11.md](runbooks/x11.md)。
 
 ## 零 C 边界
 
-Y901 不编译 C/C++，也不依赖 `-sys` crate。例外只可能是操作系统 ABI 调用：
+Y901 不编译 C/C++ 源码，也不携带需要本机 C 工具链的 build script。例外是平台
+ABI 绑定与运行时系统库：
 
-- Windows API 通过 `windows-sys` 声明。
-- X11 通过协议字节和系统 ABI 调用。
-- EGL/GLES3 通过运行时加载。
+- Windows API 通过 `windows-sys` 等白名单平台绑定声明，不编译 C 源码。
+- X11 通过协议字节和系统 ABI 调用；GPU 路径在运行时 dlopen 系统 Xlib/EGL/GLES。
+- EGL/GLES3 属于部署期系统图形能力，不是 Y901 的构建期 C 依赖。
 
-这不等同于“运行时不依赖系统图形库”，但构建期不会引入 C 工具链。
+这不等同于“运行时不依赖任何系统库”，也不等于允许任意 `-sys` crate；实际守卫见
+[ZERO_C_PROOF.md](ZERO_C_PROOF.md) 与 `crates/y901-shell/tests/no_c_deps.rs`。
 
-## 出范围
+## 已知出范围项
 
-- macOS 后端。
-- 原生 Wayland 后端。
-- Android / iOS。
-- 浏览器生产级读屏承诺。
-- 彩色字形和完整复杂脚本排版的穷尽验证。
+- macOS 后端与 NSAccessibility。
+- 原生 Wayland 后端、Android、iOS。
+- 浏览器生产级读屏承诺、OS 原生弹窗与进程 spawn。
+- 彩色字形完整支持、CFF OTC 轮廓验证、穷尽的复杂脚本排版与所有平台真实硬件验收。

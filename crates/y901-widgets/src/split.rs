@@ -33,6 +33,8 @@ pub struct SplitView {
     item: FlexItem,
     dragging: bool,
     hover_divider: bool,
+    /// 最近一次布局的 DPI 缩放；命中热区与最小尺寸按同一口径缩放。
+    scale: f32,
 }
 
 impl SplitView {
@@ -59,6 +61,7 @@ impl SplitView {
             item: FlexItem::default(),
             dragging: false,
             hover_divider: false,
+            scale: 1.0,
         }
     }
 
@@ -99,7 +102,7 @@ impl SplitView {
         self
     }
 
-    /// 两栏的最小像素尺寸（拖拽时不会低于它）。
+    /// 两栏的最小尺寸（逻辑像素，按 DPI 缩放；拖拽与键盘都不会低于它）。
     ///
     /// 输入：`first` / `second`，**负数会被夹到 0**。
     /// 返回：自身。副作用：无。
@@ -119,9 +122,15 @@ impl SplitView {
 
     /// 当前实际占比（拖拽后的真实值，可能因最小尺寸约束而与 `ratio()` 不同）。
     ///
-    /// 返回：`0.05..=0.95` 之间的浮点。副作用：无。
+    /// 返回：布局后为两栏实际占比（受最小尺寸约束）；未布局时返回配置值。
+    /// 副作用：无。
     pub fn current_ratio(&self) -> f32 {
-        self.ratio
+        let total = self.along();
+        if total > 0.0 {
+            (self.first_len() / total).clamp(0.0, 1.0)
+        } else {
+            self.ratio
+        }
     }
 
     fn along(&self) -> f32 {
@@ -154,8 +163,8 @@ impl SplitView {
             return 0.0;
         }
         let want = total * self.ratio;
-        let min_first = self.min_first.min(total);
-        let min_second = self.min_second.min(total);
+        let min_first = (self.min_first * self.scale).min(total);
+        let min_second = (self.min_second * self.scale).min(total);
         let upper = (total - DIVIDER - min_second).max(min_first).min(total);
         want.max(min_first).min(upper).max(0.0)
     }
@@ -179,7 +188,7 @@ impl SplitView {
             Axis::Horizontal => pos.y >= self.rect.y && pos.y <= self.rect.bottom(),
             Axis::Vertical => pos.x >= self.rect.x && pos.x <= self.rect.right(),
         };
-        cross_ok && (along - center).abs() <= HIT_SLOP
+        cross_ok && (along - center).abs() <= HIT_SLOP * self.scale
     }
 
     /// 依据拖拽位置更新比例（受最小尺寸约束）。
@@ -193,8 +202,8 @@ impl SplitView {
             self.ratio = ratio.clamp(0.05, 0.95);
             return;
         }
-        let min = (self.min_first / total).clamp(0.0, 0.95);
-        let max = (1.0 - self.min_second / total).clamp(0.05, 1.0);
+        let min = ((self.min_first * self.scale) / total).clamp(0.0, 0.95);
+        let max = (1.0 - (self.min_second * self.scale) / total).clamp(0.05, 1.0);
         self.ratio = ratio.clamp(min.min(max), max.max(min));
     }
 
@@ -207,8 +216,8 @@ impl SplitView {
             Axis::Horizontal => pos.x - self.rect.x,
             Axis::Vertical => pos.y - self.rect.y,
         };
-        let min = (self.min_first / total).clamp(0.0, 0.95);
-        let max = (1.0 - self.min_second / total).clamp(0.05, 1.0);
+        let min = ((self.min_first * self.scale) / total).clamp(0.0, 0.95);
+        let max = (1.0 - (self.min_second * self.scale) / total).clamp(0.05, 1.0);
         let next = (along / total).clamp(min.min(max), max.max(min));
         self.ratio = next;
     }
@@ -271,6 +280,7 @@ impl Widget for SplitView {
         cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
+        self.scale = m.scale();
         let first_len = self.first_len();
         let total = self.along();
         let second_len = (total - first_len - DIVIDER).max(0.0);
@@ -349,6 +359,14 @@ impl Widget for SplitView {
                     }
                 }
             }
+            UiEvent::MouseLeave => {
+                if self.hover_divider {
+                    self.hover_divider = false;
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
+            }
             // **键盘调整**：焦点在分隔条上时，方向键改比例。
             //
             // 缺口：`SplitView` 之前**只能鼠标拖** —— 键盘用户完全无法调整两栏大小，
@@ -359,11 +377,12 @@ impl Widget for SplitView {
                 if *modifiers == y901_ui::Modifiers::default() =>
             {
                 use y901_ui::Key;
+                let current = self.current_ratio();
                 let target = match (self.axis, key) {
-                    (Axis::Horizontal, Key::Right) => Some(self.ratio + RATIO_STEP as f32),
-                    (Axis::Horizontal, Key::Left) => Some(self.ratio - RATIO_STEP as f32),
-                    (Axis::Vertical, Key::Down) => Some(self.ratio + RATIO_STEP as f32),
-                    (Axis::Vertical, Key::Up) => Some(self.ratio - RATIO_STEP as f32),
+                    (Axis::Horizontal, Key::Right) => Some(current + RATIO_STEP as f32),
+                    (Axis::Horizontal, Key::Left) => Some(current - RATIO_STEP as f32),
+                    (Axis::Vertical, Key::Down) => Some(current + RATIO_STEP as f32),
+                    (Axis::Vertical, Key::Up) => Some(current - RATIO_STEP as f32),
                     (_, Key::End) => Some(1.0),
                     (_, Key::Home) => Some(0.0),
                     _ => None,
@@ -371,9 +390,9 @@ impl Widget for SplitView {
                 let Some(target) = target else {
                     return EventResult::Ignored;
                 };
-                let before = self.ratio;
+                let before = self.current_ratio();
                 self.set_ratio(target);
-                if (self.ratio - before).abs() < 1e-6 {
+                if (self.current_ratio() - before).abs() < 1e-6 {
                     return EventResult::Ignored;
                 }
                 EventResult::Relayout
@@ -459,5 +478,400 @@ impl Widget for SplitView {
 
     fn padding(&self) -> Edges {
         Edges::ZERO
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use y901_ui::layout::LayoutCache;
+    use y901_ui::{Color, Modifiers, PointerCapture};
+
+    struct Metrics(f32);
+
+    impl TextMetrics for Metrics {
+        fn measure_text(&self, text: &str, _style: &y901_ui::TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 7.0, 14.0)
+        }
+
+        fn line_height(&self, _style: &y901_ui::TextStyle) -> f32 {
+            14.0
+        }
+
+        fn scale(&self) -> f32 {
+            self.0
+        }
+    }
+
+    struct Probe {
+        id: &'static str,
+        rect: Rect,
+    }
+
+    impl Probe {
+        fn new(id: &'static str) -> Self {
+            Self {
+                id,
+                rect: Rect::ZERO,
+            }
+        }
+    }
+
+    impl Widget for Probe {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn measure(
+            &mut self,
+            _m: &dyn TextMetrics,
+            c: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            c.constrain(c.max)
+        }
+
+        fn arrange(&mut self, rect: Rect, _m: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    fn split(axis: Axis) -> SplitView {
+        SplitView::new(
+            "split",
+            axis,
+            Box::new(Probe::new("first")),
+            Box::new(Probe::new("second")),
+        )
+        .min_sizes(120.0, 200.0)
+    }
+
+    fn arrange(view: &mut SplitView, rect: Rect, scale: f32) {
+        let mut cache = LayoutCache::new();
+        view.arrange(rect, &Metrics(scale), &mut cache);
+    }
+
+    fn pos(x: f32, y: f32) -> Pos {
+        Pos::new(x, y)
+    }
+
+    fn mouse_down(pos: Pos) -> UiEvent {
+        UiEvent::MouseDown {
+            pos,
+            button: y901_ui::MouseButton::Left,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    fn mouse_up(pos: Pos) -> UiEvent {
+        UiEvent::MouseUp {
+            pos,
+            button: y901_ui::MouseButton::Left,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    #[test]
+    fn horizontal_layout_respects_ratio_and_minimums() {
+        let mut view = split(Axis::Horizontal);
+        arrange(&mut view, Rect::new(0.0, 0.0, 1000.0, 400.0), 1.0);
+        assert_eq!(view.kids[0].rect(), Rect::new(0.0, 0.0, 280.0, 400.0));
+        assert_eq!(view.kids[1].rect(), Rect::new(281.0, 0.0, 719.0, 400.0));
+        assert!((view.current_ratio() - 0.28).abs() < 1e-6);
+
+        arrange(&mut view, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0);
+        assert_eq!(
+            view.kids[0].rect().w,
+            120.0,
+            "愿望宽度 112 小于第一栏最小宽 120，必须夹到 120"
+        );
+        assert_eq!(view.kids[1].rect().w, 279.0);
+        assert!((view.current_ratio() - 0.3).abs() < 1e-6);
+
+        let mut tiny = SplitView::new(
+            "tiny",
+            Axis::Horizontal,
+            Box::new(Probe::new("a")),
+            Box::new(Probe::new("b")),
+        )
+        .min_sizes(120.0, 200.0);
+        arrange(&mut tiny, Rect::new(0.0, 0.0, 300.0, 100.0), 1.0);
+        assert!(tiny.kids[0].rect().w >= 120.0);
+        assert!(tiny.kids[1].rect().w >= 0.0);
+    }
+
+    #[test]
+    fn vertical_layout_and_scaled_minimums_use_physical_pixels() {
+        let mut view = split(Axis::Vertical);
+        arrange(&mut view, Rect::new(10.0, 20.0, 300.0, 600.0), 1.5);
+        let first = view.kids[0].rect();
+        let second = view.kids[1].rect();
+        assert_eq!(first, Rect::new(10.0, 20.0, 300.0, 180.0));
+        assert_eq!(second, Rect::new(10.0, 201.0, 300.0, 419.0));
+        assert_eq!(view.divider_orientation(), Axis::Horizontal);
+    }
+
+    #[test]
+    fn hover_clears_on_leave_without_cancelling_active_drag() {
+        let mut view = split(Axis::Horizontal);
+        arrange(&mut view, Rect::new(0.0, 0.0, 1000.0, 400.0), 1.0);
+        let on_divider = pos(view.divider_pos() + 0.5, 100.0);
+        let mut ctx = EventCtx::new(None, Size::new(1000.0, 400.0));
+
+        assert_eq!(
+            view.event(&mut ctx, &UiEvent::MouseMove { pos: on_divider }),
+            EventResult::Redraw
+        );
+        assert!(view.hover_divider);
+        assert_eq!(
+            view.event(&mut ctx, &UiEvent::MouseMove { pos: on_divider }),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            view.event(&mut ctx, &UiEvent::MouseLeave),
+            EventResult::Redraw
+        );
+        assert!(!view.hover_divider);
+
+        let _ = view.event(&mut ctx, &mouse_down(on_divider));
+        assert!(view.dragging);
+        assert_eq!(
+            view.event(&mut ctx, &UiEvent::MouseLeave),
+            EventResult::Ignored
+        );
+        let mut drag_ctx = EventCtx::new(None, Size::new(1000.0, 400.0));
+        assert_eq!(
+            view.event(
+                &mut drag_ctx,
+                &UiEvent::MouseMove {
+                    pos: pos(600.0, 100.0)
+                }
+            ),
+            EventResult::Relayout
+        );
+        assert!((view.current_ratio() - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn drag_updates_ratio_with_capture_and_respects_minimums() {
+        let mut view = split(Axis::Horizontal);
+        arrange(&mut view, Rect::new(0.0, 0.0, 1000.0, 400.0), 1.0);
+        let mut ctx = EventCtx::new(None, Size::new(1000.0, 400.0));
+        assert_eq!(
+            view.event(&mut ctx, &mouse_down(pos(283.0, 100.0))),
+            EventResult::Relayout
+        );
+        assert!(view.dragging);
+        assert_eq!(
+            ctx.pointer_capture,
+            Some(PointerCapture::Capture("split".to_string()))
+        );
+
+        let mut move_ctx = EventCtx::new(None, Size::new(1000.0, 400.0));
+        assert_eq!(
+            view.event(
+                &mut move_ctx,
+                &UiEvent::MouseMove {
+                    pos: pos(600.0, 100.0),
+                },
+            ),
+            EventResult::Relayout
+        );
+        assert!((view.current_ratio() - 0.6).abs() < 1e-5);
+
+        let mut far_left = EventCtx::new(None, Size::new(1000.0, 400.0));
+        view.event(
+            &mut far_left,
+            &UiEvent::MouseMove {
+                pos: pos(-100.0, 100.0),
+            },
+        );
+        assert!((view.current_ratio() - 0.12).abs() < 1e-5);
+        arrange(&mut view, Rect::new(0.0, 0.0, 1000.0, 400.0), 1.0);
+        assert_eq!(view.kids[0].rect().w, 120.0);
+
+        let mut far_right = EventCtx::new(None, Size::new(1000.0, 400.0));
+        view.event(
+            &mut far_right,
+            &UiEvent::MouseMove {
+                pos: pos(2000.0, 100.0),
+            },
+        );
+        assert!((view.current_ratio() - 0.799).abs() < 1e-5);
+        arrange(&mut view, Rect::new(0.0, 0.0, 1000.0, 400.0), 1.0);
+        assert_eq!(view.kids[1].rect().w, 200.0);
+
+        let mut up_ctx = EventCtx::new(None, Size::new(1000.0, 400.0));
+        assert_eq!(
+            view.event(&mut up_ctx, &mouse_up(pos(500.0, 100.0))),
+            EventResult::Handled
+        );
+        assert!(!view.dragging);
+        assert_eq!(up_ctx.pointer_capture, Some(PointerCapture::Release));
+    }
+
+    #[test]
+    fn pointer_capture_loss_stops_drag_and_hover_uses_scaled_slop() {
+        let mut view = split(Axis::Horizontal);
+        arrange(&mut view, Rect::new(0.0, 0.0, 1000.0, 400.0), 2.0);
+        let center = view.divider_pos();
+        assert!(view.on_divider(pos(center + 8.0, 100.0)));
+        assert!(!view.on_divider(pos(center + 9.0, 100.0)));
+
+        let mut hover_ctx = EventCtx::new(None, Size::new(1000.0, 400.0));
+        assert_eq!(
+            view.event(
+                &mut hover_ctx,
+                &UiEvent::MouseMove {
+                    pos: pos(center, 50.0),
+                },
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(view.cursor_at(pos(center, 50.0)), Cursor::ResizeHorizontal);
+
+        let mut down_ctx = EventCtx::new(None, Size::new(1000.0, 400.0));
+        view.event(&mut down_ctx, &mouse_down(pos(center, 50.0)));
+        assert!(view.dragging);
+        view.pointer_capture_lost();
+        assert!(!view.dragging);
+        let before = view.current_ratio();
+        let mut move_ctx = EventCtx::new(None, Size::new(1000.0, 400.0));
+        assert_eq!(
+            view.event(
+                &mut move_ctx,
+                &UiEvent::MouseMove {
+                    pos: pos(center + 100.0, 50.0),
+                },
+            ),
+            EventResult::Redraw
+        );
+        assert!((view.current_ratio() - before).abs() < 1e-6);
+    }
+
+    #[test]
+    fn keyboard_and_semantic_actions_adjust_ratio_and_clamp() {
+        let mut view = split(Axis::Horizontal);
+        arrange(&mut view, Rect::new(0.0, 0.0, 1000.0, 300.0), 1.0);
+        let key = |key| UiEvent::Key {
+            key,
+            modifiers: Modifiers::default(),
+        };
+        let mut ctx = EventCtx::new(None, Size::new(1000.0, 300.0));
+        assert_eq!(
+            view.event(&mut ctx, &key(y901_ui::Key::Right)),
+            EventResult::Relayout
+        );
+        assert!((view.current_ratio() - 0.30).abs() < 1e-5);
+        let mut ctx = EventCtx::new(None, Size::new(1000.0, 300.0));
+        assert_eq!(
+            view.event(&mut ctx, &key(y901_ui::Key::End)),
+            EventResult::Relayout
+        );
+        assert!((view.current_ratio() - 0.799).abs() < 1e-5);
+        let mut ctx = EventCtx::new(None, Size::new(1000.0, 300.0));
+        assert_eq!(
+            view.event(&mut ctx, &key(y901_ui::Key::Home)),
+            EventResult::Relayout
+        );
+        assert!((view.current_ratio() - 0.12).abs() < 1e-5);
+
+        let mut modified = EventCtx::new(None, Size::new(1000.0, 300.0));
+        assert_eq!(
+            view.event(
+                &mut modified,
+                &UiEvent::Key {
+                    key: y901_ui::Key::Right,
+                    modifiers: Modifiers {
+                        ctrl: true,
+                        ..Modifiers::default()
+                    },
+                },
+            ),
+            EventResult::Ignored
+        );
+
+        let mut action = EventCtx::new(None, Size::new(1000.0, 300.0));
+        assert_eq!(
+            view.event(
+                &mut action,
+                &UiEvent::Action {
+                    name: "set_ratio".to_string(),
+                    args: y901_ui::Json::obj().set("ratio", 0.5),
+                },
+            ),
+            EventResult::Relayout
+        );
+        assert!((view.current_ratio() - 0.5).abs() < 1e-5);
+        assert_eq!(action.focus_request.as_deref(), Some("split"));
+
+        let mut invalid = EventCtx::new(None, Size::new(1000.0, 300.0));
+        assert_eq!(
+            view.event(
+                &mut invalid,
+                &UiEvent::Action {
+                    name: "set_ratio".to_string(),
+                    args: y901_ui::Json::obj().set("ratio", f64::NAN),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            view.role(),
+            y901_ui::Role::SPLITTER,
+            "分隔条必须暴露 splitter 语义角色"
+        );
+    }
+
+    #[test]
+    fn divider_is_drawn_with_theme_color() {
+        struct Rec {
+            fills: Vec<(Rect, Color)>,
+        }
+        impl TextMetrics for Rec {
+            fn measure_text(&self, _: &str, _: &y901_ui::TextStyle) -> Size {
+                Size::ZERO
+            }
+            fn line_height(&self, _: &y901_ui::TextStyle) -> f32 {
+                0.0
+            }
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+        impl RenderCtx for Rec {
+            fn size(&self) -> Size {
+                Size::new(1000.0, 300.0)
+            }
+            fn fill_rect(&mut self, rect: Rect, color: Color) {
+                self.fills.push((rect, color));
+            }
+            fn stroke_rect(&mut self, _: Rect, _: Color, _: f32) {}
+            fn draw_text(&mut self, _: Pos, _: &str, _: &y901_ui::TextStyle) -> f32 {
+                0.0
+            }
+            fn push_clip(&mut self, _: Rect) {}
+            fn pop_clip(&mut self) {}
+        }
+
+        let mut view = split(Axis::Horizontal);
+        arrange(&mut view, Rect::new(0.0, 0.0, 1000.0, 300.0), 1.0);
+        let mut rec = Rec { fills: Vec::new() };
+        view.render(&mut rec);
+        assert_eq!(rec.fills.len(), 1);
+        let (rect, color) = rec.fills[0];
+        assert_eq!(rect, Rect::new(280.0, 0.0, DIVIDER, 300.0));
+        assert_eq!(
+            color,
+            y901_ui::Theme::DARK
+                .style(y901_ui::Role("split_view"), State::Normal)
+                .bg
+        );
     }
 }

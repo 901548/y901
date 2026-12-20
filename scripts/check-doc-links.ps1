@@ -226,8 +226,12 @@ foreach ($link in $allLinks) {
     if ($target -match '^[A-Za-z][A-Za-z0-9+.-]*:' -or $target.StartsWith('//')) {
         $selfCheck = Test-SelfRepoUrl -Target $target -SourceFile $link.File
         if ($selfCheck -is [pscustomobject]) {
-            $selfCheck.Line = $link.Line
-            $bad += $selfCheck
+            $bad += [pscustomobject]@{
+                File = $selfCheck.File
+                Line = $link.Line
+                Target = $selfCheck.Target
+                Kind = $selfCheck.Kind
+            }
         }
         continue
     }

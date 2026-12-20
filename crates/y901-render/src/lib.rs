@@ -33,7 +33,7 @@ mod test_fonts;
 pub mod atlas;
 /// 图集压力回归的共享阈值与 JSON 字段契约。
 pub mod atlas_pressure;
-/// Level 3 后端字体集成接口（T1；`#[doc(hidden)]`，不从 facade 导出）。
+// 模块自带 `//!` 文档；不要额外加 `///`，否则 intra-doc 链接会按 crate 根作用域解析。
 #[doc(hidden)]
 pub mod backend_font;
 /// 字体管理（加载、指标、字形缓存）。
@@ -61,7 +61,8 @@ mod supersample;
 pub mod text;
 
 pub use font::{
-    ascent_at_size, cell_metrics_for, physical_text_px, DirtyRect, FontEngine, GlyphInfo,
+    ascent_at_size, cell_metrics_for, decoration_width, physical_text_px, strike_through_y,
+    DirtyRect, FontEngine, GlyphInfo,
 };
 pub use font_engine::{
     debug_ascii, default_test_font_path, glyph_geometry, load_font, platform_fallback_paths,

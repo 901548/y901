@@ -24,6 +24,7 @@ Y901 是 retained-mode、跨平台、纯 Rust GUI 框架，目标是在不引入
 | `y901-ui` | `Widget`、`UiTree`、布局、事件、主题、动画、语义树 |
 | `y901-widgets` | 通用控件组合 |
 | `y901-render` | 软光栅器、GPU 场景录制、TTF、图集、文本引擎 |
+| `y901-a11y` | `Semantics` → AccessKit / 隐藏 ARIA 的无障碍映射 |
 | `y901-runtime` | `Host`、运行时、窗口会话、帧和字体契约 |
 | `y901-backend-win32` | Win32、D3D11、IME、DPI |
 | `y901-backend-x11` | X11、可选 EGL/GLES3、软件上屏 |
@@ -31,7 +32,8 @@ Y901 是 retained-mode、跨平台、纯 Rust GUI 框架，目标是在不引入
 | `y901-shell` | 平台选择和运行时组合 |
 | `y901-extras` | 可选的子系统扩展，当前包括终端 |
 
-AccessKit 映射位于独立可选 crate，由 `a11y` feature 启用。
+`y901-a11y` 由 `a11y` feature 启用；Windows UIA、Linux AT-SPI 与 Web 隐藏 ARIA
+镜像分别由对应平台后端接线。
 
 依赖方向必须保持单向：上层可以依赖下层，下层不得反向依赖控件或平台后端。
 `ARCHITECTURE_BLOCKS.md` 记录允许的依赖边。
@@ -43,6 +45,11 @@ AccessKit 映射位于独立可选 crate，由 `a11y` feature 启用。
 1. **Host**：持有业务状态，处理应用命令、idle、定时器和窗口会话事件。
 2. **UiTree**：持有控件树、布局缓存、焦点、弹层和语义快照。
 3. **Runtime**：把平台窗口、输入、帧调度和渲染后端接到同一事件循环。
+
+在 retained-mode 之上还提供实验性的声明式应用层 `y901::app`（`App`、`Cx`、
+`Element`、`AppHost`、`run_app`）。它负责消息、命令、任务与多窗口会话，但仍属于
+0.x 实验 API，不替代 `UiTree` 与 `Widget` 契约。详见
+[APP_LAYER.md](APP_LAYER.md) 与 [API_STABILITY.md](API_STABILITY.md)。
 
 入口：
 
@@ -103,6 +110,11 @@ runtime.run(Box::new(host), Box::new(build_tree), options)?;
 
 渲染后端不允许绕过 `RenderCtx` 直接读取控件状态。
 
+Win32 的 D3D11 初始化/设备丢失由 D3D 路径处理，WARP 属于 D3D 内部回退；CPU
+`SoftBackend` 只在显式配置或 `Y901_FORCE_SOFT` 时启用，不是 D3D 失败后的自动
+切换。X11 在 EGL/GLES3 初始化或提交失败后会回退到 CPU 软件上屏，并保持该回退，
+没有 GPU 重试状态机。
+
 ## 文本
 
 文本管线由 `TextLayoutEngine` 契约统一：
@@ -122,6 +134,16 @@ runtime.run(Box::new(host), Box::new(build_tree), options)?;
 
 `ProportionalEngine` 使用 rustybuzz、unicode-bidi、unicode-linebreak 和
 unicode-segmentation，按文本/样式/宽度/feature 缓存行盒。详见 `TEXT_PIPELINE.md`。
+
+字体资源与 face identity 由 `y901-render::backend_font` 提供（`FontResourceId`、
+`ResolvedFaceId`、`FaceSlot` 等），`GlyphKey` 使用解析后的 face identity，而不是
+把 fallback chain slot 混进 collection face index。`font_engine/fallback.rs` 提供
+私有的 grapheme 级 fallback resolver，并接入 shaped Soft/Win32 路径；
+私有 `DirectWriteFontLocator` 与 Linux `font_locator` 已接入 Win32/X11 自研引擎
+生产构造路径，只构建请求字族与 `FontPolicy` 回退字族的 catalog，失败时回退旧
+字体路径。`text/mapping.rs` 是 shaped 布局内部使用的私有 multi-fragment
+mapping/ownership 校验，不是公开 API，也不代表完整生产 fallback 已交付。详见
+[TEXT_PIPELINE.md](TEXT_PIPELINE.md)。
 
 ## 输入与命令
 
@@ -143,6 +165,9 @@ unicode-segmentation，按文本/样式/宽度/feature 缓存行盒。详见 `TE
 - Web 建立隐藏 ARIA 镜像。
 
 Web 镜像不复制敏感原生 input 的 `value`，只维护可访问角色、名字、状态和活动项。
+原生 AccessKit 出口已映射文本 selection/caret（`TextRun` +
+`SetTextSelection`）；Web 只读 ARIA 镜像不复制选区，选区由隐藏原生输入代理持有。
+真实 Windows Narrator、Linux Orca 与浏览器读屏器验收仍是 **NOT VERIFIED**。
 
 ## 平台后端
 
@@ -150,13 +175,20 @@ Web 镜像不复制敏感原生 input 的 `value`，只维护可访问角色、�
 - Linux：X11 协议、运行期加载 EGL/GLES3，失败时软件上屏。
 - Web：单 canvas、Pointer Events、隐藏 input IME、Canvas 2D 或 WebGL2。
 
+生产边界：Win32 文件对话框、原生通知、实时系统主题监听、完整触摸/笔/Raw Input
+尚未实现；X11 完整 XKB、死键/Compose 和 GPU 失败重试尚未实现；Win32/X11
+自研引擎已接入字体 locator，但系统字体热更新、完整 deterministic fallback、
+CFF OTC 和完整彩色字形仍未验收。系统主题当前是快照。
+
 macOS 和原生 Wayland 后端未实现；Wayland 通过 XWayland 运行。
 
 ## 零 C 约束
 
-发布依赖中不得出现 C/C++ 构建脚本、`-sys` 绑定或 harfbuzz/freetype/skia 绑定。
-字体解析、整形、断行和 bidi 全部使用纯 Rust crate。守卫测试为
-`crates/y901-shell/tests/no_c_deps.rs`。
+发布依赖中不得出现要求编译 C/C++ 源码的 build script 或未白名单的 `-sys` crate；
+harfbuzz-sys、freetype-sys、skia 等绑定同样禁止。`windows-sys` 等平台 ABI 绑定
+在白名单内，它们声明系统 API 但不编译 C 源码。字体解析、整形、断行和 bidi 全部
+使用纯 Rust crate。守卫测试为 `crates/y901-shell/tests/no_c_deps.rs`，当前结论与
+历史基线见 [ZERO_C_PROOF.md](ZERO_C_PROOF.md)。
 
 ## 已知限制
 
@@ -164,4 +196,6 @@ macOS 和原生 Wayland 后端未实现；Wayland 通过 XWayland 运行。
 - 彩色字形支持不完整。
 - 连字符断词、两端对齐和逐脚本穷尽的排版验证未完成。
 - Web 是 T3，真人读屏器、部分剪贴板权限和浏览器弹层仍有限制。
+- Win32 文件对话框/原生通知、X11 完整 XKB 与 GPU 重试、原生 Wayland 与
+  macOS 后端未实现；真实平台读屏器验收未完成。
 - API 仍是 0.x。

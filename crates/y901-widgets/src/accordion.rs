@@ -79,6 +79,9 @@ pub struct Accordion {
     active: usize,
     disabled: bool,
     focused: bool,
+    /// 焦点环是否可见（`:focus-visible`）：指针点击聚焦为 false，键盘/程序化
+    /// 聚焦为 true。
+    focus_visible: bool,
     hovered: Option<usize>,
     pressed: Option<usize>,
     rect: Rect,
@@ -109,6 +112,7 @@ impl Accordion {
             active,
             disabled: false,
             focused: false,
+            focus_visible: false,
             hovered: None,
             pressed: None,
             rect: Rect::ZERO,
@@ -733,10 +737,12 @@ impl Widget for Accordion {
                 EventResult::Ignored
             }
             UiEvent::Focus(focused) => {
-                if self.focused == *focused {
+                let visible = *focused && ctx.is_focus_visible();
+                if self.focused == *focused && self.focus_visible == visible {
                     EventResult::Ignored
                 } else {
                     self.focused = *focused;
+                    self.focus_visible = visible;
                     EventResult::Redraw
                 }
             }
@@ -821,9 +827,8 @@ impl Widget for Accordion {
             };
             let header_style = ctx.theme().style(Role::BUTTON, state);
             ctx.fill_rect(layout.header, header_style.bg);
-            if self.focused && self.active == index && !disabled {
-                let focus = ctx.theme().style(Role::BUTTON, State::Focused).fg;
-                ctx.stroke_round_rect(layout.header, focus, scale.max(1.0), 0.0);
+            if self.focused && self.focus_visible && self.active == index && !disabled {
+                crate::style::paint_focus_ring(ctx, layout.header, 0.0);
             }
             let cx = layout.header.x + HEADER_PAD_X * scale + CHEVRON * scale * 0.5;
             let cy = layout.header.y + (layout.header.h - CHEVRON * scale).max(0.0) * 0.5;
@@ -994,6 +999,7 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
     use y901_ui::layout::LayoutCache;
+    use y901_ui::Color;
 
     struct Metrics(f32);
 
@@ -1523,5 +1529,80 @@ mod tests {
             accordion.header_rect(2).expect("third header").y > second_header_y,
             "opening the second section must move later headers"
         );
+    }
+
+    #[test]
+    fn focus_ring_follows_focus_visibility() {
+        #[derive(Default)]
+        struct RingRecorder {
+            strokes: usize,
+        }
+
+        impl TextMetrics for RingRecorder {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 7.0, 14.0)
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        impl RenderCtx for RingRecorder {
+            fn size(&self) -> Size {
+                Size::new(300.0, 400.0)
+            }
+
+            fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {
+                self.strokes += 1;
+            }
+
+            fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+                text.chars().count() as f32 * 7.0
+            }
+
+            fn push_clip(&mut self, _rect: Rect) {}
+
+            fn pop_clip(&mut self) {}
+        }
+
+        let mut accordion = Accordion::new("a", sections());
+        arrange(&mut accordion, 300.0, 1.0);
+
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 400.0));
+        ctx.focus_visible = false;
+        assert_eq!(
+            accordion.event(&mut ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        let mut rec = RingRecorder::default();
+        accordion.render(&mut rec);
+        assert_eq!(rec.strokes, 0, "指针点击聚焦不得画焦点环");
+
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 400.0));
+        ctx.focus_visible = true;
+        assert_eq!(
+            accordion.event(&mut ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw,
+            "同一控件再次聚焦、仅可见性变化也必须重绘"
+        );
+        let mut rec = RingRecorder::default();
+        accordion.render(&mut rec);
+        assert_eq!(rec.strokes, 1, "键盘/程序化聚焦必须画焦点环");
+
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 400.0));
+        assert_eq!(
+            accordion.event(&mut ctx, &UiEvent::Focus(false)),
+            EventResult::Redraw
+        );
+        let mut rec = RingRecorder::default();
+        accordion.render(&mut rec);
+        assert_eq!(rec.strokes, 0, "失焦后焦点环必须消失");
     }
 }
