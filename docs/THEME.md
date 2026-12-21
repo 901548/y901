@@ -1,7 +1,8 @@
 # 主题系统指南（THEME）
 
 > 事实基线：workspace `0.15.0` 为**已发布**（crates.io `0.15.0`）。本文描述 `y901-ui::theme` 与运行时/后端的主题接线；
-> `y901::app` 为实验性 v1。平台主题读取均为**快照**，不是实时监听。
+> `y901::app` 为实验性 v1。`system_theme()` 仍是**一次性快照**；需要实时跟随系统时使用
+> `Options::theme_mode(ThemeMode::System)`（post-0.15.0 实验性，见 §3.3）。
 
 主题把颜色、圆角、边框、选区/光标色与设计令牌从控件实现中抽离，按
 `(Role, State)` 查固定表。主题是复制值（`Copy`），由后端持有并传给
@@ -119,16 +120,52 @@
 | Linux/X11 | `Y901_SYSTEM_THEME`（`dark`/`light`/`high-contrast`）优先，其次 `GTK_THEME`（如 `Adwaita:dark`、`HighContrast`） | 无法判定按浅色 |
 | Web/WASM | `prefers-color-scheme: dark` 与 `forced-colors: active` 媒体查询 | 无 `window`/查询不可用按浅色 |
 
-这些都是**一次性快照**：不注册 OS 回调，也不监听浏览器媒体查询变化。应用若
-需要跟随系统变化，应自行定时/按事件重新调用 `system_theme()` 并通过
-`Cx::set_theme` 或 `Host` 请求通道更新。
+这些都是 `system_theme()` 的一次性快照：不注册 OS 回调，也不监听浏览器媒体查询
+变化。手动调用适合“只在启动时取一次”或应用自定义的刷新策略；需要框架自动
+跟随系统时使用下一节的 opt-in 模式。
+
+### 3.3 实时跟随（opt-in）
+
+```rust
+use y901::ui::theme::ThemeMode;
+
+let options = y901::Options::new("App", 800, 600)
+    .theme_mode(ThemeMode::System);
+```
+
+`Options::theme_mode(ThemeMode::System)` 在 post-0.15.0 中提供以下语义：
+
+1. **启动**：后端读取当前系统快照并解析内置 `LIGHT` / `DARK` /
+   `HIGH_CONTRAST` 主题；
+2. **运行期**：平台检测到变化后自动解析并调用 `WindowBackend::set_theme`，
+   运行时随即 `invalidate_all()`；
+3. **通知**：应用若实现了 `Host::on_system_theme_changed`，会在主题成功应用后
+   收到新主题（默认空实现）；
+4. **优先级**：同一帧内 `Host::take_theme_request` 的显式请求优先于自动更新；
+   自动更新仍会被取走，避免下一帧反过来覆盖用户选择；
+5. **互斥**：`.theme(..)` 与 `.theme_mode(..)` 后写者生效。固定主题不会跟随
+   系统；`ThemeMode::Dark/Light/HighContrast` 是静态模式，只有 `System` 监听
+   平台变化。
+
+平台信号：
+
+| 平台 | 实时信号 | 说明 |
+|---|---|---|
+| Windows | `WM_SETTINGCHANGE`（`"ImmersiveColorSet"` / `"HighContrast"`）、`WM_SYSCOLORCHANGE`、`WM_THEMECHANGED` | 消息回调只置位；窗口主题阶段查询注册表与 `SPI_GETHIGHCONTRAST` 后决定是否切换 |
+| Linux/X11 | XSettings `Gtk/ThemeName` / `Net/ThemeName` | 与 DPI 相同的 1 秒轮询（`Y901_X11_THEME_POLL_MS` 可调）；`Y901_SYSTEM_THEME` / `GTK_THEME` 是显式覆盖，设置后不再跟随桌面变化 |
+| Web/WASM | `prefers-color-scheme` 与 `forced-colors` 的 `change` 事件 | 回调只置位；下一帧重新查询并解析 |
+
+**边界**：自动跟随只使用内置主题。自定义主题（品牌色、暗色变体等）不参与自动
+切换；应用可以监听平台事件后自行派生主题并通过 `Cx::set_theme` /
+`Host::take_theme_request` 更新。X11 的轮询是尽力而为：没有 XSettings manager
+（例如裸 Xvfb）时不会产生变化信号；第一次查询前的主题来自启动快照。
 
 ## 4. 启动与运行时切换
 
 ### 4.1 启动
 
 - `Options::theme(Option<Theme>)`：默认 `None`，平台层使用 `Theme::DARK`；
-- 想跟随系统可在启动前：
+- 想**只按启动时**的系统偏好选主题：
 
 ```rust
 use y901::ui::theme::{Theme, ThemeMode};
@@ -136,6 +173,9 @@ use y901::ui::theme::{Theme, ThemeMode};
 let theme = Theme::resolve(ThemeMode::System, y901::system_theme());
 let options = Options::new("App", 800, 600).theme(Some(theme));
 ```
+
+- 想**持续跟随**系统变化：`Options::new(..).theme_mode(ThemeMode::System)`，
+  不需要手动解析，也不要再用 `.theme(..)` 覆盖（后写者会关闭跟随）。
 
 ### 4.2 运行时
 
@@ -177,7 +217,8 @@ let options = Options::new("App", 800, 600).theme(Some(theme));
 
 ## 6. 已知限制
 
-- 无实时系统主题监听（Win32/Web/X11 均为快照）；
+- 实时跟随是 opt-in 且只覆盖内置主题；X11 依赖 1 秒 XSettings 轮询与桌面
+  设置管理器，Win32/Web 由窗口/浏览器事件驱动；
 - 无主题序列化/反序列化格式（主题是 Rust 值）；
 - 焦点环令牌已覆盖上述内建控件；其余令牌（间距/圆角/边框/阴影/控件度量/
   禁用不透明度）尚未统一覆盖所有内建控件；
@@ -190,13 +231,16 @@ let options = Options::new("App", 800, 600).theme(Some(theme));
 |---|---|
 | 槽位映射一致性、未知角色回退、重命名槽位 | `crates/y901-ui/src/theme.rs` `tests` |
 | Selected 派生、高对比可读性、`resolve` | `crates/y901-ui/src/theme.rs` |
-| 系统主题映射 | Win32 `runtime.rs`、X11 `lib.rs`、Web `lib.rs` 的 `system_theme*` 测试 |
+| 系统主题快照映射 | Win32 `runtime.rs`、X11 `lib.rs`、Web `lib.rs` 的 `system_theme*` 测试 |
+| 实时跟随门控与去重 | `y901-runtime` 的 `Options`/`frame_step` 测试；Win32 `system_theme_tests`、X11 XSettings 解析与轮询、Web 媒体查询测试 |
 | 应用层主题请求 | `crates/y901/src/app/tests.rs`（`set_theme` 不触发重建） |
 
 ```powershell
 cargo test -p y901-ui --lib theme
 cargo test -p y901-backend-win32 --lib system_theme
 cargo test -p y901-backend-x11 --lib system_theme
+cargo test -p y901-backend-web --lib system_theme
+cargo test -p y901-runtime --lib theme
 ```
 
 相关文档：[LAYOUT.md](LAYOUT.md)、[FRAMEWORK.md](FRAMEWORK.md)、

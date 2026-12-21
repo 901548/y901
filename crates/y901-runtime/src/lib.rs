@@ -299,6 +299,17 @@ pub trait Host {
         None
     }
 
+    /// 平台检测到系统主题偏好变化，运行时已自动应用新主题。
+    ///
+    /// 仅当窗口通过 [`Options::theme_mode`] 选择了
+    /// [`y901_ui::theme::ThemeMode::System`] 时才会调用。调用发生在
+    /// `WindowBackend::set_theme` 成功并使整树失效之后；宿主无需再次设置主题，
+    /// 但可以借此更新非绘制状态（例如自绘图标缓存或日志）。
+    ///
+    /// 默认空实现。手动 `.theme(..)` 固定主题、未启用系统跟随、平台没有
+    /// 可观察的主题变化信号时都不会调用。
+    fn on_system_theme_changed(&mut self, _theme: y901_ui::theme::Theme) {}
+
     /// 应用请求切换字体（族名 + 字号）。
     ///
     /// 返回：`Some(font)` = 请求切换；`None` = 无请求。
@@ -566,6 +577,11 @@ pub struct Options {
     /// [`Host::take_theme_request`] 约定的请求通道完成（`y901::app::Cx::set_theme`
     /// 会写入该请求，平台层在帧末应用）。
     theme: Option<y901_ui::theme::Theme>,
+    /// 启动主题模式；`Some(ThemeMode::System)` 同时启用平台系统主题跟随。
+    ///
+    /// 与 `theme` 互斥：`.theme(..)` 与 `.theme_mode(..)` 后写者生效，避免
+    /// “固定主题 + 跟随系统”同时存在时出现无法解释的覆盖顺序。
+    theme_mode: Option<y901_ui::theme::ThemeMode>,
     /// 字体（`None` = NSimSun / 16px）。
     font: Option<FontConfig>,
     /// borderless fullscreen（无边框全屏）。
@@ -680,8 +696,32 @@ impl Options {
     }
 
     /// 主题（`None` = 深色主题）。
+    ///
+    /// 与 [`Options::theme_mode`] 互斥，后写者生效：调用本方法会关闭系统主题跟随。
     pub fn theme(mut self, theme: Option<y901_ui::theme::Theme>) -> Self {
         self.theme = theme;
+        // 后写者生效：显式主题会关闭 `theme_mode`，不再跟随系统。
+        self.theme_mode = None;
+        self
+    }
+
+    /// 选择主题模式；`ThemeMode::System` 启用实时系统主题跟随。
+    ///
+    /// 这是 post-0.15.0 的实验性能力：
+    /// - 启动时按后端提供的系统快照解析主题；
+    /// - 运行期由后端监听系统变化（Win32 窗口消息、X11 XSettings 轮询、
+    ///   Web `prefers-color-scheme` / `forced-colors` 媒体查询），变化时自动
+    ///   解析并应用内置 `LIGHT` / `DARK` / `HIGH_CONTRAST` 主题；
+    /// - X11 的 `Y901_SYSTEM_THEME` / `GTK_THEME` 环境变量仍视为显式覆盖，
+    ///   设置后不随桌面设置变化（环境变量本身在进程内不可变）。
+    ///
+    /// 与 [`Options::theme`] 互斥，后写者生效。自定义主题不参与自动跟随；
+    /// 需要自定义配色时请自行监听平台事件并调用
+    /// [`Host::take_theme_request`]。
+    pub fn theme_mode(mut self, mode: y901_ui::theme::ThemeMode) -> Self {
+        self.theme_mode = Some(mode);
+        // 后写者生效：模式选择会清掉固定主题，保证语义唯一。
+        self.theme = None;
         self
     }
 
@@ -798,6 +838,30 @@ impl Options {
         self.theme.as_ref()
     }
 
+    /// 主题模式（`None` = 未显式选择模式）。
+    pub fn theme_mode_ref(&self) -> Option<y901_ui::theme::ThemeMode> {
+        self.theme_mode
+    }
+
+    /// 解析启动主题。
+    ///
+    /// 优先级：
+    /// 1. 显式 [`Options::theme`]；
+    /// 2. [`Options::theme_mode`]，用调用方提供的系统快照解析；
+    /// 3. `None`（后端使用自己的默认主题，当前为深色）。
+    ///
+    /// 平台后端在创建窗口时调用本方法，因此同样的规则适用于 Win32、X11 与
+    /// Web；单元测试可以直接注入 `SystemTheme` 验证映射，不依赖真实桌面。
+    pub fn resolved_theme(
+        &self,
+        system: y901_ui::theme::SystemTheme,
+    ) -> Option<y901_ui::theme::Theme> {
+        self.theme.or_else(|| {
+            self.theme_mode
+                .map(|mode| y901_ui::theme::Theme::resolve(mode, system))
+        })
+    }
+
     /// 字体（`None` = 默认字体）。
     pub fn font_ref(&self) -> Option<&FontConfig> {
         self.font.as_ref()
@@ -843,6 +907,7 @@ impl Default for Options {
             width: 1200,
             height: 800,
             theme: None,
+            theme_mode: None,
             font: None,
             fullscreen: false,
             native_popups: false,
@@ -1461,5 +1526,58 @@ mod tests {
         host.on_snapshot(&[1, 2, 3, 4], 1, 1);
         assert_eq!(host.pixels, 4);
         assert_eq!(host.size, (1, 1));
+    }
+
+    #[test]
+    fn theme_mode_is_last_call_wins_and_resolves_system_snapshot() {
+        use y901_ui::theme::{SystemTheme, Theme, ThemeMode};
+
+        let system = Options::new("theme", 320, 200).theme_mode(ThemeMode::System);
+        assert_eq!(system.theme_ref(), None);
+        assert_eq!(system.theme_mode_ref(), Some(ThemeMode::System));
+        assert_eq!(
+            system.resolved_theme(SystemTheme::DARK),
+            Some(Theme::DARK),
+            "System 模式必须按注入的系统快照解析"
+        );
+        assert_eq!(
+            system.resolved_theme(SystemTheme::HIGH_CONTRAST),
+            Some(Theme::HIGH_CONTRAST),
+            "高对比必须优先于普通深色"
+        );
+
+        let fixed_then_mode = Options::new("theme", 320, 200)
+            .theme(Some(Theme::LIGHT))
+            .theme_mode(ThemeMode::Dark);
+        assert_eq!(
+            fixed_then_mode.theme_ref(),
+            None,
+            "后写的 theme_mode 必须清掉固定主题"
+        );
+        assert_eq!(
+            fixed_then_mode.resolved_theme(SystemTheme::LIGHT),
+            Some(Theme::DARK)
+        );
+
+        let mode_then_fixed = Options::new("theme", 320, 200)
+            .theme_mode(ThemeMode::System)
+            .theme(Some(Theme::LIGHT));
+        assert_eq!(
+            mode_then_fixed.theme_mode_ref(),
+            None,
+            "后写的显式主题必须关闭系统跟随"
+        );
+        assert_eq!(
+            mode_then_fixed.resolved_theme(SystemTheme::DARK),
+            Some(Theme::LIGHT),
+            "显式主题必须优先于系统快照"
+        );
+
+        let default = Options::new("theme", 320, 200);
+        assert_eq!(
+            default.resolved_theme(SystemTheme::DARK),
+            None,
+            "未选择主题时由后端使用默认值，不能伪造一个模式"
+        );
     }
 }

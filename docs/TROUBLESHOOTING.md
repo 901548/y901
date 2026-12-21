@@ -307,11 +307,24 @@ variable font instances are not supported in this stage
 
 ### 5.3 系统主题变化后没有自动跟随
 
-`system_theme()` 是**快照探测**：Windows 查注册表/高对比度状态，Linux X11 查
-环境变量，Web 查媒体查询，其它平台返回浅色。当前**没有实时主题监听**。
+先确认应用是否选择了实时模式：
 
-处理方式：在应用显式刷新/重建主题时重新调用 `system_theme()` 并解析
-`ThemeMode::System`；不要承诺系统切换后框架会自动触发重绘。
+```rust
+let options = y901::Options::new("App", 800, 600)
+    .theme_mode(y901::ui::theme::ThemeMode::System);
+```
+
+只有 `.theme_mode(ThemeMode::System)`（post-0.15.0 实验性）会注册/轮询系统信号：
+Windows 看 `WM_SETTINGCHANGE`/`WM_SYSCOLORCHANGE`/`WM_THEMECHANGED`，X11 每
+1 秒读 XSettings，Web 监听 `prefers-color-scheme` / `forced-colors` 的 `change`
+事件。`.theme(Some(..))` 与 `.theme_mode(..)` 是后写者生效；固定主题不会跟随。
+
+`system_theme()` 本身仍是**快照探测**：Windows 查注册表/高对比度状态，Linux X11
+查环境变量并尽力读取 XSettings 主题名，Web 查媒体查询。手动调用模式下，应用需在
+自己的刷新/重建时机重新调用 `system_theme()` 并解析 `ThemeMode::System`。
+
+X11 的 `Y901_SYSTEM_THEME` / `GTK_THEME` 是显式覆盖：设置后实时模式也不会跟随
+桌面设置变化。X11 没有 XSettings manager（例如裸 Xvfb）时也不会产生变化信号。
 
 ## 6. Web 构建、体积预算与 DevTools
 
@@ -415,9 +428,10 @@ MSRV 或为单个错误降低依赖要求。
   也不得重复注册。
 - 重建期间进行中的 IME composition 会被取消；需要稳定 IME 组合态的场景应评估
   是否继续使用 retained-mode。
-- 系统主题仍是快照。Win32 文件对话框与 Toast 通知已实现，但真实系统交互/显示
-  （Toast 需注册 AppUserModelID）仍属手工验收项。多窗口能力依赖后端会话支持；
-  Web 不支持桌面式多窗口会话。
+- `system_theme()` 仍是快照；实时跟随必须显式使用 `Options::theme_mode(
+  ThemeMode::System)`，且只覆盖内置主题。Win32 文件对话框与 Toast 通知已实现，
+  但真实系统交互/显示（Toast 需注册 AppUserModelID）仍属手工验收项。多窗口
+  能力依赖后端会话支持；Web 不支持桌面式多窗口会话。
 
 ## 9. 何时停止并报告
 

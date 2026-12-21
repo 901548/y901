@@ -203,7 +203,7 @@
 | 多窗口 `run_many` | 并行 | 并行 | 拒绝 | 未实现 |
 | 动态会话 | 支持 | 支持 | 明确 unsupported | 未实现 |
 | 窗口属性更新 | 支持 | 支持 | 非空更新 unsupported | 未实现 |
-| 系统主题 | 快照 | 快照 | 媒体查询快照 | 未实现 |
+| 系统主题 | 快照；`theme_mode(System)` 实时跟随 | 快照；`theme_mode(System)` 按 XSettings 轮询 | 媒体查询；`theme_mode(System)` 监听 change | 未实现 |
 | 原生弹层 | 实验性 | 源码有路径，真实 X11 未验收 | 无 | 未实现 |
 | 文件对话框 | Common Item Dialog（打开/保存/目录） | — | — | — |
 | 原生通知 | WinRT Toast（需注册 AUMID） | — | — | — |
@@ -218,6 +218,9 @@
   残余风险；真实输入法候选窗未验证。
 - Win32 Toast 真实显示需要已注册的 AppUserModelID；自动化测试只覆盖 WinRT 对象
   创建与 XML 生成，真实显示验收为 **NOT VERIFIED**。
+- 系统主题实时跟随是 opt-in：`Options::theme_mode(ThemeMode::System)`；X11 依赖
+  1 秒 XSettings 轮询与桌面设置管理器，环境变量 `Y901_SYSTEM_THEME` /
+  `GTK_THEME` 会固定主题、不随桌面变化。
 - X11 完整 XKB、X11 GPU 失败后重试、原生 Wayland 与 macOS 后端均未实现。
 - 所有真实硬件/GPU/输入法/读屏器验收状态见 [PLATFORMS.md](PLATFORMS.md)；本轮未做
   的项目均为 **NOT VERIFIED**。

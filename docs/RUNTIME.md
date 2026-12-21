@@ -217,11 +217,15 @@ Task          y901_runtime::task（TaskRuntime / TaskSpawner / JoinHandle）
 | 请求 | 当前消费路径 | 说明 |
 |---|---|---|
 | 主题 | runtime 每帧消费 `Host::take_theme_request` 并调用 `window.set_theme` | 平台通用；成功全树失效，失败只记日志 |
+| 系统主题跟随 | runtime 每帧调用 `WindowBackend::take_system_theme_update`（默认 `None`） | 仅 `Options::theme_mode(ThemeMode::System)` 窗口；与应用显式请求同帧时应用优先 |
 | 字体 | 启动期 `Options::font` 通用；运行期 `Host::take_font_request` 当前仅 Win32 `after_frame` 消费 | X11 `set_font` 不支持；Web 无对应运行期消费路径 |
 | 快照 | `Host::take_snapshot_request` / `on_snapshot` 契约存在；当前主要 Win32 路径消费与回传 | 不能当作所有后端统一的现成能力 |
 
-系统主题探测是快照（Win32 注册表/高对比度、X11 环境变量、Web 媒体查询），没有实时
-监听。`Cx::set_theme` 只写一次性请求，不触发重建或唤醒；没有 `Cx::set_font` API。
+`system_theme()` 探测仍是快照（Win32 注册表/高对比度、X11 环境变量与 XSettings
+主题名、Web 媒体查询）。显式选择 `Options::theme_mode(ThemeMode::System)` 后，
+后端才监听/轮询平台信号；成功应用时 runtime 全树失效并调用
+`Host::on_system_theme_changed`。`Cx::set_theme` 只写一次性请求，不触发重建或
+唤醒；没有 `Cx::set_font` API。
 
 ## 6. 错误边界与 panic 收尾
 
@@ -242,9 +246,11 @@ Task          y901_runtime::task（TaskRuntime / TaskSpawner / JoinHandle）
   （**NOT VERIFIED**）；原生 Wayland 未实现，只能经 XWayland 使用 X11 后端。
 - Web 当前浏览器、IME、WebGL2 上下文丢失恢复与读屏器本轮未验证
   （**NOT VERIFIED**）。
-- macOS 后端未实现；系统主题为快照；原生 AccessKit 已映射文本 selection/caret，
-  Web 只读 ARIA 镜像不复制选区；Win32 文件对话框与 WinRT Toast 通知已有自动化
-  配置测试，但真实交互/显示（Toast 需注册 AUMID）仍为手工验收项。
+- macOS 后端未实现；`system_theme()` 为快照，实时跟随是
+  `Options::theme_mode(ThemeMode::System)` 的 opt-in 能力且只覆盖内置主题；
+  原生 AccessKit 已映射文本 selection/caret，Web 只读 ARIA 镜像不复制选区；
+  Win32 文件对话框与 WinRT Toast 通知已有自动化配置测试，但真实交互/显示
+  （Toast 需注册 AUMID）仍为手工验收项。
 - 历史 `v0.14.0` 的设备、读屏器或手工验收证据不能冒充当前 `0.15.0` 候选版本的
   验收结果。
 

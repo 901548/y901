@@ -130,6 +130,8 @@ pub use y901_shell::create_runtime;
 
 /// 查询当前平台的系统主题偏好（深色 / 高对比度）。
 ///
+/// 本函数返回一次性快照；需要持续跟随系统变化时，使用
+/// [`runtime::Options::theme_mode`] 选择 `ThemeMode::System`（Win32/X11/Web，仅内置主题）。
 /// 与 [`ui::theme::Theme::resolve`] 组合即可得到具体主题；探测规则见
 /// `y901_shell::system_theme` 的文档。
 pub use y901_shell::system_theme;

@@ -38,7 +38,8 @@ Wayland 用户通过 XWayland 使用 T2 的 X11 后端；这不是原生 Wayland
   catalog，失败时回退旧的 `resolve_font_path` / `platform_fallback_paths` 路径。
   `Y901_FONT=legacy` 与未启用 `shaping` 的默认 D3D 路径保持 DirectWrite
   `TextEngine`。
-- 已知缺口：实时系统主题跟随（当前为快照）、完整触摸/笔/Raw Input 未实现；
+- 已知缺口：`system_theme()` 为快照；`Options::theme_mode(ThemeMode::System)` 可
+  opt-in 实时跟随窗口消息（只覆盖内置主题）；完整触摸/笔/Raw Input 未实现。
   文本 selection/caret 已通过共享 AccessKit 桥映射，但真实 Narrator/UIA 验收未在
   本轮重跑。
 

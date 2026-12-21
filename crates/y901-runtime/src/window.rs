@@ -435,6 +435,23 @@ pub trait WindowBackend {
     /// 切换主题。失败不影响后续帧，调用方只记录日志。
     fn set_theme(&mut self, theme: Theme) -> Result<(), String>;
 
+    /// 取走一次后端检测到的系统主题更新。
+    ///
+    /// 仅当窗口通过 `Options::theme_mode(ThemeMode::System)` 选择跟随系统时，
+    /// 后端才应返回 `Some(theme)`；其它情况必须返回 `None`。runtime 会在每一帧
+    /// 的主题阶段调用一次：
+    ///
+    /// - `Some(theme)`：调用 [`WindowBackend::set_theme`]，成功后
+    ///   `UiTree::invalidate_all()` 并通知 `Host::on_system_theme_changed`；
+    /// - 与 `Host::take_theme_request` 同帧出现时，应用显式请求优先，自动更新
+    ///   被丢弃（后端下一轮系统变化会重新产生）。
+    ///
+    /// 后端必须自行去重（与当前主题相同则返回 `None`），并且不得在这里渲染或
+    /// 访问 `UiTree`。默认实现返回 `None`，旧后端与测试替身无需修改。
+    fn take_system_theme_update(&mut self) -> Option<Theme> {
+        None
+    }
+
     /// 切换字体（可选能力）。
     ///
     /// X11 后端在启动时固定字体，返回 `Unsupported` 即可；

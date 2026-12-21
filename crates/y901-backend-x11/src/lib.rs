@@ -251,48 +251,104 @@ pub fn parse_system_theme(
     explicit: Option<&str>,
     gtk_theme: Option<&str>,
 ) -> y901_ui::theme::SystemTheme {
+    parse_system_theme_preference(explicit, gtk_theme).unwrap_or(y901_ui::theme::SystemTheme::LIGHT)
+}
+
+/// 解析环境变量里的显式主题偏好；无法判定时返回 `None`。
+///
+/// 与 [`parse_system_theme`] 的区别：本函数不把“没有配置”折叠成浅色，
+/// 供上层继续查询 XSettings。
+fn parse_system_theme_preference(
+    explicit: Option<&str>,
+    gtk_theme: Option<&str>,
+) -> Option<y901_ui::theme::SystemTheme> {
     let normalized = |value: &str| value.trim().to_ascii_lowercase().replace('_', "-");
     if let Some(value) = explicit {
         match normalized(value).as_str() {
             "dark" => {
-                return y901_ui::theme::SystemTheme {
+                return Some(y901_ui::theme::SystemTheme {
                     dark: true,
                     high_contrast: false,
-                }
+                })
             }
-            "light" => return y901_ui::theme::SystemTheme::LIGHT,
+            "light" => return Some(y901_ui::theme::SystemTheme::LIGHT),
             "high-contrast" | "highcontrast" | "hc" => {
-                return y901_ui::theme::SystemTheme {
+                return Some(y901_ui::theme::SystemTheme {
                     dark: false,
                     high_contrast: true,
-                }
+                })
             }
             _ => {}
         }
     }
-    let Some(gtk) = gtk_theme else {
-        return y901_ui::theme::SystemTheme::LIGHT;
-    };
+    let gtk = gtk_theme?;
     let gtk = normalized(gtk);
     let high_contrast = gtk.contains("highcontrast") || gtk.contains("high-contrast");
     let dark = gtk.contains("dark") || gtk.contains(":dark");
-    y901_ui::theme::SystemTheme {
+    Some(y901_ui::theme::SystemTheme {
         dark,
         high_contrast,
-    }
+    })
+}
+
+/// 把环境变量覆盖与 XSettings 主题名合并为一次启动/轮询用快照。
+///
+/// 优先级：`Y901_SYSTEM_THEME` / `GTK_THEME`（显式覆盖）> XSettings
+/// `Gtk/ThemeName` / `Net/ThemeName` > 浅色。
+#[cfg(unix)]
+pub(crate) fn system_theme_with_xsettings(
+    xsettings: Option<crate::window::XSettingsValues>,
+) -> y901_ui::theme::SystemTheme {
+    let explicit = std::env::var("Y901_SYSTEM_THEME").ok();
+    let gtk = std::env::var("GTK_THEME").ok();
+    merge_system_theme_preference(
+        explicit.as_deref(),
+        gtk.as_deref(),
+        xsettings.and_then(|values| values.system_theme()),
+    )
+}
+
+/// 纯函数版本：显式环境覆盖 > XSettings > 浅色。
+#[cfg(any(unix, test))]
+fn merge_system_theme_preference(
+    explicit: Option<&str>,
+    gtk_theme: Option<&str>,
+    xsettings_theme: Option<y901_ui::theme::SystemTheme>,
+) -> y901_ui::theme::SystemTheme {
+    parse_system_theme_preference(explicit, gtk_theme)
+        .or(xsettings_theme)
+        .unwrap_or(y901_ui::theme::SystemTheme::LIGHT)
 }
 
 /// 查询当前 Linux/X11 会话的主题偏好（尽力而为，规则见 [`parse_system_theme`]）。
 pub fn system_theme() -> y901_ui::theme::SystemTheme {
-    parse_system_theme(
-        std::env::var("Y901_SYSTEM_THEME").ok().as_deref(),
-        std::env::var("GTK_THEME").ok().as_deref(),
-    )
+    let explicit = std::env::var("Y901_SYSTEM_THEME").ok();
+    let gtk = std::env::var("GTK_THEME").ok();
+    if let Some(preference) = parse_system_theme_preference(explicit.as_deref(), gtk.as_deref()) {
+        return preference;
+    }
+    // 没有显式覆盖时读取 XSettings 主题名。这里只做一次短连接查询；
+    // 失败（无 DISPLAY / 无设置管理器 / 精简 Xvfb）静默退回浅色。
+    #[cfg(unix)]
+    {
+        if let Ok(display) = std::env::var("DISPLAY") {
+            if !display.is_empty() {
+                if let Ok(mut conn) = crate::conn::Connection::connect(&display) {
+                    if let Some(values) = crate::window::read_xsettings(&mut conn, 0) {
+                        if let Some(theme) = values.system_theme() {
+                            return theme;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    y901_ui::theme::SystemTheme::LIGHT
 }
 
 #[cfg(test)]
 mod system_theme_tests {
-    use super::parse_system_theme;
+    use super::{merge_system_theme_preference, parse_system_theme};
 
     #[test]
     fn explicit_override_wins() {
@@ -319,5 +375,43 @@ mod system_theme_tests {
         let theme = parse_system_theme(None, None);
         assert!(!theme.dark);
         assert!(!theme.high_contrast);
+    }
+
+    #[test]
+    fn xsettings_fills_in_when_environment_is_silent() {
+        assert_eq!(
+            merge_system_theme_preference(None, None, Some(y901_ui::theme::SystemTheme::DARK)),
+            y901_ui::theme::SystemTheme::DARK
+        );
+
+        assert_eq!(
+            merge_system_theme_preference(
+                None,
+                None,
+                Some(y901_ui::theme::SystemTheme {
+                    dark: false,
+                    high_contrast: true,
+                })
+            ),
+            y901_ui::theme::SystemTheme {
+                dark: false,
+                high_contrast: true,
+            }
+        );
+    }
+
+    #[test]
+    fn explicit_environment_beats_xsettings() {
+        let dark = y901_ui::theme::SystemTheme::DARK;
+        assert_eq!(
+            merge_system_theme_preference(Some("light"), None, Some(dark)),
+            y901_ui::theme::SystemTheme::LIGHT,
+            "Y901_SYSTEM_THEME 必须压过桌面设置"
+        );
+        assert_eq!(
+            merge_system_theme_preference(None, Some("Adwaita"), Some(dark)),
+            y901_ui::theme::SystemTheme::LIGHT,
+            "GTK_THEME 也是显式覆盖"
+        );
     }
 }

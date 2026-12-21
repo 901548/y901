@@ -170,8 +170,10 @@ still a separate manual verification step.
   diffing is not implemented. Async message wakeup, background tasks, `run_app_many`, and the
   dynamic `run_app_session` entry are available; multi-window state coordination remains
   application-owned. `Checkbox` and custom elements currently ignore `Element::flex`.
-- System theme probes are snapshots (no live OS listener). Win32 native file dialogs
-  and toast notifications are implemented (automated tests cover COM/WinRT setup and
+- `system_theme()` remains a snapshot probe; `Options::theme_mode(ThemeMode::System)`
+  opts into live following on Win32/X11/Web for built-in themes only (real desktop
+  switching remains a manual acceptance item). Win32 native file dialogs and toast
+  notifications are implemented (automated tests cover COM/WinRT setup and
   configuration; real interactive display requires a registered AppUserModelID and
   remains a manual acceptance item). Full XKB, X11 GPU-loss retry, CFF OTC and complete
   color-glyph support remain unimplemented. Production font locating is not fully wired

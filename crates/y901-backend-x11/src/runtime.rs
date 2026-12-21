@@ -352,11 +352,14 @@ fn create_configured_window(options: &Options) -> Result<ConfiguredWindow, Strin
     // 为什么先探再建窗：软后端要用**物理**尺寸分配缓冲、字形引擎要用**物理**字号；
     // 这两者都得在 `X11Window::create` 之前就定下来（它只接收已建好的 soft）。
     let mut double_click_window = None;
+    // 先只看环境变量覆盖；连上 X server 后再用 XSettings 主题名补全。
+    let mut system_theme = crate::system_theme_with_xsettings(None);
     let dpi_scale = match crate::conn::Connection::connect(&display) {
         Ok(mut conn) => {
             let info = conn.info().clone();
             let xsettings = crate::window::read_xsettings(&mut conn, 0);
             double_click_window = xsettings.and_then(|x| x.double_click_window());
+            system_theme = crate::system_theme_with_xsettings(xsettings);
             let xft_dpi = crate::window::read_xft_dpi(&mut conn, info.root);
             // 只是**查询**：没有 XRandR / 老版本 / 无活动输出都返回空，不影响旧路径。
             let outputs = conn.active_output_dpis().unwrap_or_default();
@@ -391,12 +394,15 @@ fn create_configured_window(options: &Options) -> Result<ConfiguredWindow, Strin
     // 字号同样要乘 `dpi_scale`：引擎按**物理像素**光栅化，逻辑字号由 UI 层消费。
     let font = options.font_ref().cloned().unwrap_or_default();
     let locator_cache = new_font_locator_cache();
+    // `theme_mode(System)` 的启动解析：显式主题优先，否则按上面的系统快照
+    // 解析 LIGHT / DARK / HIGH_CONTRAST。未选择主题时保持后端默认（深色）。
+    let startup_theme = options.resolved_theme(system_theme);
     let soft = build_soft(
         width as u32,
         height as u32,
         dpi_scale,
         &font,
-        options.theme_ref().cloned(),
+        startup_theme,
         &locator_cache,
         true,
     )?;
@@ -413,12 +419,13 @@ fn create_configured_window(options: &Options) -> Result<ConfiguredWindow, Strin
         options.window_attributes(),
         dpi_scale,
     )?;
+    window.set_theme_mode(options.theme_mode_ref());
 
     // 原生弹层需要独立表面的软光栅器；字体/主题/DPI 必须与主窗口一致，
     // 否则同一棵树在主窗口与弹层里会画成两种字号或两套配色。
     {
         let popup_font = font.clone();
-        let popup_theme = options.theme_ref().cloned();
+        let popup_theme = startup_theme;
         let popup_locator = locator_cache.clone();
         window.set_soft_factory(Box::new(move |w, h, scale| {
             build_soft(w, h, scale, &popup_font, popup_theme, &popup_locator, false)
@@ -430,7 +437,7 @@ fn create_configured_window(options: &Options) -> Result<ConfiguredWindow, Strin
     {
         let logical = configured_size;
         let font = font.clone();
-        let theme = options.theme_ref().cloned();
+        let theme = startup_theme;
         let rescale_locator = locator_cache.clone();
         window.set_rescale_factory(
             dpi_scale,

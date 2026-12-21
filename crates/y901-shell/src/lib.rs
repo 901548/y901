@@ -53,9 +53,14 @@ pub use y901_runtime::session::{
 ///
 /// 各平台的探测方式不同，且都是**尽力而为**：
 /// - Windows：`AppsUseLightTheme` 注册表值 + `SPI_GETHIGHCONTRAST`；
-/// - Linux/X11：`Y901_SYSTEM_THEME` / `GTK_THEME` 环境变量；
+/// - Linux/X11：`Y901_SYSTEM_THEME` / `GTK_THEME` 环境变量，未设置时尽力读取
+///   XSettings 主题名；
 /// - Web (wasm32)：`prefers-color-scheme` 与 `forced-colors` 媒体查询；
 /// - 其它平台：返回浅色、非高对比度。
+///
+/// 本函数返回一次性快照，不注册监听。需要持续跟随系统变化时，在
+/// [`Options`] 上使用 `theme_mode(y901_ui::theme::ThemeMode::System)`
+/// （post-0.15.0 实验性；Win32/X11/Web，仅内置主题）。
 ///
 /// 与 [`y901_ui::theme::Theme::resolve`] 组合可得到具体主题：
 ///

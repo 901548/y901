@@ -474,11 +474,23 @@ fn frame_step_inner<W: WindowBackend>(
     }
 
     // ---- 4. 主题 ----
-    if let Some(theme) = host.take_theme_request() {
+    // 应用显式请求优先；后端检测到的系统主题更新即使被覆盖也必须在本帧取走，
+    // 否则它会在下一帧反过来覆盖应用刚设置的主题。
+    let requested_theme = host.take_theme_request();
+    let automatic_theme = window.take_system_theme_update();
+    let (theme, from_system) = match (requested_theme, automatic_theme) {
+        (Some(theme), _) => (Some(theme), false),
+        (None, Some(theme)) => (Some(theme), true),
+        (None, None) => (None, false),
+    };
+    if let Some(theme) = theme {
         if let Err(err) = window.set_theme(theme) {
             eprintln!("[y901] 切换主题失败: {err}");
         } else {
             tree.invalidate_all();
+            if from_system {
+                host.on_system_theme_changed(theme);
+            }
         }
     }
 
@@ -2478,5 +2490,112 @@ mod window_event_tests {
             "窗口事件必须按顺序原样交给 Host::on_window_event"
         );
         assert_eq!(host.dispatched, 0, "窗口事件不得进入控件命中/冒泡模型");
+    }
+
+    #[test]
+    fn automatic_system_theme_update_is_applied_once_and_notifies_host() {
+        use super::frame_step;
+        use crate::window::{RenderOutcome, WindowBackend};
+        use crate::{Host, RawEvent};
+        use std::time::Duration;
+        use y901_ui::theme::Theme;
+        use y901_ui::{Command, Flex, UiTree};
+
+        struct ThemeWindow {
+            pending: Option<Theme>,
+            applied: Vec<Theme>,
+            taken: usize,
+        }
+
+        impl WindowBackend for ThemeWindow {
+            fn wait_events(&mut self, _wait_ms: u32) -> Option<Vec<RawEvent>> {
+                Some(Vec::new())
+            }
+
+            fn viewport(&self) -> (u32, u32) {
+                (320, 200)
+            }
+
+            fn relayout(&mut self, _tree: &mut UiTree) {}
+
+            fn render(&mut self, _tree: &mut UiTree) -> Result<RenderOutcome, String> {
+                Ok(RenderOutcome::Skipped)
+            }
+
+            fn set_theme(&mut self, theme: Theme) -> Result<(), String> {
+                self.applied.push(theme);
+                Ok(())
+            }
+
+            fn take_system_theme_update(&mut self) -> Option<Theme> {
+                self.taken += 1;
+                self.pending.take()
+            }
+        }
+
+        #[derive(Default)]
+        struct ThemeHost {
+            requested: Option<Theme>,
+            system_updates: Vec<Theme>,
+        }
+
+        impl Host for ThemeHost {
+            fn idle(&mut self, _tree: &mut UiTree) {}
+
+            fn command(&mut self, _tree: &mut UiTree, _cmd: Command) -> bool {
+                false
+            }
+
+            fn take_theme_request(&mut self) -> Option<Theme> {
+                self.requested.take()
+            }
+
+            fn on_system_theme_changed(&mut self, theme: Theme) {
+                self.system_updates.push(theme);
+            }
+        }
+
+        let mut window = ThemeWindow {
+            pending: Some(Theme::LIGHT),
+            applied: Vec::new(),
+            taken: 0,
+        };
+        let mut tree = UiTree::new(Box::new(Flex::column("theme-root")));
+        let mut host = ThemeHost::default();
+
+        frame_step(&mut window, &mut tree, &mut host, &[], Duration::ZERO)
+            .expect("system theme frame");
+
+        assert_eq!(window.taken, 1, "每帧恰好查询一次系统主题更新");
+        assert_eq!(
+            window.applied,
+            vec![Theme::LIGHT],
+            "自动更新必须通过 WindowBackend::set_theme 应用"
+        );
+        assert_eq!(
+            host.system_updates,
+            vec![Theme::LIGHT],
+            "成功应用后必须通知 Host::on_system_theme_changed"
+        );
+        assert!(tree.dirty().is_full(), "主题变化必须使整树失效");
+
+        // 应用显式请求与自动更新同帧时，显式请求优先；自动更新仍要取走，
+        // 防止下一帧反过来覆盖用户刚设置的主题。
+        window.pending = Some(Theme::LIGHT);
+        host.requested = Some(Theme::DARK);
+        frame_step(&mut window, &mut tree, &mut host, &[], Duration::ZERO)
+            .expect("explicit theme precedence frame");
+
+        assert_eq!(window.taken, 2);
+        assert_eq!(
+            window.applied,
+            vec![Theme::LIGHT, Theme::DARK],
+            "同帧冲突时应用显式请求优先"
+        );
+        assert_eq!(
+            host.system_updates,
+            vec![Theme::LIGHT],
+            "被显式请求覆盖的自动更新不得冒充已通知"
+        );
     }
 }

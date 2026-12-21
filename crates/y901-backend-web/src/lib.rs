@@ -117,6 +117,22 @@ pub fn system_theme() -> y901_ui::theme::SystemTheme {
     system_theme_from_queries(None, None)
 }
 
+/// 纯函数：把一次媒体查询快照映射成需要应用的主题更新。
+///
+/// 只有 `ThemeMode::System` 才跟随；与当前主题相同则返回 `None`，
+/// 避免媒体查询回调重复触发整树重绘。
+fn system_theme_update(
+    mode: Option<y901_ui::theme::ThemeMode>,
+    observed: y901_ui::theme::SystemTheme,
+    current: y901_ui::theme::Theme,
+) -> Option<y901_ui::theme::Theme> {
+    if mode != Some(y901_ui::theme::ThemeMode::System) {
+        return None;
+    }
+    let desired = y901_ui::theme::Theme::resolve(y901_ui::theme::ThemeMode::System, observed);
+    (desired != current).then_some(desired)
+}
+
 /// 光标 CSS 是否需要重写：值相同、且优先级已经是 `important` 时跳过。
 ///
 /// **为什么重要**：鼠标在同一个控件上移动时，`cursor_at` 的结果逐帧不变；
@@ -971,6 +987,18 @@ pub struct WasmState {
     pub gpu: Option<y901_render::GpuScene>,
     /// 上屏器。
     pub present: Present,
+    /// 主题模式；`Some(ThemeMode::System)` 时监听浏览器媒体查询变化。
+    ///
+    /// Web 的 `run` 默认不设置模式（保持深色默认）；通过
+    /// `PlatformRuntime::run(.., Options)` 传入 `.theme_mode(ThemeMode::System)`
+    /// 后，`install_listeners` 会为 `prefers-color-scheme` 与 `forced-colors`
+    /// 注册 `change` 监听器，帧循环按最新查询结果自动切换。
+    pub theme_mode: Option<y901_ui::theme::ThemeMode>,
+    /// 浏览器主题媒体查询变化的待处理标记。
+    ///
+    /// DOM 回调不直接借用整个 `WasmState`，只置位这个共享单元；下一帧
+    /// `WindowBackend::take_system_theme_update` 消费并重新查询。
+    pub theme_change_pending: Rc<std::cell::Cell<bool>>,
     /// UI 树（`run` 时注入）。
     pub tree: Option<UiTree>,
     /// 业务层 host（`run` 时注入）。
@@ -1151,6 +1179,10 @@ pub struct WasmWindow<'a> {
     pub fullscreen_error: &'a FullscreenErrorSlot,
     /// 当前 IME 绑定世代（与 DOM 监听器共享）。
     pub ime_epoch: &'a Cell<u64>,
+    /// 主题跟随模式；`Some(ThemeMode::System)` 时消费媒体查询变化标记。
+    pub theme_mode: Option<y901_ui::theme::ThemeMode>,
+    /// 浏览器主题媒体查询变化的共享待处理标记。
+    pub theme_change_pending: &'a Cell<bool>,
 }
 
 fn apply_web_window_attributes(attributes: y901_runtime::WindowAttributes) -> Result<(), String> {
@@ -1316,6 +1348,17 @@ impl WindowBackend for WasmWindow<'_> {
         Ok(())
     }
 
+    fn take_system_theme_update(&mut self) -> Option<y901_ui::theme::Theme> {
+        if self.theme_mode != Some(y901_ui::theme::ThemeMode::System) {
+            return None;
+        }
+        if !self.theme_change_pending.replace(false) {
+            return None;
+        }
+        let current = *self.soft.theme();
+        system_theme_update(self.theme_mode, system_theme(), current)
+    }
+
     /// 浏览器必须走真正的 Fullscreen API；默认 trait 实现的 `Ok(())` 是
     /// 给 mock / 旧后端的占位，不能让 Web 调用方误以为已经全屏。
     fn set_fullscreen(&mut self, on: bool) -> Result<(), String> {
@@ -1402,6 +1445,8 @@ impl WasmState {
             soft,
             gpu,
             present,
+            theme_mode: None,
+            theme_change_pending: Rc::new(std::cell::Cell::new(false)),
             tree: None,
             host: None,
             events: Rc::new(RefCell::new(VecDeque::new())),
@@ -2552,13 +2597,35 @@ impl WasmRuntime {
     /// 把 `host` 与建好的 `tree` 装进状态，准备出帧。
     ///
     /// 这里**只做装载**：rAF 循环的调度器留到下一次提交（见 `docs/WASM.md` S1-b 拆分）。
-    pub fn install(&mut self, host: Box<dyn Host>, mut tree: UiTree) -> Result<(), String> {
+    pub fn install(&mut self, host: Box<dyn Host>, tree: UiTree) -> Result<(), String> {
+        self.install_with_theme(host, tree, None, None)
+    }
+
+    /// 装载 host/tree，并应用启动主题与主题跟随模式。
+    ///
+    /// `theme` 为 `Options::resolved_theme(..)` 的结果；`None` 表示保留
+    /// `WasmState` 构造时的默认深色主题。
+    fn install_with_theme(
+        &mut self,
+        host: Box<dyn Host>,
+        mut tree: UiTree,
+        theme: Option<y901_ui::theme::Theme>,
+        theme_mode: Option<y901_ui::theme::ThemeMode>,
+    ) -> Result<(), String> {
         let mut state = self
             .state
             .try_borrow_mut()
             .map_err(|_| "WasmRuntime 状态被重入借用".to_string())?;
         if state.disposed {
             return Err("WasmRuntime 已销毁，不能重新 install".to_string());
+        }
+        state.theme_mode = theme_mode;
+        state.theme_change_pending.set(false);
+        if let Some(theme) = theme {
+            state.soft.set_theme(theme)?;
+            if let Some(gpu) = state.gpu.as_mut() {
+                gpu.set_theme(theme);
+            }
         }
         state.host = Some(host);
         // Web 的 Tab 出口交给浏览器顺序焦点：树内到边界必须 `Leave`，
@@ -2597,6 +2664,19 @@ impl WasmRuntime {
         build: Box<dyn FnOnce() -> UiTree>,
     ) -> Result<(), String> {
         self.install(host, build())?;
+        schedule_frame(Rc::clone(&self.state));
+        Ok(())
+    }
+
+    /// 与 [`WasmRuntime::run`] 相同，但接受已由 `Options` 解析的主题。
+    fn run_with_theme(
+        &mut self,
+        host: Box<dyn Host>,
+        build: Box<dyn FnOnce() -> UiTree>,
+        theme: Option<y901_ui::theme::Theme>,
+        theme_mode: Option<y901_ui::theme::ThemeMode>,
+    ) -> Result<(), String> {
+        self.install_with_theme(host, build(), theme, theme_mode)?;
         schedule_frame(Rc::clone(&self.state));
         Ok(())
     }
@@ -2766,6 +2846,8 @@ fn frame_once(
         ime_textarea,
         focus_sensitive,
         ime_epoch,
+        theme_mode,
+        theme_change_pending,
         ime_focus_id,
         ime_last_committed,
         pending_ime_edit,
@@ -2792,6 +2874,8 @@ fn frame_once(
         ime_textarea,
         focus_sensitive,
         ime_epoch,
+        theme_mode,
+        theme_change_pending,
         ime_focus_id,
         ime_last_committed,
         pending_ime_edit,
@@ -2815,6 +2899,8 @@ fn frame_once(
         events: &*events,
         fullscreen_error,
         ime_epoch: ime_epoch.as_ref(),
+        theme_mode: *theme_mode,
+        theme_change_pending: theme_change_pending.as_ref(),
     };
     let evs = window.wait_events(0).unwrap_or_default();
     let mut input = RawEventCounters::default();
@@ -4862,6 +4948,34 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         });
     }
 
+    // ---- 系统主题媒体查询（实时跟随）----
+    //
+    // 只有显式选择 `ThemeMode::System` 才注册监听器；回调只置位共享标记，
+    // 真正的 `matchMedia` 重查与主题解析在下一帧
+    // `WasmWindow::take_system_theme_update` 里完成（回调拿不到 `WasmState`）。
+    #[cfg(target_arch = "wasm32")]
+    if state.theme_mode == Some(y901_ui::theme::ThemeMode::System) {
+        if let Some(window) = bindings::global_window() {
+            for query_text in ["(prefers-color-scheme: dark)", "(forced-colors: active)"] {
+                let Some(query) = window.match_media(query_text) else {
+                    continue;
+                };
+                let pending = Rc::clone(&state.theme_change_pending);
+                let handler =
+                    Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| pending.set(true));
+                // `MediaQueryList` 继承 `EventTarget`；手写绑定没有声明继承关系，
+                // 这里按运行时真实对象做一次 unchecked 转换。
+                let target: bindings::EventTarget = query.unchecked_into();
+                target.add_event_listener("change", &handler);
+                listeners.push(Listener {
+                    target,
+                    kind: "change".to_string(),
+                    handler,
+                });
+            }
+        }
+    }
+
     // **首帧先同步一次尺寸**：HTML 里 canvas 属性是 800x600，而 CSS 尺寸可能不同。
     state.pending_resize.set(true);
     state.ime_input = ime_input;
@@ -4951,9 +5065,12 @@ impl y901_runtime::PlatformRuntime for WasmRuntime {
         &mut self,
         host: Box<dyn Host>,
         build: Box<dyn FnOnce() -> UiTree>,
-        _options: y901_runtime::Options,
+        options: y901_runtime::Options,
     ) -> Result<(), String> {
-        WasmRuntime::run(self, host, build)
+        // Web 目前只消费主题相关选项：启动主题与可选的系统跟随。
+        // 字体由显式 `font_registry` 注入，窗口尺寸由 canvas CSS 决定。
+        let theme = options.resolved_theme(system_theme());
+        WasmRuntime::run_with_theme(self, host, build, theme, options.theme_mode_ref())
     }
 
     /// 浏览器只有一个 page/canvas，不提供桌面式运行期多窗口会话。
@@ -6576,5 +6693,63 @@ mod window_attribute_tests {
         let error = apply_web_window_attributes(WindowAttributes::new().with_min_size(320, 200))
             .expect_err("Web 必须明确拒绝桌面窗口属性");
         assert!(error.contains("单 canvas"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod system_theme_tests {
+    use super::{system_theme_from_queries, system_theme_update};
+    use y901_ui::theme::{SystemTheme, Theme, ThemeMode};
+
+    #[test]
+    fn media_queries_map_to_system_theme_conservatively() {
+        assert_eq!(
+            system_theme_from_queries(None, None),
+            SystemTheme::LIGHT,
+            "查询不可用时必须退回浅色，不能假装深色"
+        );
+        assert_eq!(
+            system_theme_from_queries(Some(true), Some(false)),
+            SystemTheme::DARK
+        );
+        assert_eq!(
+            system_theme_from_queries(Some(false), Some(true)),
+            SystemTheme {
+                dark: false,
+                high_contrast: true,
+            },
+            "forced-colors 必须映射为高对比，而不是覆盖深浅色判断"
+        );
+    }
+
+    #[test]
+    fn theme_update_is_gated_and_deduplicated() {
+        assert_eq!(
+            system_theme_update(None, SystemTheme::LIGHT, Theme::DARK),
+            None,
+            "未选择模式不得自动切换"
+        );
+        assert_eq!(
+            system_theme_update(Some(ThemeMode::Light), SystemTheme::DARK, Theme::DARK),
+            None,
+            "固定模式不得响应媒体查询"
+        );
+        assert_eq!(
+            system_theme_update(Some(ThemeMode::System), SystemTheme::DARK, Theme::DARK),
+            None,
+            "相同主题不得重复触发 invalidate"
+        );
+        assert_eq!(
+            system_theme_update(Some(ThemeMode::System), SystemTheme::LIGHT, Theme::DARK),
+            Some(Theme::LIGHT)
+        );
+        assert_eq!(
+            system_theme_update(
+                Some(ThemeMode::System),
+                SystemTheme::HIGH_CONTRAST,
+                Theme::DARK
+            ),
+            Some(Theme::HIGH_CONTRAST)
+        );
     }
 }

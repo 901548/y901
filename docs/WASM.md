@@ -138,7 +138,8 @@ Web 端不会把原生 input 的 `value` 复制到镜像，避免敏感文本泄
   release 体积门禁替代。
 - 整屏动画仍受 CPU 软光栅限制。
 - 不支持在浏览器中 spawn 进程；`TerminalWidget::attach_shell` 会返回错误。
-- 系统主题只提供快照，不监听实时变化。
+- `system_theme()` 是媒体查询快照；`Options::theme_mode(ThemeMode::System)` 会监听
+  `prefers-color-scheme` 与 `forced-colors` 的 `change` 事件并自动跟随内置主题。
 
 ## 调试
 

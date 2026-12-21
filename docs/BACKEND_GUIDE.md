@@ -85,8 +85,10 @@ PlatformRuntime
 - D3D 设备丢失/重建由 D3D 后端执行 `rebuild` 与资源重传；`RenderOutcome::RetryScheduled`
   由运行时按退避继续尝试，超过后端阈值才返回错误。真实硬件设备丢失与跨物理显示器
   DPI 仍需专项验收（**NOT VERIFIED**）。
-- 系统主题探测是快照：注册表 `AppsUseLightTheme` 与 `SPI_GETHIGHCONTRAST`，没有
-  持续监听。
+- 系统主题快照来自注册表 `AppsUseLightTheme` 与 `SPI_GETHIGHCONTRAST`；
+  `Options::theme_mode(ThemeMode::System)` 额外处理 `WM_SETTINGCHANGE`
+  （`ImmersiveColorSet` / `HighContrast`）、`WM_SYSCOLORCHANGE` 与
+  `WM_THEMECHANGED`，在窗口主题阶段重新查询并去重。
 - IME 按窗口维护状态与世代，`WM_IME_*` 事件带 epoch，运行时丢弃迟到组字；
   DPI 处理 `WM_DPICHANGED` 并保留 pending 重试；剪贴板使用桌面接口；文件拖放使用
   `DragAcceptFiles` + `WM_DROPFILES`。
@@ -143,7 +145,9 @@ PlatformRuntime
   WebGL 初始化失败回退 Canvas2D；资源创建失败可保留 CPU+WebGL 纹理路径。
 - 已实现 `webglcontextlost` / `webglcontextrestored` 恢复状态机（阻止默认行为、
   计数、资源重建与整帧/纹理重传），但当前没有浏览器真人验收（**NOT VERIFIED**）。
-- 系统主题为 `prefers-color-scheme` / `forced-colors` 媒体查询快照。
+- `system_theme()` 为 `prefers-color-scheme` / `forced-colors` 媒体查询快照；
+  `Options::theme_mode(ThemeMode::System)` 监听二者 `change` 事件，下一帧重新查询
+  并自动跟随内置主题。
 - 不枚举系统字体，也不使用 CSS `FontFace` 匹配；只接受调用方显式提供的字体 bytes
   与可选 collection face index（`ExplicitFontRegistry`）。
 - 默认文本编辑由隐藏 `<input>` / `<textarea>` 代理承担，镜像只读；实验性
@@ -192,7 +196,7 @@ SoftBackend 是确定性几何/绘制参考实现；GPU 后端必须保持同一
 | 文件对话框 | Common Item Dialog（打开/保存/目录） | 暂不支持 | 暂不支持 |
 | 系统通知 | WinRT Toast（需注册 AUMID） | 暂不支持 | 暂不支持 |
 | 无障碍 | UIA（`ShowWindow` 前挂载、弹层独立根） | AT-SPI（主窗/弹层 root bounds 与 focus） | 隐藏 ARIA 镜像；可选实验可编辑镜像 |
-| 系统主题 | 注册表/高对比度快照 | 环境变量快照 | 媒体查询快照 |
+| 系统主题 | 注册表/高对比度快照；`theme_mode(System)` 窗口消息跟随 | 环境变量 + XSettings 快照；`theme_mode(System)` 轮询跟随 | 媒体查询快照；`theme_mode(System)` 监听 change |
 
 手势/指针统一经 `RawEvent` 与 `UiTree`；窗口失活或挂起时通过
 `pointer_capture_lost` 清理控件捕获状态。平台不得维护第二份焦点/语义事实源。
@@ -236,7 +240,9 @@ pwsh -NoProfile -File scripts/check-packaging.ps1
   Wayland 未实现，只能经 XWayland 使用 X11 后端。
 - Web 当前浏览器、WebGL2 上下文丢失、IME 与读屏器未验收（**NOT VERIFIED**）。
 - macOS 与原生 Wayland 后端未实现。
-- 系统主题、字体 locator 的启动/刷新范围与运行期字体切换均有上述能力边界。
+- 系统主题实时跟随需显式 `Options::theme_mode(ThemeMode::System)`，只覆盖内置
+  主题且 X11 依赖 XSettings 轮询；字体 locator 的启动/刷新范围与运行期字体切换
+  仍有上述能力边界。
 
 相关文档：[PLATFORMS.md](PLATFORMS.md)、[FEATURES.md](FEATURES.md)、
 [TEXT_PIPELINE.md](TEXT_PIPELINE.md)、[RENDERER.md](RENDERER.md)、

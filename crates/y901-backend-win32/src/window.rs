@@ -222,9 +222,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_POWERBROADCAST,
-    WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
-    WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW,
-    WS_THICKFRAME,
+    WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_THEMECHANGED, WNDCLASSEXW, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, MoveWindow, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
@@ -387,6 +387,10 @@ struct WindowShared {
     ///
     /// 为何不在 `wndproc` 里直接重建引擎：它是**自由函数**，拿不到 `Window`/`backend`/`tree`。
     pending_dpi: Option<u32>,
+    /// **系统主题变化待检查标记**：`wndproc` 在 `WM_SETTINGCHANGE`（外观相关）、
+    /// `WM_SYSCOLORCHANGE`、`WM_THEMECHANGED` 时置位；窗口的主题阶段消费。
+    /// 只做一次注册表/高对比度查询，不在消息回调里做重活。
+    theme_change_pending: bool,
     /// IME 组字状态。
     ///
     /// **必须每窗口一份**：它是输入法进程的**镜像**（正在组的那串字），
@@ -461,6 +465,7 @@ impl WindowShared {
             lifecycle: Arc::new(WindowLifecycle::new()),
             counted: false,
             pending_dpi: None,
+            theme_change_pending: false,
             queue: Vec::new(),
             size: (0, 0),
             need_full_redraw: false,
@@ -480,6 +485,54 @@ impl WindowShared {
             lifecycle_state: PlatformLifecycleState::new(),
         }
     }
+}
+
+/// 纯函数：把一次系统快照映射成需要应用的主题更新。
+///
+/// - 只有 `ThemeMode::System` 才跟随；固定模式返回 `None`。
+/// - 与当前主题一致时返回 `None`，避免重复 `set_theme` + 整树失效。
+fn system_theme_update(
+    mode: Option<y901_ui::theme::ThemeMode>,
+    observed: y901_ui::theme::SystemTheme,
+    current: y901_ui::theme::Theme,
+) -> Option<y901_ui::theme::Theme> {
+    if mode != Some(y901_ui::theme::ThemeMode::System) {
+        return None;
+    }
+    let desired = y901_ui::theme::Theme::resolve(y901_ui::theme::ThemeMode::System, observed);
+    (desired != current).then_some(desired)
+}
+
+/// 标记本窗口需要重新检查系统主题。
+fn note_theme_change(hwnd: HWND) {
+    with_shared(hwnd, (), |shared| shared.theme_change_pending = true);
+}
+
+/// `WM_SETTINGCHANGE` 的 `lParam` 是否可能描述外观/高对比度变化。
+///
+/// 只有 `ImmersiveColorSet`（Windows 10/11 深浅色切换）和 `HighContrast`
+/// 需要额外查询；未知设置项直接忽略，避免每次系统设置变化都读注册表。
+/// `lParam == 0` 表示“未指明具体设置”，按可能变化处理。
+///
+/// # Safety
+///
+/// `lParam` 必须为 0 或指向窗口消息生命周期内有效的 NUL 结尾 UTF-16 字符串。
+unsafe fn setting_change_affects_appearance(lparam: LPARAM) -> bool {
+    if lparam == 0 {
+        return true;
+    }
+    let ptr = lparam as *const u16;
+    let mut len = 0usize;
+    // 系统设置名都是短字符串；硬上限防止坏指针导致无界扫描。
+    while len < 64 && *ptr.add(len) != 0 {
+        len += 1;
+    }
+    if len >= 64 {
+        // 无法确认的异常长字符串：宁可多查一次，也不漏掉真实变化。
+        return true;
+    }
+    let name = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+    name.eq_ignore_ascii_case("ImmersiveColorSet") || name.eq_ignore_ascii_case("HighContrast")
 }
 
 /// `HWND` → 窗口共享状态。
@@ -2062,6 +2115,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = clear_ime_owner_if_source(hwnd, hwnd);
             0
         }
+        // **系统主题/高对比度变化**。Windows 没有单独的“深浅色切换”消息：
+        // - 10/11 的主题切换通过 `WM_SETTINGCHANGE` + `"ImmersiveColorSet"` 广播；
+        // - 高对比度/主题包变化还会发 `WM_SYSCOLORCHANGE` / `WM_THEMECHANGED`。
+        //
+        // 消息回调只置位；真正查询注册表/高对比度状态由窗口的主题阶段消费。
+        WM_SETTINGCHANGE => {
+            if unsafe { setting_change_affects_appearance(lparam) } {
+                note_theme_change(hwnd);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+            note_theme_change(hwnd);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         // **DPI 变化**（拖窗口到另一个显示器）。
         //
         // `wParam`：LOWORD = 新的水平 DPI，HIWORD = 新的垂直 DPI（Windows 实践中两者相等）。
@@ -2883,6 +2951,11 @@ pub struct Window {
     ime_focus_restore_pending: bool,
     /// 当前主题副本，供新建原生弹层时的离屏渲染器使用。
     popup_theme: y901_ui::theme::Theme,
+    /// 主题模式；`Some(ThemeMode::System)` 时消费系统主题变化并自动跟随。
+    ///
+    /// 固定主题或未选择模式的窗口保持 `None`，`take_system_theme_update`
+    /// 不查询系统，也不产生额外开销。
+    theme_mode: Option<y901_ui::theme::ThemeMode>,
     /// 当前**物理字号**字体副本，供新建原生弹层时的离屏渲染器使用。
     popup_font: y901_runtime::FontConfig,
     /// 本帧 Inspector overlay；仅桌面调试构建存在。
@@ -3129,9 +3202,10 @@ impl Window {
                 (rect.bottom - rect.top).max(1) as u32,
             );
 
+            // `theme_mode(System)` 在启动时也要按当前系统快照解析；显式主题
+            // 已由 `resolved_theme` 优先返回，后端不再重复做优先级判断。
             let theme = options
-                .theme_ref()
-                .cloned()
+                .resolved_theme(crate::system_theme())
                 .unwrap_or(y901_ui::theme::Theme::DARK);
             // **DPI 缩放（唯一注入点）**：`FontConfig.size` 是**逻辑像素**（用户在配置里填 16），
             // 而布局/绘制/字形引擎**全程物理像素**。因此在这里把它乘上设备缩放比。
@@ -3314,6 +3388,7 @@ impl Window {
                 last_ime_focus: None,
                 ime_focus_restore_pending: false,
                 popup_theme: theme,
+                theme_mode: options.theme_mode_ref(),
                 popup_font: font.clone(),
                 #[cfg(feature = "desktop-debug")]
                 inspector_overlay: None,
@@ -8832,6 +8907,20 @@ impl y901_runtime::window::WindowBackend for Window {
         Window::set_theme(self, theme)
     }
 
+    fn take_system_theme_update(&mut self) -> Option<y901_ui::theme::Theme> {
+        let mode = self.theme_mode?;
+        if mode != y901_ui::theme::ThemeMode::System {
+            return None;
+        }
+        let pending = self.with_live_shared(false, |shared| {
+            std::mem::take(&mut shared.theme_change_pending)
+        });
+        if !pending {
+            return None;
+        }
+        system_theme_update(Some(mode), crate::system_theme(), self.popup_theme)
+    }
+
     fn set_font(&mut self, font: &y901_runtime::FontConfig) -> Result<(), String> {
         Window::set_font(self, font)
     }
@@ -9322,6 +9411,99 @@ mod scale_from_dpi_tests {
     #[test]
     fn dpi_zero_falls_back_to_one() {
         assert_eq!(scale_from_dpi(0), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod system_theme_tests {
+    use super::{
+        setting_change_affects_appearance, system_theme_update, wndproc, Options, Window,
+        WM_SETTINGCHANGE, WM_SYSCOLORCHANGE,
+    };
+    use y901_runtime::window::WindowBackend;
+    use y901_ui::theme::{SystemTheme, Theme, ThemeMode};
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    #[test]
+    fn theme_update_is_gated_by_mode_and_deduplicated() {
+        let dark = Theme::DARK;
+        assert_eq!(
+            system_theme_update(None, SystemTheme::LIGHT, dark),
+            None,
+            "未选择模式时不得自动切换主题"
+        );
+        assert_eq!(
+            system_theme_update(Some(ThemeMode::Dark), SystemTheme::LIGHT, dark),
+            None,
+            "固定模式不得响应系统变化"
+        );
+        assert_eq!(
+            system_theme_update(Some(ThemeMode::System), SystemTheme::DARK, dark),
+            None,
+            "系统快照与当前主题相同时不得重复 invalidate"
+        );
+        assert_eq!(
+            system_theme_update(Some(ThemeMode::System), SystemTheme::LIGHT, dark),
+            Some(Theme::LIGHT)
+        );
+        assert_eq!(
+            system_theme_update(Some(ThemeMode::System), SystemTheme::HIGH_CONTRAST, dark),
+            Some(Theme::HIGH_CONTRAST),
+            "高对比必须优先于普通深浅色"
+        );
+    }
+
+    #[test]
+    fn setting_change_names_are_classified_conservatively() {
+        let immersive = wide("ImmersiveColorSet");
+        let high_contrast = wide("HighContrast");
+        let mouse = wide("Mouse");
+        assert!(unsafe { setting_change_affects_appearance(immersive.as_ptr() as isize) });
+        assert!(unsafe { setting_change_affects_appearance(high_contrast.as_ptr() as isize) });
+        assert!(
+            !unsafe { setting_change_affects_appearance(mouse.as_ptr() as isize) },
+            "无关系统设置不应触发注册表查询"
+        );
+        assert!(
+            unsafe { setting_change_affects_appearance(0) },
+            "lParam=0 表示未指明设置，必须保守检查"
+        );
+    }
+
+    #[test]
+    fn wm_setting_change_marks_pending_and_is_consumed_once() {
+        let options = Options::new("theme follow", 320, 200).theme_mode(ThemeMode::System);
+        let mut window = Window::create_forced_soft(&options).expect("forced-soft window");
+        let hwnd = window.hwnd();
+
+        let immersive = wide("ImmersiveColorSet");
+        let _ = unsafe { wndproc(hwnd, WM_SETTINGCHANGE, 0, immersive.as_ptr() as isize) };
+        assert!(
+            window.with_live_shared(false, |shared| shared.theme_change_pending),
+            "外观相关的 WM_SETTINGCHANGE 必须置位主题检查标记"
+        );
+        // 结果取决于测试机当前主题；这里只验证标记被恰好消费一次。
+        let _ = window.take_system_theme_update();
+        assert!(
+            !window.with_live_shared(false, |shared| shared.theme_change_pending),
+            "主题阶段必须取走标记，避免每帧重复查询"
+        );
+
+        let mouse = wide("Mouse");
+        let _ = unsafe { wndproc(hwnd, WM_SETTINGCHANGE, 0, mouse.as_ptr() as isize) };
+        assert!(
+            !window.with_live_shared(false, |shared| shared.theme_change_pending),
+            "无关设置不得触发主题检查"
+        );
+
+        let _ = unsafe { wndproc(hwnd, WM_SYSCOLORCHANGE, 0, 0) };
+        assert!(
+            window.with_live_shared(false, |shared| shared.theme_change_pending),
+            "WM_SYSCOLORCHANGE 必须无条件触发主题检查"
+        );
     }
 }
 

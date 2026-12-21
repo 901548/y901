@@ -25,7 +25,7 @@
 - [COMPONENT_CATALOG.md](COMPONENT_CATALOG.md)：控件目录与 feature 矩阵。
 - [TEXT_PIPELINE.md](TEXT_PIPELINE.md)：字体身份、shaping、断行、诊断与 mapping。
 - [TEXT_EDITING.md](TEXT_EDITING.md)：`TextBuffer`、光标、选区、IME 与编辑控件。
-- [THEME.md](THEME.md)：主题槽位、样式、tokens 与系统主题快照。
+- [THEME.md](THEME.md)：主题槽位、样式、tokens 与系统主题快照/实时跟随。
 - [I18N.md](I18N.md)：Unicode/Bidi、复杂脚本 shaping、fallback 与 i18n 边界。
 - [RESOURCES.md](RESOURCES.md)：图片/PNG、字体 bytes、WASM registry 与生命周期。
 - [RENDERER.md](RENDERER.md)：渲染契约、图元、合成差异、GPU 资源与恢复。

@@ -98,7 +98,9 @@ python -m http.server 8000 --directory www
 - Windows Narrator/UIA、Linux AT-SPI/Orca 与 Web 真人读屏器验收未在本次候选版本上重跑；
   旧证据只代表历史版本。原生 AccessKit 已映射文本 selection/caret，Web 只读 ARIA
   镜像不复制选区。
-- 系统主题探测目前为快照；Win32 文件对话框与 WinRT Toast 通知已实现（自动化测试
+- `system_theme()` 为快照；`Options::theme_mode(ThemeMode::System)` 支持
+  Win32/X11/Web 的 opt-in 实时跟随（仅内置主题，真实桌面切换仍未手工验收）；
+  Win32 文件对话框与 WinRT Toast 通知已实现（自动化测试
   覆盖 COM/WinRT 创建与配置；真实显示需要已注册的 AppUserModelID，仍为手工验收
   项）；完整 XKB、X11 GPU 失败重试、CFF OTC 与完整彩色字形尚未实现；生产字体定位
   尚未完整接入所有后端。

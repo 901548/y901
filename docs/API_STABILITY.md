@@ -103,7 +103,7 @@ Y901 采用 Rust/Cargo 生态的 `0.x` SemVer 约定：
 | 公开面 | 级别 | 状态 | 说明 |
 |---|---|---|---|
 | `y901::app`（`App`、`Cx`、`Element`、`AppHost` 及 `run_app*` 入口） | Level 1 | **Experimental** | 实验性声明式应用层。v1 能力已实现（消息、命令、任务、多窗口会话等），但**不承诺 1.0 API 稳定性**；首次随已发布的 `0.15.0` 提供，不在 `0.14.0` 中。部分 v1.3/v1.4 控件子集在 [APP_LAYER.md](APP_LAYER.md) 中另有实验性说明。 |
-| `y901::prelude`、`create_runtime` / `try_create_runtime`、`system_theme`、`Host` / `Options` / `WindowAttributes` | Level 1 | Stable（0.x 策略） | 应用启动与平台抽象入口保持兼容；平台支持边界仍以 [PLATFORMS.md](PLATFORMS.md) 为准。`system_theme` 是快照探测，无实时监听。 |
+| `y901::prelude`、`create_runtime` / `try_create_runtime`、`system_theme`、`Host` / `Options` / `WindowAttributes` | Level 1 | Stable（0.x 策略）；`Options::theme_mode` / `theme_mode_ref` / `resolved_theme` 为 **Experimental**（post-0.15.0 未发布） | 应用启动与平台抽象入口保持兼容；平台支持边界仍以 [PLATFORMS.md](PLATFORMS.md) 为准。`system_theme` 是快照探测；`Options::theme_mode(ThemeMode::System)` 提供 Win32/X11/Web 的 opt-in 实时跟随（只覆盖内置主题），`Options::resolved_theme` 负责启动主题的显式优先解析。`Host::on_system_theme_changed` 与 `WindowBackend::take_system_theme_update` 都是带默认实现的增量钩子。 |
 | `y901::file_dialog`（`FileDialog`、`FileDialogKind`、`FileFilter`、`FileDialogError`） | Level 1 | **Experimental**（当前仅 Windows；post-0.15.0 未发布） | 原生打开/保存/目录选择入口。Windows 使用 Common Item Dialog，自动处理 STA 与前台 owner；Linux/X11、Web 返回 `Unsupported`。同步模态调用必须从 UI 线程发起，真实系统对话框交互仍属手工验收项。 |
 | `y901::notification`（`Notification`、`NotificationError`） | Level 1 | **Experimental**（当前仅 Windows；post-0.15.0 未发布） | 系统通知入口。Windows 通过 WinRT `ToastGeneric` 发送，支持标题、正文与可选 AppUserModelID；Linux/X11、Web 返回 `Unsupported`。未打包桌面应用需注册 AUMID，真实通知显示仍属手工验收项。 |
 | `y901::widgets` 公开控件 | Level 1 | Stable（0.x 策略） | 通用控件行为矩阵是 Level 2 自定义控件的参考实现；`y901-widgets/shaping` 仅用于集成测试，不是生产运行时转发入口（见 [FEATURES.md](FEATURES.md)）。 |
@@ -145,7 +145,8 @@ Y901 采用 Rust/Cargo 生态的 `0.x` SemVer 约定：
   公开 API，A1/A2 已接入 shaping 路径，但完整生产 fallback 尚未完成。
 - 原生 AccessKit 已映射文本 selection/caret（`TextSelectionSemantics`、
   `UiEvent::SetTextSelection`、`TextRun`/`SetTextSelection`）；Web 只读 ARIA
-  镜像不复制选区。系统主题探测是快照，无实时监听。
+  镜像不复制选区。`system_theme()` 是快照；实时跟随需要显式
+  `Options::theme_mode(ThemeMode::System)`，只覆盖内置主题。
 - Win32 原生通知已实现（WinRT Toast；自动化测试覆盖对象创建与 XML 生成，真实
   显示需注册 AUMID 且仍为 **NOT VERIFIED**）；Win32 文件对话框已实现并有 COM
   配置自动化测试，但真实对话框交互仍为 **NOT VERIFIED**。字体 locator 已接入

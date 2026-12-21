@@ -52,10 +52,12 @@
   `Y901_FONT=legacy` 与未启用 `shaping` 的默认 Win32 D3D 路径仍使用
   DirectWrite `TextEngine`。
 - 原生 AccessKit 已映射文本 selection/caret（`TextRun`/`TextSelection`/
-  `SetTextSelection`）；Web 只读 ARIA 镜像不复制选区。系统主题为快照；X11
-  完整 XKB、X11 GPU 失败后重试、原生 Wayland 与 macOS 后端未实现。Win32 文件
-  对话框与 Toast 通知已完成 COM/WinRT 配置自动化测试，但真实交互/显示未在本轮
-  手工验收（桌面应用 Toast 需注册 AppUserModelID）。
+  `SetTextSelection`）；Web 只读 ARIA 镜像不复制选区。`system_theme()` 仍是
+  快照；`Options::theme_mode(ThemeMode::System)` 提供 Win32/X11/Web 的 opt-in
+  实时系统主题跟随（只覆盖内置主题）。X11 完整 XKB、X11 GPU 失败后重试、原生
+  Wayland 与 macOS 后端未实现。Win32 文件对话框与 Toast 通知已完成 COM/WinRT
+  配置自动化测试，但真实交互/显示未在本轮手工验收（桌面应用 Toast 需注册
+  AppUserModelID）。
 
 ## 平台状态
 

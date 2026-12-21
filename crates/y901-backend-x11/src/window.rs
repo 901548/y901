@@ -837,6 +837,14 @@ pub struct X11Window {
     rescale: Option<RescaleFactory>,
     /// 当前生效的缩放比（用于判断"是否真的变了"）。
     dpi_scale: f32,
+    /// 主题模式；`Some(ThemeMode::System)` 时按 XSettings 轮询系统主题。
+    ///
+    /// 固定主题或未选择模式时为 `None`，`wait_events` 不会产生任何主题查询。
+    theme_mode: Option<y901_ui::theme::ThemeMode>,
+    /// 最近一次轮询检测到的系统主题更新，等待运行时取走。
+    pending_theme_update: Option<Theme>,
+    /// 上次检查 XSettings 主题的时间（与 DPI 轮询分开，互不依赖）。
+    last_theme_check: std::time::Instant,
     /// 运行期缩放已替换 SoftBackend，但尚未清理 `UiTree` 的布局缓存。
     ///
     /// `refresh_scale_now` 在 X server 确认前拿不到 `UiTree`，因此只能先记账；
@@ -1252,6 +1260,14 @@ pub struct XSettingsValues {
     pub scaling_factor: Option<f32>,
     /// `Net/DoubleClickTime`（毫秒；0 或异常值视为未配置）。
     pub double_click_time_ms: Option<u32>,
+    /// `Gtk/ThemeName` / `Net/ThemeName` 是否表示深色主题。
+    ///
+    /// XSettings 没有标准的布尔“深色模式”键，桌面通常通过主题名表达
+    /// （`Adwaita:dark`、`Adwaita-dark`、`BreezeDark` 等）。这里在解析时
+    /// 就归一成布尔值，避免把主题名字符串带进长期状态。
+    pub theme_dark: Option<bool>,
+    /// 主题名是否表示高对比主题（`HighContrast` / `High-Contrast`）。
+    pub theme_high_contrast: Option<bool>,
 }
 
 impl XSettingsValues {
@@ -1282,6 +1298,17 @@ impl XSettingsValues {
         self.double_click_time_ms
             .filter(|ms| (1..=10_000).contains(ms))
             .map(|ms| Duration::from_millis(ms as u64))
+    }
+
+    /// 把 XSettings 主题名折算成系统主题；没有主题键时返回 `None`。
+    pub fn system_theme(&self) -> Option<y901_ui::theme::SystemTheme> {
+        if self.theme_dark.is_none() && self.theme_high_contrast.is_none() {
+            return None;
+        }
+        Some(y901_ui::theme::SystemTheme {
+            dark: self.theme_dark.unwrap_or(false),
+            high_contrast: self.theme_high_contrast.unwrap_or(false),
+        })
     }
 }
 
@@ -1322,6 +1349,8 @@ pub fn parse_xsettings(data: &[u8]) -> Option<XSettingsValues> {
         xft_dpi: None,
         scaling_factor: None,
         double_click_time_ms: None,
+        theme_dark: None,
+        theme_high_contrast: None,
     };
     let mut off = 12usize;
     for _ in 0..n {
@@ -1359,6 +1388,25 @@ pub fn parse_xsettings(data: &[u8]) -> Option<XSettingsValues> {
             }
             b"Net/DoubleClickTime" if kind == 0 => {
                 out.double_click_time_ms = Some(rd_u32(value_start)?);
+            }
+            b"Gtk/ThemeName" | b"Net/ThemeName" if kind == 1 => {
+                let len = rd_u32(value_start)? as usize;
+                let start = value_start + 4;
+                if let Some(bytes) = data.get(start..start + len) {
+                    if let Ok(value_name) = std::str::from_utf8(bytes) {
+                        let normalized = value_name.to_ascii_lowercase();
+                        let dark = normalized.contains("dark");
+                        let high_contrast = normalized.contains("highcontrast")
+                            || normalized.contains("high-contrast");
+                        // `Gtk/ThemeName` 是 GTK 应用的主设置；同一块里若同时
+                        // 出现 `Net/ThemeName`，优先保留 Gtk 键的解释。
+                        let prefer_gtk = name == b"Gtk/ThemeName";
+                        if prefer_gtk || out.theme_dark.is_none() {
+                            out.theme_dark = Some(dark);
+                            out.theme_high_contrast = Some(high_contrast);
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -1976,6 +2024,9 @@ impl X11Window {
             want_exit_fs: std::cell::Cell::new(false),
             rescale: None,
             dpi_scale: scale,
+            theme_mode: None,
+            pending_theme_update: None,
+            last_theme_check: std::time::Instant::now(),
             layout_cache_invalidation_pending: false,
             scale_error: None,
             state_uncertain: false,
@@ -2066,6 +2117,28 @@ impl X11Window {
     /// 到窗口内 Overlay（保证测试替身和旧调用点行为不变）。
     pub fn set_soft_factory(&mut self, factory: SoftFactory) {
         self.soft_factory = Some(factory);
+    }
+
+    /// 设置主题模式；`Some(ThemeMode::System)` 启用 XSettings 主题轮询。
+    ///
+    /// 由 runtime 在创建窗口后调用。启动主题已由 runtime 解析并注入
+    /// `SoftBackend`，这里只负责记录是否继续跟随桌面设置。
+    pub(crate) fn set_theme_mode(&mut self, mode: Option<y901_ui::theme::ThemeMode>) {
+        self.theme_mode = mode;
+        self.pending_theme_update = None;
+        // 启动解析刚刚发生过；推迟一个轮询周期，避免立刻重复查询。
+        self.last_theme_check = std::time::Instant::now();
+    }
+
+    /// 重新读取 XSettings 主题名并与当前主题比较。
+    ///
+    /// 只有 `ThemeMode::System` 窗口会走到这里（调用方负责节流）。返回
+    /// `Some(theme)` 表示需要切换；相同则返回 `None`，避免无意义的重绘。
+    fn refresh_theme_now(&mut self) -> Option<Theme> {
+        let xsettings = read_xsettings(&mut self.conn, 0);
+        let observed = crate::system_theme_with_xsettings(xsettings);
+        let desired = Theme::resolve(y901_ui::theme::ThemeMode::System, observed);
+        (desired != *self.soft.theme()).then_some(desired)
     }
 
     /// 当前原生弹层窗口 ID（诊断 / 真 X server 测试用）。
@@ -2382,12 +2455,15 @@ impl X11Window {
     ) -> Result<PopupSurfaceEntry, String> {
         let w = rect.w.round().clamp(1.0, u16::MAX as f32) as u32;
         let h = rect.h.round().clamp(1.0, u16::MAX as f32) as u32;
-        let soft = match self.soft_factory.as_mut() {
+        let mut soft = match self.soft_factory.as_mut() {
             Some(factory) => factory(w, h, self.dpi_scale)?,
             None => {
                 return Err("X11 后端未注入软光栅器配方（set_soft_factory）".to_string());
             }
         };
+        // 工厂捕获的是启动时的主题；运行期可能已跟随系统切换。新建表面必须
+        // 使用当前主题，否则同一个弹层栈会出现两套配色。
+        soft.set_theme(*self.soft.theme())?;
         let surface =
             NativePopupSurface::open(&self.display_name, id.to_string(), rect, origin, soft)?;
         let ime = match self.popup_ime_factory.as_mut() {
@@ -3378,7 +3454,13 @@ impl X11Window {
         }
 
         // X server 已确认 ConfigureWindow；从这里开始才提交本地状态。
+        // 重建配方捕获的是启动主题；先恢复当前主题再提交，避免一次 DPI
+        // 变化把已跟随系统的配色悄悄退回启动值。
+        let current_theme = *self.soft.theme();
         self.soft = soft;
+        if let Err(error) = self.soft.set_theme(current_theme) {
+            eprintln!("[y901] X11 缩放重建后恢复主题失败：{error}");
+        }
         self.dpi_scale = new_scale;
         // 缩放已提交（字体引擎与软后端都按新 scale 重建），此时才对外声明。
         self.pending_scale_event = Some(new_scale);
@@ -6124,6 +6206,21 @@ impl WindowBackend for X11Window {
                 resized = self.refresh_scale_now();
             }
         }
+        // **运行期主题跟随**：只在显式选择 `ThemeMode::System` 时有成本。
+        // XSettings 的值在设置管理器窗口的属性上，轮询比给陌生窗口选
+        // PropertyChangeMask 更简单可靠；默认 1 秒一次与 DPI 轮询同量级。
+        if self.theme_mode == Some(y901_ui::theme::ThemeMode::System) {
+            let interval = std::env::var("Y901_X11_THEME_POLL_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(1000);
+            if self.last_theme_check.elapsed().as_millis() as u64 >= interval {
+                self.last_theme_check = std::time::Instant::now();
+                if let Some(theme) = self.refresh_theme_now() {
+                    self.pending_theme_update = Some(theme);
+                }
+            }
+        }
         let mut raws = self.poll(wait_ms);
         if !early.is_empty() {
             early.extend(raws);
@@ -6232,6 +6329,13 @@ impl WindowBackend for X11Window {
             gpu.set_theme(theme);
         }
         Ok(())
+    }
+
+    fn take_system_theme_update(&mut self) -> Option<Theme> {
+        if self.theme_mode != Some(y901_ui::theme::ThemeMode::System) {
+            return None;
+        }
+        self.pending_theme_update.take()
     }
 
     /// 渲染前消费平台待办：关闭失焦的原生弹层、定位 IME、更新系统光标。
@@ -6741,6 +6845,34 @@ mod dpi_scale_tests {
         assert_eq!(v.double_click_time_ms, Some(500));
         assert_eq!(v.double_click_window(), Some(Duration::from_millis(500)));
         assert_eq!(v.scale(), Some(2.0));
+        assert_eq!(v.theme_dark, Some(false), "普通 Adwaita 主题必须归一为浅色");
+        assert_eq!(v.theme_high_contrast, Some(false));
+        assert_eq!(v.system_theme(), Some(y901_ui::theme::SystemTheme::LIGHT));
+    }
+
+    #[test]
+    fn xsettings_theme_names_fold_to_dark_and_high_contrast() {
+        let dark = parse_xsettings(&blob(&[string_entry("Gtk/ThemeName", "Adwaita:dark")]))
+            .expect("dark theme blob");
+        assert_eq!(dark.theme_dark, Some(true));
+        assert_eq!(dark.theme_high_contrast, Some(false));
+        assert_eq!(dark.system_theme(), Some(y901_ui::theme::SystemTheme::DARK));
+
+        let contrast = parse_xsettings(&blob(&[string_entry(
+            "Gtk/ThemeName",
+            "HighContrastInverse",
+        )]))
+        .expect("high contrast blob");
+        assert_eq!(contrast.theme_high_contrast, Some(true));
+        assert!(contrast.system_theme().expect("theme").high_contrast);
+
+        let net = parse_xsettings(&blob(&[string_entry("Net/ThemeName", "BreezeDark")]))
+            .expect("net theme blob");
+        assert_eq!(
+            net.theme_dark,
+            Some(true),
+            "未知桌面主题名也要按 dark 子串保守识别"
+        );
     }
 
     #[test]
@@ -6800,12 +6932,16 @@ mod dpi_scale_tests {
             xft_dpi: Some(144.0),
             scaling_factor: None,
             double_click_time_ms: None,
+            theme_dark: None,
+            theme_high_contrast: None,
         };
         assert_eq!(only_dpi.scale(), Some(1.5));
         let only_factor = XSettingsValues {
             xft_dpi: None,
             scaling_factor: Some(2.0),
             double_click_time_ms: None,
+            theme_dark: None,
+            theme_high_contrast: None,
         };
         assert_eq!(only_factor.scale(), Some(2.0));
         // 两者冲突时取 max：桌面只更新了一个值时不会把 2 倍读成 1 倍
@@ -6813,6 +6949,8 @@ mod dpi_scale_tests {
             xft_dpi: Some(96.0),
             scaling_factor: Some(2.0),
             double_click_time_ms: None,
+            theme_dark: None,
+            theme_high_contrast: None,
         };
         assert_eq!(conflict.scale(), Some(2.0));
         // 越界/NaN 全部忽略
@@ -6820,6 +6958,8 @@ mod dpi_scale_tests {
             xft_dpi: Some(f32::NAN),
             scaling_factor: Some(99.0),
             double_click_time_ms: None,
+            theme_dark: None,
+            theme_high_contrast: None,
         };
         assert_eq!(garbage.scale(), None);
     }
@@ -6834,6 +6974,8 @@ mod dpi_scale_tests {
             xft_dpi: Some(192.0),
             scaling_factor: None,
             double_click_time_ms: None,
+            theme_dark: None,
+            theme_high_contrast: None,
         };
         // XSettings(2.0) > Xft.dpi(1.5) > mm(1.0)
         assert_eq!(

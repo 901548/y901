@@ -135,9 +135,10 @@ fallback 尚未完成。未来 macOS 字体支持需要评估：
 
 ## 8. 平台服务、主题与分发（未来考察）
 
-- 系统主题：当前 `system_theme()` 只在 Windows/Linux/Web 提供快照探测；macOS
-  若实现，需要决定是首次快照还是实时外观变化通知，不能把“主题快照、无实时监听”
-  的全局限制误写成 macOS 已实现实时跟随。
+- 系统主题：当前 `system_theme()` 在 Windows/Linux/Web 提供快照探测，且这三个
+  平台已通过 `Options::theme_mode(ThemeMode::System)` 提供 opt-in 的内置主题
+  实时跟随；macOS 若实现，应同时接入快照与外观变化通知（例如 `NSAppearance`
+  通知），不能仅凭其它平台的实现宣称 macOS 已支持。
 - 原生菜单、文件对话框、通知、剪贴板、拖放、窗口恢复、显示配置变化与电源事件：
   需要逐项决定是否支持及失败降级方式；当前没有 macOS 实现。
 - 应用打包、签名、公证、App Sandbox、Gatekeeper 与架构分发（如 universal

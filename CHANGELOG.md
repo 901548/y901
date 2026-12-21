@@ -8,6 +8,14 @@ guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
 
 ### Added
 
+- **Opt-in live system theme following**: `Options::theme_mode(ThemeMode::System)`
+  resolves built-in `LIGHT` / `DARK` / `HIGH_CONTRAST` themes at startup and follows
+  later platform changes on Win32 (`WM_SETTINGCHANGE` / `WM_SYSCOLORCHANGE` /
+  `WM_THEMECHANGED`), X11 (XSettings polling) and Web (`prefers-color-scheme` /
+  `forced-colors` media-query events). Explicit `Host::take_theme_request` updates
+  win in the same frame, `.theme(..)` and `.theme_mode(..)` are last-call-wins, and
+  `Host::on_system_theme_changed` is a default no-op hook. `system_theme()` remains
+  a one-shot snapshot.
 - **Windows native file dialogs** (`y901::file_dialog`): open-file, save-file and
   folder-picker dialogs backed by the Common Item Dialog COM interfaces, with
   filters, multi-select, initial directory/name, default extension and overwrite
