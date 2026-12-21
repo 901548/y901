@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use y901_render::{soft::SoftBackend, GpuCanvas};
 use y901_runtime::render_stats::{BackendKind, RenderStats, StageId};
@@ -30,7 +30,7 @@ use crate::encode::{
     encode_change_property, encode_configure_window, encode_create_gc, encode_create_window,
     encode_map_window, ConfigureMask, CreateWindowArgs, GcMask, PropMode, ValueMask, WindowClass,
 };
-use crate::gpu::X11GpuBackend;
+use crate::gpu::{X11GpuBackend, X11GpuInitError};
 use crate::ime::{ImeClient, KeyOutcome};
 use crate::popup_surface::{NativePopupSurface, NativePopupSurfaceIdentity, PopupInput, PopupPoll};
 
@@ -39,6 +39,140 @@ use crate::X11Event;
 
 /// 焦点恢复是异步收口，不在事件热路径阻塞；失败后最多每 100ms 重试一次。
 const POPUP_FOCUS_RESTORE_RETRY_MS: u64 = 100;
+
+/// 一次连续 GPU 失败最多安排的退避重试次数。
+///
+/// 首次失败 + 3 次重试都允许恢复；第 4 次连续失败后保持 CPU 路径直到窗口重建，
+/// 避免驱动持续故障时反复创建 EGL 上下文和刷日志。
+const MAX_X11_GPU_RETRIES: u32 = 3;
+
+/// 首次 GPU 重试退避 250ms；CPU 已保底上屏，无需按 60fps 帧预算紧急重试。
+const X11_GPU_RETRY_BASE_MS: u64 = 250;
+
+fn x11_gpu_retry_delay(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(3);
+    Duration::from_millis(X11_GPU_RETRY_BASE_MS << shift)
+}
+
+fn cap_wait_for_gpu_retry(wait_ms: u32, retry_cap_ms: Option<u32>) -> u32 {
+    retry_cap_ms.map_or(wait_ms, |cap| wait_ms.min(cap))
+}
+
+/// 一次 GPU 失败后的恢复决策。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GpuRetryDecision {
+    /// 已安排下一次重试。
+    Scheduled { after: Duration, failures: u32 },
+    /// 连续失败达到上限，停止重试并保持 CPU 路径。
+    Exhausted { failures: u32 },
+    /// 已永久禁用，不再记录失败或安排重试。
+    Disabled,
+}
+
+/// X11 GPU 的有界退避状态机。
+#[derive(Debug, Default)]
+struct X11GpuRetryState {
+    consecutive_failures: u32,
+    retry_at: Option<Instant>,
+    retries_scheduled: u64,
+    successful_retries: u64,
+    permanently_disabled: bool,
+}
+
+impl X11GpuRetryState {
+    fn attempt_allowed(&self, now: Instant) -> bool {
+        !self.permanently_disabled && self.retry_at.is_none_or(|deadline| deadline <= now)
+    }
+
+    fn pending_due(&self, now: Instant) -> bool {
+        !self.permanently_disabled && self.retry_at.is_some_and(|deadline| deadline <= now)
+    }
+
+    fn wait_cap_ms(&self, now: Instant) -> Option<u32> {
+        let remaining = self.retry_at?.saturating_duration_since(now);
+        let millis = remaining
+            .as_nanos()
+            .saturating_add(999_999)
+            .saturating_div(1_000_000);
+        Some(millis.min(u32::MAX as u128) as u32)
+    }
+
+    fn record_failure(&mut self, now: Instant) -> GpuRetryDecision {
+        if self.permanently_disabled {
+            return GpuRetryDecision::Disabled;
+        }
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures <= MAX_X11_GPU_RETRIES {
+            let after = x11_gpu_retry_delay(self.consecutive_failures);
+            self.retry_at = Some(now + after);
+            self.retries_scheduled = self.retries_scheduled.saturating_add(1);
+            GpuRetryDecision::Scheduled {
+                after,
+                failures: self.consecutive_failures,
+            }
+        } else {
+            self.retry_at = None;
+            self.permanently_disabled = true;
+            GpuRetryDecision::Exhausted {
+                failures: self.consecutive_failures,
+            }
+        }
+    }
+
+    fn note_success(&mut self) {
+        if !self.permanently_disabled && self.consecutive_failures > 0 {
+            self.successful_retries = self.successful_retries.saturating_add(1);
+        }
+        self.consecutive_failures = 0;
+        self.retry_at = None;
+    }
+
+    fn disable(&mut self) {
+        self.permanently_disabled = true;
+        self.retry_at = None;
+    }
+}
+
+/// 跨 GPU 后端实例保留的恢复与帧统计状态。
+///
+/// GPU 重建会产生新的 EGL/GLES 后端实例，因此累计帧数必须留在窗口层，不能
+/// 直接读取新实例内部从零开始的计数器。
+#[derive(Debug, Default)]
+struct X11GpuRuntimeState {
+    retry: X11GpuRetryState,
+    frames_total: u64,
+    last_instances: u32,
+    last_batches: u32,
+}
+
+impl X11GpuRuntimeState {
+    fn attempt_allowed(&self, now: Instant) -> bool {
+        self.retry.attempt_allowed(now)
+    }
+
+    fn pending_retry_due(&self, now: Instant) -> bool {
+        self.retry.pending_due(now)
+    }
+
+    fn wait_cap_ms(&self, now: Instant) -> Option<u32> {
+        self.retry.wait_cap_ms(now)
+    }
+
+    fn record_failure(&mut self, now: Instant) -> GpuRetryDecision {
+        self.retry.record_failure(now)
+    }
+
+    fn record_submit_success(&mut self, instances: u32, batches: u32) {
+        self.frames_total = self.frames_total.saturating_add(1);
+        self.last_instances = instances;
+        self.last_batches = batches;
+        self.retry.note_success();
+    }
+
+    fn disable(&mut self) {
+        self.retry.disable();
+    }
+}
 
 /// 窗口状态查询需要的原子（`WM_STATE` 与 EWMH 最大化标记）。
 ///
@@ -688,15 +822,10 @@ pub struct X11Window {
     soft: SoftBackend,
     /// 可选 EGL/GLES3 场景后端；失败或 `Y901_FORCE_SOFT` 时为 `None`。
     gpu: Option<X11GpuBackend>,
-    /// 是否已尝试初始化 GPU；失败后不逐帧重试刷日志。
-    gpu_init_attempted: bool,
+    /// GPU 有界重试状态与跨后端重建保留的累计统计。
+    gpu_runtime: X11GpuRuntimeState,
     /// GPU 初始化/提交失败原因（诊断用；CPU 回退仍然可用）。
     gpu_error: Option<String>,
-    /// 成功提交的 GPU 帧总数；GPU 失败后仍保留，便于确认回退前跑了多少帧。
-    gpu_frames_total: u64,
-    /// 最近一次成功 GPU 帧的实例数/批次数。
-    gpu_last_instances: u32,
-    gpu_last_batches: u32,
     /// 上屏用的像素暂存（`Present` 要 `&mut self`，不能同时借用 `soft`）。
     frame: Vec<u8>,
     /// 当前帧的 Inspector overlay；仅桌面调试构建保存，主树渲染之后绘制。
@@ -2011,11 +2140,8 @@ impl X11Window {
             cursor_applied,
             soft,
             gpu: None,
-            gpu_init_attempted: false,
+            gpu_runtime: X11GpuRuntimeState::default(),
             gpu_error: None,
-            gpu_frames_total: 0,
-            gpu_last_instances: 0,
-            gpu_last_batches: 0,
             frame: Vec::new(),
             #[cfg(feature = "desktop-debug")]
             inspector_overlay: None,
@@ -3855,17 +3981,18 @@ impl X11Window {
         &mut self.soft
     }
 
-    /// 首帧懒初始化 EGL/GLES3；失败后固定回退 CPU，不逐帧重试。
+    /// 首帧懒初始化 EGL/GLES3；瞬态失败按有界退避重试，永久禁用配置直接回退 CPU。
     fn ensure_gpu(&mut self) -> bool {
         if self.gpu.is_some() {
             return true;
         }
-        if self.gpu_init_attempted {
+        let now = Instant::now();
+        if !self.gpu_runtime.attempt_allowed(now) {
             return false;
         }
-        self.gpu_init_attempted = true;
         if std::env::var_os("Y901_FORCE_SOFT").is_some() {
             eprintln!("[y901] X11 GPU 已禁用（Y901_FORCE_SOFT）");
+            self.gpu_runtime.disable();
             self.gpu_error = Some("Y901_FORCE_SOFT".to_string());
             return false;
         }
@@ -3888,15 +4015,41 @@ impl X11Window {
                     gpu.gl_vendor()
                 );
                 self.gpu = Some(gpu);
-                self.gpu_error = None;
                 true
             }
-            Err(error) => {
-                eprintln!("[y901] X11 GPU 不可用（{error}），回退 SoftBackend + MIT-SHM");
+            Err(X11GpuInitError::Permanent(error)) => {
+                eprintln!("[y901] X11 GPU 已永久禁用（{error}），使用 SoftBackend + MIT-SHM");
+                self.gpu_runtime.disable();
                 self.gpu_error = Some(error);
                 false
             }
+            Err(X11GpuInitError::Transient(error)) => {
+                self.record_gpu_failure("初始化", error);
+                false
+            }
         }
+    }
+
+    fn record_gpu_failure(&mut self, stage: &str, error: String) {
+        self.gpu = None;
+        let decision = self.gpu_runtime.record_failure(Instant::now());
+        match decision {
+            GpuRetryDecision::Scheduled { after, failures } => {
+                eprintln!(
+                    "[y901] X11 GPU {stage}失败（第 {failures}/{} 次：{error}），{after:?} 后重试；本帧回退 SoftBackend",
+                    MAX_X11_GPU_RETRIES + 1
+                );
+            }
+            GpuRetryDecision::Exhausted { failures } => {
+                eprintln!(
+                    "[y901] X11 GPU {stage}连续失败 {failures} 次（{error}），停止 GPU 重试并保持 SoftBackend"
+                );
+            }
+            GpuRetryDecision::Disabled => {
+                eprintln!("[y901] X11 GPU {stage}失败（{error}），当前固定使用 SoftBackend");
+            }
+        }
+        self.gpu_error = Some(error);
     }
 
     /// 当前是否正在使用 EGL/GLES3 实例化场景（诊断/测试用）。
@@ -3936,17 +4089,17 @@ impl X11Window {
 
     /// 已成功提交的 GPU 场景帧数。
     pub fn gpu_frames(&self) -> u64 {
-        self.gpu_frames_total
+        self.gpu_runtime.frames_total
     }
 
     /// 最近成功帧推进的实例数。
     pub fn gpu_instances(&self) -> u32 {
-        self.gpu_last_instances
+        self.gpu_runtime.last_instances
     }
 
     /// 最近成功帧的批次数。
     pub fn gpu_batches(&self) -> u32 {
-        self.gpu_last_batches
+        self.gpu_runtime.last_batches
     }
 
     // ---- 分阶段统计（A 阶段：X11）----
@@ -3960,6 +4113,12 @@ impl X11Window {
     /// 它只看返回的 `RenderOutcome`；而"该不该跳过"的判定留在这个函数里。
     /// 两条渲染路径都必须有这个守卫，否则空帧也会推一帧 PutImage。
     pub fn render_tree(&mut self, tree: &mut UiTree) -> Result<(), String> {
+        let gpu_retry_due =
+            self.gpu.is_none() && self.gpu_runtime.pending_retry_due(Instant::now());
+        self.render_tree_inner(tree, gpu_retry_due)
+    }
+
+    fn render_tree_inner(&mut self, tree: &mut UiTree, gpu_retry_due: bool) -> Result<(), String> {
         if self.terminated {
             return Err("窗口已终止，无法渲染".to_string());
         }
@@ -3974,7 +4133,13 @@ impl X11Window {
         // 因此必须在读取 dirty 形状之前完成。
         let mut popup_frame = native_popup_frame_for(tree);
         self.reconcile_pointer_capture_loss(tree, &mut popup_frame);
-        // 本帧的脏区形状要在 `invalidate_all()` 之前取 —— 之后就只剩"全窗"了。
+        // 退避到期时即使没有新的用户事件，也要主动重建脏区并尝试恢复 GPU；
+        // CPU 已上屏的帧保持不变，失败时本帧继续用 CPU 重绘。
+        if gpu_retry_due {
+            tree.invalidate_all();
+        }
+        // 除上面的 GPU 重试主动整窗标脏外，本帧脏区形状要在后续渲染路径
+        // `invalidate_all()` 之前取 —— 之后就只剩"全窗"了。
         //
         // `is_full()` 时 `rects()` 是空的（full 是一个**标志**，不是覆盖全窗的矩形），
         // 所以这里按"隐式一个整窗矩形"计 1，否则计数器会在每帧都报 0 虚报"没脏"。
@@ -4020,9 +4185,7 @@ impl X11Window {
                 Err(error) => {
                     // GPU 场景失败：本帧已经消费了树脏区与字形帧号，不能按旧脏区
                     // 局部重绘。丢弃 GPU 后端、整窗 CPU 重画并同帧上屏。
-                    eprintln!("[y901] X11 GPU 提交失败（{error}），本帧回退 SoftBackend");
-                    self.gpu_error = Some(error);
-                    self.gpu = None;
+                    self.record_gpu_failure("提交", error);
                     self.stats.discard();
                     tree.invalidate_all();
                 }
@@ -4085,9 +4248,8 @@ impl X11Window {
             .record_elapsed(StageId::PresentBlocking, times.present);
         self.stats
             .finish_gpu(times.atlas_bytes, pushed, times.instances, times.batches);
-        self.gpu_frames_total = gpu.frames();
-        self.gpu_last_instances = gpu.last_instances();
-        self.gpu_last_batches = gpu.last_batches();
+        self.gpu_runtime
+            .record_submit_success(times.instances, times.batches);
         self.gpu_error = None;
         self.gpu = Some(gpu);
         Ok(())
@@ -6023,9 +6185,7 @@ impl Presenter for X11Window {
                 .expect("gpu checked above")
                 .resize_surface(width as u32, height as u32);
             if let Err(error) = result {
-                eprintln!("[y901] X11 GPU surface resize 失败（{error}），回退 SoftBackend");
-                self.gpu_error = Some(error);
-                self.gpu = None;
+                self.record_gpu_failure("surface resize", error);
             }
         }
         Ok(())
@@ -6187,6 +6347,9 @@ impl WindowBackend for X11Window {
         if !early.is_empty() {
             wait_ms = 0;
         }
+        // GPU 退避到期必须打断空闲等待；CPU 已上屏，不需要返回 `RetryScheduled`，
+        // 但事件循环也不能睡过下一次恢复尝试。
+        wait_ms = cap_wait_for_gpu_retry(wait_ms, self.gpu_runtime.wait_cap_ms(Instant::now()));
         // 全屏下的 Esc：`translate`（`&self`）只能置标志，在这里（`&mut self`）执行切换。
         if self.want_exit_fs.replace(false) && self.fullscreen {
             if let Err(e) = self.set_fullscreen(false) {
@@ -6268,9 +6431,7 @@ impl WindowBackend for X11Window {
                 .expect("gpu checked above")
                 .resize_surface(w as u32, h as u32);
             if let Err(error) = result {
-                eprintln!("[y901] X11 GPU surface resize 失败（{error}），回退 SoftBackend");
-                self.gpu_error = Some(error);
-                self.gpu = None;
+                self.record_gpu_failure("surface resize", error);
             }
         }
         // MIT-SHM 段是**按尺寸**建的：尺寸一变，旧段就不能再用（`present` 会因
@@ -6291,9 +6452,12 @@ impl WindowBackend for X11Window {
 
     /// 脏区判定在 `render_tree` 内部（本层是唯一判定点）。
     fn render(&mut self, tree: &mut UiTree) -> Result<RenderOutcome, String> {
-        // 这里只生成 outcome；实际 skip 与 Present 在 `render_tree` 内。
-        let had_dirty = !tree.dirty().is_empty();
-        self.render_tree(tree)?;
+        // GPU 重试到期时即使树本来 clean，也会主动整窗标脏并重新提交。
+        // 这里只生成 outcome；实际 skip 与 Present 在 `render_tree_inner` 内。
+        let gpu_retry_due =
+            self.gpu.is_none() && self.gpu_runtime.pending_retry_due(Instant::now());
+        let had_dirty = gpu_retry_due || !tree.dirty().is_empty();
+        self.render_tree_inner(tree, gpu_retry_due)?;
         Ok(if had_dirty {
             RenderOutcome::Presented
         } else {
@@ -6675,6 +6839,173 @@ fn fullscreen_atoms(conn: &mut Connection, wid: u32, root: u32, add: bool) -> Re
         &ev,
     ))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod gpu_retry_tests {
+    use super::{
+        cap_wait_for_gpu_retry, x11_gpu_retry_delay, GpuRetryDecision, X11GpuRuntimeState,
+        MAX_X11_GPU_RETRIES,
+    };
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn gpu_retry_backoff_is_finite_and_exponential() {
+        assert_eq!(x11_gpu_retry_delay(0), Duration::from_millis(250));
+        assert_eq!(
+            [
+                x11_gpu_retry_delay(1),
+                x11_gpu_retry_delay(2),
+                x11_gpu_retry_delay(3),
+            ],
+            [
+                Duration::from_millis(250),
+                Duration::from_millis(500),
+                Duration::from_millis(1_000),
+            ]
+        );
+        assert_eq!(x11_gpu_retry_delay(4), Duration::from_millis(2_000));
+        assert_eq!(
+            x11_gpu_retry_delay(u32::MAX),
+            Duration::from_millis(2_000),
+            "退避必须封顶，不能随失败次数无限增长或溢出"
+        );
+    }
+
+    #[test]
+    fn gpu_retry_schedules_bounded_attempts_then_disables() {
+        let t0 = Instant::now();
+        let mut state = X11GpuRuntimeState::default();
+        assert!(state.attempt_allowed(t0));
+        assert!(!state.pending_retry_due(t0));
+        assert_eq!(state.wait_cap_ms(t0), None);
+
+        assert_eq!(
+            state.record_failure(t0),
+            GpuRetryDecision::Scheduled {
+                after: Duration::from_millis(250),
+                failures: 1,
+            }
+        );
+        assert_eq!(state.retry.retries_scheduled, 1);
+        assert!(!state.attempt_allowed(t0));
+        assert!(!state.attempt_allowed(t0 + Duration::from_millis(249)));
+        assert!(!state.pending_retry_due(t0 + Duration::from_millis(249)));
+        assert!(state.attempt_allowed(t0 + Duration::from_millis(250)));
+        assert!(state.pending_retry_due(t0 + Duration::from_millis(250)));
+
+        let t1 = t0 + Duration::from_millis(250);
+        assert_eq!(
+            state.record_failure(t1),
+            GpuRetryDecision::Scheduled {
+                after: Duration::from_millis(500),
+                failures: 2,
+            }
+        );
+        let t2 = t1 + Duration::from_millis(500);
+        assert_eq!(
+            state.record_failure(t2),
+            GpuRetryDecision::Scheduled {
+                after: Duration::from_millis(1_000),
+                failures: 3,
+            }
+        );
+        let t3 = t2 + Duration::from_millis(1_000);
+        assert_eq!(
+            state.record_failure(t3),
+            GpuRetryDecision::Exhausted { failures: 4 },
+            "首次失败 + 3 次重试后，第 4 次连续失败必须停止重试"
+        );
+        assert!(state.retry.permanently_disabled);
+        assert_eq!(state.retry.consecutive_failures, 4);
+        assert_eq!(state.retry.retries_scheduled, MAX_X11_GPU_RETRIES as u64);
+        assert!(!state.attempt_allowed(t3 + Duration::from_secs(1)));
+        assert!(!state.pending_retry_due(t3 + Duration::from_secs(1)));
+        assert_eq!(state.wait_cap_ms(t3), None);
+        assert_eq!(state.record_failure(t3), GpuRetryDecision::Disabled);
+    }
+
+    #[test]
+    fn gpu_retry_success_resets_failures_and_preserves_frame_totals() {
+        let t0 = Instant::now();
+        let mut state = X11GpuRuntimeState::default();
+        state.record_submit_success(12, 3);
+        assert_eq!(state.frames_total, 1);
+        assert_eq!(state.last_instances, 12);
+        assert_eq!(state.last_batches, 3);
+        assert_eq!(state.retry.successful_retries, 0);
+
+        assert_eq!(
+            state.record_failure(t0),
+            GpuRetryDecision::Scheduled {
+                after: Duration::from_millis(250),
+                failures: 1,
+            }
+        );
+        assert_eq!(
+            state.frames_total, 1,
+            "GPU 失败只能丢弃后端，不能抹掉之前已成功提交的累计帧数"
+        );
+        assert_eq!(
+            state.retry.consecutive_failures, 1,
+            "仅创建新后端、尚未成功提交帧时不能清零失败计数"
+        );
+
+        state.record_submit_success(7, 2);
+        assert_eq!(state.frames_total, 2, "重建后的成功帧必须继续累加");
+        assert_eq!(state.last_instances, 7);
+        assert_eq!(state.last_batches, 2);
+        assert_eq!(state.retry.consecutive_failures, 0);
+        assert_eq!(state.retry.successful_retries, 1);
+        assert_eq!(state.retry.retries_scheduled, 1);
+        assert!(state.attempt_allowed(t0 + Duration::from_secs(1)));
+        assert!(!state.pending_retry_due(t0 + Duration::from_secs(1)));
+
+        state.record_submit_success(5, 1);
+        assert_eq!(state.frames_total, 3);
+        assert_eq!(state.retry.successful_retries, 1);
+        assert_eq!(
+            state.record_failure(t0 + Duration::from_secs(1)),
+            GpuRetryDecision::Scheduled {
+                after: Duration::from_millis(250),
+                failures: 1,
+            },
+            "成功提交后再次故障应获得新的完整重试预算"
+        );
+    }
+
+    #[test]
+    fn permanent_gpu_disable_never_schedules_retry() {
+        let t0 = Instant::now();
+        let mut state = X11GpuRuntimeState::default();
+        state.record_submit_success(2, 1);
+        state.disable();
+
+        assert!(!state.attempt_allowed(t0));
+        assert!(!state.pending_retry_due(t0));
+        assert_eq!(state.wait_cap_ms(t0), None);
+        assert_eq!(state.record_failure(t0), GpuRetryDecision::Disabled);
+        assert_eq!(state.frames_total, 1);
+        assert_eq!(state.last_instances, 2);
+        assert_eq!(state.last_batches, 1);
+        assert_eq!(state.retry.retries_scheduled, 0);
+    }
+
+    #[test]
+    fn gpu_retry_wait_cap_is_finite_and_rounds_up_to_millis() {
+        let t0 = Instant::now();
+        let mut state = X11GpuRuntimeState::default();
+        state.record_failure(t0);
+
+        let cap = state.wait_cap_ms(t0);
+        assert_eq!(cap, Some(250));
+        assert_eq!(cap_wait_for_gpu_retry(100, cap), 100);
+        assert_eq!(cap_wait_for_gpu_retry(1_000, cap), 250);
+        assert_eq!(cap_wait_for_gpu_retry(100, Some(0)), 0);
+        assert_eq!(cap_wait_for_gpu_retry(100, None), 100);
+        assert_eq!(state.wait_cap_ms(t0 + Duration::from_millis(249)), Some(1));
+        assert_eq!(state.wait_cap_ms(t0 + Duration::from_millis(250)), Some(0));
+    }
 }
 
 #[cfg(test)]
@@ -7524,6 +7855,121 @@ mod runtime_scale_update_tests {
         assert!(window.state_uncertain_for_test());
         assert!(window.terminated);
         assert!(window.take_forced_close());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod gpu_retry_window_tests {
+    use super::{CreateArgs, X11Window};
+    use std::ffi::OsString;
+    use std::sync::{Mutex, MutexGuard};
+    use std::time::{Duration, Instant};
+    use y901_render::{cell_metrics_for, MyFontEngine};
+    use y901_runtime::window::{RenderOutcome, WindowBackend};
+    use y901_ui::layout::Flex;
+    use y901_ui::{Size, UiTree};
+
+    static FORCE_SOFT_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// 本测试只验证窗口层到期重绘，不初始化真实 EGL；在 WSL Mesa D3D12 上
+    /// 创建/销毁上下文会触发已知的退出阶段崩溃，因此强制 CPU 路径并恢复环境。
+    struct ForceSoftGuard {
+        previous: Option<OsString>,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl ForceSoftGuard {
+        fn enable() -> Self {
+            let lock = FORCE_SOFT_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let previous = std::env::var_os("Y901_FORCE_SOFT");
+            std::env::set_var("Y901_FORCE_SOFT", "1");
+            Self {
+                previous,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for ForceSoftGuard {
+        fn drop(&mut self) {
+            match self.previous.as_ref() {
+                Some(value) => std::env::set_var("Y901_FORCE_SOFT", value),
+                None => std::env::remove_var("Y901_FORCE_SOFT"),
+            }
+        }
+    }
+
+    fn require_display(test_name: &str) -> Option<String> {
+        match std::env::var("DISPLAY") {
+            Ok(display) if !display.is_empty() => Some(display),
+            _ => {
+                if std::env::var_os("CI").is_some() {
+                    panic!("{test_name} 需要 DISPLAY；CI 必须运行在 Xvfb 下");
+                }
+                eprintln!("[x11-test] 跳过 {test_name}：没有 DISPLAY");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn due_gpu_retry_forces_frame_when_tree_is_clean() {
+        let _force_soft = ForceSoftGuard::enable();
+        let Some(display) = require_display("due_gpu_retry_forces_frame_when_tree_is_clean") else {
+            return;
+        };
+        let (cell_w, cell_h) = cell_metrics_for(15.0);
+        let cell = Size::new(cell_w, cell_h);
+        let engine = MyFontEngine::new(crate::test_fonts::latin(), 15.0, cell).expect("字形引擎");
+        let mut window = X11Window::create(CreateArgs {
+            display: &display,
+            width: 240,
+            height: 160,
+            title: "gpu retry due",
+            soft: y901_render::soft::SoftBackend::new(240, 160, Box::new(engine), cell, None)
+                .expect("软光栅器"),
+            fullscreen: false,
+        })
+        .expect("建窗");
+
+        let mut tree = UiTree::new(Box::new(Flex::column("gpu-retry-root")));
+        window.relayout(&mut tree);
+        tree.render(window.soft_mut());
+        assert!(tree.dirty().is_empty(), "前提：先消费掉布局产生的脏区");
+
+        let not_due = Instant::now() + Duration::from_secs(60);
+        window.gpu = None;
+        window.gpu_runtime.retry.consecutive_failures = 1;
+        window.gpu_runtime.retry.retry_at = Some(not_due);
+        window.gpu_runtime.retry.permanently_disabled = false;
+
+        let outcome =
+            WindowBackend::render(&mut window, &mut tree).expect("未到期重试不得阻塞或报错");
+        assert_eq!(
+            outcome,
+            RenderOutcome::Skipped,
+            "退避未到期且树 clean 时应跳过，不得提前重建 GPU"
+        );
+        assert_eq!(window.gpu_runtime.retry.retry_at, Some(not_due));
+        assert!(!window.gpu_active());
+        assert!(tree.dirty().is_empty());
+
+        window.gpu_runtime.retry.retry_at = Some(Instant::now());
+        let outcome = WindowBackend::render(&mut window, &mut tree)
+            .expect("到期重试即使 GPU 再次失败也必须由 CPU 保底");
+        assert_eq!(outcome, RenderOutcome::Presented);
+        assert!(
+            tree.dirty().is_empty(),
+            "到期重试的整窗标脏必须被最终渲染消费"
+        );
+        assert!(
+            !window.gpu_runtime.pending_retry_due(Instant::now()),
+            "本次尝试后不能仍停留在旧的到期状态"
+        );
+        assert!(!window.gpu_active());
+        assert_eq!(window.gpu_error(), Some("Y901_FORCE_SOFT"));
     }
 }
 

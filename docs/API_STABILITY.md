@@ -152,8 +152,10 @@ Y901 采用 Rust/Cargo 生态的 `0.x` SemVer 约定：
   配置自动化测试，但真实对话框交互仍为 **NOT VERIFIED**。字体 locator 已接入
   Win32/X11 自研引擎生产构造路径，但系统字体热更新、完整 deterministic fallback
   与真实设备验收尚未完成。
-- Linux/X11 的 EGL/GLES 首帧初始化或提交失败后，窗口会固定回退 CPU 路径，不提供
-  自动恢复重试。
+- Linux/X11 的 EGL/GLES 瞬态初始化、surface resize 或提交失败由 CPU 路径保底，
+  并按 250ms / 500ms / 1000ms 有界退避最多重试 3 次，第 4 次连续失败后固定 CPU；
+  `Y901_FORCE_SOFT`、WSL D3D12 安全守卫与非 ES3 上下文直接禁用。该恢复是窗口内部
+  行为，不构成公开 API 或真实驱动恢复承诺（**NOT VERIFIED**）。
 - TTC 的 face 1 已验证，但 CFF OTC 尚未验证（**NOT VERIFIED**）。
 - macOS 与原生 Wayland 未实现；Linux Wayland 桌面仅可通过 XWayland 使用 X11
   后端。详细平台边界见 [PLATFORMS.md](PLATFORMS.md)。

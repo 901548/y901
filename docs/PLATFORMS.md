@@ -49,8 +49,10 @@ Wayland 用户通过 XWayland 使用 T2 的 X11 后端；这不是原生 Wayland
   C/C++ 源码。
 - 运行时 GPU 路径按需动态加载系统 `libX11.so.6`、`libEGL.so.1` 与
   `libGLESv2.so.2`；缺少这些库时使用 CPU 软件上屏与 MIT-SHM/PutImage。
-- EGL/GLES3 首帧懒初始化；初始化或提交失败后当前会固定回退 CPU，不提供重新尝试
-  重建 GPU 路径的恢复状态机。
+- EGL/GLES3 首帧懒初始化；瞬态初始化、surface resize 或提交失败时由 CPU 路径保底，
+  并按 250ms / 500ms / 1000ms 有界退避最多重试 3 次，第 4 次连续失败后固定 CPU。
+  `Y901_FORCE_SOFT` 与 WSL Mesa D3D12 安全守卫直接禁用 GPU 重试；真实驱动恢复尚未
+  在本轮验证（**NOT VERIFIED**）。
 - 需要可连接的 X server（无桌面环境可用 Xvfb）。剪贴板使用 X11 selection；
   文件拖放仅接收端 copy；键盘支持基础 keysym/modifier 与 IBus 路径，完整 XKB、
   死键和 Compose 仍有限。

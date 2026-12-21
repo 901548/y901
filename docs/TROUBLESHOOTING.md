@@ -80,7 +80,8 @@ printf '%s\n' "$DISPLAY"
 
 **现象**：
 
-- 启动日志出现 `[y901] X11 GPU 不可用（...），回退 SoftBackend + MIT-SHM`；
+- 启动日志出现 `[y901] X11 GPU 初始化失败（第 1/4 次：...），... 后重试；本帧回退
+  SoftBackend`，或出现 `[y901] X11 GPU 已永久禁用（...）`；
 - 或显式设置了 `Y901_FORCE_SOFT`，出现
   `[y901] X11 GPU 已禁用（Y901_FORCE_SOFT）`；
 - 渲染正常但性能明显低于预期。
@@ -89,8 +90,11 @@ printf '%s\n' "$DISPLAY"
 
 - 运行时需要动态加载系统 `libX11.so.6`、`libEGL.so.1`、`libGLESv2.so.2`，并建立
   OpenGL ES 3 上下文；缺少库、驱动或 EGL 配置失败会回退 CPU。
-- 首帧懒初始化只尝试一次。**一旦初始化或提交失败，当前窗口固定回退 CPU，不会
-  自动重试重建 GPU 路径。**
+- 首帧懒初始化、surface resize 或提交遇到瞬态失败时，CPU 路径继续上屏，窗口层按
+  250ms / 500ms / 1000ms 有界退避最多重试 3 次；第 4 次连续失败后停止 GPU 重试并
+  固定使用 CPU。成功提交一帧后连续失败计数清零。
+- `Y901_FORCE_SOFT`、WSL Mesa D3D12 安全守卫和非 OpenGL ES 3 上下文属于永久禁用，
+  不进入自动重试。
 - WSLg 上 Mesa D3D12 驱动存在退出阶段崩溃风险；运行时检测到该风险时会给出错误
   并回退，日志可能建议 `LIBGL_ALWAYS_SOFTWARE=1` 或 `Y901_FORCE_SOFT`。
   只有在明确接受风险时才考虑 `Y901_ALLOW_WSL_D3D12=1`，不要把它作为默认修复。
@@ -100,12 +104,14 @@ printf '%s\n' "$DISPLAY"
 - 查看启动日志中的第一条 X11 GPU 错误。
 - `X11Window` 提供 `gpu_active()`、`gpu_error()` 及版本/vendor/renderer 查询方法，
   用于确认当前是否实际走 GPU 路径以及失败原因（`Y901_FORCE_SOFT` 也会记录在
-  `gpu_error()` 中）。
+  `gpu_error()` 中）。`gpu_error()` 保留最近一次失败原因，成功提交 GPU 帧后清空。
+- 失败日志中的 `第 n/4 次` 对应首次失败与最多 3 次退避重试；出现“停止 GPU 重试”
+  或“永久禁用”后，当前窗口不会再尝试重建 GPU 后端。
 - 如需强制使用 CPU 以隔离 GPU 问题，可设置环境变量 `Y901_FORCE_SOFT=1`；这是一
   个诊断/强制开关，不是 GPU 故障的修复。
 
-**处理**：修复系统 EGL/GLES 驱动和库配置后重启窗口/进程；当前版本不会在同一窗口
-内自动重试 GPU 初始化。
+**处理**：修复系统 EGL/GLES 驱动和库配置后重启窗口/进程。若故障在预算内恢复，
+窗口会自动回到 GPU；若已耗尽重试或命中永久禁用条件，必须重启才能重新尝试。
 
 ### 2.4 macOS 或原生 Wayland 无法启动
 

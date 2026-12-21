@@ -29,6 +29,17 @@ guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
   toast object creation, XML escaping and validation; real toast display remains
   a manual Windows runbook item.
 
+### Fixed
+
+- **Bounded X11 GPU recovery**: transient EGL/GLES3 initialization, surface-resize
+  or frame-submit failures keep presenting through the CPU fallback and retry GPU
+  with 250/500/1000 ms exponential backoff, capped at three retries after the
+  first failure. A fourth consecutive failure stops retries and stays on CPU;
+  successful submitted frames reset the failure budget, cumulative GPU frame
+  counters survive backend rebuilds, and `Y901_FORCE_SOFT`, the WSL Mesa D3D12
+  safety guard and non-ES3 contexts disable retries immediately. Real-driver
+  recovery remains **NOT VERIFIED**.
+
 ## [0.15.0] — 2026-12-20
 
 > **Status:** published to crates.io (12/12 crates). Annotated tag `v0.15.0`

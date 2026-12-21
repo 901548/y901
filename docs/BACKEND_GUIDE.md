@@ -119,9 +119,11 @@ PlatformRuntime
 - 直接实现 X11 wire protocol，构建期不链接 `libX11`、`xcb` 或 `xkbcommon`，不编译
   C/C++ 源码。EGL/GLES3 在运行时动态加载系统 `libX11.so.6`、`libEGL.so.1`、
   `libGLESv2.so.2`。
-- GPU 路径在首帧懒初始化；初始化失败或设置 `Y901_FORCE_SOFT` 后锁定为永久 CPU
-  回退（`gpu_init_attempted`），不提供重新尝试重建 GPU 路径的状态机。运行期 GPU
-  提交失败时同帧使用 CPU 重绘。
+- GPU 路径在首帧懒初始化；瞬态初始化、surface resize 或提交失败时，本帧/等待期间
+  继续由 CPU 路径上屏，并按 250ms / 500ms / 1000ms 有界退避最多重试 3 次（首次
+  失败 + 3 次重试，第 4 次连续失败后固定 CPU）。成功提交一帧后连续失败计数清零；
+  `Y901_FORCE_SOFT`、WSL Mesa D3D12 安全守卫和非 OpenGL ES 3 上下文直接禁用 GPU
+  重试。真实驱动下的自动恢复尚未做真机验收（**NOT VERIFIED**）。
 - DPI 启动时综合 XSettings、`Xft.dpi`、XRandR 单输出与屏幕毫米信息；运行期按
   `Y901_X11_DPI_POLL_MS` 轮询缩放并重建软后端。多屏/跨屏 DPI 未完整验证。
 - 键盘实现基础 keysym/modifier；完整 XKB、死键与 Compose 仍有限。IBus 通过自研
@@ -165,7 +167,7 @@ PlatformRuntime
 | 平台 | 初始路径 | GPU 失败/丢失 | CPU 回退 | 重试语义 |
 |---|---|---|---|---|
 | Win32 | D3D11 硬件 → WARP | D3D 设备丢失触发重建与资源重传 | 仅显式 Soft/`Y901_FORCE_SOFT`，不是 D3D 失败自动回退 | `RetryScheduled` 按退避重试，超阈值报错 |
-| X11 | 首帧懒加载 EGL/GLES3 | 初始化或提交失败 | 永久 CPU 路径；初始化失败后不重试 GPU | 同帧提交失败可 CPU 重绘；无 GPU 重建状态机 |
+| X11 | 首帧懒加载 EGL/GLES3 | 初始化、surface resize 或提交失败 | 同帧/等待期间继续由 CPU 上屏 | 250/500/1000ms 有界退避，最多 3 次重试；第 4 次连续失败固定 CPU；成功帧清零 |
 | Web | Canvas2D 默认；可选 WebGL2 | `webglcontextlost` 进入恢复状态机 | WebGL 初始化失败回退 Canvas2D | 恢复后重建/重传；真实浏览器未验收 |
 
 SoftBackend 是确定性几何/绘制参考实现；GPU 后端必须保持同一 `RenderCtx` 与绘制层

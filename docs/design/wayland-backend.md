@@ -16,8 +16,10 @@
 - X11 后端通过 X11 协议建窗和接收事件，不直接使用 `wl_surface`、`xdg-shell`、
   `wl_seat` 等 Wayland 协议对象。
 - GPU 路径按需动态加载系统 `libX11.so.6`、`libEGL.so.1`、`libGLESv2.so.2`；
-  失败或设置 `Y901_FORCE_SOFT` 时回退 `SoftBackend + MIT-SHM/PutImage`。首帧
-  初始化失败后当前窗口固定回退 CPU，**没有自动重试**。
+  失败或设置 `Y901_FORCE_SOFT` 时回退 `SoftBackend + MIT-SHM/PutImage`。瞬态
+  初始化、surface resize 或提交失败后，窗口层由 CPU 保底并按 250/500/1000ms
+  有界退避最多重试 3 次；第 4 次连续失败或命中 WSL D3D12 安全守卫等永久条件后
+  固定 CPU。真实驱动恢复仍未验收（**NOT VERIFIED**）。
 - XWayland 无法提供原生 Wayland 的全部语义，包括原生分数缩放、原生
   `text-input-v3`/输入法协议、原生 compositor 装饰与部分输入/剪贴板行为；
   具体行为取决于 compositor 与 XWayland 版本，不能视为等价实现。
@@ -105,8 +107,8 @@
   release 与帧回调节流，并保持与 `SoftBackend` 的像素格式、alpha 和局部更新契约
   一致。
 - **GPU 路径**：若实现 EGL/GLES 上屏，必须通过运行期系统库加载并明确初始化失败、
-  context loss、输出重配与 `Y901_FORCE_SOFT` 的处理策略。当前 X11 的“首帧失败后
-  固定 CPU、不重试”是已知限制，新后端是否提供恢复机制必须单独设计并测试。
+  context loss、输出重配与 `Y901_FORCE_SOFT` 的处理策略。当前 X11 窗口层已有有界
+  重试与 CPU 保底，但真实驱动恢复未验收；新后端是否提供恢复机制仍须单独设计并测试。
 - **帧生命周期**：区分 compositor 的 frame callback 与内部重绘/空闲策略，避免
   无节制提交或把 compositor 的节流误当作应用帧率保证。
 - **纹理/字形一致性**：shaping 与 rasterization 继续使用同一字体资源与 face

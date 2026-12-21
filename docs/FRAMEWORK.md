@@ -112,8 +112,10 @@ runtime.run(Box::new(host), Box::new(build_tree), options)?;
 
 Win32 的 D3D11 初始化/设备丢失由 D3D 路径处理，WARP 属于 D3D 内部回退；CPU
 `SoftBackend` 只在显式配置或 `Y901_FORCE_SOFT` 时启用，不是 D3D 失败后的自动
-切换。X11 在 EGL/GLES3 初始化或提交失败后会回退到 CPU 软件上屏，并保持该回退，
-没有 GPU 重试状态机。
+切换。X11 在 EGL/GLES3 初始化、surface resize 或提交失败后由 CPU 软件上屏保底，
+并按 250ms / 500ms / 1000ms 有界退避最多重试 3 次；第 4 次连续失败后固定 CPU。
+成功提交帧后失败预算清零；`Y901_FORCE_SOFT`、WSL D3D12 安全守卫与非 ES3 上下文
+不进入重试。真实驱动恢复尚未在本轮硬件上验收。
 
 ## 文本
 
@@ -178,7 +180,7 @@ Web 镜像不复制敏感原生 input 的 `value`，只维护可访问角色、�
 生产边界：Win32 原生通知（WinRT Toast，需 AUMID）与文件对话框已实现（真实交互仍为
 手工验收项）；系统主题实时跟随是 `Options::theme_mode(ThemeMode::System)` 的
 opt-in 能力且只覆盖内置主题，完整触摸/笔/Raw Input 尚未实现；X11 完整 XKB、
-死键/Compose 和 GPU 失败重试尚未实现；Win32/X11
+死键/Compose 尚未实现，X11 GPU 虽有有界重试但真实驱动恢复未验收；Win32/X11
 自研引擎已接入字体 locator，但系统字体热更新、完整 deterministic fallback、
 CFF OTC 和完整彩色字形仍未验收。`system_theme()` 仍是快照。
 
@@ -198,6 +200,6 @@ harfbuzz-sys、freetype-sys、skia 等绑定同样禁止。`windows-sys` 等平�
 - 彩色字形支持不完整。
 - 连字符断词、两端对齐和逐脚本穷尽的排版验证未完成。
 - Web 是 T3，真人读屏器、部分剪贴板权限和浏览器弹层仍有限制。
-- 系统主题自动跟随仅覆盖内置主题且需 opt-in；X11 完整 XKB 与 GPU 重试、原生
+- 系统主题自动跟随仅覆盖内置主题且需 opt-in；X11 完整 XKB 与真实 GPU 恢复验收、原生
   Wayland 与 macOS 后端未实现；真实平台读屏器验收未完成。
 - API 仍是 0.x。

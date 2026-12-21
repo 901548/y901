@@ -3,7 +3,8 @@
 //! 主路径把 `RenderCtx` 录制为与 WebGL2/D3D11 相同的 96 字节实例流，
 //! 字形仍由共享 `SoftBackend` 的字体引擎光栅化进图集。初始化失败、驱动错误、
 //! `Y901_FORCE_SOFT` 或缺少 EGL/GLES 系统库时，窗口层会回退到原有的
-//! `SoftBackend + MIT-SHM/PutImage` 路径。
+//! `SoftBackend + MIT-SHM/PutImage` 路径，并按窗口层的有界退避状态机重试瞬态
+//! GPU 初始化/提交失败。
 
 mod egl;
 mod gl;
@@ -16,6 +17,24 @@ use y901_ui::theme::Theme;
 
 use egl::EglContext;
 use gl::{Gl, SceneResources};
+
+/// GPU 初始化失败的恢复语义。
+///
+/// 瞬态错误允许窗口层按退避重试；永久性策略/能力失败（例如 WSL Mesa D3D12
+/// 安全守卫或非 OpenGL ES 3 上下文）不应反复创建 EGL 上下文。
+#[derive(Debug)]
+pub(crate) enum X11GpuInitError {
+    /// 可能随驱动/显示服务恢复的失败。
+    Transient(String),
+    /// 当前进程内不应重试的确定性失败。
+    Permanent(String),
+}
+
+impl From<String> for X11GpuInitError {
+    fn from(message: String) -> Self {
+        Self::Transient(message)
+    }
+}
 
 /// 一帧 GPU 提交中三个可独立测量的阶段。
 pub(crate) struct GpuSubmitTimes {
@@ -34,9 +53,6 @@ pub(crate) struct X11GpuBackend {
     resources: SceneResources,
     scene: GpuScene,
     force_atlas_reset: bool,
-    frames: u64,
-    last_instances: u32,
-    last_batches: u32,
     egl_version: String,
     gl_version: String,
     glsl_version: String,
@@ -52,14 +68,14 @@ impl X11GpuBackend {
         width: u32,
         height: u32,
         theme: Theme,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, X11GpuInitError> {
         let egl = EglContext::new(display_name, window, visual_id, width, height)?;
         let gl = Gl::load(&egl)?;
         let version = gl.version();
         if !version.starts_with("OpenGL ES 3") {
-            return Err(format!(
+            return Err(X11GpuInitError::Permanent(format!(
                 "EGL 返回的上下文不是 OpenGL ES 3（GL_VERSION={version}）"
-            ));
+            )));
         }
         let gl_renderer = gl.renderer();
         // WSLg 的 Mesa D3D12 驱动在“使用过 EGL 场景后进程退出”的清理阶段会
@@ -71,11 +87,11 @@ impl X11GpuBackend {
             && gl_renderer.contains("D3D12")
             && std::env::var_os("Y901_ALLOW_WSL_D3D12").is_none()
         {
-            return Err(format!(
+            return Err(X11GpuInitError::Permanent(format!(
                 "WSL Mesa D3D12 驱动会在 EGL 退出阶段崩溃（renderer={gl_renderer}）；\
                  请设置 LIBGL_ALWAYS_SOFTWARE=1 使用 llvmpipe，或 Y901_FORCE_SOFT 强制 CPU；\
                  确认可接受风险时设 Y901_ALLOW_WSL_D3D12=1"
-            ));
+            )));
         }
         let resources = SceneResources::new(&gl)?;
         let mut scene = GpuScene::new(Some(theme));
@@ -89,9 +105,6 @@ impl X11GpuBackend {
             resources,
             scene,
             force_atlas_reset: true,
-            frames: 0,
-            last_instances: 0,
-            last_batches: 0,
             egl_version,
             gl_version: version,
             glsl_version,
@@ -180,9 +193,6 @@ impl X11GpuBackend {
         self.egl.swap_buffers()?;
         let present = render_stats::since(t_present);
 
-        self.frames = self.frames.saturating_add(1);
-        self.last_instances = instances;
-        self.last_batches = batches;
         Ok(GpuSubmitTimes {
             upload,
             submit,
@@ -191,18 +201,6 @@ impl X11GpuBackend {
             instances,
             batches,
         })
-    }
-
-    pub(crate) fn frames(&self) -> u64 {
-        self.frames
-    }
-
-    pub(crate) fn last_instances(&self) -> u32 {
-        self.last_instances
-    }
-
-    pub(crate) fn last_batches(&self) -> u32 {
-        self.last_batches
     }
 
     pub(crate) fn egl_version(&self) -> &str {

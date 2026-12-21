@@ -102,8 +102,8 @@ python -m http.server 8000 --directory www
   Win32/X11/Web 的 opt-in 实时跟随（仅内置主题，真实桌面切换仍未手工验收）；
   Win32 文件对话框与 WinRT Toast 通知已实现（自动化测试
   覆盖 COM/WinRT 创建与配置；真实显示需要已注册的 AppUserModelID，仍为手工验收
-  项）；完整 XKB、X11 GPU 失败重试、CFF OTC 与完整彩色字形尚未实现；生产字体定位
-  尚未完整接入所有后端。
+  项）；完整 XKB、X11 GPU 恢复的真实驱动验收、CFF OTC 与完整彩色字形尚未完成；
+  生产字体定位尚未完整接入所有后端。
 - macOS 与 Wayland 原生后端未实现；Wayland 通过 XWayland 运行。
 - API 仍是 0.x；破坏性变更升 minor 版本，并提供迁移说明。
 
