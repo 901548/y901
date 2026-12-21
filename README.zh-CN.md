@@ -96,9 +96,11 @@ python -m http.server 8000 --directory www
 - 彩色字形、连字符断词、两端对齐和逐语言穷尽的排版验证尚未完成。
 - Web 后端为 Tier 3，浏览器原生弹层、生产级读屏器验收和部分剪贴板权限路径仍有限制。
 - Windows Narrator/UIA、Linux AT-SPI/Orca 与 Web 真人读屏器验收未在本次候选版本上重跑；
-  旧证据只代表历史版本。文本 selection 尚未映射为 AccessKit `TextRun`/`TextSelection`。
-- 系统主题探测目前为快照；Win32 文件对话框/原生通知、完整 XKB、X11 GPU 失败重试、
+  旧证据只代表历史版本。原生 AccessKit 已映射文本 selection/caret，Web 只读 ARIA
+  镜像不复制选区。
+- 系统主题探测目前为快照；Win32 原生通知、完整 XKB、X11 GPU 失败重试、
   CFF OTC 与完整彩色字形尚未实现；生产字体定位尚未完整接入所有后端。
+  Win32 文件对话框已实现，但真实系统交互仍为手工验收项。
 - macOS 与 Wayland 原生后端未实现；Wayland 通过 XWayland 运行。
 - API 仍是 0.x；破坏性变更升 minor 版本，并提供迁移说明。
 

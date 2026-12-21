@@ -22,6 +22,9 @@ Wayland 用户通过 XWayland 使用 T2 的 X11 后端；这不是原生 Wayland
 - 默认构建不需要 Visual Studio、Windows SDK 或 C/C++ 编译器；生成的可执行文件运行时
   依赖 VC++ 运行库，干净机器缺少该运行库时需要安装 redistributable。
 - 支持 DPI、隐藏窗口、原生弹层、多窗口会话和文件拖放。
+- 原生文件对话框使用 `IFileOpenDialog` / `IFileSaveDialog`，支持打开文件、
+  保存文件、选择目录、过滤器、多选、默认扩展名与覆盖确认；自动化测试覆盖
+  COM 创建和配置，真实交互仍需 Windows 手工验收（**NOT VERIFIED**）。
 - 渲染优先级：D3D11 硬件设备 → WARP（`FeatureLevel 11/10_1/10_0`）是 D3D 内部
   回退；CPU `SoftBackend` 只在显式配置或 `Y901_FORCE_SOFT` 时启用，**不是**
   D3D11 初始化失败后的自动切换。设备丢失（device lost）会触发重建与资源重传。
@@ -31,9 +34,9 @@ Wayland 用户通过 XWayland 使用 T2 的 X11 后端；这不是原生 Wayland
   catalog，失败时回退旧的 `resolve_font_path` / `platform_fallback_paths` 路径。
   `Y901_FONT=legacy` 与未启用 `shaping` 的默认 D3D 路径保持 DirectWrite
   `TextEngine`。
-- 已知缺口：文件对话框、原生系统通知、实时系统主题跟随（当前为快照）、完整
-  触摸/笔/Raw Input 未实现；文本 selection/caret 已通过共享 AccessKit 桥映射，
-  但真实 Narrator/UIA 验收未在本轮重跑。
+- 已知缺口：原生系统通知、实时系统主题跟随（当前为快照）、完整触摸/笔/
+  Raw Input 未实现；文本 selection/caret 已通过共享 AccessKit 桥映射，但
+  真实 Narrator/UIA 验收未在本轮重跑。
 
 ## Linux / X11
 

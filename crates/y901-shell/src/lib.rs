@@ -29,6 +29,7 @@ mod runtime_slots;
 pub mod wasm_entry;
 pub use demo::build_demo_page;
 pub mod clipboard;
+pub mod file_dialog;
 pub mod secret;
 pub mod snapshot;
 #[cfg(any(target_arch = "wasm32", test))]

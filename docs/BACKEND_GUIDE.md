@@ -92,7 +92,11 @@ PlatformRuntime
   `DragAcceptFiles` + `WM_DROPFILES`。
 - UIA 适配器必须在 `ShowWindow` 之前挂载；原生弹层可拥有独立 UIA 根，销毁顺序已
   加固。真实 Narrator/UIA 验收本轮未重跑（**NOT VERIFIED**）。
-- Win32 当前没有文件对话框，也没有原生系统通知。
+- Win32 文件对话框通过系统 Common Item Dialog 实现：`y901::file_dialog` 提供
+  打开文件、保存文件、选择目录、过滤器、多选、默认扩展名和覆盖确认；Windows
+  实现自动建立/复用 STA，使用当前进程的前台窗口作为 owner，不向公开 API 暴露
+  `HWND`。自动化测试覆盖 COM 对象创建与配置；真实对话框交互仍未在本轮手工
+  验收（**NOT VERIFIED**）。原生系统通知仍未实现。
 - 字体：生产自研引擎路径（启用 `shaping` 且非 `Y901_FONT=legacy`、显式
   `Y901_FONT=self`、forced-soft、原生弹层与 DPI 重建）使用
   `DirectWriteFontLocator` 发布仅含请求字族与 `FontPolicy` 回退字族的
@@ -180,6 +184,7 @@ SoftBackend 是确定性几何/绘制参考实现；GPU 后端必须保持同一
 | DPI | `WM_DPICHANGED`、DIP→物理、pending 重试 | 启动多源探测 + 约 1 秒轮询缩放 | `devicePixelRatio` 调整 backing store |
 | 剪贴板 | 桌面剪贴板接口 | X11 selection | 浏览器剪贴板权限模型 |
 | 文件 DnD | `WM_DROPFILES`（路径） | XDND 接收端 copy | DOM drop；仅 name/size/MIME，无绝对路径 |
+| 文件对话框 | Common Item Dialog（打开/保存/目录） | 暂不支持 | 暂不支持 |
 | 无障碍 | UIA（`ShowWindow` 前挂载、弹层独立根） | AT-SPI（主窗/弹层 root bounds 与 focus） | 隐藏 ARIA 镜像；可选实验可编辑镜像 |
 | 系统主题 | 注册表/高对比度快照 | 环境变量快照 | 媒体查询快照 |
 

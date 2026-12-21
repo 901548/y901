@@ -243,7 +243,8 @@ Task          y901_runtime::task（TaskRuntime / TaskSpawner / JoinHandle）
 - Web 当前浏览器、IME、WebGL2 上下文丢失恢复与读屏器本轮未验证
   （**NOT VERIFIED**）。
 - macOS 后端未实现；系统主题为快照；原生 AccessKit 已映射文本 selection/caret，
-  Web 只读 ARIA 镜像不复制选区；Win32 文件对话框与原生通知未实现。
+  Web 只读 ARIA 镜像不复制选区；Win32 原生通知未实现，Win32 文件对话框已有
+  自动化配置测试但真实交互仍为手工验收项。
 - 历史 `v0.14.0` 的设备、读屏器或手工验收证据不能冒充当前 `0.15.0` 候选版本的
   验收结果。
 

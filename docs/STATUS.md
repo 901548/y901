@@ -7,6 +7,9 @@
   `0.15.0` 的发布说明、迁移指南
   和发布清单在 [RELEASE_NOTES_v0.15.0.md](RELEASE_NOTES_v0.15.0.md)、
   [MIGRATION_0.15.md](MIGRATION_0.15.md) 与 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。
+- 当前 `main` 还包含 `0.15.0` 之后尚未发布的开发变更（见
+  [CHANGELOG.md](../CHANGELOG.md) 的 `Unreleased` 段）；workspace 版本号会在下一
+  次发布准备时统一提升，不能把工作树新增能力误认为已发布 `0.15.0` 的 API。
 - 默认 feature 全部为空；可选能力通过显式 feature 开启，详见
   [FEATURES.md](FEATURES.md) 与 [COMPONENT_CATALOG.md](COMPONENT_CATALOG.md)。
 - `y901::app` 是实验性声明式应用层 v1：能力已实现，但尚未承诺 1.0 API 稳定性；
@@ -30,6 +33,8 @@
   捕获/模态、`y901::app`（消息、命令、任务、多窗口 session）与可保存控件状态。
 - **Renderer 与平台**：SoftBackend、共享 GPU 场景录制、D3D11/EGL-GLES3/WebGL2
   上屏、device loss 恢复路径（D3D/Web）、Web release 体积门禁。
+- **平台系统集成**：Windows 原生文件对话框（打开文件、保存文件、选择目录，
+  支持过滤器、多选、默认扩展名与覆盖确认）；其他平台返回显式不支持。
 - **Accessibility**：AccessKit 语义映射、Win32 UIA、X11 AT-SPI、Web ARIA 隐藏
   镜像；敏感字段脱敏和主要适配器生命周期已加固。
 - **工程设施**：12 crate、MSRV 1.92、零 C 源码守卫、feature graph 守卫、架构
@@ -47,8 +52,9 @@
   DirectWrite `TextEngine`。
 - 原生 AccessKit 已映射文本 selection/caret（`TextRun`/`TextSelection`/
   `SetTextSelection`）；Web 只读 ARIA 镜像不复制选区。系统主题为快照；Win32
-  文件对话框/原生通知、X11 完整 XKB、X11 GPU 失败后重试、原生 Wayland 与
-  macOS 后端未实现。
+  原生通知、X11 完整 XKB、X11 GPU 失败后重试、原生 Wayland 与 macOS 后端
+  未实现。Win32 文件对话框已完成 COM 配置自动化测试，但真实对话框交互未在
+  本轮手工验收。
 
 ## 平台状态
 

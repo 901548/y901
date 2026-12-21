@@ -104,6 +104,8 @@ for native and Web build steps.
   caret movement and platform fallback fonts.
 - Pure-Rust software rasterizer plus shared GPU scene recording (D3D11, EGL/GLES3,
   WebGL2).
+- Native Windows file dialogs (`y901::file_dialog`) with filters, multi-select,
+  save defaults and folder picking; unsupported platforms fail explicitly.
 - Browser developer diagnostics through `www/debug.html` and an optional hidden ARIA
   mirror for accessibility.
 
@@ -120,7 +122,7 @@ for native and Web build steps.
 | `y901-backend-win32` | Win32, D3D11, IME and DPI backend |
 | `y901-backend-x11` | X11 and EGL/GLES3 backend |
 | `y901-backend-web` | wasm32 and browser backend |
-| `y901-shell` | Runtime composition, clipboard, secrets and screenshots |
+| `y901-shell` | Runtime composition, clipboard, file dialogs, secrets and screenshots |
 | `y901-extras` | Optional subsystem extensions, including terminal support |
 
 An optional AccessKit bridge crate is enabled through the `a11y` feature.

@@ -30,3 +30,17 @@ cargo test -p y901-shell --test no_c_deps
 ```
 
 调试探针说明见 `docs/runbooks/win32-debug.md`。
+
+## 原生文件对话框手工验收
+
+`y901::file_dialog` 的自动化测试只创建并配置 Common Item Dialog，不弹出窗口。
+发布前若需要平台运行验收，应在交互式 Windows 桌面手工检查：
+
+- 从应用按钮打开对话框，确认 owner 主窗口不会在对话框后面失去层级；
+- 打开文件、保存文件、选择目录三种模式都能显示并取消；
+- 过滤器名称与 `*.ext` 模式正确显示；
+- 打开多选返回多个路径，保存模式的覆盖确认生效；
+- 取消返回 `Ok(None)`，非法参数返回 `InvalidRequest`；
+- Linux/X11 与 Web 构建调用时返回 `Unsupported`，不 panic。
+
+这些真实交互项在 CI 中为 **NOT VERIFIED**；单元测试不能替代手工结果。

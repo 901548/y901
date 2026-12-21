@@ -28,7 +28,7 @@
 //! | [`widgets`] | `y901-widgets` | 通用基础控件（按钮/文本/输入/滚动/布局容器） |
 //! | `terminal`（可选） | `y901-extras` | TerminalWidget / Grid / VT / PTY；启用 `terminal` / `extras` feature 才存在 |
 //! | [`runtime`] | `y901-runtime` | 平台无关事件循环与 `Host`/`PlatformRuntime` 契约 |
-//! | [`shell`] | `y901-shell` | `create_runtime()`、剪贴板、密钥、快照 |
+//! | [`shell`] | `y901-shell` | `create_runtime()`、剪贴板、文件对话框、密钥、快照 |
 //! | [`backend`] | Windows / X11 / Web | 当前目标的平台后端（`cfg` 选择） |
 //!
 //! ## 加新模块的规矩
@@ -73,8 +73,17 @@ pub use y901_extras as extras;
 pub use y901_render as render;
 /// 平台无关的事件循环骨架与 `Host` / `PlatformRuntime` 契约。
 pub use y901_runtime as runtime;
-/// 应用壳：`create_runtime()`、剪贴板、密钥、快照。
+/// 应用壳：`create_runtime()`、剪贴板、文件对话框、密钥、快照。
 pub use y901_shell as shell;
+/// 跨平台文件与目录选择对话框（当前 Windows 有原生实现）。
+///
+/// ```no_run
+/// let selected = y901::file_dialog::FileDialog::open_file()
+///     .filter(y901::file_dialog::FileFilter::new("Text", ["*.txt"]))
+///     .show()?;
+/// # Ok::<(), y901::file_dialog::FileDialogError>(())
+/// ```
+pub use y901_shell::file_dialog;
 /// 控件树、布局、事件、主题与渲染契约。
 pub use y901_ui as ui;
 /// 通用基础控件。
@@ -214,6 +223,18 @@ mod tests {
         let a: crate::ui::Size = crate::ui::Size::new(1.0, 2.0);
         let b: y901_ui::Size = a;
         assert_eq!(b.w, 1.0);
+    }
+
+    /// 文件对话框必须能从唯一门面直接命名，而不是只能走 `y901_shell`。
+    #[test]
+    fn facade_file_dialog_reexport_is_usable() {
+        let dialog = crate::file_dialog::FileDialog::open_file()
+            .filter(crate::file_dialog::FileFilter::new("Text", ["*.txt"]));
+        assert_eq!(dialog.kind(), crate::file_dialog::FileDialogKind::OpenFile);
+        assert_eq!(
+            crate::file_dialog::FileDialog::is_supported(),
+            cfg!(target_os = "windows")
+        );
     }
 
     /// **门面必须能真正启用 shaping**：只给 `y901-render` 加 feature

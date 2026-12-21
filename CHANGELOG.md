@@ -4,6 +4,17 @@ All notable changes to Y901 are documented here. Versions use workspace-wide
 SemVer; breaking changes in `0.x` bump the minor version and include a migration
 guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
 
+## [Unreleased]
+
+### Added
+
+- **Windows native file dialogs** (`y901::file_dialog`): open-file, save-file and
+  folder-picker dialogs backed by the Common Item Dialog COM interfaces, with
+  filters, multi-select, initial directory/name, default extension and overwrite
+  confirmation. Unsupported platforms return an explicit `Unsupported` error.
+  Automated tests cover COM apartment setup, object creation and configuration;
+  interactive dialog acceptance remains a manual Windows runbook item.
+
 ## [0.15.0] — 2026-12-20
 
 > **Status:** published to crates.io (12/12 crates). Annotated tag `v0.15.0`
