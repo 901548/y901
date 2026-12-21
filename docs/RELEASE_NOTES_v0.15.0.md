@@ -1,7 +1,7 @@
 # Y901 v0.15.0
 
 > **发布状态：已发布。** 12 个 crate 已按依赖顺序上传 crates.io（`0.15.0`，
-> 均未被 yank），GitHub annotated tag `v0.15.0` 指向 `3c19c11e`，docs.rs
+> 均未被 yank），GitHub annotated tag `v0.15.0` 已推送，docs.rs
 > 构建成功。上一已发布版本为 `0.14.0`。发布后的验证边界见文末。
 
 发布日期：2026-12-20。
@@ -144,6 +144,7 @@
 - tag `v0.15.0` 触发的 Release Readiness 工作流 6/6 job 通过（release metadata、
   dependencies/licenses、crate packaging、Windows、Linux/X11、Web bundle）；
   同一提交的 CI 四 job 亦全部通过。
+- GitHub Release `v0.15.0` 已创建，正文与本说明一致（链接为绝对 URL）。
 
 仍未验证项：
 
