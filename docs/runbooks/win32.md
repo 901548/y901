@@ -44,3 +44,19 @@ cargo test -p y901-shell --test no_c_deps
 - Linux/X11 与 Web 构建调用时返回 `Unsupported`，不 panic。
 
 这些真实交互项在 CI 中为 **NOT VERIFIED**；单元测试不能替代手工结果。
+
+## 原生系统通知手工验收
+
+`y901::notification` 的自动化测试只验证 WinRT 激活、Toast 对象创建、XML 转义
+与参数校验，不调用 `Show`。发布前若需要平台运行验收，应在交互式 Windows 桌面
+手工检查：
+
+- 为测试应用注册 AUMID（开始菜单快捷方式或
+  `HKCU\Software\Classes\AppUserModelId\<AUMID>`），并通过 `Notification::app_id`
+  传入；
+- 标题与正文按预期出现在通知中心，XML 特殊字符（`&`、`<`、`>`、引号）不被截断；
+- 不提供 `app_id` 的未打包应用返回结构化 `Platform` 错误而不是 panic；
+- 系统通知被禁用时仍能返回错误或按系统策略处理，不崩溃；
+- Linux/X11 与 Web 构建调用时返回 `Unsupported`，不 panic。
+
+这些真实显示项在 CI 中为 **NOT VERIFIED**；单元测试不能替代手工结果。

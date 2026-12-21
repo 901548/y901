@@ -98,9 +98,10 @@ python -m http.server 8000 --directory www
 - Windows Narrator/UIA、Linux AT-SPI/Orca 与 Web 真人读屏器验收未在本次候选版本上重跑；
   旧证据只代表历史版本。原生 AccessKit 已映射文本 selection/caret，Web 只读 ARIA
   镜像不复制选区。
-- 系统主题探测目前为快照；Win32 原生通知、完整 XKB、X11 GPU 失败重试、
-  CFF OTC 与完整彩色字形尚未实现；生产字体定位尚未完整接入所有后端。
-  Win32 文件对话框已实现，但真实系统交互仍为手工验收项。
+- 系统主题探测目前为快照；Win32 文件对话框与 WinRT Toast 通知已实现（自动化测试
+  覆盖 COM/WinRT 创建与配置；真实显示需要已注册的 AppUserModelID，仍为手工验收
+  项）；完整 XKB、X11 GPU 失败重试、CFF OTC 与完整彩色字形尚未实现；生产字体定位
+  尚未完整接入所有后端。
 - macOS 与 Wayland 原生后端未实现；Wayland 通过 XWayland 运行。
 - API 仍是 0.x；破坏性变更升 minor 版本，并提供迁移说明。
 

@@ -34,7 +34,8 @@
 - **Renderer 与平台**：SoftBackend、共享 GPU 场景录制、D3D11/EGL-GLES3/WebGL2
   上屏、device loss 恢复路径（D3D/Web）、Web release 体积门禁。
 - **平台系统集成**：Windows 原生文件对话框（打开文件、保存文件、选择目录，
-  支持过滤器、多选、默认扩展名与覆盖确认）；其他平台返回显式不支持。
+  支持过滤器、多选、默认扩展名与覆盖确认）与 WinRT Toast 系统通知（标题、
+  正文与可选 AppUserModelID）；其他平台返回显式不支持。
 - **Accessibility**：AccessKit 语义映射、Win32 UIA、X11 AT-SPI、Web ARIA 隐藏
   镜像；敏感字段脱敏和主要适配器生命周期已加固。
 - **工程设施**：12 crate、MSRV 1.92、零 C 源码守卫、feature graph 守卫、架构
@@ -51,10 +52,10 @@
   `Y901_FONT=legacy` 与未启用 `shaping` 的默认 Win32 D3D 路径仍使用
   DirectWrite `TextEngine`。
 - 原生 AccessKit 已映射文本 selection/caret（`TextRun`/`TextSelection`/
-  `SetTextSelection`）；Web 只读 ARIA 镜像不复制选区。系统主题为快照；Win32
-  原生通知、X11 完整 XKB、X11 GPU 失败后重试、原生 Wayland 与 macOS 后端
-  未实现。Win32 文件对话框已完成 COM 配置自动化测试，但真实对话框交互未在
-  本轮手工验收。
+  `SetTextSelection`）；Web 只读 ARIA 镜像不复制选区。系统主题为快照；X11
+  完整 XKB、X11 GPU 失败后重试、原生 Wayland 与 macOS 后端未实现。Win32 文件
+  对话框与 Toast 通知已完成 COM/WinRT 配置自动化测试，但真实交互/显示未在本轮
+  手工验收（桌面应用 Toast 需注册 AppUserModelID）。
 
 ## 平台状态
 

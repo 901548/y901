@@ -31,7 +31,7 @@ API 分级描述接口的**目标使用者与修改约束**，不等同于后文
 
 | 级别 | 面向对象 | 典型接口 | 兼容重点 |
 |---|---|---|---|
-| **Level 1 Application API** | 应用开发者 | `y901::app`、`y901::prelude`、`create_runtime` / `try_create_runtime`、`system_theme`、`y901::file_dialog`、`y901::runtime::{Host, Options}`、`y901::widgets` 的公开控件 | 应用启动、窗口选项、消息/任务/会话入口、系统对话框与通用控件保持可预期；实验性子层必须明确标注 |
+| **Level 1 Application API** | 应用开发者 | `y901::app`、`y901::prelude`、`create_runtime` / `try_create_runtime`、`system_theme`、`y901::file_dialog`、`y901::notification`、`y901::runtime::{Host, Options}`、`y901::widgets` 的公开控件 | 应用启动、窗口选项、消息/任务/会话入口、系统对话框、系统通知与通用控件保持可预期；实验性子层必须明确标注 |
 | **Level 2 Widget Extension API** | 自定义控件与扩展作者 | `y901_ui::widget::{Widget, MountCtx, EventCtx, RenderCtx, Semantics, TextMetrics, RenderCtx}` 等扩展契约 | 新增 trait 方法必须提供默认实现；不得把可选能力改成必需实现；事件、布局、语义与绘制契约保持稳定 |
 | **Level 3 Low-level Framework API** | 渲染、平台、集成与工具作者 | `y901_core`、`y901_ui` 低层模块、`y901_render`、`y901_runtime`、`y901_shell`、`y901_a11y`、平台后端适配层 | 低层数据类型和身份契约需要迁移说明；平台/后端集成桥可能带 `#[doc(hidden)]` 或 Experimental 标记，必须按实际状态判断 |
 
@@ -105,6 +105,7 @@ Y901 采用 Rust/Cargo 生态的 `0.x` SemVer 约定：
 | `y901::app`（`App`、`Cx`、`Element`、`AppHost` 及 `run_app*` 入口） | Level 1 | **Experimental** | 实验性声明式应用层。v1 能力已实现（消息、命令、任务、多窗口会话等），但**不承诺 1.0 API 稳定性**；首次随已发布的 `0.15.0` 提供，不在 `0.14.0` 中。部分 v1.3/v1.4 控件子集在 [APP_LAYER.md](APP_LAYER.md) 中另有实验性说明。 |
 | `y901::prelude`、`create_runtime` / `try_create_runtime`、`system_theme`、`Host` / `Options` / `WindowAttributes` | Level 1 | Stable（0.x 策略） | 应用启动与平台抽象入口保持兼容；平台支持边界仍以 [PLATFORMS.md](PLATFORMS.md) 为准。`system_theme` 是快照探测，无实时监听。 |
 | `y901::file_dialog`（`FileDialog`、`FileDialogKind`、`FileFilter`、`FileDialogError`） | Level 1 | **Experimental**（当前仅 Windows；post-0.15.0 未发布） | 原生打开/保存/目录选择入口。Windows 使用 Common Item Dialog，自动处理 STA 与前台 owner；Linux/X11、Web 返回 `Unsupported`。同步模态调用必须从 UI 线程发起，真实系统对话框交互仍属手工验收项。 |
+| `y901::notification`（`Notification`、`NotificationError`） | Level 1 | **Experimental**（当前仅 Windows；post-0.15.0 未发布） | 系统通知入口。Windows 通过 WinRT `ToastGeneric` 发送，支持标题、正文与可选 AppUserModelID；Linux/X11、Web 返回 `Unsupported`。未打包桌面应用需注册 AUMID，真实通知显示仍属手工验收项。 |
 | `y901::widgets` 公开控件 | Level 1 | Stable（0.x 策略） | 通用控件行为矩阵是 Level 2 自定义控件的参考实现；`y901-widgets/shaping` 仅用于集成测试，不是生产运行时转发入口（见 [FEATURES.md](FEATURES.md)）。 |
 | `y901_ui::widget::Widget`、`MountCtx`、`EventCtx`、`RenderCtx`、`Semantics`、`TextSelectionSemantics`、`UiEvent::SetTextSelection` 等 | Level 2 | Stable（0.x 策略） | 自定义控件扩展契约。新增 trait 方法必须有默认实现，不得把可选方法变成必需方法；`UiEvent` 新变体属于 0.x 扩展，匹配方必须保留通配分支；`#[doc(hidden)] pub` 仍受兼容性约束。 |
 | `y901_ui::typography`（`FontFamily`、`FontWeight`、`FontStyle`、`FontFallback`、`FontPolicy`、`TypographyStyle`、`FontMetrics`、`FontGeneration`） | Level 3 | Stable（0.x 策略） | T1 冻结的 opt-in 数据契约；不解析字体、不实现 fallback，也不改变旧 `TextStyle` / `CellGridEngine` 的兼容路径。详见 [TEXT_PIPELINE.md](TEXT_PIPELINE.md)。 |
@@ -145,9 +146,11 @@ Y901 采用 Rust/Cargo 生态的 `0.x` SemVer 约定：
 - 原生 AccessKit 已映射文本 selection/caret（`TextSelectionSemantics`、
   `UiEvent::SetTextSelection`、`TextRun`/`SetTextSelection`）；Web 只读 ARIA
   镜像不复制选区。系统主题探测是快照，无实时监听。
-- Win32 原生通知未实现；Win32 文件对话框已实现并有 COM 配置自动化测试，但真实
-  对话框交互仍为 **NOT VERIFIED**。字体 locator 已接入 Win32/X11 自研引擎生产
-  构造路径，但系统字体热更新、完整 deterministic fallback 与真实设备验收尚未完成。
+- Win32 原生通知已实现（WinRT Toast；自动化测试覆盖对象创建与 XML 生成，真实
+  显示需注册 AUMID 且仍为 **NOT VERIFIED**）；Win32 文件对话框已实现并有 COM
+  配置自动化测试，但真实对话框交互仍为 **NOT VERIFIED**。字体 locator 已接入
+  Win32/X11 自研引擎生产构造路径，但系统字体热更新、完整 deterministic fallback
+  与真实设备验收尚未完成。
 - Linux/X11 的 EGL/GLES 首帧初始化或提交失败后，窗口会固定回退 CPU 路径，不提供
   自动恢复重试。
 - TTC 的 face 1 已验证，但 CFF OTC 尚未验证（**NOT VERIFIED**）。

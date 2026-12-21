@@ -175,9 +175,9 @@ Web 镜像不复制敏感原生 input 的 `value`，只维护可访问角色、�
 - Linux：X11 协议、运行期加载 EGL/GLES3，失败时软件上屏。
 - Web：单 canvas、Pointer Events、隐藏 input IME、Canvas 2D 或 WebGL2。
 
-生产边界：Win32 原生通知、实时系统主题监听、完整触摸/笔/Raw Input 尚未实现；
-Win32 文件对话框已实现（真实交互仍为手工验收项）；X11 完整 XKB、死键/Compose
-和 GPU 失败重试尚未实现；Win32/X11
+生产边界：Win32 原生通知（WinRT Toast，需 AUMID）与文件对话框已实现（真实交互仍为
+手工验收项）；实时系统主题监听、完整触摸/笔/Raw Input 尚未实现；X11 完整 XKB、
+死键/Compose 和 GPU 失败重试尚未实现；Win32/X11
 自研引擎已接入字体 locator，但系统字体热更新、完整 deterministic fallback、
 CFF OTC 和完整彩色字形仍未验收。系统主题当前是快照。
 
@@ -197,6 +197,6 @@ harfbuzz-sys、freetype-sys、skia 等绑定同样禁止。`windows-sys` 等平�
 - 彩色字形支持不完整。
 - 连字符断词、两端对齐和逐脚本穷尽的排版验证未完成。
 - Web 是 T3，真人读屏器、部分剪贴板权限和浏览器弹层仍有限制。
-- Win32 原生通知、X11 完整 XKB 与 GPU 重试、原生 Wayland 与
-  macOS 后端未实现；真实平台读屏器验收未完成。
+- 实时系统主题监听、X11 完整 XKB 与 GPU 重试、原生 Wayland 与 macOS 后端未实现；
+  真实平台读屏器验收未完成。
 - API 仍是 0.x。

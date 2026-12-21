@@ -14,6 +14,12 @@ guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
   confirmation. Unsupported platforms return an explicit `Unsupported` error.
   Automated tests cover COM apartment setup, object creation and configuration;
   interactive dialog acceptance remains a manual Windows runbook item.
+- **Windows native system notifications** (`y901::notification`): `Notification`
+  with title, optional body and optional Windows AppUserModelID, delivered through
+  WinRT `Windows.UI.Notifications` `ToastGeneric` XML. Unsupported platforms
+  return an explicit `Unsupported` error. Automated tests cover WinRT activation,
+  toast object creation, XML escaping and validation; real toast display remains
+  a manual Windows runbook item.
 
 ## [0.15.0] — 2026-12-20
 

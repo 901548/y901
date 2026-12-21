@@ -206,7 +206,7 @@
 | 系统主题 | 快照 | 快照 | 媒体查询快照 | 未实现 |
 | 原生弹层 | 实验性 | 源码有路径，真实 X11 未验收 | 无 | 未实现 |
 | 文件对话框 | Common Item Dialog（打开/保存/目录） | — | — | — |
-| 原生通知 | 未实现 | — | 浏览器模型 | 未实现 |
+| 原生通知 | WinRT Toast（需注册 AUMID） | — | — | — |
 
 ## 7. 常见限制
 
@@ -216,8 +216,9 @@
 - 焦点请求不保证 WM 授予焦点；属性更新失败的回滚仅针对会话快照。
 - IME A→B→A 快速切焦在旧 HWND 迟到消息晚于新焦点 START 时依赖系统消息顺序，是已知
   残余风险；真实输入法候选窗未验证。
-- Win32 原生通知、X11 完整 XKB、X11 GPU 失败后重试、原生 Wayland 与
-  macOS 后端均未实现。
+- Win32 Toast 真实显示需要已注册的 AppUserModelID；自动化测试只覆盖 WinRT 对象
+  创建与 XML 生成，真实显示验收为 **NOT VERIFIED**。
+- X11 完整 XKB、X11 GPU 失败后重试、原生 Wayland 与 macOS 后端均未实现。
 - 所有真实硬件/GPU/输入法/读屏器验收状态见 [PLATFORMS.md](PLATFORMS.md)；本轮未做
   的项目均为 **NOT VERIFIED**。
 

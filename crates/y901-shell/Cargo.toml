@@ -1,7 +1,7 @@
 [package]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/901548/y901"
-description = "Platform selection and OS adapters (clipboard, file dialogs, secrets) for Y901."
+description = "Platform selection and OS adapters (clipboard, file dialogs, notifications, secrets) for Y901."
 name = "y901-shell"
 version.workspace = true
 edition.workspace = true

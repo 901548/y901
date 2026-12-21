@@ -96,7 +96,12 @@ PlatformRuntime
   打开文件、保存文件、选择目录、过滤器、多选、默认扩展名和覆盖确认；Windows
   实现自动建立/复用 STA，使用当前进程的前台窗口作为 owner，不向公开 API 暴露
   `HWND`。自动化测试覆盖 COM 对象创建与配置；真实对话框交互仍未在本轮手工
-  验收（**NOT VERIFIED**）。原生系统通知仍未实现。
+  验收（**NOT VERIFIED**）。
+- Win32 系统通知通过 WinRT `Windows.UI.Notifications` 发送 `ToastGeneric` XML：
+  `y901::notification` 支持标题、正文与可选 AppUserModelID；`RoInitialize`
+  自动建立 MTA 或复用现有 apartment，不向公开 API 暴露 WinRT 类型。未打包桌面
+  应用需要注册 AUMID 才能显示；自动化测试覆盖 WinRT 激活、对象创建与 XML 转义，
+  真实通知显示与通知中心交互仍未在本轮手工验收（**NOT VERIFIED**）。
 - 字体：生产自研引擎路径（启用 `shaping` 且非 `Y901_FONT=legacy`、显式
   `Y901_FONT=self`、forced-soft、原生弹层与 DPI 重建）使用
   `DirectWriteFontLocator` 发布仅含请求字族与 `FontPolicy` 回退字族的
@@ -185,6 +190,7 @@ SoftBackend 是确定性几何/绘制参考实现；GPU 后端必须保持同一
 | 剪贴板 | 桌面剪贴板接口 | X11 selection | 浏览器剪贴板权限模型 |
 | 文件 DnD | `WM_DROPFILES`（路径） | XDND 接收端 copy | DOM drop；仅 name/size/MIME，无绝对路径 |
 | 文件对话框 | Common Item Dialog（打开/保存/目录） | 暂不支持 | 暂不支持 |
+| 系统通知 | WinRT Toast（需注册 AUMID） | 暂不支持 | 暂不支持 |
 | 无障碍 | UIA（`ShowWindow` 前挂载、弹层独立根） | AT-SPI（主窗/弹层 root bounds 与 focus） | 隐藏 ARIA 镜像；可选实验可编辑镜像 |
 | 系统主题 | 注册表/高对比度快照 | 环境变量快照 | 媒体查询快照 |
 
@@ -224,7 +230,8 @@ pwsh -NoProfile -File scripts/check-packaging.ps1
 
 当前限制与未验证项：
 
-- Windows 真实 GPU、设备丢失、多显示器 DPI、Narrator/UIA 验收本轮未做（**NOT VERIFIED**）。
+- Windows 真实 Toast 显示（需注册 AUMID）、真实 GPU、设备丢失、多显示器 DPI、
+  Narrator/UIA 验收本轮未做（**NOT VERIFIED**）。
 - Linux 真实 X11/Orca/AT-SPI、多屏 DPI 与真实输入法未验证（**NOT VERIFIED**）；原生
   Wayland 未实现，只能经 XWayland 使用 X11 后端。
 - Web 当前浏览器、WebGL2 上下文丢失、IME 与读屏器未验收（**NOT VERIFIED**）。

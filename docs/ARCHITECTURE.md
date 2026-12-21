@@ -22,7 +22,7 @@ Y901 是 retained-mode、纯 Rust、跨桌面与 Web 的通用 GUI 框架。架�
 应用代码（retained-mode 或实验性 y901::app）
         │
         ▼
-y901-shell（组合根、平台选择、剪贴板/文件对话框/密钥/快照、create_runtime）
+y901-shell（组合根、平台选择、剪贴板/文件对话框/通知/密钥/快照、create_runtime）
         │
         ├── y901-runtime（Host / PlatformRuntime / 会话 / 事件翻译 / 任务 / 诊断）
         ├── y901-widgets（可复用控件，仅依赖 ui/core）
@@ -44,7 +44,7 @@ y901-shell（组合根、平台选择、剪贴板/文件对话框/密钥/快照�
 | `y901-backend-x11` | 自研 X11 协议、EGL/GLES3（运行期加载）、软件上屏、AT-SPI | 不链接 Xlib/xcb，不编译 C |
 | `y901-backend-web` | wasm32、Canvas 2D / WebGL2、DOM 输入、显式字体注册、ARIA | 目标条件依赖；桌面不编译 |
 | `y901-extras` | 可选终端 Grid/VT/PTY | 仅 `terminal`/`extras` feature 进入依赖图 |
-| `y901-shell` | 后端选择、`create_runtime()`、剪贴板/文件对话框等 OS 适配、Web 导出入口 | composition root，不承载业务逻辑 |
+| `y901-shell` | 后端选择、`create_runtime()`、剪贴板/文件对话框/通知等 OS 适配、Web 导出入口 | composition root，不承载业务逻辑 |
 | `y901` | facade、prelude、feature 转发、模块别名 | 唯一常用入口；不隐藏平台类型 |
 
 物理块的依赖白名单由 `scripts/check-architecture.ps1` 守卫，设计约定见
@@ -135,7 +135,7 @@ feature graph、架构白名单、文档链接、版本一致性、打包检查�
 
 - 完整 deterministic 跨平台 fallback 验收、CFF OTC 与 variable font 验证；
   macOS/原生 Wayland 仍无 locator；系统字体后台热更新与真实设备验收未完成。
-- Win32 原生通知、实时系统主题监听与完整触摸/笔/Raw Input。
+- 实时系统主题监听与完整触摸/笔/Raw Input。
 - X11 完整 XKB、死键/Compose、GPU 失败重试及跨屏 DPI 全面验收。
 - macOS、原生 Wayland、Android、iOS 后端。
 - 真实设备/屏幕阅读器/浏览器性能与兼容性验收。

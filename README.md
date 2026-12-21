@@ -106,6 +106,8 @@ for native and Web build steps.
   WebGL2).
 - Native Windows file dialogs (`y901::file_dialog`) with filters, multi-select,
   save defaults and folder picking; unsupported platforms fail explicitly.
+- Native Windows system notifications (`y901::notification`) with XML-escaped
+  title/body and optional AppUserModelID; unsupported platforms fail explicitly.
 - Browser developer diagnostics through `www/debug.html` and an optional hidden ARIA
   mirror for accessibility.
 
@@ -122,7 +124,7 @@ for native and Web build steps.
 | `y901-backend-win32` | Win32, D3D11, IME and DPI backend |
 | `y901-backend-x11` | X11 and EGL/GLES3 backend |
 | `y901-backend-web` | wasm32 and browser backend |
-| `y901-shell` | Runtime composition, clipboard, file dialogs, secrets and screenshots |
+| `y901-shell` | Runtime composition, clipboard, file dialogs, notifications, secrets and screenshots |
 | `y901-extras` | Optional subsystem extensions, including terminal support |
 
 An optional AccessKit bridge crate is enabled through the `a11y` feature.
@@ -168,9 +170,12 @@ still a separate manual verification step.
   diffing is not implemented. Async message wakeup, background tasks, `run_app_many`, and the
   dynamic `run_app_session` entry are available; multi-window state coordination remains
   application-owned. `Checkbox` and custom elements currently ignore `Element::flex`.
-- System theme probes are snapshots (no live OS listener); Win32 file dialogs/native
-  notifications, full XKB, X11 GPU-loss retry, CFF OTC and complete color-glyph support
-  remain unimplemented. Production font locating is not fully wired into every backend.
+- System theme probes are snapshots (no live OS listener). Win32 native file dialogs
+  and toast notifications are implemented (automated tests cover COM/WinRT setup and
+  configuration; real interactive display requires a registered AppUserModelID and
+  remains a manual acceptance item). Full XKB, X11 GPU-loss retry, CFF OTC and complete
+  color-glyph support remain unimplemented. Production font locating is not fully wired
+  into every backend.
 - The API is still 0.x; breaking changes bump the minor version and ship migration notes.
 
 ## Documentation
