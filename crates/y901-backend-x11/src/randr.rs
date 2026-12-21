@@ -54,13 +54,20 @@ impl OutputDpi {
 
 /// Physical DPI of the output containing the given root-window pixel, if any.
 ///
-/// Returns `None` when no output covers the point; callers should decide whether
-/// that means "use a global fallback" or "unknown".
+/// Returns `None` when no output covers the point, or when covering outputs only
+/// report non-finite/non-positive densities; callers should decide whether that
+/// means "use a global fallback" or "unknown".
 pub fn dpi_at(outputs: &[OutputDpi], x: i32, y: i32) -> Option<(f32, f32)> {
     outputs
         .iter()
-        .find(|output| output.contains(x, y))
-        .map(|output| (output.dpi_x, output.dpi_y))
+        .filter(|output| output.contains(x, y))
+        .find_map(|output| {
+            (output.dpi_x.is_finite()
+                && output.dpi_x > 0.0
+                && output.dpi_y.is_finite()
+                && output.dpi_y > 0.0)
+                .then_some((output.dpi_x, output.dpi_y))
+        })
 }
 
 /// Typed XRandR QueryVersion reply.
@@ -249,4 +256,44 @@ fn require_reply(reply: &[u8], name: &str) -> Result<(), String> {
         return Err(format!("invalid XRandR {name} reply type {}", reply[0]));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dpi_at, OutputDpi};
+
+    fn output(x: i16, y: i16, width: u16, height: u16, dpi: f32) -> OutputDpi {
+        OutputDpi {
+            output: 1,
+            x,
+            y,
+            width,
+            height,
+            dpi_x: dpi,
+            dpi_y: dpi,
+        }
+    }
+
+    #[test]
+    fn contains_uses_half_open_root_bounds_including_negative_origins() {
+        let left = output(-1280, -200, 1280, 800, 144.0);
+        assert!(left.contains(-1280, -200));
+        assert!(left.contains(-1, 599));
+        assert!(!left.contains(0, -200));
+        assert!(!left.contains(-1280, 600));
+    }
+
+    #[test]
+    fn dpi_at_skips_invalid_density_and_uses_next_covering_output() {
+        let broken = output(0, 0, 1920, 1080, f32::NAN);
+        let valid = OutputDpi {
+            output: 2,
+            dpi_x: 96.0,
+            dpi_y: 96.0,
+            ..broken
+        };
+        assert_eq!(dpi_at(&[broken, valid], 10, 10), Some((96.0, 96.0)));
+        assert_eq!(dpi_at(&[broken], 10, 10), None);
+        assert_eq!(dpi_at(&[valid], 1920, 10), None);
+    }
 }

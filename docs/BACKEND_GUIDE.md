@@ -125,7 +125,9 @@ PlatformRuntime
   `Y901_FORCE_SOFT`、WSL Mesa D3D12 安全守卫和非 OpenGL ES 3 上下文直接禁用 GPU
   重试。真实驱动下的自动恢复尚未做真机验收（**NOT VERIFIED**）。
 - DPI 启动时综合 XSettings、`Xft.dpi`、XRandR 单输出与屏幕毫米信息；运行期按
-  `Y901_X11_DPI_POLL_MS` 轮询缩放并重建软后端。多屏/跨屏 DPI 未完整验证。
+  `Y901_X11_DPI_POLL_MS` 轮询缩放并重建软后端。多输出时使用窗口根坐标选择所在
+  活动输出的物理 DPI，未命中或更高优先级缩放来源存在时回退既有策略。真实多屏
+  硬件上的跨屏 DPI 切换仍未验证（**NOT VERIFIED**）。
 - 键盘实现基础 keysym/modifier；完整 XKB、死键与 Compose 仍有限。IBus 通过自研
   raw D-Bus 连接，连接失败降级为 `NoIme` 且不吞普通按键；弹层使用独立 IME 上下文。
 - 剪贴板走 X11 selection；文件拖放仅实现 XDND 接收端 copy。
@@ -238,7 +240,7 @@ pwsh -NoProfile -File scripts/check-packaging.ps1
 
 - Windows 真实 Toast 显示（需注册 AUMID）、真实 GPU、设备丢失、多显示器 DPI、
   Narrator/UIA 验收本轮未做（**NOT VERIFIED**）。
-- Linux 真实 X11/Orca/AT-SPI、多屏 DPI 与真实输入法未验证（**NOT VERIFIED**）；原生
+- Linux 真实 X11/Orca/AT-SPI、多屏 DPI 真机验收与真实输入法未验证（**NOT VERIFIED**）；原生
   Wayland 未实现，只能经 XWayland 使用 X11 后端。
 - Web 当前浏览器、WebGL2 上下文丢失、IME 与读屏器未验收（**NOT VERIFIED**）。
 - macOS 与原生 Wayland 后端未实现。

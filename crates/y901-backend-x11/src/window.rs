@@ -990,6 +990,9 @@ pub struct X11Window {
     /// 测试注入：只替换本次 ConfigureWindow 的目标 XID，回滚仍使用真实窗口。
     #[cfg(test)]
     scale_configure_wid_override: Option<u32>,
+    /// 测试注入：绕过实时 XRandR 查询，验证多输出运行期缩放选择。
+    #[cfg(test)]
+    output_dpis_override: Option<Vec<crate::randr::OutputDpi>>,
     /// 当前累积窗口属性；运行期更新以增量合并。
     window_attributes: WindowAttributes,
     /// 最近一次属性更新可能只被 X server 部分接受，快照不能当作精确状态。
@@ -1290,13 +1293,13 @@ pub fn dpi_scale_with_xsettings(
 
 /// 同 [`dpi_scale_with_xsettings`]，但把 XRandR 的输出物理 DPI 纳入**毫米估算之前**。
 ///
-/// ## 为什么只对"单个活动输出"生效
+/// ## 为什么无窗口位置时只对"单个活动输出"生效
 ///
 /// X11 没有"每窗口 DPI"的概念；全局缩放只能在建窗前确定一次，而此时还不知道窗口
 /// 会落在哪块屏。多显示器 DPI 不同时，任一全局选择都会让另一块屏的字号偏。
 /// 因此本函数只在 **恰好一个** XRandR 输出可用时用它（此时它等价于更精确的屏幕毫米
-/// 估算），多输出时**保持原来的整屏毫米估算**，并把"按位置选显示器"留给调用方用
-/// [`crate::randr::dpi_at`]——那是每显示器 DPI 唯一不会猜错的做法。
+/// 估算），多输出时**保持原来的整屏毫米估算**。运行期已经知道主窗口根坐标时改走
+/// [`dpi_scale_with_output_origin`]，按包含窗口原点的输出选择 DPI。
 ///
 /// 优先级（高 → 低）：环境变量 → XSettings → `Xft.dpi` → **单一 XRandR 输出物理 DPI**
 /// → 屏幕毫米估算 → 1.0。前三级不吸附；后两级吸附到 1.0 / ≥1.25 的 0.25 档位。
@@ -1305,6 +1308,21 @@ pub fn dpi_scale_with_xsettings_and_outputs(
     xsettings: Option<XSettingsValues>,
     xft_dpi: Option<f32>,
     outputs: Option<&[crate::randr::OutputDpi]>,
+) -> f32 {
+    dpi_scale_with_output_origin(info, xsettings, xft_dpi, outputs, None)
+}
+
+/// 运行期已知窗口根坐标时的缩放选择。
+///
+/// 单输出仍直接使用该输出；多输出时用 [`crate::randr::dpi_at`] 选择包含窗口
+/// 客户区左上角的输出。窗口原点不会因本函数随后发起的 `ConfigureWindow` 尺寸调整
+/// 而改变，因此不会在显示器边界附近因“放大后中心跨屏”产生缩放振荡。
+fn dpi_scale_with_output_origin(
+    info: &crate::conn::ServerInfo,
+    xsettings: Option<XSettingsValues>,
+    xft_dpi: Option<f32>,
+    outputs: Option<&[crate::randr::OutputDpi]>,
+    window_origin: Option<(i16, i16)>,
 ) -> f32 {
     if let Ok(raw) = std::env::var("Y901_X11_SCALE") {
         if let Ok(v) = raw.trim().parse::<f32>() {
@@ -1326,7 +1344,7 @@ pub fn dpi_scale_with_xsettings_and_outputs(
     if let Some(dpi) = xft_dpi.filter(|dpi| dpi.is_finite() && (72.0..=384.0).contains(dpi)) {
         return (dpi / 96.0).clamp(1.0, 4.0);
     }
-    if let Some(scale) = single_output_scale(outputs) {
+    if let Some(scale) = randr_output_scale(outputs, window_origin) {
         return scale;
     }
     if info.width_mm == 0 {
@@ -1336,12 +1354,20 @@ pub fn dpi_scale_with_xsettings_and_outputs(
     snap_scale(dpi / 96.0)
 }
 
-/// 只有一个活动输出时，用它自己的物理 DPI 推出缩放；否则 `None`。
-fn single_output_scale(outputs: Option<&[crate::randr::OutputDpi]>) -> Option<f32> {
-    let [output] = outputs? else {
-        return None;
+/// 单个输出直接采用；多输出且已知窗口原点时选择覆盖该原点的输出。
+fn randr_output_scale(
+    outputs: Option<&[crate::randr::OutputDpi]>,
+    window_origin: Option<(i16, i16)>,
+) -> Option<f32> {
+    let outputs = outputs?;
+    let dpi_x = match window_origin {
+        Some((x, y)) => crate::randr::dpi_at(outputs, x as i32, y as i32)?.0,
+        None => match outputs {
+            [output] => output.dpi_x,
+            _ => return None,
+        },
     };
-    (output.dpi_x.is_finite() && output.dpi_x > 0.0).then(|| snap_scale(output.dpi_x / 96.0))
+    (dpi_x.is_finite() && dpi_x > 0.0).then(|| snap_scale(dpi_x / 96.0))
 }
 
 /// 从根窗口 `RESOURCE_MANAGER` 属性中读取 Xresources 的最后一个 `Xft.dpi` 数值。
@@ -2158,6 +2184,8 @@ impl X11Window {
             state_uncertain: false,
             #[cfg(test)]
             scale_configure_wid_override: None,
+            #[cfg(test)]
+            output_dpis_override: None,
             window_attributes,
             window_attributes_unknown: false,
             soft_factory: None,
@@ -3454,10 +3482,26 @@ impl X11Window {
         let xsettings = read_xsettings(&mut self.conn, 0);
         let xft_dpi = read_xft_dpi(&mut self.conn, info.root);
         // 与启动路径保持同一优先级：XRandR 活动输出的物理 DPI 要在屏幕毫米
-        // 估算之前参与；否则运行期缩放变化会丢掉单屏物理 DPI 依据。
-        let outputs = self.conn.active_output_dpis().unwrap_or_default();
+        // 估算之前参与；多输出时再用主窗口原点选出所在输出，避免猜屏。
+        let outputs = {
+            #[cfg(test)]
+            {
+                self.output_dpis_override
+                    .clone()
+                    .unwrap_or_else(|| self.conn.active_output_dpis().unwrap_or_default())
+            }
+            #[cfg(not(test))]
+            {
+                self.conn.active_output_dpis().unwrap_or_default()
+            }
+        };
+        let window_origin = if outputs.len() > 1 {
+            self.current_owner_origin().ok()
+        } else {
+            None
+        };
         let new_scale =
-            dpi_scale_with_xsettings_and_outputs(&info, xsettings, xft_dpi, Some(&outputs));
+            dpi_scale_with_output_origin(&info, xsettings, xft_dpi, Some(&outputs), window_origin);
         if (new_scale - self.dpi_scale).abs() <= 0.01 {
             self.rescale = Some(factory);
             return None;
@@ -7383,6 +7427,126 @@ mod dpi_scale_tests {
             1.0
         );
     }
+
+    #[test]
+    fn window_origin_selects_multi_output_randr_scale_without_guessing() {
+        if !env_clean() {
+            eprintln!("[dpi-test] 跳过：Y901_X11_SCALE / Y901_DPI 已设置");
+            return;
+        }
+        use super::dpi_scale_with_output_origin;
+        use crate::randr::{dpi_at, OutputDpi};
+        let laptop = OutputDpi {
+            output: 1,
+            x: -1280,
+            y: 0,
+            width: 1280,
+            height: 800,
+            dpi_x: 144.0,
+            dpi_y: 144.0,
+        };
+        let external = OutputDpi {
+            output: 2,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            dpi_x: 120.0,
+            dpi_y: 120.0,
+        };
+        let outputs = [laptop, external];
+
+        // 没有窗口位置时仍不猜屏，多输出保持整屏毫米估算。
+        assert_eq!(
+            dpi_scale_with_output_origin(&screen(217), None, None, Some(&outputs), None),
+            1.5
+        );
+        // 含负坐标与半开区间：左上角/右下边界归属必须精确，不能重复命中两块屏。
+        assert_eq!(
+            dpi_scale_with_output_origin(
+                &screen(325),
+                None,
+                None,
+                Some(&outputs),
+                Some((-1280, 0))
+            ),
+            1.5
+        );
+        assert_eq!(
+            dpi_scale_with_output_origin(&screen(325), None, None, Some(&outputs), Some((-1, 799))),
+            1.5
+        );
+        assert_eq!(
+            dpi_scale_with_output_origin(&screen(325), None, None, Some(&outputs), Some((0, 0))),
+            1.25
+        );
+        assert_eq!(
+            dpi_scale_with_output_origin(
+                &screen(325),
+                None,
+                None,
+                Some(&outputs),
+                Some((1919, 1079))
+            ),
+            1.25
+        );
+        // 不在任何输出内时必须回到整屏毫米估算，而不是猜最近屏。
+        assert_eq!(
+            dpi_scale_with_output_origin(&screen(325), None, None, Some(&outputs), Some((1920, 0))),
+            1.0
+        );
+
+        // 重叠记录中坏 DPI 被跳过，后续合法输出仍可命中。
+        let broken = OutputDpi {
+            output: 3,
+            x: -1280,
+            y: 0,
+            width: 3200,
+            height: 1080,
+            dpi_x: f32::NAN,
+            dpi_y: f32::NAN,
+        };
+        assert_eq!(dpi_at(&[broken, external], 10, 10), Some((120.0, 120.0)));
+        assert_eq!(
+            dpi_scale_with_output_origin(
+                &screen(325),
+                None,
+                None,
+                Some(&[broken, external]),
+                Some((10, 10))
+            ),
+            1.25
+        );
+
+        // 明确的全局缩放意图仍优先于按输出物理 DPI 推断。
+        assert_eq!(
+            dpi_scale_with_output_origin(
+                &screen(325),
+                None,
+                Some(144.0),
+                Some(&outputs),
+                Some((10, 10))
+            ),
+            1.5
+        );
+        let xsettings = XSettingsValues {
+            xft_dpi: Some(192.0),
+            scaling_factor: None,
+            double_click_time_ms: None,
+            theme_dark: None,
+            theme_high_contrast: None,
+        };
+        assert_eq!(
+            dpi_scale_with_output_origin(
+                &screen(325),
+                Some(xsettings),
+                Some(144.0),
+                Some(&outputs),
+                Some((10, 10))
+            ),
+            2.0
+        );
+    }
 }
 
 /// `ConfigureNotify` 决策的纯函数测试（**不需要 X server**）。
@@ -7739,6 +7903,110 @@ mod runtime_scale_update_tests {
         assert!(
             tree.layout_stats().skipped,
             "一次性失效消费后，相同视口再次 relayout 应命中新缓存"
+        );
+
+        set_root_resource(
+            &mut root_conn,
+            info.root,
+            property,
+            backup.as_deref().unwrap_or(b""),
+        );
+    }
+
+    #[test]
+    fn window_move_across_outputs_recomputes_runtime_scale() {
+        if std::env::var_os("Y901_X11_SCALE").is_some() || std::env::var_os("Y901_DPI").is_some() {
+            eprintln!("[scale-test] 跳过：显式缩放环境变量已设置");
+            return;
+        }
+        let Some(display) = require_display("window_move_across_outputs_recomputes_runtime_scale")
+        else {
+            return;
+        };
+        let _root_resource = ROOT_RESOURCE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+
+        let mut window = create_window(&display, "multi-output scale");
+        let origin = window.current_owner_origin().expect("读取窗口根坐标");
+        let mut root_conn = Connection::connect(&display).expect("连接根窗口");
+        let info = root_conn.info().clone();
+        let property = intern_atom(&mut root_conn, b"RESOURCE_MANAGER");
+        let backup = root_conn
+            .get_property(info.root, property, 31, 0, 1 << 14, false)
+            .ok()
+            .map(|(_, data)| data);
+        set_root_resource(&mut root_conn, info.root, property, b"");
+
+        use crate::randr::OutputDpi;
+        let laptop = OutputDpi {
+            output: 1,
+            x: origin.0,
+            y: origin.1,
+            width: 400,
+            height: 400,
+            dpi_x: 144.0,
+            dpi_y: 144.0,
+        };
+        let external = OutputDpi {
+            output: 2,
+            x: origin.0.saturating_add(400),
+            y: origin.1,
+            width: 800,
+            height: 400,
+            dpi_x: 96.0,
+            dpi_y: 96.0,
+        };
+        window.output_dpis_override = Some(vec![laptop, external]);
+        window.set_rescale_factory(
+            1.0,
+            Box::new(|scale| {
+                Ok(soft_for(
+                    (BASE_W as f32 * scale).round() as u16,
+                    (BASE_H as f32 * scale).round() as u16,
+                    15.0 * scale,
+                ))
+            }),
+        );
+
+        assert_eq!(
+            window.refresh_scale_now(),
+            Some((360, 240)),
+            "窗口位于 144 DPI 输出时必须按 1.5 倍重建"
+        );
+        assert!((window.dpi_scale() - 1.5).abs() < 0.001);
+        assert_eq!((window.soft().width(), window.soft().height()), (360, 240));
+
+        let moved_x = origin.0.saturating_add(600);
+        window
+            .conn
+            .send(&crate::encode::encode_configure_window(
+                window.wid,
+                &[
+                    (crate::encode::ConfigureMask::X, moved_x as i32 as u32),
+                    (crate::encode::ConfigureMask::Y, origin.1 as i32 as u32),
+                ],
+            ))
+            .expect("发送移动窗口请求");
+        window.conn.flush().expect("flush 移动窗口");
+        let errors = window.conn.sync().expect("同步移动窗口");
+        assert!(errors.is_empty(), "移动窗口失败：{errors:?}");
+        window.refresh_window_position();
+        let moved = window.owner_origin.expect("移动后根坐标");
+        assert!(
+            external.contains(moved.0 as i32, moved.1 as i32),
+            "窗口移动后应落在第二块输出内：origin={moved:?}"
+        );
+
+        assert_eq!(
+            window.refresh_scale_now(),
+            Some((BASE_W, BASE_H)),
+            "跨到 96 DPI 输出后必须回到 1.0 倍"
+        );
+        assert!((window.dpi_scale() - 1.0).abs() < 0.001);
+        assert_eq!(
+            (window.soft().width(), window.soft().height()),
+            (BASE_W as u32, BASE_H as u32)
         );
 
         set_root_resource(

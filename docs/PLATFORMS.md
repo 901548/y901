@@ -56,13 +56,15 @@ Wayland 用户通过 XWayland 使用 T2 的 X11 后端；这不是原生 Wayland
 - 需要可连接的 X server（无桌面环境可用 Xvfb）。剪贴板使用 X11 selection；
   文件拖放仅接收端 copy；键盘支持基础 keysym/modifier 与 IBus 路径，完整 XKB、
   死键和 Compose 仍有限。
-- DPI 启动时综合 XSettings、`Xft.dpi`、XRandR 与物理尺寸；运行期刷新保留 XRandR
-  输出信息，但逐窗口跨显示器 DPI 切换仍未完整验证。
+- DPI 启动时综合 XSettings、`Xft.dpi`、XRandR 与物理尺寸；运行期刷新在多个活动
+  输出间按窗口根坐标选择所在输出的物理 DPI（环境变量、XSettings 与 `Xft.dpi`
+  仍优先），未命中输出时回退整屏估算。真实多屏硬件 DPI 切换仍未验证
+  （**NOT VERIFIED**）。
 - 生产软后端启动时通过 `LinuxFontLocator`（`fontdb`）构建只含请求字族与策略
   回退字族的 catalog；弹层与 DPI 缩放重建复用已枚举 face 和字体快照缓存。
   目录失败时回退旧字体路径；系统字体后台热更新与真实 X11 运行验收仍未完成。
 - 已知缺口：真实 X11/Orca/AT-SPI 验收、完整 XKB、多屏硬件 DPI 与真实输入法
-  验收均为 **NOT VERIFIED**。
+  真机验收均为 **NOT VERIFIED**。
 
 ## Web / wasm32
 

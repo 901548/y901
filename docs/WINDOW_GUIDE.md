@@ -148,7 +148,8 @@
 - 公共尺寸/位置均用 DIP；后端按当前窗口 DPI 换算物理像素。
 - Win32：per-monitor DPI，处理 `WM_DPICHANGED`；失败时保留 pending 并在后续帧重试。
 - X11：启动时按 XSettings、`Xft.dpi`、XRandR、屏幕毫米等来源探测；运行期约每秒
-  轮询缩放并重建软后端。多屏/跨屏逐显示器 DPI 未完整验证（**NOT VERIFIED**）。
+  轮询缩放并重建软后端；多输出时按窗口根坐标选择所在输出，环境变量/XSettings/
+  `Xft.dpi` 仍优先。真实多屏跨屏 DPI 切换未在本轮硬件上验证（**NOT VERIFIED**）。
 - Web：使用 `window.devicePixelRatio` 调整 canvas backing store、布局缩放与指针坐标。
 - macOS 与原生 Wayland 未实现。
 

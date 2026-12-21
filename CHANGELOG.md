@@ -8,6 +8,11 @@ guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
 
 ### Added
 
+- **X11 multi-output runtime DPI selection**: runtime scale refresh now uses the
+  main window's root-window origin to select the active XRandR output containing
+  it when more than one output is present, preserving environment / XSettings /
+  `Xft.dpi` precedence and falling back to the global estimate when no output
+  matches. Physical multi-monitor hardware acceptance remains **NOT VERIFIED**.
 - **Opt-in live system theme following**: `Options::theme_mode(ThemeMode::System)`
   resolves built-in `LIGHT` / `DARK` / `HIGH_CONTRAST` themes at startup and follows
   later platform changes on Win32 (`WM_SETTINGCHANGE` / `WM_SYSCOLORCHANGE` /

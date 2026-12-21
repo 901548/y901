@@ -10,8 +10,9 @@
 //! （见 [`crate::window::dpi_scale_with_xsettings_and_outputs`]），并用**物理**尺寸/字号建软后端；
 //! 同时把"按新缩放重建软后端"的配方交给窗口（[`crate::window::X11Window::set_rescale_factory`]）。
 //! 桌面改缩放后窗口会在下一次 `wait_events` 里自己发现并重建 —— 不需要重启应用。
-//! 多显示器时启动阶段会读取 XRandR 输出列表辅助选择缩放；运行期逐窗口跨屏 DPI
-//! 切换尚未完整接线，当前刷新以 XSettings / `Xft.dpi` 为主。
+//! 多显示器时启动阶段仍只在单一活动输出时使用 XRandR 物理 DPI；运行期刷新在
+//! 存在多个输出时按主窗口根坐标选择所在输出（显式环境变量、XSettings 与
+//! `Xft.dpi` 仍优先）。真实多屏硬件验收仍为 NOT VERIFIED。
 //!
 //! ## 渲染路径
 //!
@@ -368,7 +369,7 @@ fn create_configured_window(options: &Options) -> Result<ConfiguredWindow, Strin
             }
             if !outputs.is_empty() {
                 eprintln!(
-                    "[y901] XRandR 活动输出 {} 个（物理 DPI 仅作单屏回退；多屏按位置查询见 randr::dpi_at）",
+                    "[y901] XRandR 活动输出 {} 个（单屏用于启动回退；多屏由运行期按窗口位置选择）",
                     outputs.len()
                 );
             }
