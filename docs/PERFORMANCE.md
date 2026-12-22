@@ -23,7 +23,7 @@
 | Web | 持久帧缓冲、脏矩形 `putImageData`、可选 WebGL2 上屏 |
 | 多窗口 | 独立 session，共享只读字体和渲染资源 |
 
-## 微基准基线（2026-12-19）
+## 微基准基线（2026-12-22）
 
 测试对象是仓库内置的无依赖微基准 `crates/y901/benches/framework.rs`：
 
@@ -33,7 +33,7 @@ cargo bench --locked -p y901 --bench framework --features shaping
 
 环境与配置：
 
-- 日期：2026-12-19（Asia/Shanghai）。
+- 日期：2026-12-22（Asia/Shanghai）。
 - 操作系统：Windows 11 家庭版 26200（x86_64）。
 - CPU：13th Gen Intel Core i7-13650HX，14 核 / 20 逻辑处理器。
 - 工具链：rustc 1.92.0、cargo 1.92.0。
@@ -45,15 +45,16 @@ cargo bench --locked -p y901 --bench framework --features shaping
 
 | 基准 | 迭代数 | 总耗时 (ms) | 每次迭代 (µs) | 说明 |
 |---|---:|---:|---:|---|
-| `ui.layout.100_widgets` | 200 | 0.010 | 0.050 | 稳定缓存的 100 控件树布局请求；不等于冷布局成本 |
-| `ui.text_buffer.edit_undo` | 200 | 0.074 | 0.368 | 文本替换、词移动、撤销组合 |
-| `render.glyph_raster.16px` | 200 | 60.911 | 304.555 | 对固定拉丁文本逐字符光栅化 |
-| `render.glyph_cache_hit` | 200 | 1.106 | 5.529 | 预热后的字形缓存命中 |
-| `render.soft.fill_rect_256` | 200 | 253.797 | 1268.985 | 512×512 软缓冲清屏并填充 256 个半透明矩形 |
-| `render.soft.draw_text` | 200 | 2.795 | 13.973 | 512×128 软缓冲绘制固定文本 |
-| `render.gpu_scene.record_256` | 200 | 0.831 | 4.153 | 仅录制 256 个矩形到 `GpuScene`，不包含 GPU 上屏 |
-| `ui.theme.style_lookup_40` | 200 | 0.083 | 0.417 | 8 个角色 × 5 个状态的主题查找 |
-| `render.shape.mixed_sentence` | 200 | 27.692 | 138.463 | 拉丁/阿拉伯/天城文/中文混合句子 shaping |
+| `ui.layout.100_widgets` | 200 | 0.012 | 0.060 | 稳定缓存的 100 控件树布局请求；不等于冷布局成本 |
+| `ui.text_buffer.edit_undo` | 200 | 0.108 | 0.541 | 文本替换、词移动、撤销组合 |
+| `ui.tree.add_remove_1_of_100` | 200 | 0.938 | 4.688 | 100 控件树中交替增删 1 个 Button（`add_node`/`remove_node`），不含随后 relayout |
+| `render.glyph_raster.16px` | 200 | 72.917 | 364.583 | 对固定拉丁文本逐字符光栅化 |
+| `render.glyph_cache_hit` | 200 | 1.039 | 5.194 | 预热后的字形缓存命中 |
+| `render.soft.fill_rect_256` | 200 | 269.118 | 1345.591 | 512×512 软缓冲清屏并填充 256 个半透明矩形 |
+| `render.soft.draw_text` | 200 | 3.140 | 15.698 | 512×128 软缓冲绘制固定文本 |
+| `render.gpu_scene.record_256` | 200 | 0.893 | 4.465 | 仅录制 256 个矩形到 `GpuScene`，不包含 GPU 上屏 |
+| `ui.theme.style_lookup_40` | 200 | 0.081 | 0.405 | 8 个角色 × 5 个状态的主题查找 |
+| `render.shape.mixed_sentence` | 200 | 32.065 | 160.324 | 拉丁/阿拉伯/天城文/中文混合句子 shaping |
 
 快速烟雾模式（CI 使用，仅验证 harness 可运行、数值有限，不用于性能结论）：
 

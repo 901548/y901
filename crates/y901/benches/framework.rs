@@ -82,6 +82,34 @@ mod bench {
         });
     }
 
+    fn bench_tree_update(iterations: u32, warmup: u32) {
+        let mut list = VerticalList::new("bench-update-root")
+            .padding(Edges::all(8.0))
+            .gap(4.0);
+        for index in 0..100 {
+            list = list.push(Box::new(Button::new(
+                format!("bench-update-button-{index}"),
+                format!("Button {index}"),
+            )));
+        }
+        let mut tree = UiTree::new(Box::new(list));
+        let metrics = soft_headless(16, 16);
+        tree.layout(Size::new(1280.0, 800.0), &metrics);
+        let mut present = false;
+        run("ui.tree.add_remove_1_of_100", iterations, warmup, || {
+            if present {
+                black_box(tree.remove_node("bench-update-extra"));
+                present = false;
+            } else {
+                black_box(tree.add_node(
+                    "bench-update-root",
+                    Box::new(Button::new("bench-update-extra", "Extra")),
+                ));
+                present = true;
+            }
+        });
+    }
+
     fn bench_glyph_raster(iterations: u32, warmup: u32) {
         let chars: Vec<char> = TEXT.chars().collect();
         run("render.glyph_raster.16px", iterations, warmup, || {
@@ -222,6 +250,7 @@ mod bench {
         println!("benchmark\titerations\ttotal_ms\tus_per_op");
         bench_layout(iterations, warmup);
         bench_text_edit(iterations, warmup);
+        bench_tree_update(iterations, warmup);
         bench_glyph_raster(iterations, warmup);
         bench_glyph_cache(iterations, warmup);
         bench_soft_primitives(iterations, warmup);
