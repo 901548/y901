@@ -10,7 +10,7 @@
 | T1 | Windows 10/11 x86_64 | Win32 + D3D11/WARP + 软件路径 | Windows CI 全 workspace check/clippy/tests | 单元、集成、golden、鲁棒性、shaping、UIA 功能单测 | 未做当前版本真机/GPU/Narrator 验收（NOT VERIFIED） | 参考平台，发布阻断 |
 | T2 | Linux x86_64 + X11 | X11 协议 + 可选 EGL/GLES3 + 软件上屏 | Linux CI check/clippy/tests | 单元、特征组合、零 C、wasm 同步检查 | 真实 X11/Orca/多屏未在本轮验证（NOT VERIFIED） | 尽力支持 |
 | Experimental | Linux x86_64 + 原生 Wayland | `xdg-shell` + `wl_shm` + `wl_seat`（可选 feature） | Linux 目标 check/clippy；默认 feature 不引入 | crate 单元测试 + Weston 首帧/seat 冒烟 | 剪贴板、IME、分数缩放、无障碍、多输出未验证（NOT VERIFIED） | 仅实验，不承诺 |
-| T3 | Web / wasm32 | Canvas 2D 或可选 WebGL2 | wasm32 CI 编译 + feature 矩阵 + release bundle 预算 | 宿主端单元测试、导出检查、体积门禁、无头 Chrome dev 冒烟脚本 | 无头 Chrome CPU 2D 启动/首帧通过；WebGL/IME/真实输入/读屏器未验证（NOT VERIFIED） | 演示与触达 |
+| T3 | Web / wasm32 | Canvas 2D 或可选 WebGL2 | wasm32 CI 编译 + feature 矩阵 + release bundle 预算 | 宿主端单元测试、导出检查、体积门禁、无头 Chrome dev 冒烟脚本 | 无头 Chrome CPU 2D 与 WebGL2/SwiftShader 启动/首帧通过；真实 GPU/IME/输入/读屏器未验证（NOT VERIFIED） | 演示与触达 |
 | 不支持 | macOS | 无后端 | 不编译 | 无 | 未实现 | 不承诺（见设计说明） |
 | 不支持 | Android / iOS | 无后端 | 不编译 | 无 | 未实现 | 不承诺 |
 
@@ -99,8 +99,9 @@ XWayland 使用 T2 的 X11 后端；原生 Wayland 是独立的实验性后端�
 - `scripts/web-build.ps1 -Profile release` 校验入口导出并执行 1.5–2.25 MiB 的
   release wasm 体积硬预算；`-DevTools` 不得进入 release bundler。
 - `scripts/web-smoke.mjs` 可在已安装 Chrome/Chromium 与 Node.js 的环境中，对
-  dev/`-DevTools` bundle 做真实无头浏览器启动、字体加载、Canvas 2D 首帧与
-  debug 快照冒烟；它不是 CI 必跑项，也不覆盖 WebGL/IME/真实交互。
+  dev/`-DevTools` bundle 做真实无头浏览器启动、字体加载、Canvas 2D 或
+  WebGL2/SwiftShader 首帧与 debug 快照冒烟；它不是 CI 必跑项，也不覆盖
+  真实 GPU/驱动、上下文丢失恢复、IME 或真实交互。
 - Web 为 T3：不提供 OS 原生弹窗或 spawn 进程，剪贴板/全屏/IME 行为受浏览器安全
   模型限制，真实浏览器读屏器/IME/跨浏览器验收未在本轮执行（NOT VERIFIED）。
 

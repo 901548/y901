@@ -24,7 +24,7 @@ release-ready state.
 | T1 | Windows / Win32 + D3D11 | Reference platform |
 | T2 | Linux / X11 (Wayland via XWayland) | Best effort |
 | Experimental | Linux / native Wayland (opt-in `wayland` feature) | Experimental only; default stays X11/XWayland |
-| T3 | Web / wasm32 | Demo and reach tier; headless Chrome CPU 2D dev smoke passes; WebGL/IME/input/screen-reader acceptance NOT VERIFIED |
+| T3 | Web / wasm32 | Demo and reach tier; headless Chrome CPU 2D and WebGL2/SwiftShader dev smoke passes; hardware-GPU/IME/input/screen-reader acceptance NOT VERIFIED |
 | Out of scope | macOS | Not promised |
 
 See [docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) for the
@@ -150,6 +150,10 @@ For a real headless-browser startup/first-frame check of the dev/debug bundle
 ```powershell
 pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools
 node scripts/web-smoke.mjs
+
+# WebGL2 path (software SwiftShader GL in headless Chrome)
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools -WebGl
+node scripts/web-smoke.mjs --pkg-dir www/pkg-webgl --expect-backend webgl2
 ```
 
 ## Repository scope
@@ -170,7 +174,8 @@ still a separate manual verification step.
 - Color glyph painting is not complete; hyphenation, justification and exhaustive
   script-by-script typographic validation are not implemented.
 - The Web backend is Tier 3. A headless Chrome smoke test covers the CPU Canvas 2D
-  dev bundle, but WebGL, IME, real input, cross-browser behavior, browser popups,
+  and WebGL2 (SwiftShader) dev bundles, but hardware-GPU/driver behavior,
+  context-loss recovery, IME, real input, cross-browser behavior, browser popups,
   production screen-reader validation and some clipboard permission paths remain
   limited or NOT VERIFIED.
 - Current-Windows Narrator/UIA, Linux Orca/AT-SPI and browser screen-reader acceptance

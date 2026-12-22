@@ -2,15 +2,17 @@
 // Headless-browser smoke test for the Y901 Web/wasm32 debug bundle.
 //
 // This script is intentionally dependency-free: it uses only Node built-ins and
-// an installed Chrome/Chromium. It serves the already-built `www/pkg` bundle
-// over HTTP (WebAssembly streaming needs application/wasm), loads `debug.html`,
-// and asserts that the runtime mounted and rendered one frame without an error.
+// an installed Chrome/Chromium. It serves an already-built bundle over HTTP
+// (WebAssembly streaming needs application/wasm), loads `debug.html`, and
+// asserts that the runtime mounted and rendered one frame without an error.
 //
 // Prerequisites:
 //   pwsh scripts/web-build.ps1 -Profile dev -DevTools
+//   pwsh scripts/web-build.ps1 -Profile dev -DevTools -WebGl
 //
 // Usage:
 //   node scripts/web-smoke.mjs
+//   node scripts/web-smoke.mjs --pkg-dir www/pkg-webgl --expect-backend webgl2
 //   node scripts/web-smoke.mjs --chrome "C:\Program Files\Google\Chrome\Application\chrome.exe"
 //   node scripts/web-smoke.mjs --font crates/y901-render/testdata/fonts/DejaVuSans.ttf
 
@@ -31,8 +33,10 @@ Options:
   --chrome <path>          Chrome/Chromium executable (or set CHROME_PATH / Y901_CHROME)
   --font <path>            Font served as /fonts/default.ttf
                            (default: crates/y901-render/testdata/fonts/DejaVuSans.ttf)
+  --pkg-dir <path>         Built wasm-bindgen bundle to serve (default: www/pkg)
+  --expect-backend <name>  Expected renderer backend: 2d or webgl2 (default: 2d)
   --out-dir <path>         Screenshot/profile output directory (default: target/web-smoke)
-  --timeout-ms <ms>        Hard timeout (default: 60000)
+  --timeout-ms <ms>        Hard timeout (default: 90000)
   --port <port>            HTTP port; 0 chooses an ephemeral port (default: 0)
   --allow-missing-chrome   Exit 0 with SKIP when no browser is installed
   --keep-profile           Keep the temporary Chrome profile for debugging
@@ -48,8 +52,10 @@ function parseArgs(argv) {
   const options = {
     chrome: process.env.Y901_CHROME || process.env.CHROME_PATH || '',
     font: path.join(root, 'crates', 'y901-render', 'testdata', 'fonts', 'DejaVuSans.ttf'),
+    pkgDir: path.join(wwwDir, 'pkg'),
+    expectBackend: '2d',
     outDir: path.join(root, 'target', 'web-smoke'),
-    timeoutMs: 60_000,
+    timeoutMs: 90_000,
     port: 0,
     allowMissingChrome: false,
     keepProfile: false,
@@ -68,6 +74,13 @@ function parseArgs(argv) {
       options.chrome = value();
     } else if (arg === '--font') {
       options.font = value();
+    } else if (arg === '--pkg-dir') {
+      options.pkgDir = value();
+    } else if (arg === '--expect-backend') {
+      options.expectBackend = value();
+      if (options.expectBackend !== '2d' && options.expectBackend !== 'webgl2') {
+        fail('--expect-backend must be `2d` or `webgl2`');
+      }
     } else if (arg === '--out-dir') {
       options.outDir = value();
     } else if (arg === '--timeout-ms') {
@@ -90,6 +103,7 @@ function parseArgs(argv) {
   }
   if (options.chrome) options.chrome = path.resolve(options.chrome);
   options.font = path.resolve(options.font);
+  options.pkgDir = path.resolve(options.pkgDir);
   options.outDir = path.resolve(options.outDir);
   return options;
 }
@@ -171,7 +185,7 @@ function resolveRequest(requestPath, options) {
   }
   if (pathname.startsWith('/pkg/')) {
     const relative = pathname.slice('/pkg/'.length);
-    const pkgRoot = path.join(wwwDir, 'pkg');
+    const pkgRoot = options.pkgDir;
     const file = path.resolve(pkgRoot, relative);
     if (!file.startsWith(path.resolve(pkgRoot) + path.sep)) return null;
     return file;
@@ -217,7 +231,6 @@ function runChrome(chrome, url, options, screenshotPath) {
   const args = [
     '--headless=new',
     '--no-sandbox',
-    '--disable-gpu',
     '--disable-extensions',
     '--disable-dev-shm-usage',
     '--no-first-run',
@@ -227,11 +240,16 @@ function runChrome(chrome, url, options, screenshotPath) {
     '--mute-audio',
     `--user-data-dir=${profileDir}`,
     '--window-size=1200,900',
-    '--virtual-time-budget=20000',
+    '--virtual-time-budget=30000',
     `--screenshot=${screenshotPath}`,
     '--dump-dom',
-    url,
   ];
+  if (options.expectBackend === '2d') {
+    args.splice(2, 0, '--disable-gpu');
+  } else {
+    args.push('--enable-unsafe-swiftshader', '--use-angle=swiftshader');
+  }
+  args.push(url);
   const child = spawn(chrome, args, {
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -273,10 +291,13 @@ function elementText(html, id) {
 }
 
 const options = parseArgs(process.argv.slice(2));
-const pkgJs = path.join(wwwDir, 'pkg', 'y901_shell.js');
-const pkgWasm = path.join(wwwDir, 'pkg', 'y901_shell_bg.wasm');
+const pkgJs = path.join(options.pkgDir, 'y901_shell.js');
+const pkgWasm = path.join(options.pkgDir, 'y901_shell_bg.wasm');
 if (!existsSync(pkgJs) || !existsSync(pkgWasm)) {
-  fail('www/pkg is missing; run `pwsh scripts/web-build.ps1 -Profile dev -DevTools` first');
+  fail(
+    `${options.pkgDir} is missing a wasm-bindgen bundle; ` +
+      'run `pwsh scripts/web-build.ps1 -Profile dev -DevTools` (or add `-WebGl`) first',
+  );
 }
 if (!existsSync(options.font)) {
   fail(`font fixture is missing: ${options.font}`);
@@ -293,14 +314,15 @@ if (!chrome) {
 }
 
 mkdirSync(options.outDir, { recursive: true });
-const screenshotPath = path.join(options.outDir, 'debug.png');
+const screenshotPath = path.join(options.outDir, `debug-${options.expectBackend}.png`);
 const requestLog = [];
 const server = await startServer(options, requestLog);
 const address = server.address();
 const port = typeof address === 'object' && address ? address.port : options.port;
 const url = `http://127.0.0.1:${port}/debug.html`;
-console.log(`[web-smoke] serving ${wwwDir} at ${url}`);
+console.log(`[web-smoke] serving ${wwwDir} + ${options.pkgDir} at ${url}`);
 console.log(`[web-smoke] chrome: ${chrome}`);
+console.log(`[web-smoke] expect backend: ${options.expectBackend}`);
 
 let result;
 let profileDir = '';
@@ -339,8 +361,10 @@ if (frameError !== 'none') {
   failures.push(`frame error is \`${frameError || '<missing>'}\``);
 }
 const backend = elementText(dom, 'v-renderer');
-if (backend !== '2d') {
-  failures.push(`renderer backend is \`${backend || '<missing>'}\`, expected \`2d\``);
+if (backend !== options.expectBackend) {
+  failures.push(
+    `renderer backend is \`${backend || '<missing>'}\`, expected \`${options.expectBackend}\``,
+  );
 }
 const canvas = dom.match(/id="dev-canvas"[^>]*width="(\d+)"[^>]*height="(\d+)"/);
 if (!canvas || Number(canvas[1]) <= 0 || Number(canvas[2]) <= 0) {

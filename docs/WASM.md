@@ -62,12 +62,15 @@ pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools
 ## 无头浏览器冒烟
 
 开发构建后，可用仓库内的无依赖 Node 脚本在真实 Chrome/Chromium 中启动
-`debug.html`，验证 wasm 加载、固定字体加载、Canvas 2D 首帧、运行时挂载和
-调试快照：
+`debug.html`，验证 wasm 加载、固定字体加载、Canvas 2D 或 WebGL2 首帧、
+运行时挂载和调试快照：
 
 ```powershell
 pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools
 node scripts/web-smoke.mjs
+
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools -WebGl
+node scripts/web-smoke.mjs --pkg-dir www/pkg-webgl --expect-backend webgl2
 ```
 
 脚本只使用 Node 内置模块，通过本地 HTTP 提供 `www/pkg`（`application/wasm`）
@@ -76,8 +79,9 @@ node scripts/web-smoke.mjs
 没有浏览器时脚本返回非零；CI/无浏览器环境可显式使用
 `--allow-missing-chrome` 记为 SKIP。
 
-该脚本验证的是 dev/`-DevTools` 的 CPU Canvas 2D 路径，不等于 WebGL、IME、
-真实鼠标/键盘交互、跨浏览器或真人读屏器验收。
+该脚本验证的是 dev/`-DevTools` 的 CPU Canvas 2D 与 WebGL2 路径；WebGL2 使用
+无头 Chrome 的 SwiftShader 软件 GL，不等于真实硬件 GPU/驱动、上下文丢失恢复、
+IME、真实鼠标/键盘交互、跨浏览器或真人读屏器验收。
 
 ## 运行
 
@@ -154,10 +158,10 @@ Web 端不会把原生 input 的 `value` 复制到镜像，避免敏感文本泄
 - Web 是 T3 演示与触达层级，不是生产环境承诺。
 - 浏览器内的独立 OS 弹层不可用。
 - 剪贴板权限、全屏和 IME 行为受浏览器安全模型限制。
-- 无头 Chrome 已对 dev/`-DevTools` 的 CPU Canvas 2D bundle 做启动、字体加载与
-  首帧冒烟（见 `scripts/web-smoke.mjs`）；WebGL、IME、真实交互、跨浏览器与
-  真人读屏器验收仍为 **NOT VERIFIED**，不能由编译、release 体积门禁或该冒烟
-  脚本替代。
+- 无头 Chrome 已对 dev/`-DevTools` 的 CPU Canvas 2D 与 WebGL2/SwiftShader
+  bundle 做启动、字体加载与首帧冒烟（见 `scripts/web-smoke.mjs`）；真实硬件
+  GPU/驱动、上下文丢失恢复、IME、真实交互、跨浏览器与真人读屏器验收仍为
+  **NOT VERIFIED**，不能由编译、release 体积门禁或该冒烟脚本替代。
 - 整屏动画仍受 CPU 软光栅限制。
 - 不支持在浏览器中 spawn 进程；`TerminalWidget::attach_shell` 会返回错误。
 - `system_theme()` 是媒体查询快照；`Options::theme_mode(ThemeMode::System)` 会监听

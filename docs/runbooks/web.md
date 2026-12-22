@@ -85,26 +85,33 @@ python -m http.server 8000 --directory www
 ```powershell
 pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools
 node scripts/web-smoke.mjs
+
+# WebGL2 路径（无头 Chrome 内使用 SwiftShader 软件 GL）
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools -WebGl
+node scripts/web-smoke.mjs --pkg-dir www/pkg-webgl --expect-backend webgl2
 ```
 
 脚本启动本地 HTTP 服务（`application/wasm`），加载 `www/debug.html`，注入
 `crates/y901-render/testdata/fonts/DejaVuSans.ttf` 作为页面字体，断言：
 
 - `Y901 debug ready` 标题与 `mount-state=mounted`；
-- Canvas 2D backend、非零 canvas 尺寸、最近帧 `error=none`；
+- 预期 backend（`2d` 或 `webgl2`）、非零 canvas 尺寸、最近帧 `error=none`；
 - debug 快照状态成功；
 - HTML、JS、wasm 和字体均以 HTTP 200 提供；
-- 截图写入 `target/web-smoke/debug.png` 且不是空文件。
+- 截图写入 `target/web-smoke/debug-<backend>.png` 且不是空文件。
 
-可用 `--chrome` / `CHROME_PATH` 指定浏览器，`--out-dir` 改变截图目录；
-无浏览器环境可加 `--allow-missing-chrome` 明确记为 SKIP。该冒烟不覆盖
-WebGL、IME、真实输入、跨浏览器或读屏器；这些仍为 **NOT VERIFIED**。
+可用 `--chrome` / `CHROME_PATH` 指定浏览器，`--pkg-dir` 选择
+`www/pkg`/`www/pkg-webgl`，`--expect-backend` 指定 `2d`/`webgl2`，
+`--out-dir` 改变截图目录；无浏览器环境可加 `--allow-missing-chrome` 明确
+记为 SKIP。WebGL2 冒烟使用 SwiftShader 软件 GL；真实硬件 GPU/驱动、上下文
+丢失恢复、IME、真实输入、跨浏览器或读屏器仍为 **NOT VERIFIED**。
 
 ## 验证边界
 
 - CI 覆盖 wasm32 workspace 编译、feature 组合编译、feature graph 和 release bundle
   体积/导出门禁。
-- 浏览器 smoke 是本地/可用环境脚本，尚未加入 CI；WebGL、IME、真实输入、
-  跨浏览器与真实读屏器仍为 **NOT VERIFIED**，不能用编译成功替代。
+- 浏览器 smoke 是本地/可用环境脚本，尚未加入 CI；真实硬件 GPU/驱动、
+  上下文丢失恢复、IME、真实输入、跨浏览器与真实读屏器仍为 **NOT VERIFIED**，
+  不能用编译成功替代。
 - Web 后端仍是 T3 演示与触达层级，不作为生产环境承诺。功能细节与限制见
   [WASM.md](../WASM.md) 与 [PLATFORMS.md](../PLATFORMS.md)。

@@ -43,7 +43,8 @@
 - **工程设施**：13 crate（12 个已发布 + 实验性 Wayland 后端）、MSRV 1.92、
   零 C 源码守卫、feature graph 守卫、架构
   白名单、文档链接审计、打包检查、集成/golden/鲁棒性测试、框架微基准与
-  无头 Chrome Web dev 冒烟脚本（本地/可用环境执行，不在 CI 必跑）。
+  无头 Chrome Web dev 冒烟脚本（CPU 2D 与 WebGL2/SwiftShader；本地/可用环境
+  执行，不在 CI 必跑）。
 
 明确的实现边界：
 
@@ -75,7 +76,7 @@
 | T1 | Windows / Win32 + D3D11 | 参考平台；CI 编译/单测/集成测试；真实硬件与 Narrator 未在本轮重验 |
 | T2 | Linux / X11 | 尽力支持；CI 编译/单测；真实 X11/Orca 未在本轮重验；Wayland 默认经 XWayland |
 | Experimental | Linux / 原生 Wayland | opt-in；Weston 首帧/seat 冒烟通过；剪贴板/IME/键盘布局/无障碍/分数缩放未验证 |
-| T3 | Web / wasm32 | 编译/feature 矩阵/release 体积门禁；无头 Chrome CPU 2D dev 冒烟通过；WebGL/IME/真实输入/读屏器 NOT VERIFIED |
+| T3 | Web / wasm32 | 编译/feature 矩阵/release 体积门禁；无头 Chrome CPU 2D 与 WebGL2/SwiftShader dev 冒烟通过；真实 GPU/IME/输入/读屏器 NOT VERIFIED |
 | 不支持 | macOS | 无后端；设计说明见 `docs/design/`，不承诺 |
 
 详见 [PLATFORMS.md](PLATFORMS.md) 与 [ACCESSIBILITY.md](ACCESSIBILITY.md)。
@@ -101,9 +102,11 @@ bash scripts/wayland-smoke.sh
 # 有 Chrome 与 Node.js 的开发机：无头浏览器 dev bundle 冒烟（可选）
 pwsh scripts/web-build.ps1 -Profile dev -DevTools
 node scripts/web-smoke.mjs
+pwsh scripts/web-build.ps1 -Profile dev -DevTools -WebGl
+node scripts/web-smoke.mjs --pkg-dir www/pkg-webgl --expect-backend webgl2
 ```
 
 CI 矩阵与 Web 体积预算见 `.github/workflows/ci.yml` 与
-[runbooks/web.md](runbooks/web.md)。真实平台设备、GPU/屏幕阅读器验收，以及
-WebGL/IME/真实输入/跨浏览器的浏览器 e2e 属于人工/环境专项验证，本轮未执行，
-不能由本文件、CI 编译结果或 CPU 2D 无头冒烟替代。
+[runbooks/web.md](runbooks/web.md)。真实平台设备、硬件 GPU 驱动/上下文丢失/
+屏幕阅读器验收，以及 IME/真实输入/跨浏览器的浏览器 e2e 属于人工/环境专项
+验证，本轮未执行，不能由本文件、CI 编译结果或 SwiftShader 无头冒烟替代。
