@@ -109,7 +109,14 @@ AccessKit 的 `NodeId` 由 Y901 节点 id 的 FNV-1a 64 哈希生成，碰撞时
 - 弹层 adapter 未激活或提交失败时 fail-open：弹层仍保留在主树，不因无障碍失败阻断
   原生弹层；动作队列与 UIA 同类，上限 256。
 - 同时存在 IBus raw D-Bus 与 AT-SPI D-Bus 两套连接，二者职责独立。
-- 真实 Orca/AT-SPI 验收本轮未重跑（**NOT VERIFIED**）。
+- `scripts/atspi-smoke.sh` 在私有 session bus + AT-SPI registry + Xvfb 中启动
+  `a11y_smoke`，通过真实 D-Bus 查询应用/窗口/控件角色与名称，调用按钮 `click`
+  更新状态文本、复选框 `click` 切换 `Checked`、`EditableText.SetTextContents`
+  更新输入框，并检查滑块 `Value` 的 0.4 / 0.0..1.0 / 0.1 以及密码
+  `PasswordText` 不暴露 `Text`/`EditableText`、口令原文不进入 AT-SPI 树。
+- 该脚本证明 AT-SPI 自动化客户端能看到并操作真实 AccessKit 适配器树，但没有
+  启动 Orca；读屏器朗读、焦点顺序、真实桌面会话与原生弹层多根验收仍未执行
+  （**NOT VERIFIED**）。
 
 ### 2.3 Web ARIA 镜像
 
@@ -182,7 +189,8 @@ AccessKit 的 `NodeId` 由 Y901 节点 id 的 FNV-1a 64 哈希生成，碰撞时
 - macOS `NSAccessibility` 未实现，因此 macOS 没有无障碍后端。
 - 真实 Windows UIA 自动化冒烟已在当前源码上通过（覆盖范围见 §6），但 Narrator
   人工朗读、焦点顺序与完整控件矩阵仍未验收（**NOT VERIFIED**）。Linux
-  Orca/AT-SPI 与 Web 当前浏览器读屏器验收本轮也未重跑（**NOT VERIFIED**）。
+  AT-SPI 自动化树/动作冒烟已在当前源码上通过，但 Orca 人工朗读与真实桌面验收
+  仍未执行；Web 当前浏览器读屏器验收也未重跑（**NOT VERIFIED**）。
   [A11Y_ACCEPTANCE.md](A11Y_ACCEPTANCE.md) 是已归档说明，不能作为新版本证据。
 
 ## 6. 测试方法
@@ -196,10 +204,13 @@ AccessKit 的 `NodeId` 由 Y901 节点 id 的 FNV-1a 64 哈希生成，碰撞时
 3. **真实平台自动化冒烟**：Windows 运行
    `pwsh -NoProfile -File scripts/uia-smoke.ps1 -TargetDir <独立 target 目录>`，
    构建并启动 `crates/y901/examples/a11y_smoke.rs`，通过 Windows UI Automation
-   查找真实窗口、调用按钮/复选框/文本框/滑块模式并检查密码脱敏；Web 运行
+   查找真实窗口、调用按钮/复选框/文本框/滑块模式并检查密码脱敏；Linux 运行
+   `bash scripts/atspi-smoke.sh --target-dir <独立 target 目录>`，在私有
+   session bus、AT-SPI registry 与 Xvfb 中查询真实 AT-SPI 树、调用
+   `click`/`EditableText` 并检查滑块与密码脱敏；Web 运行
    `node scripts/web-smoke.mjs --page a11y-form`，检查序列化 DOM 与 Chrome
    AXTree。它们证明平台自动化客户端能看到并操作真实窗口/浏览器树，但不证明
-   Narrator/读屏器的朗读质量。
+   Narrator/Orca 的朗读质量。
 4. **真实读屏器验收**：必须在目标版本的 Windows Narrator、Linux Orca/AT-SPI
    与 Web 浏览器/读屏器环境中另行执行并记录证据；未执行就明确写 **NOT VERIFIED**。
 

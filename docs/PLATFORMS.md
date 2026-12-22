@@ -8,7 +8,7 @@
 | Tier | 平台 | 后端 | 编译 / CI | 自动化测试 | 本轮真实运行 | 承诺 |
 |---|---|---|---|---|---|---|
 | T1 | Windows 10/11 x86_64 | Win32 + D3D11/WARP + 软件路径 | Windows CI 全 workspace check/clippy/tests | 单元、集成、golden、鲁棒性、shaping、UIA 功能单测与真实 HWND UIA 冒烟 | 真实 UIA 树/动作冒烟通过；真机/GPU/Narrator 未验收（NOT VERIFIED） | 参考平台，发布阻断 |
-| T2 | Linux x86_64 + X11 | X11 协议 + 可选 EGL/GLES3 + 软件上屏 | Linux CI check/clippy/tests | 单元、特征组合、零 C、wasm 同步检查 | 真实 X11/Orca/多屏未在本轮验证（NOT VERIFIED） | 尽力支持 |
+| T2 | Linux x86_64 + X11 | X11 协议 + 可选 EGL/GLES3 + 软件上屏 | Linux CI check/clippy/tests | 单元、特征组合、零 C、wasm 同步检查、私有总线 AT-SPI 树/动作冒烟 | Xvfb/AT-SPI 自动化冒烟通过；真实桌面/Orca/多屏未验证（NOT VERIFIED） | 尽力支持 |
 | Experimental | Linux x86_64 + 原生 Wayland | `xdg-shell` + `wl_shm` + `wl_seat`（可选 feature） | Linux 目标 check/clippy；默认 feature 不引入 | crate 单元测试 + Weston 首帧/seat 冒烟 | 剪贴板、IME、分数缩放、无障碍、多输出未验证（NOT VERIFIED） | 仅实验，不承诺 |
 | T3 | Web / wasm32 | Canvas 2D 或可选 WebGL2 | wasm32 CI 编译 + feature 矩阵 + release bundle 预算 | 宿主端单元测试、导出检查、体积门禁、无头 Chrome dev 冒烟脚本 | 无头 Chrome CPU 2D 与 WebGL2/SwiftShader 启动/首帧通过；真实 GPU/IME/输入/读屏器未验证（NOT VERIFIED） | 演示与触达 |
 | 不支持 | macOS | 无后端 | 不编译 | 无 | 未实现 | 不承诺（见设计说明） |
@@ -67,8 +67,11 @@ XWayland 使用 T2 的 X11 后端；原生 Wayland 是独立的实验性后端�
 - 生产软后端启动时通过 `LinuxFontLocator`（`fontdb`）构建只含请求字族与策略
   回退字族的 catalog；弹层与 DPI 缩放重建复用已枚举 face 和字体快照缓存。
   目录失败时回退旧字体路径；系统字体后台热更新与真实 X11 运行验收仍未完成。
-- 已知缺口：真实 X11/Orca/AT-SPI 验收、完整 XKB group 切换、多屏硬件 DPI 与真实输入法
-  真机验收均为 **NOT VERIFIED**。
+- `scripts/atspi-smoke.sh` 已在当前源码上通过私有 session bus + AT-SPI registry +
+  Xvfb 的树/动作冒烟（按钮、复选框、可编辑文本、滑块值、密码脱敏）。它不启动
+  Orca，也不覆盖真实桌面会话或原生弹层多根。
+- 已知缺口：真实桌面 X11/Orca 验收、完整 XKB group 切换、多屏硬件 DPI 与真实
+  输入法真机验收均为 **NOT VERIFIED**。
 
 ## Linux / Wayland（实验性）
 

@@ -49,6 +49,14 @@ guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
   `RangeValuePattern`. It exercises the real UIA automation surface but does not
   replace Narrator read-aloud, focus-order or full control-matrix acceptance
   (**NOT VERIFIED**).
+- **Linux AT-SPI acceptance smoke**: `scripts/atspi-smoke.sh` starts a private
+  session bus, AT-SPI registry and Xvfb display, launches `a11y_smoke`, and drives
+  the real AccessKit AT-SPI tree through D-Bus. It asserts application/frame
+  roles and six control identities, button `click` updating status text, checkbox
+  `click` toggling `Checked`, `EditableText.SetTextContents`, slider
+  `Value` metadata, and a `PasswordText` node with no `Text`/`EditableText`
+  exposure and no secret in the tree. It does not launch Orca or replace
+  read-aloud, focus-order or real-desktop acceptance (**NOT VERIFIED**).
 - **Chrome AXTree accessibility smoke**: `scripts/web-smoke.mjs --page a11y-form`
   now also connects to headless Chrome through the DevTools Protocol and reads
   `Accessibility.getFullAXTree`, asserting the real browser accessibility tree's

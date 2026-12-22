@@ -103,6 +103,15 @@ not a Narrator acceptance:
 pwsh -NoProfile -File scripts/uia-smoke.ps1 -TargetDir <independent target dir>
 ```
 
+On Linux, `scripts/atspi-smoke.sh` starts a private session bus, AT-SPI registry
+and Xvfb display, then drives the same example through real AT-SPI D-Bus calls
+(tree/roles, button/checkbox actions, editable text, slider value metadata and
+password redaction). It is an automation smoke, not an Orca acceptance:
+
+```bash
+bash scripts/atspi-smoke.sh --target-dir <independent target dir>
+```
+
 ## Feature highlights
 
 - Retained-mode widgets with layout, focus, keyboard navigation, overlays, native popups

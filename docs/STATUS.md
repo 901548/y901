@@ -40,8 +40,9 @@
   正文与可选 AppUserModelID）；其他平台返回显式不支持。
 - **Accessibility**：AccessKit 语义映射、Win32 UIA、X11 AT-SPI、Web ARIA 隐藏
   镜像；敏感字段脱敏和主要适配器生命周期已加固。Windows 真实 HWND 的 UIA
-  自动化冒烟覆盖按钮/复选框/文本/密码/滑块；Web 无头冒烟同时检查序列化 DOM
-  与 Chrome AXTree；Narrator/Orca/真人读屏器验收仍未执行。
+  自动化冒烟覆盖按钮/复选框/文本/密码/滑块；Linux 私有 session bus 中的
+  AT-SPI 树/动作冒烟覆盖同一控件集；Web 无头冒烟同时检查序列化 DOM 与 Chrome
+  AXTree；Narrator/Orca/真人读屏器验收仍未执行。
 - **工程设施**：13 crate（12 个已发布 + 实验性 Wayland 后端）、MSRV 1.92、
   零 C 源码守卫、feature graph 守卫、架构
   白名单、文档链接审计、打包检查、集成/golden/鲁棒性测试、框架微基准与
@@ -115,6 +116,9 @@ node scripts/web-smoke.mjs --page a11y-form
 
 # Windows 真实 HWND 的 UIA 树/动作冒烟（可选，交互式桌面，非 Narrator 验收）
 pwsh -NoProfile -File scripts/uia-smoke.ps1 -TargetDir <独立 target 目录>
+
+# Linux/WSL 真实 AT-SPI 树/动作冒烟（可选，私有总线 + Xvfb，非 Orca 验收）
+bash scripts/atspi-smoke.sh --target-dir <独立 target 目录>
 ```
 
 CI 矩阵与 Web 体积预算见 `.github/workflows/ci.yml` 与
