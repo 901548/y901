@@ -117,9 +117,14 @@ node scripts/web-smoke.mjs --page a11y-form
 - 电话的非敏感值可见；敏感密码的值与描述只显示固定占位，secret 不进入镜像；
 - `form-summary` 的 table / columnheader / row / cell 身份、选中行与
   `aria-activedescendant` 指向的活动单元格。
+- 同一页面通过 CDP `Accessibility.getFullAXTree` 暴露的 Chrome 无障碍树：
+  application/alert/textbox/table/row/cell/columnheader 角色、required/invalid
+  属性和活动单元格 idref，且 secret 不进入 AXTree。
 
-该模式只验证序列化 DOM 镜像契约，不覆盖真实 Chrome AXTree、键盘/IME、读屏器
-或真人验收。加 `--dump-dom <path>` 可保存完整 DOM 供对比。
+该模式同时验证序列化 DOM 镜像与 Chrome AXTree；AXTree 是读屏器消费的浏览器
+自动化表面，但仍不覆盖键盘/IME、真人读屏器或完整交互验收。加
+`--dump-dom <path>` 可保存完整 DOM，加 `--dump-ax <path>` 可保存原始 AXTree
+供对比。AXTree 模式需要 Node.js 22+（内置全局 `WebSocket`），不需要 npm 依赖。
 
 可用 `--chrome` / `CHROME_PATH` 指定浏览器，`--pkg-dir` 选择
 `www/pkg`/`www/pkg-webgl`，`--expect-backend` 指定 `2d`/`webgl2`，
@@ -134,6 +139,6 @@ node scripts/web-smoke.mjs --page a11y-form
   体积/导出门禁。
 - 浏览器 smoke 是本地/可用环境脚本，尚未加入 CI；真实硬件 GPU/驱动、
   上下文丢失恢复、IME、真实输入、跨浏览器与真实读屏器仍为 **NOT VERIFIED**，
-  不能用编译成功替代。
+  不能用编译成功或 Chrome AXTree 自动化替代。
 - Web 后端仍是 T3 演示与触达层级，不作为生产环境承诺。功能细节与限制见
   [WASM.md](../WASM.md) 与 [PLATFORMS.md](../PLATFORMS.md)。

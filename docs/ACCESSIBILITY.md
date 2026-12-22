@@ -124,7 +124,11 @@ AccessKit 的 `NodeId` 由 Y901 节点 id 的 FNV-1a 64 哈希生成，碰撞时
 - 容器上使用不随树重建而替换的委托 `click` 将 AT 激活转成 `UiEvent::Action`。
 - live region 仅用于校验错误公告（固定 `role="alert"` 区域，`data-y901-live-region`），
   不是通用 live announcement 队列。
-- 当前没有当前浏览器的真人读屏器验收（**NOT VERIFIED**）。
+- `scripts/web-smoke.mjs --page a11y-form` 通过 Chrome DevTools Protocol 的
+  `Accessibility.getFullAXTree` 断言真实浏览器无障碍树中的 application/alert/
+  textbox/table/row/cell/columnheader 角色、required/invalid 属性和活动单元格；
+  敏感密码仍只暴露固定占位。该自动化不能替代真人读屏器、键盘/IME 或完整交互
+  验收（**NOT VERIFIED**）。
 
 ### 2.4 实验性 `web-editable-mirror`
 
@@ -189,11 +193,13 @@ AccessKit 的 `NodeId` 由 Y901 节点 id 的 FNV-1a 64 哈希生成，碰撞时
    角色、动作、关系、敏感脱敏、`NodeId` 稳定性与 ARIA 属性映射。
 2. **平台适配器测试**：在对应后端测试动作队列、弹层独立根、fail-open、销毁顺序与
    合成事件；这些测试仍不等同于真实系统读屏器。
-3. **真实平台自动化冒烟**：在 Windows 桌面运行
-   `pwsh -NoProfile -File scripts/uia-smoke.ps1 -TargetDir <独立 target 目录>`。
-   脚本构建并启动 `crates/y901/examples/a11y_smoke.rs`，通过 Windows UI Automation
-   查找真实窗口、调用按钮/复选框/文本框/滑块模式，并检查密码脱敏。它证明 UIA
-   自动化客户端能看到并操作真实 HWND，但不证明 Narrator 朗读质量。
+3. **真实平台自动化冒烟**：Windows 运行
+   `pwsh -NoProfile -File scripts/uia-smoke.ps1 -TargetDir <独立 target 目录>`，
+   构建并启动 `crates/y901/examples/a11y_smoke.rs`，通过 Windows UI Automation
+   查找真实窗口、调用按钮/复选框/文本框/滑块模式并检查密码脱敏；Web 运行
+   `node scripts/web-smoke.mjs --page a11y-form`，检查序列化 DOM 与 Chrome
+   AXTree。它们证明平台自动化客户端能看到并操作真实窗口/浏览器树，但不证明
+   Narrator/读屏器的朗读质量。
 4. **真实读屏器验收**：必须在目标版本的 Windows Narrator、Linux Orca/AT-SPI
    与 Web 浏览器/读屏器环境中另行执行并记录证据；未执行就明确写 **NOT VERIFIED**。
 

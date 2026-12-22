@@ -9,6 +9,7 @@
 // Prerequisites:
 //   pwsh scripts/web-build.ps1 -Profile dev -DevTools
 //   pwsh scripts/web-build.ps1 -Profile dev -DevTools -WebGl
+//   Node.js 22+ for the `--page a11y-form` CDP/AXTree check.
 //
 // Usage:
 //   node scripts/web-smoke.mjs
@@ -40,6 +41,7 @@ Options:
   --expect-backend <name>  Expected renderer backend: 2d or webgl2 (default: 2d)
   --out-dir <path>         Screenshot/profile output directory (default: target/web-smoke)
   --dump-dom <path>        Write the serialized DOM to this file (debugging aid)
+  --dump-ax <path>         Write the Chrome accessibility tree to this file (a11y-form only)
   --timeout-ms <ms>        Hard timeout (default: 90000)
   --port <port>            HTTP port; 0 chooses an ephemeral port (default: 0)
   --allow-missing-chrome   Exit 0 with SKIP when no browser is installed
@@ -62,6 +64,7 @@ function parseArgs(argv) {
     expectBackend: '2d',
     outDir: path.join(root, 'target', 'web-smoke'),
     dumpDom: '',
+    dumpAx: '',
     timeoutMs: 90_000,
     port: 0,
     allowMissingChrome: false,
@@ -99,6 +102,8 @@ function parseArgs(argv) {
       options.outDir = value();
     } else if (arg === '--dump-dom') {
       options.dumpDom = value();
+    } else if (arg === '--dump-ax') {
+      options.dumpAx = value();
     } else if (arg === '--timeout-ms') {
       options.timeoutMs = Number(value());
       if (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) {
@@ -123,8 +128,15 @@ function parseArgs(argv) {
   options.a11yPkgDir = path.resolve(options.a11yPkgDir);
   options.outDir = path.resolve(options.outDir);
   if (options.dumpDom) options.dumpDom = path.resolve(options.dumpDom);
+  if (options.dumpAx) options.dumpAx = path.resolve(options.dumpAx);
+  if (options.dumpAx && options.page !== 'a11y-form') {
+    fail('--dump-ax is only supported with `--page a11y-form`');
+  }
   if (options.page === 'a11y-form' && options.expectBackend === 'webgl2') {
     fail('--page a11y-form only supports --expect-backend 2d');
+  }
+  if (options.page === 'a11y-form' && typeof WebSocket !== 'function') {
+    fail('--page a11y-form requires Node.js 22+ (global WebSocket for CDP AXTree)');
   }
   return options;
 }
@@ -316,6 +328,208 @@ function runChrome(chrome, url, options, screenshotPath) {
   };
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForDevToolsPort(profileDir, timeoutMs) {
+  const file = path.join(profileDir, 'DevToolsActivePort');
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const text = readFileSync(file, 'utf8').trim();
+      if (text) return text.split(/\r?\n/)[0];
+    } catch {
+      // Chrome has not written the file yet.
+    }
+    await sleep(100);
+  }
+  throw new Error(`Chrome did not publish ${file}`);
+}
+
+async function fetchTargets(debugPort, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError = null;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
+      if (response.ok) return await response.json();
+      lastError = new Error(`DevTools HTTP ${response.status}`);
+    } catch (error) {
+      lastError = error;
+    }
+    await sleep(100);
+  }
+  throw new Error(`DevTools target list unavailable: ${lastError || 'timeout'}`);
+}
+
+function runChromeCdp(chrome, url, options, screenshotPath) {
+  const profileDir = path.join(options.outDir, `chrome-profile-${process.pid}-${Date.now()}`);
+  mkdirSync(profileDir, { recursive: true });
+  const args = [
+    '--headless=new',
+    '--no-sandbox',
+    '--disable-extensions',
+    '--disable-dev-shm-usage',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--no-proxy-server',
+    '--hide-scrollbars',
+    '--mute-audio',
+    '--force-renderer-accessibility',
+    `--user-data-dir=${profileDir}`,
+    '--window-size=1200,900',
+    '--remote-debugging-port=0',
+  ];
+  if (options.expectBackend === '2d') {
+    args.splice(2, 0, '--disable-gpu');
+  } else {
+    args.push('--enable-unsafe-swiftshader', '--use-angle=swiftshader');
+  }
+  args.push(url);
+  const child = spawn(chrome, args, {
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => {
+    stderr = (stderr + chunk).slice(-64 * 1024);
+  });
+  const exited = new Promise((resolve) => {
+    child.once('error', (error) => resolve({ code: -1, error }));
+    child.once('close', (code) => resolve({ code, error: null }));
+  });
+
+  return {
+    profileDir,
+    async wait() {
+      let socket = null;
+      let sequence = 0;
+      const pending = new Map();
+      const send = (method, params = {}) => {
+        const id = ++sequence;
+        socket.send(JSON.stringify({ id, method, params }));
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            if (pending.has(id)) {
+              pending.delete(id);
+              reject(new Error(`CDP timeout: ${method}`));
+            }
+          }, 20_000);
+          timer.unref?.();
+          pending.set(id, { resolve, reject, timer });
+        });
+      };
+      try {
+        const debugPort = await waitForDevToolsPort(profileDir, Math.min(20_000, options.timeoutMs));
+        const targets = await fetchTargets(debugPort, Math.min(20_000, options.timeoutMs));
+        const target = targets.find(
+          (entry) => entry.type === 'page' && entry.url.startsWith(url),
+        );
+        if (!target) {
+          throw new Error(`Chrome page target not found; targets=${JSON.stringify(targets)}`);
+        }
+        socket = new WebSocket(target.webSocketDebuggerUrl);
+        await new Promise((resolve, reject) => {
+          socket.addEventListener('open', resolve, { once: true });
+          socket.addEventListener('error', reject, { once: true });
+        });
+        socket.addEventListener('message', (event) => {
+          const message = JSON.parse(event.data);
+          if (!message.id) return;
+          const handler = pending.get(message.id);
+          if (!handler) return;
+          pending.delete(message.id);
+          clearTimeout(handler.timer);
+          if (message.error) handler.reject(new Error(JSON.stringify(message.error)));
+          else handler.resolve(message.result);
+        });
+        socket.addEventListener('close', () => {
+          for (const [id, handler] of pending) {
+            clearTimeout(handler.timer);
+            pending.delete(id);
+            handler.reject(new Error('CDP socket closed'));
+          }
+        });
+        await send('Page.enable');
+        await send('Runtime.enable');
+        await send('Accessibility.enable');
+
+        let title = '';
+        let mirrorNodes = 0;
+        const deadline = Date.now() + options.timeoutMs;
+        while (Date.now() < deadline) {
+          const state = await send('Runtime.evaluate', {
+            expression:
+              "({title: document.title, " +
+              "mirrorNodes: document.querySelectorAll('#y901-a11y [data-y901-id]').length})",
+            returnByValue: true,
+          });
+          title = state.result?.value?.title || '';
+          mirrorNodes = state.result?.value?.mirrorNodes || 0;
+          if (title === 'Y901 a11y form ready' && mirrorNodes >= 10) break;
+          if (title.startsWith('Y901 a11y form FAIL')) {
+            throw new Error(`page reported failure: ${title}`);
+          }
+          await sleep(100);
+        }
+        if (title !== 'Y901 a11y form ready' || mirrorNodes < 10) {
+          throw new Error(
+            `page did not become ready (title=${JSON.stringify(title)}, mirrorNodes=${mirrorNodes})`,
+          );
+        }
+
+        const dom = await send('Runtime.evaluate', {
+          expression: 'document.documentElement.outerHTML',
+          returnByValue: true,
+        });
+        const axTree = await send('Accessibility.getFullAXTree');
+        const screenshot = await send('Page.captureScreenshot', {
+          format: 'png',
+          fromSurface: true,
+        });
+        writeFileSync(screenshotPath, Buffer.from(screenshot.data, 'base64'));
+        try {
+          socket.send(JSON.stringify({ id: ++sequence, method: 'Browser.close', params: {} }));
+        } catch {
+          // Chrome may already have closed the socket.
+        }
+        const closeResult = await Promise.race([
+          exited,
+          sleep(3_000).then(() => ({ code: null, error: null, timedOut: true })),
+        ]);
+        if (closeResult.timedOut) child.kill();
+        return {
+          code: 0,
+          error: null,
+          stderr,
+          timedOut: false,
+          stdout: dom.result?.value || '',
+          axTree,
+        };
+      } catch (error) {
+        child.kill();
+        return {
+          code: 1,
+          error,
+          stderr,
+          timedOut: false,
+          stdout: '',
+          axTree: null,
+          cdpError: String(error?.stack || error),
+        };
+      } finally {
+        try {
+          socket?.close();
+        } catch {
+          // Best-effort cleanup; Chrome owns the socket.
+        }
+      }
+    },
+  };
+}
+
 function elementText(html, id) {
   const match = html.match(new RegExp(`id="${id}"[^>]*>([^<]*)<`));
   return match ? match[1].trim() : '';
@@ -358,6 +572,21 @@ function mirrorSubtree(html) {
   if (start < 0) return '';
   const end = html.indexOf('</body>', start);
   return end < 0 ? html.slice(start) : html.slice(start, end);
+}
+
+function axProperty(node, name) {
+  const property = (node.properties || []).find((entry) => entry.name === name);
+  return property?.value?.value ?? property?.value;
+}
+
+function axNodes(tree, role) {
+  return (tree.nodes || []).filter(
+    (node) => node.ignored !== true && node.role?.value === role,
+  );
+}
+
+function findAxNode(tree, role, name) {
+  return axNodes(tree, role).find((node) => node.name?.value === name) || null;
 }
 
 const options = parseArgs(process.argv.slice(2));
@@ -416,7 +645,10 @@ console.log(
 let result;
 let profileDir = '';
 try {
-  const run = runChrome(chrome, url, options, screenshotPath);
+  const run =
+    options.page === 'a11y-form'
+      ? runChromeCdp(chrome, url, options, screenshotPath)
+      : runChrome(chrome, url, options, screenshotPath);
   profileDir = run.profileDir;
   result = await run.wait();
 } finally {
@@ -435,11 +667,16 @@ if (result.code !== 0) {
   failures.push(`Chrome exited with ${result.code}${result.timedOut ? ' (timeout)' : ''}`);
 }
 if (result.timedOut) failures.push(`Chrome exceeded --timeout-ms ${options.timeoutMs}`);
+if (result.cdpError) failures.push(`Chrome DevTools failure: ${result.cdpError}`);
 
 const dom = result.stdout;
 if (options.dumpDom) {
   writeFileSync(options.dumpDom, dom);
   console.log(`[web-smoke] DOM written to ${options.dumpDom}`);
+}
+if (options.dumpAx && result.axTree) {
+  writeFileSync(options.dumpAx, JSON.stringify(result.axTree, null, 2));
+  console.log(`[web-smoke] accessibility tree written to ${options.dumpAx}`);
 }
 
 let canvas = null;
@@ -651,6 +888,121 @@ if (options.page === 'debug') {
       if (!cell || cell.role !== 'cell' || cell['aria-label'] !== label) {
         failures.push(`table cell ${cellId} is missing or has the wrong role/label`);
       }
+    }
+  }
+
+  if (!result.axTree) {
+    failures.push('Chrome accessibility tree was not collected');
+  } else {
+    const tree = result.axTree;
+    const application = findAxNode(tree, 'application', 'Y901 application');
+    if (!application) {
+      failures.push('Chrome AXTree is missing the named application root');
+    }
+
+    const alerts = axNodes(tree, 'alert');
+    const alert = alerts.find(
+      (node) => axProperty(node, 'live') === 'assertive' && axProperty(node, 'atomic') === true,
+    );
+    if (!alert) {
+      failures.push('Chrome AXTree is missing the assertive/atomic alert region');
+    }
+
+    const emailAx = findAxNode(tree, 'textbox', '邮箱');
+    if (!emailAx) {
+      failures.push('Chrome AXTree is missing the `邮箱` textbox');
+    } else {
+      if (emailAx.description?.value !== '请输入邮箱') {
+        failures.push('Chrome AXTree `邮箱` description is not the current error text');
+      }
+      if (axProperty(emailAx, 'required') !== true) {
+        failures.push('Chrome AXTree `邮箱` is not required');
+      }
+      if (axProperty(emailAx, 'invalid') !== 'true') {
+        failures.push('Chrome AXTree `邮箱` is not invalid');
+      }
+    }
+
+    const phoneAx = findAxNode(tree, 'textbox', '电话');
+    if (!phoneAx) {
+      failures.push('Chrome AXTree is missing the `电话` textbox');
+    } else {
+      if (phoneAx.value?.value !== '13800138000') {
+        failures.push('Chrome AXTree `电话` does not expose its non-sensitive value');
+      }
+      if (axProperty(phoneAx, 'required') !== true) {
+        failures.push('Chrome AXTree `电话` is not required');
+      }
+      const invalid = axProperty(phoneAx, 'invalid');
+      if (invalid !== undefined && invalid !== 'false') {
+        failures.push('Chrome AXTree `电话` is unexpectedly invalid');
+      }
+    }
+
+    const passwordAx = findAxNode(tree, 'textbox', '敏感密码');
+    if (!passwordAx) {
+      failures.push('Chrome AXTree is missing the `敏感密码` textbox');
+    } else {
+      if (passwordAx.value?.value !== '敏感内容已隐藏') {
+        failures.push('Chrome AXTree `敏感密码` value is not redacted');
+      }
+      if (passwordAx.description?.value !== '敏感内容已隐藏') {
+        failures.push('Chrome AXTree `敏感密码` description is not redacted');
+      }
+      if (axProperty(passwordAx, 'required') !== true) {
+        failures.push('Chrome AXTree `敏感密码` is not required');
+      }
+      if (axProperty(passwordAx, 'invalid') !== 'true') {
+        failures.push('Chrome AXTree `敏感密码` is not invalid');
+      }
+    }
+
+    if (JSON.stringify(tree).includes('SENSITIVE_FORM_SECRET_901')) {
+      failures.push('sensitive password value leaked into the Chrome AXTree');
+    }
+
+    const tableAx = findAxNode(tree, 'table', '校验结果');
+    if (!tableAx) {
+      failures.push('Chrome AXTree is missing the `校验结果` table');
+    } else {
+      if (tableAx.description?.value !== '当前单元格：第 1 行，第 1 列') {
+        failures.push('Chrome AXTree table description is not the current active cell');
+      }
+      const activeDescendant = axProperty(tableAx, 'activedescendant');
+      const activeId = activeDescendant?.relatedNodes?.[0]?.idref;
+      if (activeId !== 'y901-a11y-form-summary_u23_r0c0') {
+        failures.push(
+          `Chrome AXTree table active descendant is \`${activeId || '<missing>'}\``,
+        );
+      }
+    }
+
+    const columnHeaders = axNodes(tree, 'columnheader').map((node) => node.name?.value || '');
+    for (const expected of ['字段', '状态']) {
+      if (!columnHeaders.includes(expected)) {
+        failures.push(`Chrome AXTree is missing column header \`${expected}\``);
+      }
+    }
+    const rows = axNodes(tree, 'row');
+    if (rows.length !== 4) {
+      failures.push(`Chrome AXTree has ${rows.length} rows, expected 4`);
+    }
+    const expectedCells = new Set([
+      '邮箱',
+      '必填 / 无效',
+      '电话',
+      '必填 / 有效',
+      '敏感密码',
+      '必填 / 脱敏',
+    ]);
+    const cells = axNodes(tree, 'cell').map((node) => node.name?.value || '');
+    for (const expected of expectedCells) {
+      if (!cells.includes(expected)) {
+        failures.push(`Chrome AXTree is missing cell \`${expected}\``);
+      }
+    }
+    if (cells.length !== expectedCells.size) {
+      failures.push(`Chrome AXTree has ${cells.length} cells, expected ${expectedCells.size}`);
     }
   }
 }

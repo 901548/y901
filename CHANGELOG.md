@@ -49,6 +49,14 @@ guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
   `RangeValuePattern`. It exercises the real UIA automation surface but does not
   replace Narrator read-aloud, focus-order or full control-matrix acceptance
   (**NOT VERIFIED**).
+- **Chrome AXTree accessibility smoke**: `scripts/web-smoke.mjs --page a11y-form`
+  now also connects to headless Chrome through the DevTools Protocol and reads
+  `Accessibility.getFullAXTree`, asserting the real browser accessibility tree's
+  application/alert/textbox/table/row/cell/columnheader roles,
+  required/invalid state, active-descendant idref and the absence of the
+  sensitive password secret. `--dump-ax <path>` saves the raw tree. This is
+  browser automation, not keyboard/IME or human screen-reader acceptance
+  (**NOT VERIFIED**).
 - **X11 dead keys and Compose input**: X11 key mapping now applies
   Shift/AltGr/CapsLock from the XKB core keyboard map and decodes Unicode,
   legacy-script, keypad and F1–F24 keysyms without adding dependencies. Dead

@@ -40,7 +40,8 @@
   正文与可选 AppUserModelID）；其他平台返回显式不支持。
 - **Accessibility**：AccessKit 语义映射、Win32 UIA、X11 AT-SPI、Web ARIA 隐藏
   镜像；敏感字段脱敏和主要适配器生命周期已加固。Windows 真实 HWND 的 UIA
-  自动化冒烟覆盖按钮/复选框/文本/密码/滑块；Narrator 人工验收仍未执行。
+  自动化冒烟覆盖按钮/复选框/文本/密码/滑块；Web 无头冒烟同时检查序列化 DOM
+  与 Chrome AXTree；Narrator/Orca/真人读屏器验收仍未执行。
 - **工程设施**：13 crate（12 个已发布 + 实验性 Wayland 后端）、MSRV 1.92、
   零 C 源码守卫、feature graph 守卫、架构
   白名单、文档链接审计、打包检查、集成/golden/鲁棒性测试、框架微基准与
@@ -77,7 +78,7 @@
 | T1 | Windows / Win32 + D3D11 | 参考平台；CI 编译/单测/集成测试；UIA 自动化冒烟通过，真实硬件与 Narrator 未重验 |
 | T2 | Linux / X11 | 尽力支持；CI 编译/单测；真实 X11/Orca 未在本轮重验；Wayland 默认经 XWayland |
 | Experimental | Linux / 原生 Wayland | opt-in；Weston 首帧/seat 冒烟通过；剪贴板/IME/键盘布局/无障碍/分数缩放未验证 |
-| T3 | Web / wasm32 | 编译/feature 矩阵/release 体积门禁；无头 Chrome CPU 2D 与 WebGL2/SwiftShader dev 冒烟通过；真实 GPU/IME/输入/读屏器 NOT VERIFIED |
+| T3 | Web / wasm32 | 编译/feature 矩阵/release 体积门禁；无头 Chrome CPU 2D、WebGL2/SwiftShader 与 ARIA DOM+AXTree 冒烟通过；真实 GPU/IME/输入/真人读屏器 NOT VERIFIED |
 | 不支持 | macOS | 无后端；设计说明见 `docs/design/`，不承诺 |
 
 详见 [PLATFORMS.md](PLATFORMS.md) 与 [ACCESSIBILITY.md](ACCESSIBILITY.md)。
@@ -106,7 +107,7 @@ node scripts/web-smoke.mjs
 pwsh scripts/web-build.ps1 -Profile dev -DevTools -WebGl
 node scripts/web-smoke.mjs --pkg-dir www/pkg-webgl --expect-backend webgl2
 
-# 隐藏 ARIA 镜像的序列化 DOM 冒烟（可选，非读屏器验收）
+# 隐藏 ARIA 镜像的序列化 DOM + Chrome AXTree 冒烟（可选，非真人读屏器验收）
 pwsh scripts/web-build.ps1 -Profile dev -A11y
 node scripts/web-smoke.mjs --page a11y-form
 

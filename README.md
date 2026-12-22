@@ -164,7 +164,7 @@ node scripts/web-smoke.mjs
 pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools -WebGl
 node scripts/web-smoke.mjs --pkg-dir www/pkg-webgl --expect-backend webgl2
 
-# Optional hidden ARIA-mirror contract check (serialized DOM only)
+# Optional hidden ARIA-mirror check (serialized DOM + Chrome AXTree)
 pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -A11y
 node scripts/web-smoke.mjs --page a11y-form
 ```
@@ -188,10 +188,10 @@ still a separate manual verification step.
   script-by-script typographic validation are not implemented.
 - The Web backend is Tier 3. A headless Chrome smoke test covers the CPU Canvas 2D
   and WebGL2 (SwiftShader) dev bundles, and an optional `--page a11y-form` mode
-  checks the hidden ARIA mirror's serialized DOM contract. Hardware-GPU/driver
-  behavior, context-loss recovery, IME, real input, cross-browser behavior, browser
-  popups, production screen-reader validation and some clipboard permission paths
-  remain limited or NOT VERIFIED.
+  checks the hidden ARIA mirror's serialized DOM plus Chrome's real AXTree via
+  CDP. Hardware-GPU/driver behavior, context-loss recovery, IME, real input,
+  cross-browser behavior, browser popups, human screen-reader validation and
+  some clipboard permission paths remain limited or NOT VERIFIED.
 - Windows UI Automation is covered by an automated real-HWND smoke
   (`scripts/uia-smoke.ps1`), but Narrator read-aloud/focus-order acceptance, Linux
   Orca/AT-SPI and browser screen-reader acceptance have not been re-run for this

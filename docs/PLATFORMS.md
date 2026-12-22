@@ -102,9 +102,10 @@ XWayland 使用 T2 的 X11 后端；原生 Wayland 是独立的实验性后端�
 - `scripts/web-smoke.mjs` 可在已安装 Chrome/Chromium 与 Node.js 的环境中，对
   dev/`-DevTools` bundle 做真实无头浏览器启动、字体加载、Canvas 2D 或
   WebGL2/SwiftShader 首帧与 debug 快照冒烟；`--page a11y-form` 另可检查
-  `-A11y` bundle 隐藏 ARIA 镜像的序列化 DOM 契约（角色、表单状态、敏感脱敏、
+  `-A11y` bundle 隐藏 ARIA 镜像的序列化 DOM 契约，并通过 CDP
+  `Accessibility.getFullAXTree` 检查 Chrome AXTree（角色、表单状态、敏感脱敏、
   表格与活动单元格）。它不是 CI 必跑项，也不覆盖真实 GPU/驱动、上下文丢失
-  恢复、IME、真实交互或读屏器验收。
+  恢复、IME、真实交互或真人读屏器验收。
 - Web 为 T3：不提供 OS 原生弹窗或 spawn 进程，剪贴板/全屏/IME 行为受浏览器安全
   模型限制，真实浏览器读屏器/IME/跨浏览器验收未在本轮执行（NOT VERIFIED）。
 
