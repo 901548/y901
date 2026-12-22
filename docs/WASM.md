@@ -73,6 +73,19 @@ pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools -WebGl
 node scripts/web-smoke.mjs --pkg-dir www/pkg-webgl --expect-backend webgl2
 ```
 
+同一脚本可对 `-A11y` bundle 做隐藏 ARIA 镜像的 DOM 冒烟：
+
+```powershell
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -A11y
+node scripts/web-smoke.mjs --page a11y-form
+```
+
+该模式加载 `www/a11y-form.html` 与 `www/pkg-a11y`，断言镜像容器的
+`role="application"`、assertive live region、三个表单 textbox 的
+label/required/invalid 状态、非敏感值可见、敏感密码只显示占位且 secret 不进入
+镜像，以及 `form-summary` 的 table/row/cell 身份和 `aria-activedescendant`。
+它只检查序列化 DOM，不等于真实 Chrome AXTree、键盘/IME、读屏器或真人验收。
+
 脚本只使用 Node 内置模块，通过本地 HTTP 提供 `www/pkg`（`application/wasm`）
 与仓库内固定字体 fixture，要求 Chrome/Chromium 已安装；可用 `--chrome` 或
 `CHROME_PATH` 指定路径。成功后输出 canvas 尺寸、backend、frame error 和截图路径。
@@ -151,7 +164,8 @@ multi-fragment mapping 校验和私有 fallback resolver；字体解析与回退
 Web 端不会把原生 input 的 `value` 复制到镜像，避免敏感文本泄漏。
 `web-editable-mirror` 是实验性焦点面，不属于稳定 API。文本 selection/caret
 由隐藏原生输入代理持有，只读 ARIA 镜像不复制；真实浏览器读屏器验收为
-**NOT VERIFIED**。
+**NOT VERIFIED**。可用 `node scripts/web-smoke.mjs --page a11y-form` 对镜像
+DOM 契约做无头冒烟，但该检查不能替代读屏器验收。
 
 ## 限制
 

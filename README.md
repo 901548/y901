@@ -154,6 +154,10 @@ node scripts/web-smoke.mjs
 # WebGL2 path (software SwiftShader GL in headless Chrome)
 pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools -WebGl
 node scripts/web-smoke.mjs --pkg-dir www/pkg-webgl --expect-backend webgl2
+
+# Optional hidden ARIA-mirror contract check (serialized DOM only)
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -A11y
+node scripts/web-smoke.mjs --page a11y-form
 ```
 
 ## Repository scope
@@ -174,10 +178,11 @@ still a separate manual verification step.
 - Color glyph painting is not complete; hyphenation, justification and exhaustive
   script-by-script typographic validation are not implemented.
 - The Web backend is Tier 3. A headless Chrome smoke test covers the CPU Canvas 2D
-  and WebGL2 (SwiftShader) dev bundles, but hardware-GPU/driver behavior,
-  context-loss recovery, IME, real input, cross-browser behavior, browser popups,
-  production screen-reader validation and some clipboard permission paths remain
-  limited or NOT VERIFIED.
+  and WebGL2 (SwiftShader) dev bundles, and an optional `--page a11y-form` mode
+  checks the hidden ARIA mirror's serialized DOM contract. Hardware-GPU/driver
+  behavior, context-loss recovery, IME, real input, cross-browser behavior, browser
+  popups, production screen-reader validation and some clipboard permission paths
+  remain limited or NOT VERIFIED.
 - Current-Windows Narrator/UIA, Linux Orca/AT-SPI and browser screen-reader acceptance
   have not been re-run for this candidate; old evidence is historical. Native
   AccessKit exposes text selection/caret through `TextRun`/`TextSelection`; the Web

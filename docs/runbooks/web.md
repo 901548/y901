@@ -100,8 +100,30 @@ node scripts/web-smoke.mjs --pkg-dir www/pkg-webgl --expect-backend webgl2
 - HTML、JS、wasm 和字体均以 HTTP 200 提供；
 - 截图写入 `target/web-smoke/debug-<backend>.png` 且不是空文件。
 
+可选的隐藏 ARIA 镜像冒烟（需要 `-A11y` bundle）：
+
+```powershell
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -A11y
+node scripts/web-smoke.mjs --page a11y-form
+```
+
+`--page a11y-form` 加载 `www/a11y-form.html` 与 `www/pkg-a11y`，断言：
+
+- 页面到达 `Y901 a11y form ready`，canvas 尺寸非零；
+- `#y901-a11y` 是隐藏的 `role="application"` 镜像，`#y901-live` 是
+  `aria-live="assertive"` 的 `alert` 区域；
+- 邮箱、电话、敏感密码三个 textbox 的角色、标签、`aria-required` /
+  `aria-invalid` 状态；
+- 电话的非敏感值可见；敏感密码的值与描述只显示固定占位，secret 不进入镜像；
+- `form-summary` 的 table / columnheader / row / cell 身份、选中行与
+  `aria-activedescendant` 指向的活动单元格。
+
+该模式只验证序列化 DOM 镜像契约，不覆盖真实 Chrome AXTree、键盘/IME、读屏器
+或真人验收。加 `--dump-dom <path>` 可保存完整 DOM 供对比。
+
 可用 `--chrome` / `CHROME_PATH` 指定浏览器，`--pkg-dir` 选择
 `www/pkg`/`www/pkg-webgl`，`--expect-backend` 指定 `2d`/`webgl2`，
+`--page` 选择 `debug`/`a11y-form`，`--a11y-pkg-dir` 覆盖 a11y bundle 路径，
 `--out-dir` 改变截图目录；无浏览器环境可加 `--allow-missing-chrome` 明确
 记为 SKIP。WebGL2 冒烟使用 SwiftShader 软件 GL；真实硬件 GPU/驱动、上下文
 丢失恢复、IME、真实输入、跨浏览器或读屏器仍为 **NOT VERIFIED**。

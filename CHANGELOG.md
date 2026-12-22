@@ -31,6 +31,15 @@ guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
   SwiftShader software GL. It is an opt-in local/available-environment check,
   not a CI requirement; hardware-GPU/driver, context-loss, IME, real input,
   cross-browser and screen-reader acceptance remain **NOT VERIFIED**.
+- **Headless ARIA-mirror smoke**: `node scripts/web-smoke.mjs --page a11y-form`
+  serves `www/a11y-form.html` plus the `-A11y` bundle and checks the serialized
+  hidden mirror DOM: `role="application"` container, assertive live region,
+  textbox roles/labels/required/invalid state for the email, phone and
+  sensitive password fields, non-sensitive phone value visibility, redacted
+  sensitive value/description (secret never enters the mirror), and the
+  `form-summary` table/header/row/cell identities plus its active descendant.
+  It is an opt-in DOM-contract check only; Chrome AXTree, keyboard/IME,
+  screen-reader and human acceptance remain **NOT VERIFIED**.
 - **X11 dead keys and Compose input**: X11 key mapping now applies
   Shift/AltGr/CapsLock from the XKB core keyboard map and decodes Unicode,
   legacy-script, keypad and F1–F24 keysyms without adding dependencies. Dead

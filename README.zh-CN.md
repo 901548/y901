@@ -96,6 +96,10 @@ node scripts/web-smoke.mjs
 # WebGL2 路径（无头 Chrome 内使用 SwiftShader 软件 GL）
 pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools -WebGl
 node scripts/web-smoke.mjs --pkg-dir www/pkg-webgl --expect-backend webgl2
+
+# 可选的隐藏 ARIA 镜像契约检查（仅序列化 DOM）
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -A11y
+node scripts/web-smoke.mjs --page a11y-form
 ```
 
 ## 仓库范围
@@ -111,8 +115,9 @@ node scripts/web-smoke.mjs --pkg-dir www/pkg-webgl --expect-backend webgl2
 - shaping 仍为显式开启；默认路径继续使用等宽 cell 兼容模型。
 - 彩色字形、连字符断词、两端对齐和逐语言穷尽的排版验证尚未完成。
 - Web 后端为 Tier 3。无头 Chrome 冒烟覆盖 CPU Canvas 2D 与 WebGL2/SwiftShader
-  dev bundle；真实 GPU/驱动、上下文丢失恢复、IME、真实输入、跨浏览器行为、
-  浏览器原生弹层、生产级读屏器验收和部分剪贴板权限路径仍有限制或 NOT VERIFIED。
+  dev bundle，另可用 `--page a11y-form` 检查隐藏 ARIA 镜像的序列化 DOM 契约；
+  真实 GPU/驱动、上下文丢失恢复、IME、真实输入、跨浏览器行为、浏览器原生弹层、
+  生产级读屏器验收和部分剪贴板权限路径仍有限制或 NOT VERIFIED。
 - Windows Narrator/UIA、Linux AT-SPI/Orca 与 Web 真人读屏器验收未在本次候选版本上重跑；
   旧证据只代表历史版本。原生 AccessKit 已映射文本 selection/caret，Web 只读 ARIA
   镜像不复制选区。

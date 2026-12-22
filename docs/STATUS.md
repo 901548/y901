@@ -104,6 +104,10 @@ pwsh scripts/web-build.ps1 -Profile dev -DevTools
 node scripts/web-smoke.mjs
 pwsh scripts/web-build.ps1 -Profile dev -DevTools -WebGl
 node scripts/web-smoke.mjs --pkg-dir www/pkg-webgl --expect-backend webgl2
+
+# 隐藏 ARIA 镜像的序列化 DOM 冒烟（可选，非读屏器验收）
+pwsh scripts/web-build.ps1 -Profile dev -A11y
+node scripts/web-smoke.mjs --page a11y-form
 ```
 
 CI 矩阵与 Web 体积预算见 `.github/workflows/ci.yml` 与
