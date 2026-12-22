@@ -216,8 +216,9 @@ still a separate manual verification step.
   configuration; real interactive display requires a registered AppUserModelID and
   remains a manual acceptance item). X11 dead-key/Compose input is implemented with the
   system Compose table and a built-in western fallback; full XKB group switching,
-  hardware validation of X11 GPU recovery, CFF OTC and complete color-glyph support remain
-  incomplete. Production font locating is not fully wired into every backend.
+  hardware validation of X11 GPU recovery, platform-locator discovery of real
+  system CFF OTC fonts and complete color-glyph support remain incomplete.
+  Production font locating is not fully wired into every backend.
 - The API is still 0.x; breaking changes bump the minor version and ship migration notes.
 
 ## Documentation

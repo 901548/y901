@@ -137,7 +137,8 @@ feature graph、架构白名单、文档链接、版本一致性、打包检查�
 
 ## 9. 明确未完成项
 
-- 完整 deterministic 跨平台 fallback 验收、CFF OTC 与 variable font 验证；
+- 完整 deterministic 跨平台 fallback 验收、平台 locator 发现真实系统 CFF OTC
+  与 variable font 验证；
   macOS 仍无 locator；Wayland 后端暂用保守的 `resolve_font_path` /
   `platform_fallback_paths`，不宣称已接入 LinuxFontLocator；系统字体后台热更新
   与真实设备验收未完成。

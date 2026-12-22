@@ -137,8 +137,9 @@
 
 ### 3.3 格式与平台限制
 
-- TTC face index 1 已验证；CFF OTC 尚未验证；variable font 的非空
-  `VariationKey` 未实现。
+- TTC face index 1 与 CFF OTC face 0/1 已验证（后者使用固定
+  `Y901Cff-test.otc`）；平台 locator 发现真实系统 CFF OTC 仍未验收；
+  variable font 的非空 `VariationKey` 未实现。
 - 彩色字形不完全支持：COLR/CPAL/SVG 不展开，CBDT/sbix 位图只作为单色剪影。
 - Windows DirectWrite 测试字体注入使用固定 fixture bytes/测试 collection，
   不安装系统字体；Web/WASM 只使用显式注册字体；这些是测试/平台基础设施，
@@ -250,8 +251,8 @@ WASM 不枚举系统字体、不使用 CSS `FontFace` 获取系统字体、不�
 - 完整 asset bundle、VFS、热更新、自动缓存淘汰和全局资源配额。
 - 图片格式覆盖（JPEG/WebP/SVG/动画等）、图片缩放/裁剪后的高质量重采样
   策略和浏览器/平台特定的资源加载策略。
-- 系统字体热更新、真实设备上的生产 catalog 验收与完整跨平台 fallback；CFF OTC、
-  variable font 实例和完整彩色字形绘制。
+- 系统字体热更新、真实设备上的生产 catalog 验收与完整跨平台 fallback；
+  平台 locator 发现真实系统 CFF OTC、variable font 实例和完整彩色字形绘制。
 - WASM 多 Worker/共享内存场景下的全局资源身份（当前线程局部 ID 不可跨
   Worker 视作全局唯一）以及浏览器端完整资源生命周期验收。
 - 上述项目的验证结果必须在目标平台上单独执行并记录；本文件不把未执行验证

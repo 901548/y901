@@ -63,8 +63,10 @@ UTF-8 source range、glyph ownership、grapheme association 一直到 UI 几何�
 Noto 子集与派生部分覆盖子集均固定为仓库内二进制，SHA-256 记录在
 `SHA256SUMS`；CSS subset URL 只作为生成来源记录，实际可复现边界是已提交
 的字体文件、README 中记录的命令与校验和。`DejaVu-test.ttc` 的 face 0/1
-覆盖 `DejaVuSans.ttf` / `DejaVuSansMono.ttf`；CFF 轮廓的 OTC fixture 仍未
-提交，不能把 TTC 结果外推为 CFF OTC 已验收。
+覆盖 `DejaVuSans.ttf` / `DejaVuSansMono.ttf`。A5 当时未提交 CFF 轮廓的 OTC
+fixture；后续 P2.5 已追加 `Y901Cff-test.otc` 并验证 CFF OTC face 0/1 的显式
+bytes、shaping 与 rasterization 路径，平台 locator 发现真实系统 CFF OTC 仍
+未验收。
 
 ## 3. Renderer 验收矩阵
 
@@ -275,9 +277,10 @@ grapheme 边界，会错误拒绝这种真实 shaping 输出。修复后：
 ## 7. 后续边界
 
 A5 完成不代表生产字体系统完成。当前后续阶段已经实现 `FontCatalog`、
-私有 fallback resolver、TTC face 1 验证、私有平台 locator，并把 Win32
-DirectWrite 与 Linux fontdb locator 接入各自自研引擎生产构造路径；但 CFF OTC
-验证、完整 deterministic fallback、跨平台复杂脚本上下文安全切面、多 face
-metrics 的生产验收以及真实设备上的 shaped/fallback 路径仍属于后续工作。
+私有 fallback resolver、TTC face 1 与 CFF OTC face 0/1 验证、私有平台
+locator，并把 Win32 DirectWrite 与 Linux fontdb locator 接入各自自研引擎生产
+构造路径；但平台 locator 发现真实系统 CFF OTC、完整 deterministic fallback、
+跨平台复杂脚本上下文安全切面、多 face metrics 的生产验收以及真实设备上的
+shaped/fallback 路径仍属于后续工作。
 `text/mapping.rs` 的 private 边界没有改变，也没有把它暴露为公共 API 或宣称
 完整生产 fallback 已交付。

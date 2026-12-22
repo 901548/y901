@@ -47,8 +47,30 @@ need a character that is unambiguously provided by the emoji fixture.
   - shaping and rasterization both consuming the same collection face index.
 
 The collection shares the `ttcf` container layout with OpenType Collections
-(OTC). The same face-index plumbing is exercised by real TTC outline faces;
-no CFF-based OTC fixture is committed here.
+(OTC). Face-index plumbing is also exercised by the CFF-based
+`Y901Cff-test.otc` fixture below.
+
+## Y901Cff-test.otc
+
+- Container: OpenType Collection (`ttcf`), two faces, both with `CFF `
+  outlines and no `glyf` table.
+- Generation: built deterministically on 2026-12-22 by Y901 contributors with
+  fontTools 4.57.0 (`FontBuilder`, `T2CharStringPen`, `TTCollection`). No
+  third-party font data is included; the generated font payload is covered by
+  the repository's MIT/Apache-2.0 license.
+- Face 0: family `Y901 CFF Test A`, `A` advance 600, `B` advance 500, with a
+  triangle `A` and rectangle `B`.
+- Face 1: family `Y901 CFF Test B`, `A` advance 900, `B` advance 700, with a
+  wider rectangle `A` and triangle `B`.
+- Intended test scenarios:
+  - CFF-based OTC face 0 and face 1 parsing;
+  - invalid face index rejection;
+  - distinct advances/outlines proving shaping and rasterization consume the
+    selected collection face rather than a shared TrueType path;
+  - glyph cache identity carrying the resolved collection face.
+
+The committed binary and its SHA-256 are the reproducibility boundary; tests
+load it explicitly and never depend on a system-installed CFF font.
 
 ## NotoSansSC-test.ttf
 

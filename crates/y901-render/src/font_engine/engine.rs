@@ -2928,6 +2928,110 @@ mod glyph_key_tests {
             );
         }
     }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn cff_otc_faces_shape_and_rasterize_with_distinct_outlines() {
+        let context = FontContextIdentity::allocate().expect("context");
+        let resource = Arc::new(
+            crate::backend_font::FontResourceSnapshot::from_bytes(
+                crate::test_fonts::cff_collection(),
+            )
+            .expect("CFF OTC resource"),
+        );
+
+        let parsed_zero = ttf_parser::Face::parse(resource.data(), 0).expect("CFF face 0");
+        let parsed_one = ttf_parser::Face::parse(resource.data(), 1).expect("CFF face 1");
+        assert!(
+            parsed_zero.tables().cff.is_some() && parsed_zero.tables().glyf.is_none(),
+            "face 0 must be a real CFF outline, not TrueType glyf"
+        );
+        assert!(
+            parsed_one.tables().cff.is_some() && parsed_one.tables().glyf.is_none(),
+            "face 1 must be a real CFF outline, not TrueType glyf"
+        );
+        assert!(
+            ttf_parser::Face::parse(resource.data(), 2).is_err(),
+            "an out-of-range CFF collection face must fail closed"
+        );
+
+        let face_zero = Arc::new(
+            FaceSlot::from_resource(context, Arc::clone(&resource), 0, VariationKey::empty())
+                .expect("CFF OTC face 0"),
+        );
+        let face_one = Arc::new(
+            FaceSlot::from_resource(context, Arc::clone(&resource), 1, VariationKey::empty())
+                .expect("CFF OTC face 1"),
+        );
+        assert_eq!(face_zero.id().resource(), face_one.id().resource());
+        assert_ne!(face_zero.id(), face_one.id());
+        assert_eq!(face_zero.face_index(), 0);
+        assert_eq!(face_one.face_index(), 1);
+
+        let shaped_zero = crate::text::shape_run_in_face(resource.data(), 0, "A", 16.0, 0)
+            .expect("shape CFF face 0");
+        let shaped_one = crate::text::shape_run_in_face(resource.data(), 1, "A", 16.0, 0)
+            .expect("shape CFF face 1");
+        assert_eq!(shaped_zero.glyphs.len(), 1);
+        assert_eq!(shaped_one.glyphs.len(), 1);
+
+        let advance_zero = super::super::glyph_advance_px_in_face(resource.data(), 0, 'A', 16.0)
+            .expect("CFF face 0 advance");
+        let advance_one = super::super::glyph_advance_px_in_face(resource.data(), 1, 'A', 16.0)
+            .expect("CFF face 1 advance");
+        assert!((shaped_zero.width - advance_zero).abs() < 0.01);
+        assert!((shaped_one.width - advance_one).abs() < 0.01);
+        assert!(
+            (advance_one - advance_zero).abs() > 1.0,
+            "the two CFF faces must expose their own advances"
+        );
+
+        let gid_zero =
+            super::super::glyph_id_of_in_face(resource.data(), 0, 'A').expect("CFF face 0 cmap A");
+        let gid_one =
+            super::super::glyph_id_of_in_face(resource.data(), 1, 'A').expect("CFF face 1 cmap A");
+        let raster_zero =
+            super::super::rasterize_gid_phased_in_face(resource.data(), 0, gid_zero, 16.0, 0)
+                .expect("rasterize CFF face 0");
+        let raster_one =
+            super::super::rasterize_gid_phased_in_face(resource.data(), 1, gid_one, 16.0, 0)
+                .expect("rasterize CFF face 1");
+        assert!((raster_zero.advance - advance_zero).abs() < 0.01);
+        assert!((raster_one.advance - advance_one).abs() < 0.01);
+        assert_ne!(
+            (raster_zero.width, raster_zero.height),
+            (raster_one.width, raster_one.height),
+            "different CFF outlines must produce different raster bounds"
+        );
+
+        let cell = y901_ui::Size::new(8.0, 16.0);
+        let mut engine_zero =
+            MyFontEngine::from_face_slot(Arc::clone(&face_zero), 16.0, cell).expect("engine 0");
+        let mut engine_one =
+            MyFontEngine::from_face_slot(Arc::clone(&face_one), 16.0, cell).expect("engine 1");
+        let info_zero = engine_zero
+            .glyph_keyed(shaped_zero.glyphs[0].key, 0)
+            .expect("engine glyph 0")
+            .clone();
+        let info_one = engine_one
+            .glyph_keyed(shaped_one.glyphs[0].key, 0)
+            .expect("engine glyph 1")
+            .clone();
+        assert!((info_zero.advance - advance_zero).abs() < 0.01);
+        assert!((info_one.advance - advance_one).abs() < 0.01);
+        assert_ne!(
+            atlas_pixels(&engine_zero, &info_zero),
+            atlas_pixels(&engine_one, &info_one),
+            "the engine must rasterize the selected CFF face, not a shared fallback"
+        );
+        let cached_one = engine_one
+            .cache
+            .keys()
+            .find(|key| key.glyph == u32::from(gid_one))
+            .expect("CFF face 1 glyph cache entry");
+        assert_eq!(cached_one.face.face_index(), 1);
+        assert_eq!(&cached_one.face, face_one.id());
+    }
 }
 
 #[cfg(test)]

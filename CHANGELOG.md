@@ -132,6 +132,12 @@ guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
   `ShapedLayoutReport`, shaped-run/caret reports, A2/A3 multi-fragment mapping
   validation and A5 Unicode acceptance fixtures. `text/mapping.rs` remains a
   private module used internally by shaped layout construction.
+- **CFF OpenType Collection runtime coverage**: a generated 1.7 KiB
+  `Y901Cff-test.otc` fixture contains two real `CFF ` faces with no `glyf` table
+  and no third-party font data. Tests cover face 0/1 parsing, invalid-face
+  rejection, distinct advances/outlines through shaping and rasterization, and
+  `ResolvedFaceId` identity in the glyph cache. Platform-locator discovery of
+  real system CFF OTC fonts remains **NOT VERIFIED**.
 - **Unicode and typography support**: `y901-ui::typography` configuration and
   geometry types, proportional line-box geometry, Bidi/nested-direction shaped
   runs, explicit font fallback resolver in `y901-render::font_engine::fallback`,

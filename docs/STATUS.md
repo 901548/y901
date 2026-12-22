@@ -19,11 +19,11 @@
 ## 当前实现范围
 
 - **字体与文本**：`FontContext`/`FontCatalog`/`ResolvedFaceId`/`FaceSlot`、
-  `FontResourceId`、TTC face index、显式字体 registry、Win32 DirectWrite 与
-  Linux fontdb 系统字体 locator 的生产目录接入（只加载请求字族与策略回退字族，
-  失败回退旧路径）、shaping（rustybuzz + Unicode Bidi）、私有 multi-fragment
-  mapping 校验、structured missing-glyph diagnostics、Soft/Win32 shaped 路径的
-  fallback resolver。
+  `FontResourceId`、TTC/CFF OTC face index、显式字体 registry、Win32
+  DirectWrite 与 Linux fontdb 系统字体 locator 的生产目录接入（只加载请求字族
+  与策略回退字族，失败回退旧路径）、shaping（rustybuzz + Unicode Bidi）、私有
+  multi-fragment mapping 校验、structured missing-glyph diagnostics、
+  Soft/Win32 shaped 路径的 fallback resolver。
 - **Typography 与输入**：`y901-ui::typography`、比例/等宽文本引擎、caret/
   selection/IME、`TextBuffer`、`TextInput`/`TextArea` 的 shaped 光标与折行；
   `Word`/`Character`/`NoWrap` 三种折行策略、行尾空白一致的装饰线（下划线/
@@ -51,8 +51,10 @@
 明确的实现边界：
 
 - `crates/y901-render/src/text/mapping.rs` 是 shaping 内部私有校验基础设施，
-  **不是公开 API**；完整跨平台 deterministic fallback、CFF OTC 与真实设备
-  验收尚未完成，不能对外声称“生产 fallback 已全部交付”。
+  **不是公开 API**；完整跨平台 deterministic fallback 与真实设备验收尚未完成。
+  CFF OTC face 0/1 已由 `Y901Cff-test.otc` 在 `FaceSlot`、shaping、
+  rasterization 与 glyph cache 身份路径验证，但平台 locator 发现真实系统 CFF
+  OTC 仍未验收。不能对外声称“生产 fallback 已全部交付”。
 - Win32 `/` Linux/X11 自研引擎生产构造路径已接入私有 `DirectWriteFontLocator` /
   `LinuxFontLocator`，目录只包含请求字族与 `FontPolicy` 回退字族，构建失败时
   回退旧的 `resolve_font_path` / `platform_fallback_paths` 路径；

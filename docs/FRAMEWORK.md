@@ -184,7 +184,8 @@ opt-in 能力且只覆盖内置主题，完整触摸/笔/Raw Input 尚未实现�
 死键/Compose 序列（系统 Compose 表 + 内置西欧后备），但完整 XKB group 切换尚未
 实现，X11 GPU 虽有有界重试但真实驱动恢复未验收；Win32/X11
 自研引擎已接入字体 locator，但系统字体热更新、完整 deterministic fallback、
-CFF OTC 和完整彩色字形仍未验收。`system_theme()` 仍是快照。
+平台 locator 发现真实系统 CFF OTC 和完整彩色字形仍未验收。
+`system_theme()` 仍是快照。
 
 macOS 后端未实现。未启用 `wayland` feature 时，Wayland 桌面通过 XWayland 使用
 X11 后端；原生 Wayland 是 opt-in 实验性后端，缺口见

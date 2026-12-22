@@ -523,8 +523,8 @@ replacement 后仍有效。`remove_resource` 在同一把锁内完成“计算�
   `hhea.lineGap`）到 Typography 行盒的端到端路径。Win32/X11 构造路径已写入
   family 请求指纹，但本阶段没有真实窗口运行时验收。
 - **阶段未验证（后续已推进）**：本阶段只有 TTF face 0 fixture；TTC face index 1
-  已由 11.13 的 `DejaVu-test.ttc` 验证。CFF OTC 仍无 fixture，仍未验证；接口
-  支持显式 `u32` face index 不等于 CFF OTC 已通过运行验收。
+  已由 11.13 的 `DejaVu-test.ttc` 验证，CFF OTC face 0/1 也已由
+  `Y901Cff-test.otc` 验证。平台 locator 发现真实系统 CFF OTC 仍未验收。
 - **阶段未实现（后续已推进）**：Windows DirectWrite locator（11.10）、Linux
   fontdb locator（11.11）与 WASM 显式 face-index 注册 API（11.12）均已实现，
   Win32 与 Linux/X11 自研引擎生产构造路径也已接入平台 locator（11.16）；
@@ -594,7 +594,8 @@ replacement 后仍有效。`remove_resource` 在同一把锁内完成“计算�
   `fi` 与 Arabic lam-alef 可跨多个 grapheme 合并为一个 shaping cluster，
   `fix` 的相邻 cluster 保持独立源码范围；glyph 0 关联测试随后把真实 shaping
   输出改为 glyph 0 验证映射，不声称真实字体对这些序列产生了缺字。
-- **阶段未验证 / 后续推进**：TTC face 1 已由 11.13 验证，CFF OTC 仍未验证；
+- **阶段未验证 / 后续推进**：TTC face 1 与 CFF OTC face 0/1 均已由 11.13
+  验证；平台 locator 发现真实系统 CFF OTC 仍未验收；
   UVS/emoji sequence 的“单标量 cmap 完整即序列完整”仍不成立，11.14 的 fallback
   resolver 增加了整簇 sequence shaping 检查，但未做全量 emoji 验收；完整跨平台
   deterministic fallback、shaping 后自动重选 face、Arabic/Indic 上下文安全切面
@@ -761,8 +762,9 @@ runtime 验证或新的公开 mapping API。完整矩阵、真实数据断言与
   保持 `FontResourceId` 稳定；文件元数据变化会产生新快照与新 ID。
 - **TTC/OTC face index**：使用 `IDWriteFontFace::GetIndex()` 取得 collection
   face index，并原样写入 `ResolvedFaceId.face_index`。本节编写时还没有 TTC
-  fixture；P2.5（11.13）随后加入 `DejaVu-test.ttc` 并验证 face 1。CFF OTC 仍无
-  fixture，仍未验证。
+  fixture；P2.5（11.13）随后加入 `DejaVu-test.ttc` 并验证 face 1，又加入
+  `Y901Cff-test.otc` 验证 CFF OTC face 0/1。真实系统 CFF OTC 的 locator 发现
+  仍未验收。
 - **刷新与系统字体变化**：`refresh` 调用
   `IDWriteFontCollection` 获取时的 `check_for_updates = TRUE` 请求 DirectWrite
   刷新系统字体缓存，先完整构建并验证新 `FontCatalog`，再通过
@@ -872,10 +874,15 @@ TrueType Collection，不改动任一面表的 outline/cmap/metrics/name；来�
   - glyph cache 键与 rasterization 结果按精确 `ResolvedFaceId` 分离；
   - `push_face_slot`/`ExplicitFontRegistry` 路径保留正确的 face index 与资源
     复用。
-- **OTC 边界**：TTC 与 OTC 共用 `ttcf` 容器布局；本仓库没有 CFF 轮廓的 OTC
-  fixture，因此“CFF OTC face”仍属未验证项，不能把 TTC 测试结果外推为 CFF
-  OTC 已通过 runtime 验收。字体字节始终由 `ttf_parser::Face::parse(data,
-  face_index)` 与 rustybuzz 的显式 collection face 入口消费。
+- **OTC 边界**：TTC 与 OTC 共用 `ttcf` 容器布局；本仓库最初的 CFF OTC
+  fixture 缺口已由 `Y901Cff-test.otc` 解除。该 1.7 KB 两 face collection
+  由仓库测试代码显式加载，两个 face 都使用 `CFF ` 轮廓且没有 `glyf` 表。
+  `cff_otc_faces_shape_and_rasterize_with_distinct_outlines` 覆盖 face 0/1
+  解析、越界 face 拒绝、不同 advance/outline 的 shaping 与 rasterization，
+  以及 `GlyphKey`/glyph cache 的精确 `ResolvedFaceId`。这证明显式字节输入的
+  CFF OTC runtime 路径；平台 locator 发现真实系统 CFF OTC 仍未验收。字体
+  字节始终由 `ttf_parser::Face::parse(data, face_index)` 与 rustybuzz 的显式
+  collection face 入口消费。
 
 ### 11.14 P2.6 Font Fallback Resolver
 
@@ -971,4 +978,6 @@ TrueType Collection，不改动任一面表的 outline/cmap/metrics/name；来�
   对应目录过滤、回滚与引擎链断言，Linux 专属枚举路径通过
   `x86_64-unknown-linux-gnu` 目标编译检查。当前环境没有真实 Linux/X11 运行
   验收，Windows 真实设备/Narrator 也未在本轮重验；系统字体后台热更新、完整
-  deterministic fallback、CFF OTC 与 variable font 仍属于后续范围。
+  deterministic fallback 与 variable font 仍属于后续范围；CFF OTC 的显式
+  bytes/face-index 路径已由固定 fixture 验证，平台 locator 发现真实系统 CFF
+  OTC 仍未验收。

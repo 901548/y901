@@ -27,6 +27,10 @@ pub(crate) const EMOJI_FAMILY_NO_ZWJ: &[u8] =
 /// `DejaVuSansMono.ttf` (face 1).  The collection header and table directory
 /// feed the same `ttf_parser`/`rustybuzz` collection path used for OTC fonts.
 pub(crate) const COLLECTION: &[u8] = include_bytes!("../testdata/fonts/DejaVu-test.ttc");
+/// Two-face CFF-based OpenType Collection generated for Y901 tests.  Both
+/// faces use `CFF ` outlines and deliberately different advances/outlines so
+/// collection face selection can be verified through shaping and rasterization.
+pub(crate) const CFF_COLLECTION: &[u8] = include_bytes!("../testdata/fonts/Y901Cff-test.otc");
 
 pub(crate) fn latin() -> Vec<u8> {
     LATIN.to_vec()
@@ -84,6 +88,10 @@ pub(crate) fn collection() -> Vec<u8> {
     COLLECTION.to_vec()
 }
 
+pub(crate) fn cff_collection() -> Vec<u8> {
+    CFF_COLLECTION.to_vec()
+}
+
 pub(crate) fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("testdata")
@@ -124,7 +132,7 @@ mod tests {
             );
             checked += 1;
         }
-        assert_eq!(checked, 14, "SHA256SUMS must cover all font payloads");
+        assert_eq!(checked, 15, "SHA256SUMS must cover all font payloads");
     }
 
     #[test]
@@ -144,6 +152,14 @@ mod tests {
                 latin.glyph_index(ch).is_none(),
                 "DejaVu Sans must not cover U+{:04X}",
                 ch as u32
+            );
+        }
+        for face_index in 0..2 {
+            let cff = ttf_parser::Face::parse(CFF_COLLECTION, face_index)
+                .unwrap_or_else(|e| panic!("parse CFF OTC face {face_index}: {e:?}"));
+            assert!(
+                cff.tables().cff.is_some() && cff.tables().glyf.is_none(),
+                "CFF OTC face {face_index} must use CFF outlines"
             );
         }
 

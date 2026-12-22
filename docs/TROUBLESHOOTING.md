@@ -291,8 +291,9 @@ variable font instances are not supported in this stage
   内的 face 索引。
 - `font_registry` 的 face 越界或字体损坏会让整个操作失败并保留旧状态，不会半提交。
 - 当前阶段不支持可变字体实例（variable font instances），错误中会明确说明。
-- TTC 的 face 1 已在测试中验证解析、shape 与 rasterization；**CFF OTC 未验证
-  （NOT VERIFIED）**，不能把 TTC 结果外推到 CFF OTC。
+- TTC 的 face 1 与 CFF OTC 的 face 0/1 已在测试中验证解析、shape 与
+  rasterization；但平台 locator 发现真实系统 CFF OTC 仍未验收
+  （**NOT VERIFIED**）。
 - 非零 face 的真实 Web/平台 runtime 验收仍未完成，应报告为 **NOT VERIFIED**。
 
 ## 5. 无障碍、脱敏与主题

@@ -109,8 +109,8 @@ fallback 尚未完成。未来 macOS 字体支持需要评估：
   `FaceSlot` 与 `FontCatalog` 契约，确保 shaping 和 rasterization 使用同一字体
   字节与 face index；不能仅按 family 名分别查询导致 glyph ID 错配。
 - TTC face index、资源复用与缓存失效规则必须复用现有测试模型。当前 TTC face 1
-  已验证，但 **CFF OTC 尚未验证（NOT VERIFIED）**；macOS 若引入系统 collection
-  字体，需要单独覆盖对应格式与 face index。
+  与 CFF OTC face 0/1 已验证；macOS 若引入系统 collection 字体，仍需单独覆盖
+  平台 locator 发现、对应格式与 face index。
 - 需要定义系统字体与调用方显式字体的优先级、沙箱限制、字体变化后的缓存失效；
   在这之前不能声称已完成 macOS 系统字体发现或完整 fallback。
 - shaping 的显式 feature 转发、私有 A1/A2 mapping 校验与缺字诊断边界应与
@@ -170,8 +170,8 @@ fallback 尚未完成。未来 macOS 字体支持需要评估：
 - [ ] IME 测试：preedit、提交/取消、光标区域、候选窗口与焦点切换。
 - [ ] 渲染测试：CPU 路径、Metal 路径、Retina/分数缩放、多显示器迁移、颜色空间、
       device loss 与截图对比。
-- [ ] 字体测试：系统字体发现、显式字体、TTC face index、CFF OTC（当前未验证）
-      与缓存失效；确认 shaping/rasterization 使用同一 face 身份。
+- [ ] 字体测试：系统字体发现、显式字体、TTC/CFF OTC face index 与缓存失效；
+      确认 shaping/rasterization 使用同一 face 身份。
 - [ ] 无障碍：VoiceOver 人工验收、语义/焦点/动作、`sensitive` 脱敏与 selection
       缺口记录。
 - [ ] 打包与权限：Sandbox、entitlements、签名、公证与干净机器运行验证。
