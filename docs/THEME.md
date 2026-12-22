@@ -223,7 +223,8 @@ let options = Options::new("App", 800, 600).theme(Some(theme));
 - 焦点环令牌已覆盖上述内建控件；其余令牌（间距/圆角/边框/阴影/控件度量/
   禁用不透明度）尚未统一覆盖所有内建控件；
 - 真实 Windows 高对比模式、Narrator 与浏览器强制色彩验收为 **NOT VERIFIED**；
-- 没有 macOS/原生 Wayland 后端，因此不存在对应系统主题探测。
+- 没有 macOS 后端；原生 Wayland 实验性后端没有跨 compositor 的系统主题协议，
+  因此不做对应系统主题探测。
 
 ## 7. 测试与验证
 

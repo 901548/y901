@@ -1,168 +1,179 @@
-# 原生 Wayland 后端设计边界
+# 原生 Wayland 后端（实验性）
 
-> 状态：**NOT IMPLEMENTED（未实现）**。原生 Wayland 不在当前支持矩阵中：仓库
-> 没有 `y901-backend-wayland` crate、没有 Wayland 构建目标、没有 Wayland CI，
-> 也没有兼容性或交付时间承诺。本文仅记录当前边界与未来实现前必须评估的清单，
-> 不是已实现能力的说明。
+> 状态：**Experimental / 实验性**。`y901-backend-wayland` 已实现基础原生
+> Wayland 窗口、`wl_shm` 软件上屏、`wl_seat` 指针/键盘与 `xdg-shell` 生命周期，
+> 并在真实 Weston compositor 下通过首帧与 seat 冒烟测试。它不是 X11 后端的
+> 替代品，也没有达到与 Win32/X11 相同的支持承诺；默认 Linux 后端仍是 X11。
+>
+> **不得**把本文描述为“Wayland 支持已完成”。剪贴板、IME、分数缩放、真实
+> 键盘布局、无障碍、原生弹层与平台服务仍有明确缺口，见 §6。
 
-## 1. 当前状态与替代路径
+## 1. 支持等级与启用方式
 
-当前 Linux 支持面只有 **X11 T2** 后端；Wayland 桌面会话只能通过 **XWayland**
-运行 X11 后端。这属于 X11 兼容路径，不是原生 Wayland 后端。
+| 项目 | 状态 |
+|---|---|
+| 编译目标 | `target_os = "linux"`；其它目标编译空壳 |
+| 默认 Linux 后端 | X11（不因存在 `WAYLAND_DISPLAY` 而改变历史默认，除非下文条件成立） |
+| 启用 feature | `y901/wayland` → `y901-shell/wayland` → `dep:y901-backend-wayland` |
+| 默认 feature | 仍为空；`wayland` 不会自动启用 |
+| 平台选择 | `Y901_BACKEND=x11` 或 `Y901_BACKEND=wayland` |
+| 自动选择 | 仅在启用 `wayland` feature、存在 `WAYLAND_DISPLAY` 且不存在 `DISPLAY` 时选 Wayland |
+| 缺 feature 的显式请求 | `Y901_BACKEND=wayland` 返回可读错误，不静默回退 |
+| 未知 `Y901_BACKEND` 值 | 返回可读错误（fail closed） |
 
-- X11 后端需要可连接的 X server（由 XWayland 在 Wayland 会话中提供）并读取
-  `DISPLAY`；缺失时返回
-  `DISPLAY 未设置：请在 X 会话或 Xvfb 下运行（如 xvfb-run -a）`。
-- X11 后端通过 X11 协议建窗和接收事件，不直接使用 `wl_surface`、`xdg-shell`、
-  `wl_seat` 等 Wayland 协议对象。
-- GPU 路径按需动态加载系统 `libX11.so.6`、`libEGL.so.1`、`libGLESv2.so.2`；
-  失败或设置 `Y901_FORCE_SOFT` 时回退 `SoftBackend + MIT-SHM/PutImage`。瞬态
-  初始化、surface resize 或提交失败后，窗口层由 CPU 保底并按 250/500/1000ms
-  有界退避最多重试 3 次；第 4 次连续失败或命中 WSL D3D12 安全守卫等永久条件后
-  固定 CPU。真实驱动恢复仍未验收（**NOT VERIFIED**）。
-- XWayland 无法提供原生 Wayland 的全部语义，包括原生分数缩放、原生
-  `text-input-v3`/输入法协议、原生 compositor 装饰与部分输入/剪贴板行为；
-  具体行为取决于 compositor 与 XWayland 版本，不能视为等价实现。
-- 真实 X11/Orca 验收在当前版本未重跑；XWayland 与原生 Wayland 会话下的行为也
-  未做专项验收，均为 **NOT VERIFIED**。
+`DISPLAY` 与 `WAYLAND_DISPLAY` 同时存在时保持 X11/XWayland 历史行为；想使用原生
+Wayland 必须显式设置 `Y901_BACKEND=wayland`。
 
-平台层级与支持承诺见 [PLATFORMS.md](../PLATFORMS.md)；X11 运行细节见
-[x11.md](../runbooks/x11.md)；默认 feature 与转发链见
-[FEATURES.md](../FEATURES.md)。
+Wayland 会话没有 XWayland 时，X11 专用平台服务（剪贴板实现、XSettings 等）
+不可用；当前 shell 的跨平台剪贴板/文件对话框/通知入口仍以 Win32/X11/Web 为主，
+不要假定启用 Wayland 窗口后端就自动获得这些服务。
 
-## 2. 设计目标（未来，当前未实现）
+## 2. 架构
 
-如果未来立项实现原生 Wayland 后端，至少需要满足以下约束；这些约束是设计清单，
-不是当前季度或版本的交付承诺：
+- **只做平台层**：`y901-backend-wayland` 实现 `y901-runtime` 的
+  `PlatformRuntime` / `WindowBackend` / `SessionSpawner`；UI 树、布局、事件路由、
+  焦点、文本 shaping 与软光栅继续复用 `y901-ui` / `y901-runtime` /
+  `y901-render`，没有复制一套 UI 架构。
+- **每窗口一条连接**：每个窗口线程拥有自己的 `wayrs_client::Connection` 与
+  `State`，与 X11 的每窗口线程模型一致；多窗口会话由 runtime 的
+  `run_session` / `run_many` 调度，不共享可变连接。
+- **协议实现**：纯 Rust `wayrs-client` + `wayrs-protocols`；依赖只在 Linux 上
+  解析，不引入 C/C++ 源码构建。`libc` 仅用于 `poll`、`pipe2`、`memfd_create`
+  与 `mmap` 系统调用。
+- **上屏**：`SoftBackend` 生成 ARGB8888 像素，复制到 `memfd` 支撑的
+  `wl_shm` buffer；双缓冲 + `wl_buffer.release` 回收。resize 时旧 buffer 先进入
+  retire 列表，只有收到 `release` 后才销毁并 `munmap`，避免 compositor 仍读取
+  共享内存时释放造成 use-after-free。
+- **帧节流**：每帧提交 `wl_surface.frame` callback；没有可用 buffer 时返回
+  `RenderOutcome::RetryScheduled`，不阻塞 UI 线程。
+- **逻辑/物理像素**：整棵 UI 树按物理像素布局；`wl_pointer` 的逻辑坐标乘以
+  当前 scale 后进入 UI。IME 光标矩形反向除以 scale，转换为 surface-local 坐标。
+- **唤醒**：`Waker` 通过非阻塞 pipe 唤醒 `poll`，支持 runtime 任务/命令在窗口
+  空闲时立即推进。
 
-1. **只实现平台层**：复用 `y901-runtime` 的 `PlatformRuntime` / `Host` /
-   `Options`、`SessionHandle` 多窗口会话、`y901-ui` 的 `UiTree`、`RenderCtx` 与
-   `GpuScene`，不复制一套 UI 或渲染架构。
-2. **保持零 C/C++ 源码编译边界**：不得为了协议或输入法引入需要本机 C/C++
-   编译器的构建脚本；系统库只允许通过白名单绑定或运行期加载。任何新依赖都必须
-   重新审计 [ZERO_C_PROOF.md](../ZERO_C_PROOF.md) 与许可证边界。
-3. **默认 feature 为空**：后端不应由默认构建自动引入；在真实实现、测试与文档
-   完成前，不能新增公开 API 或改变现有平台选择逻辑。
-4. **不改变 X11 行为**：Wayland 支持不应让现有 X11 T2 路径退化；XWayland 仍
-   应可作为兼容路径使用。
-5. **失败不 panic**：缺少 compositor、协议能力不足、EGL 不可用等应在启动或运行
-   路径返回明确错误，并记录可诊断状态。
+## 3. 协议与能力矩阵
 
-## 3. 协议面考察清单（未来设计，当前未实现）
+| 能力 | 实现 | 真实运行验证 |
+|---|---|---|
+| `xdg-shell` 顶层窗口 / configure / ack / close | 是 | Weston headless 首帧通过 |
+| `wl_compositor` + `wl_surface` 生命周期 | 是 | 同上 |
+| `wl_shm` + `wl_buffer` release | 是（双缓冲、retire-on-release） | 首帧提交与 frame callback 通过 |
+| `wl_seat` / `wl_pointer` / `wl_keyboard` 基础事件 | 是 | Weston X11 后端 seat 冒烟通过；未做真实输入注入 |
+| 键盘重复 | 客户端按 `repeat_info` 实现 | 未做真实按键注入验收 |
+| XKB keymap 解析 / 布局切换 / 死键 / Compose | **否**：读取 keymap 字节但当前使用 evdev→US 布局内置映射 | **NOT VERIFIED**；非 US 布局会错误映射 |
+| `zwp_text_input_v3` preedit/commit | 基础接入（enable/disable、光标矩形、preedit/commit） | Weston 9 无该协议；**NOT VERIFIED** |
+| `wl_data_device` 文件拖放（URI list、接收端 copy） | 基础接入 | 未做真实 DnD 注入；**NOT VERIFIED** |
+| 剪贴板 selection 读写 API | 仅跟踪 selection MIME；未暴露给 shell/应用 | **NOT IMPLEMENTED** |
+| `wp_viewporter` | 是（逻辑 destination + buffer scale 1） | Weston headless `viewport=true` 路径通过 |
+| `wp_fractional_scale_v1` | 协议存在且 viewporter 可用时启用 | Weston 9 无该协议；**NOT VERIFIED** |
+| 多输出整数缩放 | 取所有 `wl_output` 的最大整数 scale 作后备 | 未做多输出迁移验收 |
+| `wp_presentation` | 仅能力探测；帧节流使用 frame callback | **NOT USED / NOT VERIFIED** |
+| `xdg_popup` 原生弹层 | **否**；应用浮层仍在同一主 surface 内绘制 | — |
+| 光标形状 / `wp_cursor_shape_v1` | **否** | — |
+| 触摸 | **否** | — |
+| 无障碍（AT-SPI） | **否**；`a11y` feature 只有依赖占位，未接入与验收 | — |
+| GPU / dmabuf | **否**；只有 CPU `wl_shm` | — |
 
-实现前需要明确每个协议的必需性、版本自动协商和降级策略，并为不支持时定义清晰
-的降级行为。需要评估的协议/接口包括：
+## 4. 窗口与事件语义
 
-- **核心与表面**：`wl_display`、`wl_registry`、`wl_compositor`、
-  `wl_subcompositor`、`wl_surface`、`wl_output`、`wl_shm`。
-- **窗口 shell**：`xdg_wm_base`（xdg-shell）中的顶层/弹出窗口、configure/ack、
-  resize、maximize/fullscreen、close 与最小化语义。
-- **装饰与外观**：是否使用 `zxdg_decoration_manager_v1` 的服务端装饰，或提供
-  客户端装饰；`wp_cursor_shape_v1` 的可用性与降级。
-- **输入设备**：`wl_seat`、`wl_pointer`、`wl_keyboard`、`wl_touch`，包括能力
-  变化、焦点 enter/leave、指针捕获与 grab 的生命周期映射。
-- **剪贴板与拖放**：`wl_data_device_manager` / `wl_data_device` / `wl_data_source`
-  的选择、复制、拖放和取消语义；需要与现有剪贴板/拖放契约对齐。
-- **缩放与合成**：`wp_viewporter`、`wp_fractional_scale_v1` 等分数缩放能力；
-  是否与 `wl_output` 整数 scale 组合，以及缺失时的保守降级。
-- **输入法**：`zwp_text_input_v3`（客户端文本输入）与
-  `zwp_input_method_v2`（输入法侧）的能力边界；必须区分“有 IME 支持”和“仅
-  键盘输入”，不能静默丢 preedit/commit。
-- **GPU 呈现**：如未来使用 `wp_linux_dmabuf_v1` 或其他零拷贝路径，必须单独评估
-  buffer 格式、同步、设备/驱动兼容与回退；不能把 EGL 可用性当作必然条件。
+- 启动时绑定 `wl_compositor`、`wl_shm`、`xdg_wm_base`，机会式绑定
+  `wl_seat`、`wp_viewporter`、`wp_fractional_scale_v1`、
+  `zwp_text_input_manager_v3`、`wl_data_device_manager`。
+- `xdg_wm_base.ping` 立即 `pong`；`xdg_surface.configure` 与
+  `xdg_toplevel.configure` 合并处理，ack 最后一个 serial。
+- `width/height == 0` 的 configure 保留客户端当前逻辑尺寸；非零时采用 compositor
+  建议尺寸。
+- `maximized` / `fullscreen` 状态从 `states` 数组解析并更新内部状态；
+  `set_fullscreen` 只发送协议请求，最终状态以 configure 为准。
+- `apply_window_attributes` 支持最小/最大尺寸与 resizable=false（通过
+  `set_min_size`/`set_max_size`）；不支持客户端指定顶层位置。
+- `request_focus` 明确返回不支持：Wayland 协议不允许客户端抢占焦点。
+- `take_system_theme_update` 返回 `None`：Wayland 没有跨 compositor 的系统主题
+  协议，不伪造更新。
+- 关闭请求映射为 `RawEvent::Close`；窗口错误通过 `take_forced_close` 与
+  `render` 的 `Err` 传播，不 panic。
 
-协议版本与可选能力需要做**能力探测与显式降级**，不能在缺少协议时假设 compositor
-会接受请求。
+## 5. 已执行的运行验证
 
-## 4. 输入与事件循环（未来设计，当前未实现）
+验证日期：2026-12-22。测试环境：WSL2 Ubuntu 22.04，Weston 9.0.0；独立
+`CARGO_TARGET_DIR`（`D:` 盘）。所有结果来自当前工作树，不是历史报告。
 
-- **键盘**：从 `wl_keyboard` keymap/keysym 到现有 `KeyInput` 与快捷键系统的
-  映射；需评估死键、Compose、重复键、修饰键状态、输入法拦截顺序与键盘布局变化。
-  键盘映射实现无论采用运行期系统库还是纯 Rust 方案，都不能破坏零 C/C++ 源码编译
-  边界，且不能沿用“只支持基础 keysym”的未完成状态作为最终验收。
-- **指针与触摸**：将 `wl_pointer`（motion/button/axis/frame）、`wl_touch` 转换为
-  现有 `UiEvent`；保持 hover、指针捕获、模态、弹层焦点和 DnD 的状态机一致。
-- **弹层与 grab**：`xdg_popup` 的 grab、重定位、关闭与焦点归还必须与当前
-  retained-mode 的 popup 栈语义一致；不能只画一个不改焦点的浮层。
-- **IME 组合态**：支持 preedit、光标区域、提交/取消；应用层整树重建导致 IME
-  composition 被取消是已知 `y901::app` 行为，后端应如实反映取消事件，不能伪装
-  为提交。
-- **事件循环集成**：需要把 Wayland 的 fd/event dispatch 接入现有 `Host`、定时器、
-  多窗口会话、关闭 veto 与唤醒机制；不能为 Wayland 单独开一套阻塞式主循环。
+| 验证 | 命令要点 | 结果 |
+|---|---|---|
+| crate 单元测试 | `cargo test -p y901-backend-wayland --lib` | 13 passed, 0 failed, 2 ignored |
+| Weston headless 首帧 | `wayland_smoke_presents_first_frame_and_acknowledges_callback -- --ignored` | 1 passed；320×200 首帧 `Presented`，收到 frame callback；`viewport=true`、`seat=false` |
+| Weston X11 后端 seat | 同上，`wayland_smoke_exposes_pointer_and_keyboard_when_seat_present` | 1 passed；`seat=true pointer=true keyboard=true` |
 
-## 5. DPI、多显示器与几何（未来设计，当前未实现）
+运行脚本思路：为测试进程创建私有 `XDG_RUNTIME_DIR`，以
+`weston --backend=headless-backend.so`（或 `x11-backend.so --use-pixman`）启动
+临时 compositor，等待 socket 后执行 ignored 测试；测试结束杀掉 compositor。
+headless 后端不提供 `wl_seat`，所以 seat 测试必须使用 X11/Wayland 后端或带
+seat 的桌面 compositor。
 
-- 需要同时处理 `wl_output` 进入/离开、输出缩放变化、窗口所在输出切换、整数 scale
-  与 fractional scale、buffer scale 与逻辑尺寸/物理像素的转换。
-- 逻辑坐标、`RenderCtx`、命中测试、caret/selection、文本布局缓存和滚动必须使用
-  同一缩放来源，避免“画面缩放但点击偏移”。
-- 现有 DPI 政策见 [dpi-policy.md](dpi-policy.md)。未来实现必须补充真实
-  compositor 的分数缩放、多输出迁移与运行期缩放验收；当前均 **NOT VERIFIED**。
-- XWayland 下 X11 后端读取的是 X11 提供的 DPI/输出信息，不能等同于原生 Wayland
-  的分数缩放语义。
+这些验证只覆盖“建窗 + 首帧 + frame callback”和“seat 能力探测”，**不覆盖**
+剪贴板、DnD、IME、分数缩放、真实键盘布局、触摸、无障碍、弹层 grab、多输出
+迁移或 GPU。不得用编译通过或这两条冒烟测试替代上述验收。
 
-## 6. 渲染与上屏（未来设计，当前未实现）
+## 6. 明确缺口（本轮不扩大范围）
 
-- **CPU 路径**：评估基于 `wl_shm` 的 buffer 分配、damage 区域、提交、buffer
-  release 与帧回调节流，并保持与 `SoftBackend` 的像素格式、alpha 和局部更新契约
-  一致。
-- **GPU 路径**：若实现 EGL/GLES 上屏，必须通过运行期系统库加载并明确初始化失败、
-  context loss、输出重配与 `Y901_FORCE_SOFT` 的处理策略。当前 X11 窗口层已有有界
-  重试与 CPU 保底，但真实驱动恢复未验收；新后端是否提供恢复机制仍须单独设计并测试。
-- **帧生命周期**：区分 compositor 的 frame callback 与内部重绘/空闲策略，避免
-  无节制提交或把 compositor 的节流误当作应用帧率保证。
-- **纹理/字形一致性**：shaping 与 rasterization 继续使用同一字体资源与 face
-  index（见 [TEXT_PIPELINE.md](../TEXT_PIPELINE.md)）；后端只负责上屏，不应
-  悄悄切换字体引擎或丢弃 GPU 场景的状态。
+1. **键盘布局**：当前 `evdev` 码位映射固定为 US 布局；Dead keys、Compose、
+   group 切换与非拉丁布局未实现。真实桌面输入可能错误，使用前必须评估。
+2. **剪贴板**：只接收 selection 的 MIME 列表，没有复制/粘贴数据通路，也未接入
+   `y901_shell::clipboard`。
+3. **IME**：`zwp_text_input_v3` 只有基础路径；没有真实输入法验收，也没有
+   content purpose/hint 的控件级映射。
+4. **分数缩放**：协议路径已实现但 Weston 9 缺少该协议，未做真实 compositor
+   验收；多输出迁移与每-surface scale 未验证。
+5. **平台服务**：文件对话框、通知、系统主题、光标与大部分剪贴板实现仍依赖
+   X11/Win32/Web；原生 Wayland 会话没有等价服务。
+6. **无障碍**：AT-SPI 未接入；`a11y` feature 不构成 Wayland 无障碍支持。
+7. **原生弹层**：没有 `xdg_popup`；浮层在主 surface 内绘制，与 X11 原生弹层
+   语义不同。
+8. **GPU**：没有 EGL/dmabuf 路径；所有像素经 CPU 软光栅 + `wl_shm`。
+9. **触摸与输入设备热插拔**：只处理 pointer/keyboard 能力变化，无触摸。
+10. **Presentation**：未使用 `wp_presentation` feedback 做延迟/刷新率诊断。
 
-## 7. 无障碍（未来设计，当前未实现）
+## 7. 设计约束
 
-- Wayland 协议本身不提供完整桌面无障碍树。Linux 当前通过 AccessKit 的 AT-SPI
-  适配器承载无障碍；但现有实现与验收针对 X11 路径，原生 Wayland 接入后必须重新
-  验证 D-Bus/AT-SPI 注册、节点身份、焦点同步、动作路由与生命周期。
-- 必须覆盖 Orca 等真实读屏器的实际读取与操作；在这之前，任何“Wayland 无障碍
-  可用”的说法都只能是 **NOT IMPLEMENTED / NOT VERIFIED**。
-- 复用并保持现有脱敏规则：`sensitive` 节点不得导出值、描述关系或动作参数；
-  业务不得把秘密放入公开 label。
-- **前置条件**：文本 selection/caret 的共享 AccessKit 映射已存在；Wayland 后端
-  仍需接入平台无障碍适配器并完成真实验收，不能仅凭共享映射宣称已完成。
+1. **不改变 X11 默认行为**：默认 Linux 仍选 X11；Wayland 必须显式启用。
+2. **零 C/C++ 源码编译**：`wayrs` 纯 Rust；`libc` 只调用系统 ABI。守卫见
+   [ZERO_C_PROOF.md](../ZERO_C_PROOF.md)。
+3. **失败不 panic**：缺少 compositor、协议对象创建失败、buffer 分配失败都返回
+   可读错误或进入有界重试。
+4. **不泄露平台句柄**：`WaylandWindow`、`Connection`、协议对象均为 crate-private；
+   公共面只有 `WaylandRuntime` 与状态常量。
+5. **不把共享指针当身份**：运行时窗口生命周期以对象所有权和协议 release 事件
+   为准，不依赖指针地址。
 
-## 8. 多窗口、生命周期与平台服务（未来设计，当前未实现）
+## 8. 测试与诊断
 
-- 需要实现 `PlatformRuntime::run_many` / 会话入口对应的窗口生命周期：创建、
-  configure、焦点、关闭请求/否决、强制关闭、退出、错误传播与资源清理。
-- 应明确窗口装饰、最大化/全屏、最小化、多窗口焦点切换、弹层与主窗口的关系；
-  `WindowId` 与平台对象之间只保留内部映射，不把 Wayland 指针泄露到公共 API。
-- 剪贴板、拖放、光标、显示配置变化、挂起/恢复、compositor 重启等平台服务需要
-  逐项定义能力与失败行为；没有验证前不得对外承诺。
-- 原生 Wayland 后端若需要新 crate 或 feature，必须先更新支持矩阵、API 稳定性
-  与 feature graph 文档；当前不得预先添加公开 API。
+Linux/WSL 上可执行：
 
-## 9. 测试与验收清单（未来，当前全部未完成）
+```bash
+export CARGO_TARGET_DIR=/mnt/d/901548-targets/y901-wayland
+cargo test --locked -p y901-backend-wayland --lib
+```
 
-以下项目是未来实现的前置验收门槛；当前仓库**没有**对应实现或通过记录：
+真实 compositor 冒烟测试默认 `#[ignore]`，避免普通 CI 在无显示环境失败。仓库
+自带脚本会依次启动 headless Weston 与（存在 `DISPLAY` 时）X11 后端 Weston：
 
-- [ ] 在 CI 中增加 Linux Wayland 目标编译、`clippy -D warnings` 与 feature 组合
-      检查（当前无 Wayland crate/CI）。
-- [ ] 零 C/C++ 源码编译守卫覆盖新增依赖与运行期系统库加载路径。
-- [ ] 协议单元测试：能力探测、版本协商、缺少可选协议时的降级、错误响应。
-- [ ] 无头/可脚本化 compositor 集成测试：窗口映射、resize、关闭、弹层 grab、
-      buffer release、frame callback 与多窗口会话。
-- [ ] 输入矩阵：键盘布局/死键/Compose、指针捕获、触摸、剪贴板、拖放。
-- [ ] IME 验证：preedit、commit、取消、光标区域、输入法切换。
-- [ ] DPI 验证：整数/分数缩放、多输出迁移、运行期 scale 变化与命中测试。
-- [ ] 渲染验证：`wl_shm` CPU 路径、EGL/GLES 成功/失败路径、context loss 与
-      `Y901_FORCE_SOFT` 行为。
-- [ ] 无障碍人工验收：Orca/AT-SPI 语义、焦点、动作、脱敏与文本选择缺口记录。
-- [ ] 文档与支持矩阵更新，明确仍为 Experimental 或正式 Tier，并记录未验证项。
+```bash
+CARGO_TARGET_DIR=/mnt/d/901548-targets/y901-wayland \
+  bash scripts/wayland-smoke.sh
+```
 
-## 10. 相关文档
+脚本为每次运行创建私有 `XDG_RUNTIME_DIR` 与唯一 socket，不会连接用户正在使用
+的 compositor。headless 模式验证首帧；X11 模式验证 `wl_seat` 的 pointer/keyboard
+能力。没有 `DISPLAY` 时脚本明确跳过 seat 测试；此时只能标记 **NOT VERIFIED**，
+不能写成通过。CI 在 Xvfb 下执行同一脚本。
 
-- [PLATFORMS.md](../PLATFORMS.md)：当前平台支持矩阵
-- [FEATURES.md](../FEATURES.md)：feature 转发与默认依赖边界
-- [API_STABILITY.md](../API_STABILITY.md)：公开 API 与实验性状态
-- [TROUBLESHOOTING.md](../TROUBLESHOOTING.md)：X11/XWayland 诊断
+## 9. 相关文档
+
+- [PLATFORMS.md](../PLATFORMS.md)：平台支持矩阵
+- [FEATURES.md](../FEATURES.md)：`wayland` feature 与默认依赖边界
+- [API_STABILITY.md](../API_STABILITY.md)：实验性 API 与公共面
 - [ZERO_C_PROOF.md](../ZERO_C_PROOF.md)：零 C/C++ 源码编译边界
-- [x11.md](../runbooks/x11.md)：当前 Linux/X11 运行路径
+- [x11.md](../runbooks/x11.md)：当前默认 Linux/X11 路径
+- [TROUBLESHOOTING.md](../TROUBLESHOOTING.md)：启动与后端选择诊断
 - [runtime-architecture.md](runtime-architecture.md)：运行时与多窗口设计
 - [dpi-policy.md](dpi-policy.md)：DPI 政策

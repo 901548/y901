@@ -61,7 +61,7 @@
 - [design/text-sharpness.md](design/text-sharpness.md)：文本锐度与 gamma 讨论。
 - [design/multi-window-session.md](design/multi-window-session.md)：多窗口会话设计。
 - [design/web-editable-a11y-mirror.md](design/web-editable-a11y-mirror.md)：Web 可编辑 ARIA 镜像。
-- [design/wayland-backend.md](design/wayland-backend.md)：原生 Wayland 设计评估（NOT IMPLEMENTED）。
+- [design/wayland-backend.md](design/wayland-backend.md)：原生 Wayland 实验性后端（Experimental）。
 - [design/macos-backend.md](design/macos-backend.md)：macOS 后端设计评估（NOT IMPLEMENTED）。
 
 `design/` 下其余文件保留为历史设计记录；其中出现的历史测试路径或设备证据如已

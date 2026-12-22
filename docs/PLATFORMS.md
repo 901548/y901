@@ -9,12 +9,14 @@
 |---|---|---|---|---|---|---|
 | T1 | Windows 10/11 x86_64 | Win32 + D3D11/WARP + 软件路径 | Windows CI 全 workspace check/clippy/tests | 单元、集成、golden、鲁棒性、shaping、UIA 功能单测 | 未做当前版本真机/GPU/Narrator 验收（NOT VERIFIED） | 参考平台，发布阻断 |
 | T2 | Linux x86_64 + X11 | X11 协议 + 可选 EGL/GLES3 + 软件上屏 | Linux CI check/clippy/tests | 单元、特征组合、零 C、wasm 同步检查 | 真实 X11/Orca/多屏未在本轮验证（NOT VERIFIED） | 尽力支持 |
+| Experimental | Linux x86_64 + 原生 Wayland | `xdg-shell` + `wl_shm` + `wl_seat`（可选 feature） | Linux 目标 check/clippy；默认 feature 不引入 | crate 单元测试 + Weston 首帧/seat 冒烟 | 剪贴板、IME、分数缩放、无障碍、多输出未验证（NOT VERIFIED） | 仅实验，不承诺 |
 | T3 | Web / wasm32 | Canvas 2D 或可选 WebGL2 | wasm32 CI 编译 + feature 矩阵 + release bundle 预算 | 宿主端单元测试、导出检查、体积门禁 | 浏览器/IME/读屏器未在本轮验证（NOT VERIFIED） | 演示与触达 |
 | 不支持 | macOS | 无后端 | 不编译 | 无 | 未实现 | 不承诺（见设计说明） |
-| 不支持 | 原生 Wayland | 无后端 | 不编译 | 无 | 仅可通过 XWayland 运行 | 不承诺（见设计说明） |
 | 不支持 | Android / iOS | 无后端 | 不编译 | 无 | 未实现 | 不承诺 |
 
-Wayland 用户通过 XWayland 使用 T2 的 X11 后端；这不是原生 Wayland 后端。
+未启用 `wayland` feature 或显式设置 `Y901_BACKEND=x11` 时，Wayland 桌面仍通过
+XWayland 使用 T2 的 X11 后端；原生 Wayland 是独立的实验性后端，不是 T2 的
+等价替代。
 
 ## Windows / Win32 + D3D11
 
@@ -67,6 +69,25 @@ Wayland 用户通过 XWayland 使用 T2 的 X11 后端；这不是原生 Wayland
 - 已知缺口：真实 X11/Orca/AT-SPI 验收、完整 XKB group 切换、多屏硬件 DPI 与真实输入法
   真机验收均为 **NOT VERIFIED**。
 
+## Linux / Wayland（实验性）
+
+- 独立 crate `y901-backend-wayland`，只在 `target_os = "linux"` 编译；默认
+  feature 为空，必须显式启用 `y901/wayland`（或 `y901-shell/wayland`）。
+- 后端选择：`Y901_BACKEND=wayland` 显式指定；仅当 `WAYLAND_DISPLAY` 存在且
+  `DISPLAY` 不存在时才自动选择。`DISPLAY` 与 `WAYLAND_DISPLAY` 同时存在时保持
+  X11/XWayland 历史行为。显式请求未编译的 Wayland 或未知值会 fail closed。
+- 已实现：`xdg-shell` 顶层生命周期、`wl_shm` CPU 上屏、`wl_seat` 指针/键盘基础
+  事件、客户端按键重复、`wp_viewporter`、机会式 `wp_fractional_scale_v1` /
+  `zwp_text_input_v3` / `wl_data_device` 文件拖放（URI 接收）。
+- 真实运行验证：Weston 9 headless 首帧与 frame callback；Weston X11 后端
+  `seat=true pointer=true keyboard=true`。两项都由当前工作树的 ignored 测试
+  在临时 compositor 下执行，不依赖系统已安装输入法或桌面。
+- 明确缺口：键盘布局固定 US、无 Dead keys/Compose/XKB group；剪贴板 selection
+  未接入 shell；IME 无真实输入法验收；分数缩放与多输出迁移未验证；无
+  `xdg_popup`、光标形状、触摸、AT-SPI、GPU/dmabuf；平台文件对话框/通知仍为
+  X11/Win32/Web 路径。详见
+  [design/wayland-backend.md](design/wayland-backend.md)。
+
 ## Web / wasm32
 
 - 目标为 `wasm32-unknown-unknown`；默认路径是 CPU 软光栅 + Canvas 2D 局部更新。
@@ -91,6 +112,9 @@ cargo check --locked --workspace --all-targets --target wasm32-unknown-unknown
 
 # Linux / X11 目标（工具链安装该 target 时）
 cargo check --locked --target x86_64-unknown-linux-gnu -p y901-backend-x11
+
+# Linux / Wayland（实验性；只在 Linux 目标解析 wayrs 依赖）
+cargo check --locked -p y901-backend-wayland --features shaping
 ```
 
 完整 Web 构建见 [WASM.md](WASM.md) 与 [runbooks/web.md](runbooks/web.md)；
@@ -111,6 +135,8 @@ ABI 绑定与运行时系统库：
 ## 已知出范围项
 
 - macOS 后端与 NSAccessibility。
-- 原生 Wayland 后端、Android、iOS。
+- Android、iOS。
+- 原生 Wayland 的生产级剪贴板/IME/键盘布局/无障碍/GPU 能力（实验性后端之外的
+  工作）。
 - 浏览器生产级读屏承诺、OS 原生弹窗与进程 spawn。
 - 彩色字形完整支持、CFF OTC 轮廓验证、穷尽的复杂脚本排版与所有平台真实硬件验收。

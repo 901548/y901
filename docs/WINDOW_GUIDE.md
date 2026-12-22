@@ -151,7 +151,8 @@
   轮询缩放并重建软后端；多输出时按窗口根坐标选择所在输出，环境变量/XSettings/
   `Xft.dpi` 仍优先。真实多屏跨屏 DPI 切换未在本轮硬件上验证（**NOT VERIFIED**）。
 - Web：使用 `window.devicePixelRatio` 调整 canvas backing store、布局缩放与指针坐标。
-- macOS 与原生 Wayland 未实现。
+- macOS 未实现；原生 Wayland 是 opt-in 实验性后端，见
+  [design/wayland-backend.md](design/wayland-backend.md)。
 
 ### 4.3 全屏
 
@@ -198,7 +199,7 @@
 
 ## 6. 平台差异速查
 
-| 能力 | Win32 | X11 | Web | macOS / 原生 Wayland |
+| 能力 | Win32 | X11 | Web | macOS |
 |---|---|---|---|---|
 | 单窗口运行 | 支持 | 支持 | 单 canvas | 未实现 |
 | 多窗口 `run_many` | 并行 | 并行 | 拒绝 | 未实现 |
@@ -208,6 +209,11 @@
 | 原生弹层 | 实验性 | 源码有路径，真实 X11 未验收 | 无 | 未实现 |
 | 文件对话框 | Common Item Dialog（打开/保存/目录） | — | — | — |
 | 原生通知 | WinRT Toast（需注册 AUMID） | — | — | — |
+
+Linux 原生 Wayland（opt-in 实验性，`y901/wayland`）支持单窗口、`run_many`、
+动态会话和窗口尺寸/可调整属性；不支持客户端指定顶层位置，没有 `xdg_popup`
+原生弹层、系统主题协议、文件对话框或原生通知。键盘使用内置 US 布局映射，
+IME 只有基础路径，剪贴板 selection 尚未接入 shell。
 
 ## 7. 常见限制
 
@@ -222,7 +228,8 @@
 - 系统主题实时跟随是 opt-in：`Options::theme_mode(ThemeMode::System)`；X11 依赖
   1 秒 XSettings 轮询与桌面设置管理器，环境变量 `Y901_SYSTEM_THEME` /
   `GTK_THEME` 会固定主题、不随桌面变化。
-- X11 完整 XKB group 切换、真实驱动下的 GPU 恢复验收、原生 Wayland 与 macOS 后端均未完成。
+- X11 完整 XKB group 切换与真实驱动下的 GPU 恢复验收未完成；原生 Wayland 实验性
+  后端仍有键盘布局/剪贴板/IME/无障碍等缺口，macOS 后端未实现。
 - 所有真实硬件/GPU/输入法/读屏器验收状态见 [PLATFORMS.md](PLATFORMS.md)；本轮未做
   的项目均为 **NOT VERIFIED**。
 

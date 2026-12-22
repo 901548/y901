@@ -134,7 +134,29 @@ pub fn try_create_runtime() -> Result<Box<dyn PlatformRuntime>, String> {
 
     #[cfg(target_os = "linux")]
     {
-        Ok(Box::new(y901_backend_x11::runtime::X11Runtime))
+        let requested = std::env::var("Y901_BACKEND")
+            .ok()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty());
+        let backend = select_linux_backend(
+            requested.as_deref(),
+            std::env::var_os("WAYLAND_DISPLAY").is_some(),
+            std::env::var_os("DISPLAY").is_some(),
+            cfg!(feature = "wayland"),
+        )?;
+        match backend {
+            LinuxBackend::X11 => Ok(Box::new(y901_backend_x11::runtime::X11Runtime)),
+            LinuxBackend::Wayland => {
+                #[cfg(feature = "wayland")]
+                {
+                    Ok(Box::new(y901_backend_wayland::WaylandRuntime))
+                }
+                #[cfg(not(feature = "wayland"))]
+                {
+                    unreachable!("select_linux_backend 在未编译 Wayland 时不会返回 Wayland")
+                }
+            }
+        }
     }
 
     // **wasm32**：从页面约定 id 取 canvas（见 `docs/WASM.md` §3.2），再建浏览器运行时。
@@ -158,6 +180,46 @@ pub fn try_create_runtime() -> Result<Box<dyn PlatformRuntime>, String> {
     ))]
     {
         Ok(Box::new(UnsupportedRuntime))
+    }
+}
+
+/// Linux 桌面后端选择结果。
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxBackend {
+    X11,
+    Wayland,
+}
+
+/// 纯函数选择 Linux 后端，便于在不触碰真实显示服务器的情况下测试。
+///
+/// - `Y901_BACKEND=x11|wayland` 显式指定；未知值 fail closed。
+/// - 未指定时：只有 `WAYLAND_DISPLAY` 存在且 `DISPLAY` 不存在才自动选 Wayland；
+///   两者都存在时保持历史行为选 X11（通常是 XWayland 会话）。
+/// - 未编译 `wayland` feature 时显式请求 Wayland 返回可读错误，而不是静默回退。
+#[cfg(target_os = "linux")]
+fn select_linux_backend(
+    requested: Option<&str>,
+    wayland_display: bool,
+    x11_display: bool,
+    wayland_compiled: bool,
+) -> Result<LinuxBackend, String> {
+    match requested {
+        Some("wayland") => {
+            if wayland_compiled {
+                Ok(LinuxBackend::Wayland)
+            } else {
+                Err("Y901_BACKEND=wayland，但当前构建未启用 `wayland` feature；\
+                     请启用 `y901/wayland`（或 `y901-shell/wayland`）后重试"
+                    .to_string())
+            }
+        }
+        Some("x11") => Ok(LinuxBackend::X11),
+        Some(other) => Err(format!(
+            "未知的 Y901_BACKEND 值 `{other}`；支持 `x11` 或 `wayland`"
+        )),
+        None if wayland_compiled && wayland_display && !x11_display => Ok(LinuxBackend::Wayland),
+        None => Ok(LinuxBackend::X11),
     }
 }
 
@@ -261,7 +323,8 @@ impl PlatformRuntime for UnsupportedRuntime {
     ) -> Result<(), String> {
         Err(format!(
             "当前平台（{} {}）尚未实现后端；\
-             当前支持 Windows/Win32、Linux/X11 与 Web/wasm32，见 docs/PLATFORMS.md",
+             当前支持 Windows/Win32、Linux/X11、Linux/Wayland（实验性）与 \
+             Web/wasm32，见 docs/PLATFORMS.md",
             std::env::consts::OS,
             std::env::consts::ARCH
         ))
@@ -312,6 +375,47 @@ mod runtime_init_tests {
             result,
             Err("Y901: canvas 已挂载 runtime：\"y901-canvas\"".to_string())
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_backend_selection_respects_explicit_requests_and_auto_detection() {
+        assert_eq!(
+            select_linux_backend(Some("x11"), true, false, true),
+            Ok(LinuxBackend::X11)
+        );
+        assert_eq!(
+            select_linux_backend(Some("wayland"), true, true, true),
+            Ok(LinuxBackend::Wayland)
+        );
+        assert_eq!(
+            select_linux_backend(None, true, false, true),
+            Ok(LinuxBackend::Wayland)
+        );
+        assert_eq!(
+            select_linux_backend(None, true, true, true),
+            Ok(LinuxBackend::X11),
+            "同时存在 WAYLAND_DISPLAY 与 DISPLAY 时保持 X11/XWayland 历史行为"
+        );
+        assert_eq!(
+            select_linux_backend(None, false, true, true),
+            Ok(LinuxBackend::X11)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_backend_selection_fails_closed_for_wayland_without_feature_or_unknown() {
+        let error = select_linux_backend(Some("wayland"), true, false, false)
+            .expect_err("未编译 wayland feature 时必须报错");
+        assert!(error.contains("wayland"), "{error}");
+        assert!(error.contains("feature"), "{error}");
+
+        let error =
+            select_linux_backend(Some("vulkan"), false, true, true).expect_err("未知后端必须报错");
+        assert!(error.contains("vulkan"), "{error}");
+        assert!(error.contains("x11"), "{error}");
+        assert!(error.contains("wayland"), "{error}");
     }
 
     #[test]

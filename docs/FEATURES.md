@@ -13,8 +13,8 @@ Y901 的可选能力全部采用显式 feature。默认构建只保留通用 GUI
    `default = []`，未声明 `default` 的 crate 默认集合同样为空）。
 2. **facade 显式转发**：普通应用只依赖 `y901`，由 facade 转发到 `y901-shell`
    与更下层 crate；不需要用户为了常见组合直接依赖平台后端。
-3. **平台隔离**：Win32、X11、Web 后端是目标条件依赖，不能因为 feature 名称被
-   转发而在其他目标平台编译。
+3. **平台隔离**：Win32、X11、Wayland、Web 后端是目标条件依赖，不能因为
+   feature 名称被转发而在其他目标平台编译。
 4. **feature 是公开合同**：新增、删除、重命名或改变转发目标，都要同步更新本文
    与 feature graph 守卫，并按 [API_STABILITY.md](API_STABILITY.md) 记录迁移。
 5. **锁文件不是编译图**：`Cargo.lock` 中出现的包（尤其是可选依赖）不代表默认
@@ -29,7 +29,7 @@ Y901 的可选能力全部采用显式 feature。默认构建只保留通用 GUI
 | Feature | 入口 | 转发链与实际效果 | 默认 |
 |---|---|---|---|
 | `default` | 所有 `y901*` crate | 空 feature 集；不启用 shaping、a11y、terminal、WebGL 或 Web 可编辑镜像 | 开启（空） |
-| `shaping` | `y901`、`y901-shell`、`y901-render`、各平台后端、`y901-widgets`（仅测试） | `y901/shaping -> y901-render/shaping + y901-shell/shaping`；`y901-shell/shaping -> y901-render/shaping + y901-backend-win32/shaping + y901-backend-x11/shaping + y901-backend-web/shaping`；`y901-render/shaping => dep:rustybuzz`；各后端 `shaping -> y901-render/shaping` | 关 |
+| `shaping` | `y901`、`y901-shell`、`y901-render`、各平台后端、`y901-widgets`（仅测试） | `y901/shaping -> y901-render/shaping + y901-shell/shaping`；`y901-shell/shaping -> y901-render/shaping + y901-backend-win32/shaping + y901-backend-x11/shaping + y901-backend-wayland?/shaping + y901-backend-web/shaping`；`y901-render/shaping => dep:rustybuzz`；各后端 `shaping -> y901-render/shaping` | 关 |
 | `a11y` | `y901`、`y901-shell`、平台后端、`y901-a11y`（平台适配器） | `y901/a11y -> dep:y901-a11y + y901-shell/a11y`；`y901-shell/a11y -> win32/a11y + x11/a11y + web/a11y`；`win32/a11y -> y901-a11y/windows-uia => dep:accesskit_windows + dep:windows`；`x11/a11y -> y901-a11y/unix-atspi => dep:accesskit_unix`；`web/a11y => dep:y901-a11y`（隐藏 ARIA 镜像） | 关 |
 | `terminal` | `y901` | `y901/terminal => dep:y901-extras`；启用终端控件、Grid、VT 与 PTY 能力 | 关 |
 | `extras` | `y901` | `y901/extras -> y901/terminal`；历史兼容别名 | 关 |
@@ -37,14 +37,16 @@ Y901 的可选能力全部采用显式 feature。默认构建只保留通用 GUI
 | `desktop-debug` | `y901-shell`、`y901-runtime`、Win32/X11 后端（**facade 不直接暴露**） | `y901-shell/desktop-debug -> y901-runtime/desktop-debug + win32/desktop-debug + x11/desktop-debug`；`y901-runtime/desktop-debug` 启用原生 DebugProbe/Inspector 相关接口。普通应用应通过 `y901/devtools` 间接开启 | 关 |
 | `webgl` | `y901`、`y901-shell`、`y901-backend-web` | `y901/webgl -> y901-shell/webgl -> y901-backend-web/webgl`；仅 wasm32 生效，为 Web 提供可选 WebGL2 上屏；桌面目标不启用 Web 后端，因此无桌面效果 | 关 |
 | `web-editable-mirror` | `y901`、`y901-shell`、`y901-backend-web` | `y901/web-editable-mirror -> y901-shell/web-editable-mirror`；`y901-shell/web-editable-mirror -> a11y + y901-backend-web/web-editable-mirror`；`y901-backend-web/web-editable-mirror -> a11y`。实验性 Web 可编辑 ARIA 镜像，隐含 `a11y`；桌面不编译镜像代码，但仍会通过 `a11y` 转发启用桌面无障碍桥 | 关 |
+| `wayland` | `y901`、`y901-shell`、`y901-backend-wayland` | `y901/wayland -> y901-shell/wayland -> dep:y901-backend-wayland`；仅 Linux 目标编译；默认 Linux 后端仍是 X11，只有显式 `Y901_BACKEND=wayland` 或“仅有 `WAYLAND_DISPLAY` 且启用本 feature”时选择原生 Wayland | 关 |
 
 ### 2.1 `shaping`
 
 - 为复杂文本提供 shaped 文本路径（`rustybuzz` 与 Unicode Bidi 相关能力由
   `y901-render` 提供）。
 - 默认构建不包含 `rustybuzz`；未启用时保持原有兼容文本路径。
-- `y901-shell/shaping` 同时转发到所有后端的 shaping feature；具体后端只在对应
-  目标平台编译。
+- `y901-shell/shaping` 同时转发到所有后端的 shaping feature；Wayland 使用
+  `y901-backend-wayland?/shaping`（弱转发），因此只开 `shaping` 不会顺带启用
+  Wayland 后端。具体后端只在对应目标平台编译。
 - `y901-widgets/shaping` 是独立的**测试用** feature，详见 §4。
 
 ### 2.2 `a11y`
@@ -93,6 +95,17 @@ Y901 的可选能力全部采用显式 feature。默认构建只保留通用 GUI
 - `www/pkg-a11y-editable` 不在 release 体积预算矩阵内，不能替代默认发布包的
   体积门禁证据。
 
+### 2.7 `wayland`
+
+- 状态：**Experimental**。仅 Linux；启用后编译 `y901-backend-wayland`，使用
+  纯 Rust `wayrs-client`/`wayrs-protocols`，不编译 C/C++ 源码。
+- 默认 Linux 行为不变：仍选 X11。`Y901_BACKEND=wayland` 显式请求原生 Wayland；
+  只有 `WAYLAND_DISPLAY` 存在且 `DISPLAY` 不存在时才自动选择。
+- `DISPLAY` 与 `WAYLAND_DISPLAY` 同时存在时选 X11/XWayland；想用原生 Wayland
+  必须显式指定。未编译本 feature 时显式请求 Wayland 返回可读错误，不静默回退。
+- 能力与缺口见 [design/wayland-backend.md](design/wayland-backend.md)。不要把
+  实验性窗口/`wl_shm`/基础 seat 支持等同于完整 Wayland 桌面支持。
+
 ## 3. 默认依赖图与平台隔离
 
 ### 3.1 默认 `y901` 保证
@@ -103,6 +116,7 @@ Y901 的可选能力全部采用显式 feature。默认构建只保留通用 GUI
 - `accesskit`、`accesskit_windows`、`accesskit_unix`
 - `portable-pty`
 - `y901-extras`
+- `y901-backend-wayland`、`wayrs-client`、`wayrs-protocols`
 
 这些包仍可能出现在 `Cargo.lock` 中（作为其他 feature 或 workspace 的锁定信息），
 但不会被默认解析进 `y901` 的编译依赖图。
@@ -112,12 +126,16 @@ Y901 的可选能力全部采用显式 feature。默认构建只保留通用 GUI
 - `y901` 与 `y901-shell` 对 `y901-backend-win32` 的依赖绑定
   `target_os = "windows"`。
 - 对 `y901-backend-x11` 的依赖绑定 `target_os = "linux"`。
+- `y901-shell` 对 `y901-backend-wayland` 的可选依赖绑定 `target_os = "linux"`；
+  只有启用 `wayland` feature 才解析。
 - 对 `y901-backend-web` 的依赖绑定 `target_arch = "wasm32"`。
 - wasm32 默认依赖树不包含 Win32/X11 后端、`windows-sys`、`rustybuzz`、
-  `accesskit`、`portable-pty` 或 `y901-extras`。
+  `accesskit`、`portable-pty`、`y901-extras`，也不包含 Wayland 后端与
+  `wayrs-*`。
 - wasm32 同时启用 `shaping,a11y,webgl,web-editable-mirror` 时，应包含
   `y901-backend-web`、`rustybuzz` 与 AccessKit，仍不包含 Win32/X11 后端、
-  `windows-sys`、`accesskit_windows` 或 `accesskit_unix`。
+  `windows-sys`、`accesskit_windows`、`accesskit_unix`、Wayland 后端或
+  `wayrs-*`。wasm32 启用 `wayland` feature 也不会编译 Linux 后端。
 
 ## 4. `y901-widgets/shaping` 的测试语义
 
@@ -149,6 +167,7 @@ shaping = ["y901-render/shaping"]
 | `y901-backend-web` | 默认目标 `wasm32-unknown-unknown`；`features = ["a11y", "web-editable-mirror", "webgl", "shaping"]` |
 | `y901-backend-win32` | 默认目标 `x86_64-pc-windows-msvc`；`features = ["a11y", "shaping", "desktop-debug"]` |
 | `y901-backend-x11` | `features = ["a11y", "shaping", "desktop-debug"]` |
+| `y901-backend-wayland` | `features = ["shaping", "a11y"]`（仅 Linux；`a11y` 尚未接入运行时） |
 | `y901-core`、`y901-extras`、`y901-runtime`、`y901-ui`、`y901-widgets` | `all-features = true` |
 
 ## 6. Web 体积预算与构建门禁

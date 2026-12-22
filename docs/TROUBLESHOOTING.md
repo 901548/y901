@@ -72,8 +72,9 @@ printf '%s\n' "$DISPLAY"
 - 在真实 X 会话中运行，或先启动可连接的 X server。
 - 无桌面环境且已安装 Xvfb 时，可用 `xvfb-run -a` 包装测试命令（仅适用于已安装
   Xvfb 的环境）。
-- Wayland 桌面环境仅能通过 XWayland 使用 X11 后端；原生 Wayland 后端
-  **未实现**，不能通过设置其他环境变量获得原生支持。设计边界见
+- Wayland 桌面默认通过 XWayland 使用 X11 后端。原生 Wayland 是 opt-in 实验性
+  后端：启用 `y901/wayland` feature 并设置 `Y901_BACKEND=wayland`；未启用该
+  feature 时显式请求会返回可读错误，不会静默回退。设计边界见
   [design/wayland-backend.md](design/wayland-backend.md)。
 
 ### 2.3 Linux/X11 的 EGL/GLES 不可用或回退到 CPU
@@ -113,22 +114,29 @@ printf '%s\n' "$DISPLAY"
 **处理**：修复系统 EGL/GLES 驱动和库配置后重启窗口/进程。若故障在预算内恢复，
 窗口会自动回到 GPU；若已耗尽重试或命中永久禁用条件，必须重启才能重新尝试。
 
-### 2.4 macOS 或原生 Wayland 无法启动
+### 2.4 macOS 无法启动或原生 Wayland 启动失败
 
-**现象**：在 macOS 或未提供可用 XWayland 的原生 Wayland 会话中，运行入口返回
-类似错误（`{OS}`、`{ARCH}` 为实际平台值）：
+**现象**：在 macOS 上，运行入口返回类似错误（`{OS}`、`{ARCH}` 为实际平台值）：
 
 ```text
-当前平台（{OS} {ARCH}）尚未实现后端；当前支持 Windows/Win32、Linux/X11 与 Web/wasm32，见 docs/PLATFORMS.md
+当前平台（{OS} {ARCH}）尚未实现后端；当前支持 Windows/Win32、Linux/X11、Linux/Wayland（实验性）与 Web/wasm32，见 docs/PLATFORMS.md
 ```
 
-**原因**：当前只有 Windows/Win32、Linux/X11、Web/wasm32 后端。macOS 与原生
-Wayland 不在支持矩阵中；`UnsupportedRuntime` 返回 `Err`，不会 panic。
+在 Linux 原生 Wayland 会话中显式请求 `Y901_BACKEND=wayland` 时，若当前构建
+未启用 `wayland` feature，会返回：
+
+```text
+Y901_BACKEND=wayland，但当前构建未启用 `wayland` feature；请启用 `y901/wayland`（或 `y901-shell/wayland`）后重试
+```
+
+**原因**：macOS 没有已实现后端；`UnsupportedRuntime` 返回 `Err`，不会 panic。
+原生 Wayland 后端只在 Linux 编译，并且必须显式启用 feature。
 
 **处理**：
 
-- Linux Wayland 会话：确保 XWayland 可用并设置正确的 `DISPLAY`，然后按 X11
-  T2 路径运行（仍受 X11 限制，真实 X11/Orca 验收为 **NOT VERIFIED**）。
+- Linux Wayland 会话：使用默认 X11/XWayland 路径，或启用 `y901/wayland` 并设置
+  `Y901_BACKEND=wayland`。原生路径仍是实验性：键盘布局固定 US，剪贴板、IME、
+  分数缩放、无障碍、原生弹层与 GPU 未实现或未验证（**NOT VERIFIED**）。
 - macOS：当前没有受支持的 Y901 原生后端，也没有承诺的兼容层。不要让应用
   回退到未编译的 X11 后端。
 - Web/wasm32 可以在浏览器中运行，但它属于 T3 且不是原生桌面后端；当前浏览器
@@ -293,7 +301,7 @@ variable font instances are not supported in this stage
 
 - 确认已启用 `a11y`，而不是只在代码里构造了 `Semantics`。
 - 确认当前平台有对应适配器：Windows UIA、Linux X11 AT-SPI、Web ARIA 镜像；
-  macOS 与原生 Wayland 没有已实现后端。
+  macOS 没有已实现后端，原生 Wayland 实验性后端尚未接入 AT-SPI。
 - 检查控件的 `label`、角色、状态（disabled/selected/checked/expanded/value）、
   焦点与虚拟子节点映射是否符合 [FRAMEWORK_GUIDE.md](FRAMEWORK_GUIDE.md)。
 - **已知限制**：原生 AccessKit 已映射文本 selection/caret；Web 只读 ARIA 镜像
@@ -448,7 +456,7 @@ MSRV 或为单个错误降低依赖要求。
 - 体积预算失败、导出检查失败或测试失败；
 - 磁盘空间不足、工具链目标缺失或无法安装依赖；
 - 发现疑似敏感信息、fixture 来源/许可证异常或绝对本机路径；
-- 在不受支持的平台（macOS、原生 Wayland）上观察到平台错误。
+- 在不受支持平台（macOS）或未启用 `wayland` feature 的原生会话中观察到平台错误。
 
 相关文档：
 

@@ -54,10 +54,14 @@ cargo run --manifest-path templates/y901-app/Cargo.toml
 |---|---|---|
 | T1 | Windows / Win32 + D3D11 | 参考平台 |
 | T2 | Linux / X11（Wayland 经 XWayland） | 尽力支持 |
+| Experimental | Linux / 原生 Wayland（opt-in `wayland` feature） | 仅实验；默认仍是 X11/XWayland |
 | T3 | Web / wasm32 | 演示与触达；真实浏览器/读屏器本轮 NOT VERIFIED |
-| 出范围 | macOS、Wayland 原生后端 | 不承诺 |
+| 出范围 | macOS | 不承诺 |
 
-Wayland 环境通过 XWayland 运行。
+未启用 `wayland` feature 时，Wayland 环境通过 XWayland 运行。原生 Wayland 是
+Linux 专用、默认关闭的实验性后端；剪贴板、IME、非 US 键盘布局、分数缩放、
+多输出迁移、AT-SPI、原生弹层与 GPU/dmabuf 仍未实现或未验证，详见
+[docs/design/wayland-backend.md](https://github.com/901548/y901/blob/main/docs/design/wayland-backend.md)。
 
 ## 组件与能力
 
@@ -104,7 +108,9 @@ python -m http.server 8000 --directory www
   覆盖 COM/WinRT 创建与配置；真实显示需要已注册的 AppUserModelID，仍为手工验收
   项）；完整 XKB、X11 GPU 恢复的真实驱动验收、CFF OTC 与完整彩色字形尚未完成；
   生产字体定位尚未完整接入所有后端。
-- macOS 与 Wayland 原生后端未实现；Wayland 通过 XWayland 运行。
+- macOS 没有后端；原生 Wayland 是 opt-in 实验性后端（`y901/wayland`，仅 Linux），
+  默认 Linux 路径仍是 X11/XWayland。剪贴板、IME、非 US 键盘布局、分数缩放、
+  多输出迁移、AT-SPI、原生弹层与 GPU/dmabuf 未实现或未验证。
 - API 仍是 0.x；破坏性变更升 minor 版本，并提供迁移说明。
 
 ## 文档

@@ -1,0 +1,38 @@
+[package]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/901548/y901"
+description = "Experimental native Wayland backend for Y901."
+name = "y901-backend-wayland"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+readme = "../../README.md"
+keywords = ["gui", "wayland", "linux", "experimental"]
+categories = ["gui"]
+
+# 零 C/C++ 源码编译：wayrs 是纯 Rust 的 Wayland 协议实现。
+# 依赖只在 Linux 上解析；其他目标编译空壳，保证 Windows 工作区检查通过。
+[target.'cfg(target_os = "linux")'.dependencies]
+wayrs-client = "1.3.1"
+wayrs-protocols = { version = "0.14.11", features = [
+    "xdg-shell",
+    "viewporter",
+    "fractional-scale-v1",
+    "presentation-time",
+    "text-input-unstable-v3",
+] }
+libc = "0.2"
+y901-ui = { path = "../y901-ui", version = "0.15.0" }
+y901-runtime = { path = "../y901-runtime", version = "0.15.0" }
+y901-render = { path = "../y901-render", version = "0.15.0" }
+y901-a11y = { path = "../y901-a11y", version = "0.15.0", optional = true }
+
+[features]
+default = []
+# 复杂文本 shaping（与 X11/Win32 一致：只转发渲染层能力）。
+shaping = ["y901-render/shaping"]
+# Linux AT-SPI 无障碍桥。实验性 Wayland 后端尚未做真实读屏器验收。
+a11y = ["dep:y901-a11y", "y901-a11y/unix-atspi"]
+
+[package.metadata.docs.rs]
+features = ["shaping", "a11y"]

@@ -154,6 +154,7 @@ Task         y901_runtime::task（TaskRuntime / TaskSpawner / JoinHandle）
   需要时由应用用 `Arc<Mutex<_>>`、消息通道或自有协调层实现。
 - `run_many` 的 `usize` 是启动索引；需要运行期稳定身份和动态增删窗口时使用
   `run_session` / `run_app_session`。
-- Web 固定单 page/canvas；原生 Wayland 与 macOS 后端尚未实现。
+- Web 固定单 page/canvas；原生 Wayland 是 Linux 专用 opt-in 实验性后端（基础
+  窗口/首帧/seat，平台服务未接入）；macOS 后端尚未实现。
 - 真实 GPU 设备丢失、跨物理显示器 DPI、真实屏幕阅读器与跨平台手工验收不由单元
   测试替代，必须按平台单独记录。

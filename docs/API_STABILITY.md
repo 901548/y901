@@ -16,8 +16,9 @@ Y901 目前处于 `0.x` 阶段。本文的目标不是宣称 API 已经达到 1.
 - **版本**：workspace 统一版本为 `0.15.0`（已发布到 crates.io）；
   crates.io 最新已发布版本为 `0.14.0`。
 - **MSRV**：Rust `1.92`（仓库工具链固定为 `1.92.0`），edition `2021`。
-- **平台范围**：Windows T1、Linux X11 T2、Web/wasm32 T3；macOS 与原生 Wayland
-  未实现。详细分级与本轮验证边界见 [PLATFORMS.md](PLATFORMS.md)。
+- **平台范围**：Windows T1、Linux X11 T2、Linux 原生 Wayland（Experimental，
+  opt-in）、Web/wasm32 T3；macOS 未实现。详细分级与本轮验证边界见
+  [PLATFORMS.md](PLATFORMS.md)。
 - **零 C/C++ 源码编译**：框架自身不编译 C/C++ 源码，只使用白名单平台 `-sys`
   绑定及运行期系统库/ABI 调用；这不等于“运行时不依赖任何系统库”。守卫与边界
   见 [ZERO_C_PROOF.md](ZERO_C_PROOF.md)。
@@ -157,8 +158,10 @@ Y901 采用 Rust/Cargo 生态的 `0.x` SemVer 约定：
   `Y901_FORCE_SOFT`、WSL D3D12 安全守卫与非 ES3 上下文直接禁用。该恢复是窗口内部
   行为，不构成公开 API 或真实驱动恢复承诺（**NOT VERIFIED**）。
 - TTC 的 face 1 已验证，但 CFF OTC 尚未验证（**NOT VERIFIED**）。
-- macOS 与原生 Wayland 未实现；Linux Wayland 桌面仅可通过 XWayland 使用 X11
-  后端。详细平台边界见 [PLATFORMS.md](PLATFORMS.md)。
+- macOS 未实现；原生 Wayland 是 Linux 专用、默认关闭的实验性后端，默认 Linux
+  路径仍是 X11/XWayland，剪贴板/IME/键盘布局等平台服务仍有明确缺口。详细平台
+  边界见 [PLATFORMS.md](PLATFORMS.md) 与
+  [design/wayland-backend.md](design/wayland-backend.md)。
 
 相关文档：
 

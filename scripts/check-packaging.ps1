@@ -36,6 +36,7 @@ $order = @(
     'y901-extras',
     'y901-backend-win32',
     'y901-backend-x11',
+    'y901-backend-wayland',
     'y901-backend-web',
     'y901-shell',
     'y901'

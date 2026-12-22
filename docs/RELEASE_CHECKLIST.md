@@ -75,7 +75,7 @@ cargo doc --locked --workspace --no-deps
 - [ ] `scripts/check-feature-graph.ps1` 通过（无 feature cycle、默认依赖隔离、
       WASM 不拉原生后端）。
 - [ ] 平台状态与 [PLATFORMS.md](PLATFORMS.md) 一致：Windows T1、Linux/X11 T2、
-      Web T3；macOS 与原生 Wayland 明确不支持。
+      Linux 原生 Wayland（Experimental，opt-in）、Web T3；macOS 明确不支持。
 - [ ] 以下项目若本轮未重跑，明确记录 **NOT VERIFIED**：真实 GPU/D3D11/EGL/
       WebGL2、真实 X11、多屏 DPI、Windows Narrator/UIA、Linux Orca/AT-SPI、
       真实浏览器/IME/读屏器与性能验收。

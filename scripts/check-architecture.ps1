@@ -55,10 +55,12 @@ try {
         'y901-extras'         = @('y901-core', 'y901-ui')
         'y901-backend-win32'  = @('y901-core', 'y901-ui', 'y901-runtime', 'y901-render', 'y901-a11y')
         'y901-backend-x11'    = @('y901-core', 'y901-ui', 'y901-runtime', 'y901-render', 'y901-a11y')
+        'y901-backend-wayland' = @('y901-ui', 'y901-runtime', 'y901-render', 'y901-a11y')
         'y901-backend-web'    = @('y901-core', 'y901-ui', 'y901-runtime', 'y901-render', 'y901-a11y')
         'y901-shell'          = @(
             'y901-core', 'y901-ui', 'y901-render', 'y901-widgets', 'y901-runtime',
-            'y901-a11y', 'y901-backend-win32', 'y901-backend-x11', 'y901-backend-web'
+            'y901-a11y', 'y901-backend-win32', 'y901-backend-x11', 'y901-backend-wayland',
+            'y901-backend-web'
         )
         'y901'                = @(
             'y901-core', 'y901-ui', 'y901-render', 'y901-widgets', 'y901-runtime',

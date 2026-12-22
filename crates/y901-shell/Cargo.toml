@@ -26,6 +26,8 @@ windows-sys = { version = "0.59", features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 y901-backend-x11 = { path = "../y901-backend-x11", version = "0.15.0" }
+# 实验性原生 Wayland。默认不启用：Linux 默认后端仍是 X11。
+y901-backend-wayland = { path = "../y901-backend-wayland", version = "0.15.0", optional = true }
 
 [dependencies]
 y901-runtime = { path = "../y901-runtime", version = "0.15.0" }
@@ -58,8 +60,12 @@ shaping = [
     "y901-render/shaping",
     "y901-backend-win32/shaping",
     "y901-backend-x11/shaping",
+    "y901-backend-wayland?/shaping",
     "y901-backend-web/shaping",
 ]
+# 实验性原生 Wayland 后端。启用后可用 `Y901_BACKEND=wayland` 显式选择；
+# 只有 `WAYLAND_DISPLAY` 存在且 `DISPLAY` 不存在时才自动选择。
+wayland = ["dep:y901-backend-wayland"]
 # 转发到平台后端的无障碍桥（Windows UIA / Linux AT-SPI / Web ARIA 镜像）。
 # 为什么要在 shell 转发：示例与用户应用都从 `create_runtime()` 走，
 # 只有一路转发特征，普通用户才不用直接依赖 `y901-backend-*`。

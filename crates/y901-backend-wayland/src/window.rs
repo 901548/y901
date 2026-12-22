@@ -1,0 +1,1928 @@
+//! Wayland 顶层窗口（实验性）。
+//!
+//! 只负责平台层：`xdg-shell` 生命周期、`wl_shm` 像素上屏、`wl_seat`
+//! 指针/键盘输入，以及机会式的文本输入/拖放协议。UI 树与渲染仍由
+//! `y901-runtime` / `y901-ui` / `SoftBackend` 承担。
+
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use wayrs_client::global::GlobalExt;
+use wayrs_client::object::Proxy;
+use wayrs_client::protocol::*;
+use wayrs_client::{Connection, EventCtx, IoMode};
+use wayrs_protocols::fractional_scale_v1::{
+    wp_fractional_scale_v1, WpFractionalScaleManagerV1, WpFractionalScaleV1,
+};
+use wayrs_protocols::presentation_time::WpPresentation;
+use wayrs_protocols::text_input_unstable_v3::{
+    zwp_text_input_v3, ZwpTextInputManagerV3, ZwpTextInputV3,
+};
+use wayrs_protocols::viewporter::{WpViewport, WpViewporter};
+use wayrs_protocols::xdg_shell::{
+    xdg_surface, xdg_toplevel, xdg_wm_base, XdgSurface, XdgToplevel, XdgWmBase,
+};
+
+use y901_render::soft::SoftBackend;
+use y901_render::MyFontEngine;
+use y901_runtime::window::{RenderOutcome, WindowBackend};
+use y901_runtime::{Host, Options, RawEvent, Waker, WindowAttributes, WindowEvent};
+use y901_ui::theme::Theme;
+use y901_ui::{Modifiers, MouseButton, Size, UiTree};
+
+use crate::keymap;
+use crate::shm::ShmBuffer;
+
+/// Wayland 后端能力探测摘要（诊断/测试用）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct WaylandCapabilities {
+    pub(crate) compositor_version: u32,
+    pub(crate) xdg_wm_base_version: u32,
+    pub(crate) seat: bool,
+    pub(crate) pointer: bool,
+    pub(crate) keyboard: bool,
+    pub(crate) viewporter: bool,
+    pub(crate) fractional_scale: bool,
+    pub(crate) presentation: bool,
+    pub(crate) text_input: bool,
+    pub(crate) data_device: bool,
+    pub(crate) pointer_focused: bool,
+    pub(crate) keyboard_focused: bool,
+    pub(crate) maximized: bool,
+    pub(crate) keymap_bytes: usize,
+    pub(crate) clipboard_mime_types: usize,
+    pub(crate) frames_acknowledged: u64,
+    pub(crate) configure_acks: u64,
+}
+
+/// 键盘重复状态：Wayland compositor 不替客户端发重复按键。
+#[derive(Clone, Copy, Debug)]
+struct RepeatState {
+    keycode: u32,
+    next_at: Instant,
+    rate_hz: i32,
+}
+
+/// 一次成功投递的文件拖放。
+#[derive(Debug)]
+struct FileDropResult {
+    paths: Vec<std::path::PathBuf>,
+    x: f32,
+    y: f32,
+}
+
+/// 协议事件回调与窗口线程之间的共享状态。
+struct State {
+    events: Vec<RawEvent>,
+    configure_serial: Option<u32>,
+    toplevel_configure: Option<(i32, i32, Vec<u8>)>,
+    close_requested: bool,
+    frame_acknowledged: u64,
+    released: Vec<wayrs_client::core::ObjectId>,
+    configure_ack_count: u64,
+    fatal_error: Option<String>,
+
+    output_scale: i32,
+    fractional_scale: Option<f32>,
+    scale: f32,
+
+    capabilities: WaylandCapabilities,
+    pointer: Option<WlPointer>,
+    keyboard: Option<WlKeyboard>,
+    pointer_focus: bool,
+    keyboard_focus: bool,
+    last_pointer: Option<(f32, f32)>,
+    mods: Modifiers,
+    caps_lock: bool,
+    pressed_keys: HashSet<u32>,
+    repeat: Option<RepeatState>,
+    repeat_rate_hz: i32,
+    repeat_delay_ms: i32,
+    keymap_bytes: usize,
+
+    text_input: Option<ZwpTextInputV3>,
+    text_input_enabled: bool,
+    ime_epoch: u64,
+    ime_composition_active: bool,
+    pending_preedit: Option<String>,
+    pending_commit: Option<String>,
+
+    offers: HashMap<wayrs_client::core::ObjectId, WlDataOffer>,
+    offer_mimes: HashMap<wayrs_client::core::ObjectId, Vec<String>>,
+    selection_offer: Option<WlDataOffer>,
+    selection_mimes: Vec<String>,
+    dnd_offer: Option<WlDataOffer>,
+    dnd_mimes: Vec<String>,
+    dnd_position: (f32, f32),
+    drop_tx: mpsc::Sender<FileDropResult>,
+}
+
+impl State {
+    fn new(drop_tx: mpsc::Sender<FileDropResult>) -> Self {
+        Self {
+            events: Vec::new(),
+            configure_serial: None,
+            toplevel_configure: None,
+            close_requested: false,
+            frame_acknowledged: 0,
+            released: Vec::new(),
+            configure_ack_count: 0,
+            fatal_error: None,
+            output_scale: 1,
+            fractional_scale: None,
+            scale: 1.0,
+            capabilities: WaylandCapabilities::default(),
+            pointer: None,
+            keyboard: None,
+            pointer_focus: false,
+            keyboard_focus: false,
+            last_pointer: None,
+            mods: Modifiers::default(),
+            caps_lock: false,
+            pressed_keys: HashSet::new(),
+            repeat: None,
+            repeat_rate_hz: 25,
+            repeat_delay_ms: 600,
+            keymap_bytes: 0,
+            text_input: None,
+            text_input_enabled: false,
+            ime_epoch: 1,
+            ime_composition_active: false,
+            pending_preedit: None,
+            pending_commit: None,
+            offers: HashMap::new(),
+            offer_mimes: HashMap::new(),
+            selection_offer: None,
+            selection_mimes: Vec::new(),
+            dnd_offer: None,
+            dnd_mimes: Vec::new(),
+            dnd_position: (0.0, 0.0),
+            drop_tx,
+        }
+    }
+
+    fn effective_scale(&self) -> f32 {
+        self.fractional_scale
+            .filter(|scale| scale.is_finite() && *scale >= 1.0)
+            .unwrap_or_else(|| self.output_scale.max(1) as f32)
+    }
+
+    fn push_event(&mut self, event: RawEvent) {
+        self.events.push(event);
+    }
+}
+
+/// 当前线程的 Wayland 连接与所有协议对象。
+struct ProtocolObjects {
+    shm: WlShm,
+    xdg_wm_base: XdgWmBase,
+    seat: Option<WlSeat>,
+    viewporter: Option<WpViewporter>,
+    fractional_manager: Option<WpFractionalScaleManagerV1>,
+    text_input_manager: Option<ZwpTextInputManagerV3>,
+    data_device: Option<WlDataDevice>,
+    outputs: Vec<WlOutput>,
+    surface: WlSurface,
+    xdg_surface: XdgSurface,
+    toplevel: XdgToplevel,
+    viewport: Option<WpViewport>,
+    fractional: Option<WpFractionalScaleV1>,
+}
+
+/// 跨线程唤醒：向 pipe 写一个字节，使 `poll` 立即返回。
+struct WakePipe {
+    read: OwnedFd,
+    write: OwnedFd,
+    woken: AtomicBool,
+}
+
+impl WakePipe {
+    fn new() -> Result<Self, String> {
+        let mut fds = [0i32; 2];
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        if rc != 0 {
+            return Err(format!(
+                "Wayland 唤醒 pipe 创建失败：{}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(Self {
+            read: unsafe { OwnedFd::from_raw_fd(fds[0]) },
+            write: unsafe { OwnedFd::from_raw_fd(fds[1]) },
+            woken: AtomicBool::new(false),
+        })
+    }
+
+    fn as_raw_fds(&self) -> (i32, i32) {
+        (self.read.as_raw_fd(), self.write.as_raw_fd())
+    }
+
+    fn drain(&self) {
+        self.woken.store(false, Ordering::SeqCst);
+        let mut buf = [0u8; 64];
+        loop {
+            let n =
+                unsafe { libc::read(self.read.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+impl Waker for WakePipe {
+    fn wake(&self) {
+        if self.woken.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let byte = 1u8;
+        unsafe {
+            libc::write(self.write.as_raw_fd(), (&byte as *const u8).cast(), 1);
+        }
+    }
+}
+
+/// 原生 Wayland 顶层窗口。
+pub(crate) struct WaylandWindow {
+    conn: Connection<State>,
+    state: State,
+    objects: ProtocolObjects,
+    wake: Arc<WakePipe>,
+    drop_rx: mpsc::Receiver<FileDropResult>,
+
+    logical_width: u32,
+    logical_height: u32,
+    width: u32,
+    height: u32,
+    scale: f32,
+    buffer_scale: i32,
+    use_viewport: bool,
+    configured: bool,
+    fullscreen: bool,
+    maximized: bool,
+    terminated: bool,
+    forced_close: bool,
+    theme_mode: Option<y901_ui::theme::ThemeMode>,
+    window_attributes: WindowAttributes,
+
+    soft: SoftBackend,
+    font: y901_runtime::FontConfig,
+    theme: Option<Theme>,
+    buffers: [Option<ShmBuffer>; 2],
+    /// resize 前仍可能被 compositor 使用的 buffer。收到 `release` 后再销毁，
+    /// 避免在 compositor 读取共享内存时 munmap 造成 use-after-free。
+    retired_buffers: Vec<ShmBuffer>,
+    next_buffer: usize,
+}
+
+const MAX_SURFACE_DIM: u32 = 16384;
+
+impl WaylandWindow {
+    /// 创建顶层窗口。失败时不 panic，返回可读错误。
+    pub(crate) fn create(options: &Options) -> Result<Self, String> {
+        options.window_attributes().validate()?;
+        if options.window_attributes().position().is_some()
+            || options.window_attributes().clears_position()
+        {
+            return Err("Wayland 原生后端不支持客户端指定顶层窗口位置".to_string());
+        }
+
+        let mut conn = Connection::<State>::connect().map_err(|error| {
+            format!(
+                "无法连接原生 Wayland compositor（WAYLAND_DISPLAY/XDG_RUNTIME_DIR：{error}）。\
+                 XWayland 会话请使用默认 X11 后端"
+            )
+        })?;
+        conn.blocking_roundtrip()
+            .map_err(|error| format!("Wayland 初始 roundtrip 失败：{error}"))?;
+
+        let compositor = conn
+            .bind_singleton::<WlCompositor>(4)
+            .map_err(|error| format!("Wayland 缺少 wl_compositor v4：{error}"))?;
+        let shm = conn
+            .bind_singleton::<WlShm>(1)
+            .map_err(|error| format!("Wayland 缺少 wl_shm：{error}"))?;
+        let xdg_wm_base = conn
+            .bind_singleton::<XdgWmBase>(1..=5)
+            .map_err(|error| format!("Wayland 缺少 xdg_wm_base：{error}"))?;
+        conn.set_callback_for(xdg_wm_base, |ctx: EventCtx<State, XdgWmBase>| {
+            if let xdg_wm_base::Event::Ping(serial) = ctx.event {
+                ctx.proxy.pong(ctx.conn, serial);
+            }
+        });
+
+        let seat = conn.bind_singleton::<WlSeat>(1..=7).ok();
+        let viewporter = conn.bind_singleton::<WpViewporter>(1).ok();
+        // fractional-scale-v1 必须与 viewporter 一起使用：没有 viewport 时
+        // 无法把分数缩放的物理 buffer 映射回逻辑表面。
+        let fractional_manager =
+            viewporter.and_then(|_| conn.bind_singleton::<WpFractionalScaleManagerV1>(1).ok());
+        let text_input_manager = conn.bind_singleton::<ZwpTextInputManagerV3>(1).ok();
+        let data_device_manager = conn.bind_singleton::<WlDataDeviceManager>(1..=3).ok();
+        let has_presentation = conn
+            .globals()
+            .iter()
+            .any(|global| global.is::<WpPresentation>());
+
+        let (drop_tx, drop_rx) = mpsc::channel::<FileDropResult>();
+        let mut state = State::new(drop_tx);
+        state.capabilities.compositor_version = compositor.version();
+        state.capabilities.xdg_wm_base_version = xdg_wm_base.version();
+        state.capabilities.seat = seat.is_some();
+        state.capabilities.viewporter = viewporter.is_some();
+        state.capabilities.fractional_scale = fractional_manager.is_some();
+        state.capabilities.presentation = has_presentation;
+        state.capabilities.text_input = text_input_manager.is_some();
+        state.capabilities.data_device = data_device_manager.is_some();
+
+        // 枚举所有 wl_output，取最大整数缩放作为后备。
+        let output_globals: Vec<_> = conn
+            .globals()
+            .iter()
+            .filter(|global| global.is::<WlOutput>())
+            .cloned()
+            .collect();
+        let mut outputs = Vec::with_capacity(output_globals.len());
+        for global in output_globals {
+            let Ok(output) = global.bind_with_cb::<WlOutput, State, _>(&mut conn, 1..=3, |ctx| {
+                if let wl_output::Event::Scale(factor) = ctx.event {
+                    if factor > ctx.state.output_scale {
+                        ctx.state.output_scale = factor;
+                    }
+                }
+            }) else {
+                continue;
+            };
+            outputs.push(output);
+        }
+
+        if let Some(seat) = seat {
+            conn.set_callback_for(seat, seat_callback);
+        }
+
+        let (surface, xdg_surface, toplevel) =
+            create_shell_objects(&mut conn, &compositor, &xdg_wm_base);
+        conn.set_callback_for(xdg_surface, |ctx: EventCtx<State, XdgSurface>| {
+            if let xdg_surface::Event::Configure(serial) = ctx.event {
+                ctx.state.configure_serial = Some(serial);
+            }
+        });
+        conn.set_callback_for(toplevel, |ctx: EventCtx<State, XdgToplevel>| {
+            match ctx.event {
+                xdg_toplevel::Event::Configure(xdg_toplevel::ConfigureArgs {
+                    width,
+                    height,
+                    states,
+                }) => {
+                    ctx.state.toplevel_configure = Some((width, height, states));
+                }
+                xdg_toplevel::Event::Close => {
+                    ctx.state.close_requested = true;
+                }
+                xdg_toplevel::Event::ConfigureBounds { .. }
+                | xdg_toplevel::Event::WmCapabilities { .. }
+                | _ => {}
+            }
+        });
+
+        // 创建 data device 与 text input（若 seat 可用）。
+        let data_device = match (data_device_manager, seat) {
+            (Some(manager), Some(seat)) => {
+                let device = manager.get_data_device(&mut conn, seat);
+                conn.set_callback_for(device, data_device_callback);
+                Some(device)
+            }
+            _ => None,
+        };
+        let text_input = match (text_input_manager, seat) {
+            (Some(manager), Some(seat)) => {
+                let input = manager.get_text_input(&mut conn, seat);
+                conn.set_callback_for(input, text_input_callback);
+                Some(input)
+            }
+            _ => None,
+        };
+        state.text_input = text_input;
+        state.capabilities.text_input = text_input.is_some();
+        state.capabilities.data_device = data_device.is_some();
+
+        let viewport = viewporter.map(|manager| manager.get_viewport(&mut conn, surface));
+        if let Some(viewport) = viewport {
+            conn.set_callback_for(viewport, |_ctx: EventCtx<State, WpViewport>| {});
+        }
+        let fractional = fractional_manager.map(|manager| {
+            let handle = manager.get_fractional_scale(&mut conn, surface);
+            conn.set_callback_for(handle, |ctx: EventCtx<State, WpFractionalScaleV1>| {
+                if let wp_fractional_scale_v1::Event::PreferredScale(scale) = ctx.event {
+                    let scale = (scale as f32 / 120.0).max(0.5);
+                    ctx.state.fractional_scale = Some(scale);
+                    ctx.state.scale = ctx.state.effective_scale();
+                }
+            });
+            handle
+        });
+
+        // 初始窗口属性。
+        let requested_logical = options
+            .window_attributes()
+            .constrain_size(options.width(), options.height());
+        let initial_logical = requested_logical;
+
+        let title = std::ffi::CString::new(options.title())
+            .unwrap_or_else(|_| std::ffi::CString::new("y901").expect("static title"));
+        toplevel.set_title(&mut conn, title);
+        toplevel.set_app_id(
+            &mut conn,
+            std::ffi::CString::new("y901").expect("static app id"),
+        );
+        apply_size_constraints(
+            &mut conn,
+            toplevel,
+            options.window_attributes(),
+            initial_logical,
+        );
+        if options.fullscreen_enabled() {
+            toplevel.set_fullscreen(&mut conn, None);
+        }
+
+        // 初始 commit 触发 configure。
+        conn.flush(IoMode::Blocking)
+            .map_err(|error| format!("Wayland 初始 flush 失败：{error}"))?;
+        surface.commit(&mut conn);
+        conn.flush(IoMode::Blocking)
+            .map_err(|error| format!("Wayland 初始 surface commit 失败：{error}"))?;
+
+        // 等初始 configure；多数 compositor 在 roundtrip 前后就会给出。
+        for _ in 0..10 {
+            let _ = conn.blocking_roundtrip();
+            conn.dispatch_events(&mut state);
+            if state.configure_serial.is_some() {
+                break;
+            }
+        }
+
+        let configured = state.configure_serial.is_some();
+        let mut logical_width = requested_logical.0;
+        let mut logical_height = requested_logical.1;
+        let mut initial_maximized = false;
+        let mut initial_fullscreen = options.fullscreen_enabled();
+        if let Some(serial) = state.configure_serial.take() {
+            xdg_surface.ack_configure(&mut conn, serial);
+            state.configure_ack_count += 1;
+            if let Some((w, h, states)) = state.toplevel_configure.take() {
+                if w > 0 && h > 0 {
+                    logical_width = w as u32;
+                    logical_height = h as u32;
+                }
+                let (maximized, fullscreen) = decode_toplevel_states(&states);
+                initial_maximized = maximized;
+                initial_fullscreen = fullscreen;
+            }
+        }
+
+        let scale = state.effective_scale();
+        state.scale = scale;
+        let buffer_scale = if viewport.is_some() {
+            1
+        } else {
+            state.output_scale.max(1)
+        };
+        let (physical_width, physical_height) =
+            physical_dimensions(logical_width, logical_height, scale)?;
+
+        let font = options.font_ref().cloned().unwrap_or_default();
+        let theme = options.resolved_theme(y901_ui::theme::SystemTheme::LIGHT);
+        let soft = build_soft(physical_width, physical_height, scale, &font, theme)?;
+
+        if let Some(viewport) = viewport {
+            viewport.set_destination(
+                &mut conn,
+                logical_width.min(i32::MAX as u32) as i32,
+                logical_height.min(i32::MAX as u32) as i32,
+            );
+        }
+        xdg_surface.set_window_geometry(
+            &mut conn,
+            0,
+            0,
+            logical_width.min(i32::MAX as u32) as i32,
+            logical_height.min(i32::MAX as u32) as i32,
+        );
+        surface.set_buffer_scale(&mut conn, buffer_scale);
+        conn.flush(IoMode::Blocking)
+            .map_err(|error| format!("Wayland 初始 geometry flush 失败：{error}"))?;
+
+        conn.dispatch_events(&mut state);
+
+        let wake = Arc::new(WakePipe::new()?);
+
+        let mut capabilities = state.capabilities;
+        capabilities.pointer = state.pointer.is_some();
+        capabilities.keyboard = state.keyboard.is_some();
+
+        let window = Self {
+            conn,
+            state,
+            objects: ProtocolObjects {
+                shm,
+                xdg_wm_base,
+                seat,
+                viewporter,
+                fractional_manager,
+                text_input_manager,
+                data_device,
+                outputs,
+                surface,
+                xdg_surface,
+                toplevel,
+                viewport,
+                fractional,
+            },
+            wake,
+            drop_rx,
+            logical_width,
+            logical_height,
+            width: physical_width,
+            height: physical_height,
+            scale,
+            buffer_scale,
+            use_viewport: viewport.is_some(),
+            configured,
+            fullscreen: initial_fullscreen,
+            maximized: initial_maximized,
+            terminated: false,
+            forced_close: false,
+            theme_mode: options.theme_mode_ref(),
+            window_attributes: options.window_attributes(),
+            soft,
+            font,
+            theme,
+            buffers: [None, None],
+            retired_buffers: Vec::new(),
+            next_buffer: 0,
+        };
+        eprintln!(
+            "[y901] Wayland 后端就绪：逻辑 {}x{} 物理 {}x{} scale={:.2} buffer_scale={} viewport={} seat={} pointer={} keyboard={} text_input={} data_device={}",
+            logical_width,
+            logical_height,
+            physical_width,
+            physical_height,
+            scale,
+            buffer_scale,
+            window.use_viewport,
+            capabilities.seat,
+            capabilities.pointer,
+            capabilities.keyboard,
+            capabilities.text_input,
+            capabilities.data_device,
+        );
+        Ok(window)
+    }
+
+    pub(crate) fn soft_mut(&mut self) -> &mut SoftBackend {
+        &mut self.soft
+    }
+
+    pub(crate) fn waker(&self) -> Arc<dyn Waker> {
+        Arc::clone(&self.wake) as Arc<dyn Waker>
+    }
+
+    pub(crate) fn capabilities(&self) -> WaylandCapabilities {
+        let mut caps = self.state.capabilities;
+        caps.pointer = self.state.pointer.is_some();
+        caps.keyboard = self.state.keyboard.is_some();
+        caps.pointer_focused = self.state.pointer_focus;
+        caps.keyboard_focused = self.state.keyboard_focus;
+        caps.maximized = self.maximized;
+        caps.keymap_bytes = self.state.keymap_bytes;
+        caps.clipboard_mime_types = self.state.selection_mimes.len();
+        caps.frames_acknowledged = self.state.frame_acknowledged;
+        caps.configure_acks = self.state.configure_ack_count;
+        caps
+    }
+
+    fn flush(&mut self) -> Result<(), String> {
+        match self.conn.flush(IoMode::NonBlocking) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            Err(error) => {
+                self.fail(format!("Wayland flush 失败：{error}"));
+                Err(format!("Wayland flush 失败：{error}"))
+            }
+        }
+    }
+
+    fn fail(&mut self, message: String) {
+        eprintln!("[y901] {message}");
+        self.terminated = true;
+        self.forced_close = true;
+        self.state.fatal_error.get_or_insert(message);
+    }
+
+    /// 应用新的逻辑尺寸与缩放，返回是否产生了 Resize。
+    fn apply_logical_size(
+        &mut self,
+        logical_width: u32,
+        logical_height: u32,
+        scale: f32,
+    ) -> Result<bool, String> {
+        let logical_width = logical_width.max(1);
+        let logical_height = logical_height.max(1);
+        let scale = if scale.is_finite() && scale >= 1.0 {
+            scale
+        } else {
+            1.0
+        };
+        let (physical_width, physical_height) =
+            physical_dimensions(logical_width, logical_height, scale)?;
+        let scale_changed = (self.scale - scale).abs() > 0.001;
+        let size_changed = physical_width != self.width || physical_height != self.height;
+        self.logical_width = logical_width;
+        self.logical_height = logical_height;
+        self.scale = scale;
+        self.width = physical_width;
+        self.height = physical_height;
+        if !self.use_viewport {
+            self.buffer_scale = scale.round().max(1.0) as i32;
+        }
+        if scale_changed {
+            self.soft = build_soft(
+                physical_width,
+                physical_height,
+                scale,
+                &self.font,
+                self.theme,
+            )?;
+        } else if size_changed {
+            self.soft.resize(physical_width, physical_height);
+        }
+        if size_changed {
+            self.retire_buffers();
+        }
+        if let Some(viewport) = self.objects.viewport {
+            viewport.set_destination(
+                &mut self.conn,
+                logical_width.min(i32::MAX as u32) as i32,
+                logical_height.min(i32::MAX as u32) as i32,
+            );
+        }
+        self.objects.xdg_surface.set_window_geometry(
+            &mut self.conn,
+            0,
+            0,
+            logical_width.min(i32::MAX as u32) as i32,
+            logical_height.min(i32::MAX as u32) as i32,
+        );
+        self.objects
+            .surface
+            .set_buffer_scale(&mut self.conn, self.buffer_scale);
+        self.flush()?;
+        Ok(size_changed || scale_changed)
+    }
+
+    fn retire_buffers(&mut self) {
+        for slot in &mut self.buffers {
+            if let Some(buffer) = slot.take() {
+                if buffer.busy {
+                    self.retired_buffers.push(buffer);
+                } else {
+                    let mut buffer = buffer;
+                    buffer.destroy(&mut self.conn);
+                }
+            }
+        }
+    }
+
+    fn destroy_buffers(&mut self) {
+        for slot in &mut self.buffers {
+            if let Some(mut buffer) = slot.take() {
+                buffer.destroy(&mut self.conn);
+            }
+        }
+        for mut buffer in self.retired_buffers.drain(..) {
+            buffer.destroy(&mut self.conn);
+        }
+    }
+
+    fn ensure_buffers(&mut self) -> Result<(), String> {
+        let stale = self.buffers.iter().any(|slot| match slot {
+            Some(buffer) => !buffer.matches(self.width, self.height),
+            None => false,
+        });
+        if stale {
+            self.retire_buffers();
+        }
+        if self.buffers.iter().all(|slot| slot.is_some()) {
+            return Ok(());
+        }
+        let shm = self.objects.shm;
+        for index in 0..2 {
+            if self.buffers[index].is_none() {
+                let buffer = ShmBuffer::new(&mut self.conn, &shm, self.width, self.height)?;
+                if let Some(buffer) = buffer.wl_buffer() {
+                    self.conn
+                        .set_callback_for(buffer, |ctx: EventCtx<State, WlBuffer>| {
+                            let wl_buffer::Event::Release = ctx.event;
+                            ctx.state.released.push(ctx.proxy.id());
+                        });
+                }
+                self.buffers[index] = Some(buffer);
+            }
+        }
+        Ok(())
+    }
+
+    fn physical_size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn take_free_buffer(&mut self) -> Option<usize> {
+        for offset in 0..2 {
+            let index = (self.next_buffer + offset) % 2;
+            if self.buffers[index]
+                .as_ref()
+                .is_some_and(|buffer| !buffer.busy)
+            {
+                self.next_buffer = (index + 1) % 2;
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    fn process_state(&mut self) -> Vec<RawEvent> {
+        let mut raws = std::mem::take(&mut self.state.events);
+
+        while let Ok(drop) = self.drop_rx.try_recv() {
+            raws.push(RawEvent::FileDrop {
+                paths: drop.paths,
+                files: Vec::new(),
+                x: drop.x,
+                y: drop.y,
+            });
+        }
+
+        // 释放的 buffer 变为可复用。
+        let released = std::mem::take(&mut self.state.released);
+        for id in released {
+            let mut matched = false;
+            for buffer in self.buffers.iter_mut().flatten() {
+                if buffer
+                    .wl_buffer()
+                    .is_some_and(|wl_buffer| wl_buffer.id() == id)
+                {
+                    buffer.mark_released();
+                    matched = true;
+                }
+            }
+            if matched {
+                continue;
+            }
+            if let Some(index) = self.retired_buffers.iter().position(|buffer| {
+                buffer
+                    .wl_buffer()
+                    .is_some_and(|wl_buffer| wl_buffer.id() == id)
+            }) {
+                let mut buffer = self.retired_buffers.swap_remove(index);
+                buffer.destroy(&mut self.conn);
+            }
+        }
+
+        // xdg configure：ack 并应用最终尺寸/状态。
+        if let Some(serial) = self.state.configure_serial.take() {
+            self.objects
+                .xdg_surface
+                .ack_configure(&mut self.conn, serial);
+            self.state.configure_ack_count += 1;
+            self.configured = true;
+            let toplevel = self.state.toplevel_configure.take();
+            let mut logical = (self.logical_width, self.logical_height);
+            if let Some((width, height, states)) = toplevel {
+                if width > 0 && height > 0 {
+                    logical = (width as u32, height as u32);
+                }
+                let (maximized, fullscreen) = decode_toplevel_states(&states);
+                self.maximized = maximized;
+                self.fullscreen = fullscreen;
+            }
+            let scale = self.state.effective_scale();
+            let previous_scale = self.scale;
+            match self.apply_logical_size(logical.0, logical.1, scale) {
+                Ok(changed) => {
+                    if (self.scale - previous_scale).abs() > 0.001 {
+                        raws.push(RawEvent::Window {
+                            event: WindowEvent::ScaleChanged(self.scale),
+                        });
+                    }
+                    if changed {
+                        raws.push(RawEvent::Resize {
+                            w: self.width,
+                            h: self.height,
+                        });
+                    }
+                }
+                Err(error) => {
+                    self.fail(format!("Wayland configure 应用失败：{error}"));
+                }
+            }
+        } else {
+            // scale 可能在 configure 之外变化（fractional/output）。
+            let scale = self.state.effective_scale();
+            if (scale - self.scale).abs() > 0.001 {
+                let logical = (self.logical_width, self.logical_height);
+                match self.apply_logical_size(logical.0, logical.1, scale) {
+                    Ok(_) => {
+                        raws.push(RawEvent::Window {
+                            event: WindowEvent::ScaleChanged(scale),
+                        });
+                        raws.push(RawEvent::Resize {
+                            w: self.width,
+                            h: self.height,
+                        });
+                    }
+                    Err(error) => {
+                        self.fail(format!("Wayland scale 应用失败：{error}"));
+                    }
+                }
+            }
+        }
+
+        if self.state.close_requested {
+            self.state.close_requested = false;
+            raws.push(RawEvent::Close);
+        }
+
+        if let Some(error) = self.state.fatal_error.take() {
+            self.fail(error);
+        }
+
+        let _ = self.flush();
+        raws
+    }
+
+    fn next_repeat_due(&self) -> Option<Instant> {
+        self.state
+            .repeat
+            .filter(|repeat| repeat.rate_hz > 0)
+            .map(|repeat| repeat.next_at)
+    }
+
+    fn emit_due_repeats(&mut self, now: Instant, out: &mut Vec<RawEvent>) {
+        let Some(repeat) = self.state.repeat else {
+            return;
+        };
+        if repeat.rate_hz <= 0 || now < repeat.next_at {
+            return;
+        }
+        let interval = Duration::from_secs_f64(1.0 / repeat.rate_hz as f64);
+        let keycode = repeat.keycode;
+        let mods = self.state.mods;
+        let caps = self.state.caps_lock;
+        if let Some(translated) = keymap::translate(keycode, mods, caps) {
+            out.push(RawEvent::KeyDown {
+                key: translated.key,
+                mods,
+                repeat: true,
+            });
+        }
+        if let Some(current) = self.state.repeat.as_mut() {
+            let mut next = current.next_at + interval;
+            if next <= now {
+                next = now + interval;
+            }
+            current.next_at = next;
+        }
+    }
+}
+
+impl WindowBackend for WaylandWindow {
+    fn debug_waker(&self) -> Option<Arc<dyn Waker>> {
+        Some(self.waker())
+    }
+
+    fn wait_events(&mut self, wait_ms: u32) -> Option<Vec<RawEvent>> {
+        if self.terminated {
+            return Some(Vec::new());
+        }
+        let mut early = self.process_state();
+        if !early.is_empty() {
+            return Some(early);
+        }
+
+        let now = Instant::now();
+        if let Some(due) = self.next_repeat_due() {
+            if due <= now {
+                self.emit_due_repeats(now, &mut early);
+                if !early.is_empty() {
+                    return Some(early);
+                }
+            }
+        }
+
+        // 计算本次 poll 超时：wait_ms 与键盘重复截止取较小值。
+        let mut timeout_ms = wait_ms;
+        if let Some(due) = self.next_repeat_due() {
+            let until = due.saturating_duration_since(Instant::now());
+            let cap = until.as_millis().min(u32::MAX as u128) as u32;
+            timeout_ms = timeout_ms.min(cap);
+        }
+
+        let (wake_read, _) = self.wake.as_raw_fds();
+        let conn_fd = self.conn.as_raw_fd();
+        let mut fds = [
+            libc::pollfd {
+                fd: conn_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_read,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let rc = unsafe {
+            libc::poll(
+                fds.as_mut_ptr(),
+                fds.len() as libc::nfds_t,
+                timeout_ms.min(i32::MAX as u32) as i32,
+            )
+        };
+        if rc < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                self.fail(format!("Wayland poll 失败：{error}"));
+            }
+        } else {
+            if fds[1].revents & libc::POLLIN != 0 {
+                self.wake.drain();
+            }
+            if fds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
+                match self.conn.recv_events(IoMode::NonBlocking) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => {
+                        self.fail(format!("Wayland 事件读取失败：{error}"));
+                    }
+                }
+            }
+        }
+
+        self.conn.dispatch_events(&mut self.state);
+        let mut raws = self.process_state();
+        let now = Instant::now();
+        self.emit_due_repeats(now, &mut raws);
+        if raws.is_empty() && self.terminated {
+            Some(Vec::new())
+        } else {
+            Some(raws)
+        }
+    }
+
+    fn take_forced_close(&mut self) -> bool {
+        std::mem::take(&mut self.forced_close)
+    }
+
+    fn ime_event_is_current(&self, epoch: u64) -> bool {
+        epoch == 0 || (epoch == self.state.ime_epoch && !self.terminated)
+    }
+
+    fn viewport(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn dpi_scale(&self) -> f32 {
+        self.scale
+    }
+
+    fn relayout(&mut self, tree: &mut UiTree) {
+        if self.terminated {
+            return;
+        }
+        let (width, height) = self.physical_size();
+        self.soft.resize(width, height);
+        tree.layout(Size::new(width as f32, height as f32), &self.soft);
+        tree.invalidate_all();
+    }
+
+    fn render(&mut self, tree: &mut UiTree) -> Result<RenderOutcome, String> {
+        if let Some(error) = self.state.fatal_error.clone() {
+            return Err(error);
+        }
+        if self.terminated {
+            return Err("Wayland 窗口已终止，无法渲染".to_string());
+        }
+        if !self.configured {
+            return Ok(RenderOutcome::RetryScheduled {
+                after: Duration::from_millis(4),
+            });
+        }
+        if tree.dirty().is_empty() {
+            return Ok(RenderOutcome::Skipped);
+        }
+        self.ensure_buffers()?;
+        let Some(index) = self.take_free_buffer() else {
+            return Ok(RenderOutcome::RetryScheduled {
+                after: Duration::from_millis(4),
+            });
+        };
+
+        tree.invalidate_all();
+        self.soft.clear();
+        tree.render(&mut self.soft);
+
+        let (width, height) = (self.soft.width(), self.soft.height());
+        let pixels = self.soft.pixels();
+        let buffer = self.buffers[index]
+            .as_mut()
+            .ok_or_else(|| "Wayland buffer 槽位为空".to_string())?;
+        buffer.copy_from(pixels)?;
+        buffer.mark_busy();
+        let wl_buffer = buffer
+            .wl_buffer()
+            .ok_or_else(|| "Wayland wl_buffer 已销毁".to_string())?;
+
+        self.objects
+            .surface
+            .attach(&mut self.conn, Some(wl_buffer), 0, 0);
+        self.objects.surface.damage_buffer(
+            &mut self.conn,
+            0,
+            0,
+            width.min(i32::MAX as u32) as i32,
+            height.min(i32::MAX as u32) as i32,
+        );
+        let callback = self.objects.surface.frame(&mut self.conn);
+        self.conn
+            .set_callback_for(callback, |ctx: EventCtx<State, WlCallback>| {
+                let wl_callback::Event::Done(_) = ctx.event;
+                ctx.state.frame_acknowledged = ctx.state.frame_acknowledged.saturating_add(1);
+            });
+        self.objects.surface.commit(&mut self.conn);
+        self.flush()?;
+        Ok(RenderOutcome::Presented)
+    }
+
+    fn set_fullscreen(&mut self, on: bool) -> Result<(), String> {
+        if self.terminated {
+            return Err("Wayland 窗口已终止，无法切换全屏".to_string());
+        }
+        if self.fullscreen == on {
+            return Ok(());
+        }
+        if on {
+            self.objects.toplevel.set_fullscreen(&mut self.conn, None);
+        } else {
+            self.objects.toplevel.unset_fullscreen(&mut self.conn);
+        }
+        self.fullscreen = on;
+        self.objects.surface.commit(&mut self.conn);
+        self.flush()
+    }
+
+    fn set_theme(&mut self, theme: Theme) -> Result<(), String> {
+        if self.terminated {
+            return Err("Wayland 窗口已终止，无法切换主题".to_string());
+        }
+        self.theme = Some(theme);
+        self.soft.set_theme(theme)
+    }
+
+    fn take_system_theme_update(&mut self) -> Option<Theme> {
+        if self.theme_mode != Some(y901_ui::theme::ThemeMode::System) {
+            return None;
+        }
+        // Wayland 没有跨 compositor 的系统主题协议；不伪造更新。
+        None
+    }
+
+    fn request_focus(&mut self) -> Result<(), String> {
+        Err("request_focus: Wayland 协议不允许客户端主动抢占焦点".to_string())
+    }
+
+    fn apply_window_attributes(&mut self, attributes: WindowAttributes) -> Result<(), String> {
+        if self.terminated {
+            return Err("Wayland 窗口已终止，无法更新属性".to_string());
+        }
+        attributes.validate()?;
+        if attributes.position().is_some() || attributes.clears_position() {
+            return Err("Wayland 原生后端不支持客户端指定顶层窗口位置".to_string());
+        }
+        self.window_attributes = self.window_attributes.merged(attributes);
+        apply_size_constraints(
+            &mut self.conn,
+            self.objects.toplevel,
+            self.window_attributes,
+            (self.logical_width, self.logical_height),
+        );
+        self.objects.surface.commit(&mut self.conn);
+        self.flush()
+    }
+
+    fn after_frame(&mut self, tree: &mut UiTree, host: &mut dyn Host) {
+        if let Some(input) = self.state.text_input {
+            let position = host.ime_position(tree);
+            let want = self.state.keyboard_focus && position.is_some();
+            if want != self.state.text_input_enabled {
+                if want {
+                    input.set_content_type(
+                        &mut self.conn,
+                        zwp_text_input_v3::ContentHint::None,
+                        zwp_text_input_v3::ContentPurpose::Normal,
+                    );
+                    input.enable(&mut self.conn);
+                } else {
+                    input.disable(&mut self.conn);
+                    cancel_ime_composition(&mut self.state);
+                }
+                input.commit(&mut self.conn);
+                self.state.text_input_enabled = want;
+            }
+            if want {
+                if let Some((x, y)) = position {
+                    let x = (x / self.scale).round() as i32;
+                    let y = (y / self.scale).round() as i32;
+                    input.set_cursor_rectangle(&mut self.conn, x, y, 1, 1);
+                    input.commit(&mut self.conn);
+                }
+            }
+        }
+        let _ = self.flush();
+    }
+}
+
+fn cancel_ime_composition(state: &mut State) {
+    if !state.ime_composition_active {
+        return;
+    }
+    state.ime_composition_active = false;
+    state.ime_epoch = state.ime_epoch.wrapping_add(1).max(1);
+    let epoch = state.ime_epoch;
+    state.push_event(RawEvent::Ime {
+        text: String::new(),
+        composition: true,
+        epoch,
+    });
+}
+
+impl Drop for WaylandWindow {
+    fn drop(&mut self) {
+        if let Some(viewport) = self.objects.viewport.take() {
+            viewport.destroy(&mut self.conn);
+        }
+        if let Some(fractional) = self.objects.fractional.take() {
+            fractional.destroy(&mut self.conn);
+        }
+        self.objects.toplevel.destroy(&mut self.conn);
+        self.objects.xdg_surface.destroy(&mut self.conn);
+        self.objects.surface.destroy(&mut self.conn);
+        self.destroy_buffers();
+
+        if let Some(pointer) = self.state.pointer.take() {
+            if pointer.version() >= 3 {
+                pointer.release(&mut self.conn);
+            }
+        }
+        if let Some(keyboard) = self.state.keyboard.take() {
+            if keyboard.version() >= 3 {
+                keyboard.release(&mut self.conn);
+            }
+        }
+        if let Some(text_input) = self.state.text_input.take() {
+            text_input.destroy(&mut self.conn);
+        }
+        if let Some(device) = self.objects.data_device.take() {
+            if device.version() >= 2 {
+                device.release(&mut self.conn);
+            }
+        }
+        if let Some(manager) = self.objects.text_input_manager.take() {
+            manager.destroy(&mut self.conn);
+        }
+        if let Some(manager) = self.objects.fractional_manager.take() {
+            manager.destroy(&mut self.conn);
+        }
+        if let Some(manager) = self.objects.viewporter.take() {
+            manager.destroy(&mut self.conn);
+        }
+        if let Some(seat) = self.objects.seat.take() {
+            if seat.version() >= 5 {
+                seat.release(&mut self.conn);
+            }
+        }
+        for output in self.objects.outputs.drain(..) {
+            if output.version() >= 3 {
+                output.release(&mut self.conn);
+            }
+        }
+        self.objects.xdg_wm_base.destroy(&mut self.conn);
+        let _ = self.conn.flush(IoMode::NonBlocking);
+    }
+}
+
+fn create_shell_objects<D>(
+    conn: &mut Connection<D>,
+    compositor: &WlCompositor,
+    xdg_wm_base: &XdgWmBase,
+) -> (WlSurface, XdgSurface, XdgToplevel) {
+    let surface = compositor.create_surface(conn);
+    let xdg_surface = xdg_wm_base.get_xdg_surface(conn, surface);
+    let toplevel = xdg_surface.get_toplevel(conn);
+    (surface, xdg_surface, toplevel)
+}
+
+fn physical_dimensions(width: u32, height: u32, scale: f32) -> Result<(u32, u32), String> {
+    let scale = if scale.is_finite() && scale >= 1.0 {
+        scale
+    } else {
+        1.0
+    };
+    let physical_width = ((width as f64) * scale as f64).round() as u32;
+    let physical_height = ((height as f64) * scale as f64).round() as u32;
+    let physical_width = physical_width.max(1);
+    let physical_height = physical_height.max(1);
+    if physical_width > MAX_SURFACE_DIM || physical_height > MAX_SURFACE_DIM {
+        return Err(format!(
+            "Wayland 表面尺寸过大：{physical_width}x{physical_height}（上限 {MAX_SURFACE_DIM}）"
+        ));
+    }
+    Ok((physical_width, physical_height))
+}
+
+fn apply_size_constraints<D>(
+    conn: &mut Connection<D>,
+    toplevel: XdgToplevel,
+    attributes: WindowAttributes,
+    current_logical: (u32, u32),
+) {
+    let (min_width, min_height, max_width, max_height) = if attributes.resizable() == Some(false) {
+        let (w, h) = (
+            current_logical.0.min(i32::MAX as u32) as i32,
+            current_logical.1.min(i32::MAX as u32) as i32,
+        );
+        (w, h, w, h)
+    } else {
+        let min = attributes.min_size();
+        let max = attributes.max_size();
+        (
+            min.map_or(0, |size| size.width().min(i32::MAX as u32) as i32),
+            min.map_or(0, |size| size.height().min(i32::MAX as u32) as i32),
+            max.map_or(0, |size| size.width().min(i32::MAX as u32) as i32),
+            max.map_or(0, |size| size.height().min(i32::MAX as u32) as i32),
+        )
+    };
+    toplevel.set_min_size(conn, min_width, min_height);
+    toplevel.set_max_size(conn, max_width, max_height);
+}
+
+fn seat_callback(ctx: EventCtx<State, WlSeat>) {
+    if let wl_seat::Event::Capabilities(capabilities) = ctx.event {
+        ctx.state.capabilities.seat = true;
+        let pointer = capabilities.contains(wl_seat::Capability::Pointer);
+        let keyboard = capabilities.contains(wl_seat::Capability::Keyboard);
+
+        if pointer && ctx.state.pointer.is_none() {
+            let handle = ctx.proxy.get_pointer(ctx.conn);
+            ctx.conn.set_callback_for(handle, pointer_callback);
+            ctx.state.pointer = Some(handle);
+        } else if !pointer {
+            if let Some(handle) = ctx.state.pointer.take() {
+                if handle.version() >= 3 {
+                    handle.release(ctx.conn);
+                }
+                ctx.state.pointer_focus = false;
+                ctx.state.last_pointer = None;
+            }
+        }
+
+        if keyboard && ctx.state.keyboard.is_none() {
+            let handle = ctx.proxy.get_keyboard(ctx.conn);
+            ctx.conn.set_callback_for(handle, keyboard_callback);
+            ctx.state.keyboard = Some(handle);
+        } else if !keyboard {
+            if let Some(handle) = ctx.state.keyboard.take() {
+                if handle.version() >= 3 {
+                    handle.release(ctx.conn);
+                }
+                ctx.state.keyboard_focus = false;
+                ctx.state.pressed_keys.clear();
+                ctx.state.repeat = None;
+                ctx.state.mods = Modifiers::default();
+                ctx.state.caps_lock = false;
+                ctx.state.ime_epoch = ctx.state.ime_epoch.wrapping_add(1).max(1);
+                if let Some(input) = ctx.state.text_input {
+                    if ctx.state.text_input_enabled {
+                        input.disable(ctx.conn);
+                        input.commit(ctx.conn);
+                        ctx.state.text_input_enabled = false;
+                    }
+                }
+                cancel_ime_composition(ctx.state);
+                ctx.state.pending_preedit = None;
+                ctx.state.pending_commit = None;
+            }
+        }
+    }
+}
+
+fn pointer_callback(ctx: EventCtx<State, WlPointer>) {
+    let scale = ctx.state.scale;
+    match ctx.event {
+        wl_pointer::Event::Enter(wl_pointer::EnterArgs {
+            surface_x,
+            surface_y,
+            ..
+        }) => {
+            ctx.state.pointer_focus = true;
+            let x = surface_x.as_f32() * scale;
+            let y = surface_y.as_f32() * scale;
+            ctx.state.last_pointer = Some((x, y));
+            ctx.state.push_event(RawEvent::MouseMove { x, y });
+        }
+        wl_pointer::Event::Leave(_) => {
+            ctx.state.pointer_focus = false;
+        }
+        wl_pointer::Event::Motion(wl_pointer::MotionArgs {
+            surface_x,
+            surface_y,
+            ..
+        }) => {
+            let x = surface_x.as_f32() * scale;
+            let y = surface_y.as_f32() * scale;
+            ctx.state.last_pointer = Some((x, y));
+            ctx.state.push_event(RawEvent::MouseMove { x, y });
+        }
+        wl_pointer::Event::Button(wl_pointer::ButtonArgs { button, state, .. }) => {
+            let Some((x, y)) = ctx.state.last_pointer else {
+                return;
+            };
+            let mouse_button = match button {
+                0x110 => MouseButton::Left,
+                0x111 => MouseButton::Right,
+                0x112 => MouseButton::Middle,
+                _ => return,
+            };
+            let mods = ctx.state.mods;
+            match state {
+                wl_pointer::ButtonState::Pressed => {
+                    ctx.state.push_event(RawEvent::MouseDown {
+                        x,
+                        y,
+                        button: mouse_button,
+                        mods,
+                    });
+                }
+                wl_pointer::ButtonState::Released => {
+                    ctx.state.push_event(RawEvent::MouseUp {
+                        x,
+                        y,
+                        button: mouse_button,
+                        mods,
+                    });
+                }
+                _ => {}
+            }
+        }
+        wl_pointer::Event::Axis(wl_pointer::AxisArgs { axis, value, .. }) => {
+            if axis != wl_pointer::Axis::VerticalScroll {
+                return;
+            }
+            let Some((x, y)) = ctx.state.last_pointer else {
+                return;
+            };
+            let delta = value.as_f32() * 8.0;
+            if delta.abs() < f32::EPSILON {
+                return;
+            }
+            ctx.state.push_event(RawEvent::Wheel {
+                x,
+                y,
+                delta,
+                mods: ctx.state.mods,
+            });
+        }
+        _ => {}
+    }
+}
+
+fn keyboard_callback(ctx: EventCtx<State, WlKeyboard>) {
+    match ctx.event {
+        wl_keyboard::Event::Keymap(wl_keyboard::KeymapArgs { format, fd, size }) => {
+            if format == wl_keyboard::KeymapFormat::XkbV1 {
+                ctx.state.keymap_bytes = size as usize;
+                if let Ok(text) = read_keymap(fd, size as usize) {
+                    ctx.state.keymap_bytes = text.len();
+                }
+            }
+        }
+        wl_keyboard::Event::Enter(_) => {
+            ctx.state.keyboard_focus = true;
+            ctx.state.pressed_keys.clear();
+            ctx.state.repeat = None;
+            ctx.state.ime_epoch = ctx.state.ime_epoch.wrapping_add(1).max(1);
+        }
+        wl_keyboard::Event::Leave(_) => {
+            ctx.state.keyboard_focus = false;
+            ctx.state.pressed_keys.clear();
+            ctx.state.repeat = None;
+            ctx.state.mods = Modifiers::default();
+            ctx.state.caps_lock = false;
+            ctx.state.ime_epoch = ctx.state.ime_epoch.wrapping_add(1).max(1);
+            if let Some(input) = ctx.state.text_input {
+                if ctx.state.text_input_enabled {
+                    input.disable(ctx.conn);
+                    input.commit(ctx.conn);
+                    ctx.state.text_input_enabled = false;
+                }
+            }
+            cancel_ime_composition(ctx.state);
+            ctx.state.pending_preedit = None;
+            ctx.state.pending_commit = None;
+        }
+        wl_keyboard::Event::Key(wl_keyboard::KeyArgs { key, state, .. }) => {
+            let mods = ctx.state.mods;
+            let caps = ctx.state.caps_lock;
+            match state {
+                wl_keyboard::KeyState::Pressed => {
+                    let Some(translated) = keymap::translate(key, mods, caps) else {
+                        return;
+                    };
+                    let repeat = ctx.state.pressed_keys.contains(&key);
+                    ctx.state.pressed_keys.insert(key);
+                    ctx.state.push_event(RawEvent::KeyDown {
+                        key: translated.key,
+                        mods,
+                        repeat,
+                    });
+                    if !repeat && ctx.state.repeat_rate_hz > 0 {
+                        let delay = ctx.state.repeat_delay_ms.max(0) as u64;
+                        ctx.state.repeat = Some(RepeatState {
+                            keycode: key,
+                            next_at: Instant::now() + Duration::from_millis(delay),
+                            rate_hz: ctx.state.repeat_rate_hz,
+                        });
+                    }
+                }
+                wl_keyboard::KeyState::Released => {
+                    ctx.state.pressed_keys.remove(&key);
+                    if ctx.state.repeat.is_some_and(|repeat| repeat.keycode == key) {
+                        ctx.state.repeat = None;
+                    }
+                    if let Some(translated) = keymap::translate(key, mods, caps) {
+                        ctx.state.push_event(RawEvent::KeyUp {
+                            key: translated.key,
+                            mods,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        wl_keyboard::Event::Modifiers(wl_keyboard::ModifiersArgs {
+            mods_depressed,
+            mods_latched,
+            ..
+        }) => {
+            let (mods, caps) = keymap::modifiers_from_xkb(mods_depressed, mods_latched);
+            ctx.state.mods = mods;
+            ctx.state.caps_lock = caps;
+        }
+        wl_keyboard::Event::RepeatInfo(wl_keyboard::RepeatInfoArgs { rate, delay }) => {
+            ctx.state.repeat_rate_hz = rate.max(0);
+            ctx.state.repeat_delay_ms = delay.max(0);
+            if let Some(repeat) = ctx.state.repeat.as_mut() {
+                repeat.rate_hz = rate.max(0);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn data_device_callback(ctx: EventCtx<State, WlDataDevice>) {
+    match ctx.event {
+        wl_data_device::Event::DataOffer(id) => {
+            ctx.conn
+                .set_callback_for(id, |offer_ctx: EventCtx<State, WlDataOffer>| {
+                    if let wl_data_offer::Event::Offer(mime_type) = offer_ctx.event {
+                        offer_ctx
+                            .state
+                            .offer_mimes
+                            .entry(offer_ctx.proxy.id())
+                            .or_default()
+                            .push(mime_type.to_string_lossy().into_owned());
+                    }
+                });
+            ctx.state.offers.insert(id.id(), id);
+            ctx.state.offer_mimes.insert(id.id(), Vec::new());
+        }
+        wl_data_device::Event::Selection(id) => {
+            if let Some(previous) = ctx.state.selection_offer.take() {
+                if Some(previous.id()) != id {
+                    previous.destroy(ctx.conn);
+                    ctx.state.offers.remove(&previous.id());
+                    ctx.state.offer_mimes.remove(&previous.id());
+                }
+            }
+            ctx.state.selection_mimes.clear();
+            if let Some(id) = id {
+                let Some(offer) = ctx.state.offers.get(&id).copied() else {
+                    return;
+                };
+                ctx.state.selection_mimes = ctx.state.offer_mimes.remove(&id).unwrap_or_default();
+                ctx.state.selection_offer = Some(offer);
+            }
+        }
+        wl_data_device::Event::Enter(wl_data_device::EnterArgs {
+            serial, x, y, id, ..
+        }) => {
+            if let Some(previous) = ctx.state.dnd_offer.take() {
+                previous.destroy(ctx.conn);
+                ctx.state.offers.remove(&previous.id());
+                ctx.state.offer_mimes.remove(&previous.id());
+            }
+            ctx.state.dnd_position = (x.as_f32() * ctx.state.scale, y.as_f32() * ctx.state.scale);
+            ctx.state.dnd_mimes = id
+                .and_then(|id| {
+                    ctx.state.dnd_offer = ctx.state.offers.get(&id).copied();
+                    ctx.state.offer_mimes.remove(&id)
+                })
+                .unwrap_or_default();
+            if let (Some(offer), Some(mime)) = (
+                ctx.state.dnd_offer,
+                preferred_uri_mime(&ctx.state.dnd_mimes),
+            ) {
+                offer.accept(ctx.conn, serial, Some(mime));
+            }
+        }
+        wl_data_device::Event::Motion(wl_data_device::MotionArgs { x, y, .. }) => {
+            ctx.state.dnd_position = (x.as_f32() * ctx.state.scale, y.as_f32() * ctx.state.scale);
+        }
+        wl_data_device::Event::Leave => {
+            if let Some(offer) = ctx.state.dnd_offer.take() {
+                offer.destroy(ctx.conn);
+                ctx.state.offers.remove(&offer.id());
+                ctx.state.offer_mimes.remove(&offer.id());
+            }
+            ctx.state.dnd_mimes.clear();
+        }
+        wl_data_device::Event::Drop => {
+            if let Some(offer) = ctx.state.dnd_offer.take() {
+                ctx.state.offers.remove(&offer.id());
+                ctx.state.offer_mimes.remove(&offer.id());
+                if let Some(mime) = preferred_uri_mime(&ctx.state.dnd_mimes) {
+                    match create_pipe() {
+                        Ok((read_fd, write_fd)) => {
+                            offer.receive(ctx.conn, mime, write_fd);
+                            offer.finish(ctx.conn);
+                            offer.destroy(ctx.conn);
+                            let tx = ctx.state.drop_tx.clone();
+                            let (x, y) = ctx.state.dnd_position;
+                            let _ = std::thread::Builder::new()
+                                .name("y901-wayland-drop".to_string())
+                                .spawn(move || {
+                                    let bytes = read_all_fd(read_fd, 1024 * 1024);
+                                    let paths = crate::clipboard::uri_list_to_paths(&bytes);
+                                    if !paths.is_empty() {
+                                        let _ = tx.send(FileDropResult { paths, x, y });
+                                    }
+                                });
+                        }
+                        Err(error) => eprintln!("[y901] Wayland 拖放 pipe 失败：{error}"),
+                    }
+                } else {
+                    offer.destroy(ctx.conn);
+                }
+            }
+            ctx.state.dnd_mimes.clear();
+        }
+        _ => {}
+    }
+}
+
+fn text_input_callback(ctx: EventCtx<State, ZwpTextInputV3>) {
+    match ctx.event {
+        zwp_text_input_v3::Event::Enter { .. } => {
+            ctx.state.pending_preedit = None;
+            ctx.state.pending_commit = None;
+        }
+        zwp_text_input_v3::Event::Leave { .. } => {
+            ctx.state.pending_preedit = None;
+            ctx.state.pending_commit = None;
+            cancel_ime_composition(ctx.state);
+        }
+        zwp_text_input_v3::Event::PreeditString(zwp_text_input_v3::PreeditStringArgs {
+            text,
+            ..
+        }) => {
+            ctx.state.pending_preedit = Some(
+                text.map(|text| text.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            );
+        }
+        zwp_text_input_v3::Event::CommitString(text) => {
+            ctx.state.pending_commit = Some(
+                text.map(|text| text.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            );
+        }
+        zwp_text_input_v3::Event::Done(_) => {
+            let epoch = ctx.state.ime_epoch;
+            if let Some(text) = ctx.state.pending_preedit.take() {
+                ctx.state.ime_composition_active = !text.is_empty();
+                ctx.state.push_event(RawEvent::Ime {
+                    text,
+                    composition: true,
+                    epoch,
+                });
+            }
+            if let Some(text) = ctx.state.pending_commit.take() {
+                if !text.is_empty() {
+                    ctx.state.ime_composition_active = false;
+                    ctx.state.push_event(RawEvent::Ime {
+                        text,
+                        composition: false,
+                        epoch,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn preferred_uri_mime(mimes: &[String]) -> Option<std::ffi::CString> {
+    let mime = mimes
+        .iter()
+        .find(|mime| mime.split(';').next() == Some("text/uri-list"))
+        .cloned()?;
+    std::ffi::CString::new(mime).ok()
+}
+
+/// 解析 `xdg_toplevel.configure` 的 `states` 数组。
+///
+/// Wayland 数组是小端/本机字节序的 u32 列表；当前只关心
+/// `maximized`(1) 与 `fullscreen`(2) 两个状态位。
+fn decode_toplevel_states(states: &[u8]) -> (bool, bool) {
+    let mut maximized = false;
+    let mut fullscreen = false;
+    for chunk in states.chunks_exact(4) {
+        match u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) {
+            1 => maximized = true,
+            2 => fullscreen = true,
+            _ => {}
+        }
+    }
+    (maximized, fullscreen)
+}
+
+fn create_pipe() -> Result<(OwnedFd, OwnedFd), String> {
+    let mut fds = [0i32; 2];
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+fn read_all_fd(fd: OwnedFd, limit: usize) -> Vec<u8> {
+    use std::io::Read;
+    let mut file = std::fs::File::from(fd);
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = limit.saturating_sub(bytes.len());
+                bytes.extend_from_slice(&buf[..n.min(remaining)]);
+                if bytes.len() >= limit {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    bytes
+}
+
+fn read_keymap(fd: OwnedFd, size: usize) -> io::Result<String> {
+    use std::io::Read;
+    let limit = size.clamp(1, 8 * 1024 * 1024);
+    let mut file = std::fs::File::from(fd);
+    let mut bytes = vec![0u8; limit];
+    let mut read = 0;
+    while read < limit {
+        match file.read(&mut bytes[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    bytes.truncate(read);
+    Ok(String::from_utf8_lossy(&bytes)
+        .trim_end_matches('\0')
+        .to_string())
+}
+
+fn build_soft(
+    width: u32,
+    height: u32,
+    dpi_scale: f32,
+    font: &y901_runtime::FontConfig,
+    theme: Option<Theme>,
+) -> Result<SoftBackend, String> {
+    let physical_font = (font.size() * dpi_scale).max(1.0);
+    let (cw, ch) = y901_render::cell_metrics_for(physical_font);
+    let cell = Size::new(cw, ch);
+    let family = font.family();
+    let primary = y901_render::resolve_font_path(family);
+    let mut engine = MyFontEngine::new(y901_render::load_font(&primary)?, physical_font, cell)?
+        .with_font_selection(
+            y901_ui::FontFamily::new(family),
+            y901_ui::FontWeight::NORMAL,
+            y901_ui::FontStyle::Normal,
+        );
+    let mut registered = 0usize;
+    for path in y901_render::platform_fallback_paths() {
+        if path == primary {
+            continue;
+        }
+        if let Ok(bytes) = y901_render::load_font(&path) {
+            if engine.push_fallback(bytes) {
+                registered += 1;
+            }
+        }
+    }
+    if registered > 0 {
+        eprintln!("[y901] Wayland 已注册 {registered} 个回退字体面");
+    }
+    let engine: Box<dyn y901_render::FontEngine> = Box::new(engine);
+    let mut soft = SoftBackend::new(width, height, engine, cell, theme)?;
+    soft.set_dpi_scale(dpi_scale);
+    Ok(soft)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use y901_ui::Flex;
+
+    #[test]
+    fn physical_dimensions_round_and_reject_oversized_surfaces() {
+        assert_eq!(physical_dimensions(800, 600, 1.0), Ok((800, 600)));
+        assert_eq!(physical_dimensions(800, 600, 1.25), Ok((1000, 750)));
+        assert_eq!(physical_dimensions(0, 0, 1.0), Ok((1, 1)));
+        assert_eq!(
+            physical_dimensions(100, 50, f32::NAN),
+            Ok((100, 50)),
+            "非法缩放应回退到 1.0，而不是 panic 或产生 0 尺寸"
+        );
+        assert_eq!(physical_dimensions(16384, 1, 1.0), Ok((16384, 1)));
+        let error = physical_dimensions(16385, 1, 1.0).expect_err("必须拒绝超限表面");
+        assert!(error.contains("16385"), "{error}");
+        assert!(error.contains("16384"), "{error}");
+    }
+
+    #[test]
+    fn effective_scale_prefers_fractional_then_integer_output() {
+        let (tx, _rx) = mpsc::channel();
+        let mut state = State::new(tx);
+        state.output_scale = 2;
+        assert_eq!(state.effective_scale(), 2.0);
+
+        state.fractional_scale = Some(1.5);
+        assert_eq!(state.effective_scale(), 1.5);
+
+        state.fractional_scale = Some(0.5);
+        assert_eq!(
+            state.effective_scale(),
+            2.0,
+            "低于 1.0 的 fractional scale 不可信，应回退到 output scale"
+        );
+
+        state.output_scale = 0;
+        state.fractional_scale = None;
+        assert_eq!(state.effective_scale(), 1.0);
+    }
+
+    #[test]
+    fn toplevel_states_decode_maximized_and_fullscreen() {
+        assert_eq!(decode_toplevel_states(&[]), (false, false));
+
+        let maximized = 1u32.to_ne_bytes();
+        assert_eq!(decode_toplevel_states(&maximized), (true, false));
+
+        let fullscreen = 2u32.to_ne_bytes();
+        assert_eq!(decode_toplevel_states(&fullscreen), (false, true));
+
+        let both = [1u32.to_ne_bytes(), 2u32.to_ne_bytes(), 7u32.to_ne_bytes()].concat();
+        assert_eq!(decode_toplevel_states(&both), (true, true));
+
+        assert_eq!(
+            decode_toplevel_states(&[1, 0, 0]),
+            (false, false),
+            "不完整的状态数组应被忽略，而不是越界读取"
+        );
+    }
+
+    #[test]
+    fn ime_cancel_emits_one_empty_composition_and_advances_epoch() {
+        let (tx, _rx) = mpsc::channel();
+        let mut state = State::new(tx);
+        let before = state.ime_epoch;
+        state.ime_composition_active = true;
+        cancel_ime_composition(&mut state);
+        assert_eq!(state.events.len(), 1);
+        assert!(matches!(
+            &state.events[0],
+            RawEvent::Ime {
+                text,
+                composition: true,
+                epoch,
+            } if text.is_empty() && *epoch == before + 1
+        ));
+        cancel_ime_composition(&mut state);
+        assert_eq!(state.events.len(), 1, "取消必须幂等，不能每帧重复排队");
+    }
+
+    #[test]
+    fn drag_accepts_only_uri_list_mime_types() {
+        let uri = preferred_uri_mime(&["text/uri-list;charset=utf-8".to_string()])
+            .expect("charset 变体必须被接受");
+        assert_eq!(uri.as_bytes(), b"text/uri-list;charset=utf-8");
+        assert!(preferred_uri_mime(&["text/plain;charset=utf-8".to_string()]).is_none());
+        assert!(preferred_uri_mime(&["image/png".to_string()]).is_none());
+    }
+
+    /// 真实 compositor 冒烟测试：建窗、首帧上屏、收到 frame callback。
+    ///
+    /// 默认忽略；由 `scripts/wayland-smoke.sh` 在 Weston 下显式运行。
+    #[test]
+    #[ignore = "需要真实 Wayland compositor；用 scripts/wayland-smoke.sh 运行"]
+    fn wayland_smoke_presents_first_frame_and_acknowledges_callback() {
+        let options = Options::new("Y901 Wayland smoke", 320, 200);
+        let mut window = WaylandWindow::create(&options).expect("创建 Wayland 窗口失败");
+        let caps = window.capabilities();
+        assert!(caps.configure_acks >= 1, "没有收到初始 configure：{caps:?}");
+        assert!(caps.compositor_version >= 1);
+        assert!(caps.xdg_wm_base_version >= 1);
+
+        let mut tree = UiTree::new(Box::new(Flex::column("root")));
+        let (width, height) = window.viewport();
+        tree.layout(Size::new(width as f32, height as f32), window.soft_mut());
+        tree.invalidate_all();
+
+        let outcome = window.render(&mut tree).expect("首帧渲染失败");
+        assert_eq!(
+            outcome,
+            RenderOutcome::Presented,
+            "首帧应真正提交，而不是被跳过或无限重试"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && window.capabilities().frames_acknowledged == 0 {
+            let events = window.wait_events(50).unwrap_or_default();
+            assert!(
+                !window.take_forced_close(),
+                "等待 frame callback 时窗口被强制关闭：{:?}",
+                events
+            );
+        }
+        let caps = window.capabilities();
+        assert!(
+            caps.frames_acknowledged >= 1,
+            "3 秒内未收到 frame callback：{caps:?}"
+        );
+    }
+
+    /// 需要 compositor 提供 `wl_seat`；Weston headless 后端没有 seat，
+    /// 应在 Xvfb + Weston X11 后端下运行。
+    #[test]
+    #[ignore = "需要带 wl_seat 的 compositor；用 scripts/wayland-smoke.sh 运行"]
+    fn wayland_smoke_exposes_pointer_and_keyboard_when_seat_present() {
+        let options = Options::new("Y901 Wayland seat smoke", 320, 200);
+        let mut window = WaylandWindow::create(&options).expect("创建 Wayland 窗口失败");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let caps = window.capabilities();
+            if caps.seat && caps.pointer && caps.keyboard {
+                break;
+            }
+            let _ = window.wait_events(50);
+        }
+        let caps = window.capabilities();
+        assert!(caps.seat, "compositor 未暴露 wl_seat：{caps:?}");
+        assert!(
+            caps.pointer && caps.keyboard,
+            "wl_seat 未同时提供 pointer 与 keyboard 能力：{caps:?}"
+        );
+    }
+}

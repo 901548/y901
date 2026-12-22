@@ -28,8 +28,8 @@ y901-shell（组合根、平台选择、剪贴板/文件对话框/通知/密钥/
         ├── y901-widgets（可复用控件，仅依赖 ui/core）
         ├── y901-render（字体身份、字形、shaping、软光栅、GPU 场景）
         ├── y901-ui（Widget/UiTree、布局、事件、主题、文本契约、语义）
-        └── 平台后端（Win32 / X11 / Web）
-                └── 可选 y901-y901-a11y（AccessKit 语义映射与平台桥）
+        └── 平台后端（Win32 / X11 / Wayland / Web）
+                └── 可选 y901-a11y（AccessKit 语义映射与平台桥）
 ```
 
 | Crate | 职责 | 关键边界 |
@@ -42,6 +42,7 @@ y901-shell（组合根、平台选择、剪贴板/文件对话框/通知/密钥/
 | `y901-a11y`（feature-gated） | `Semantics` → AccessKit，Windows UIA / Linux AT-SPI 桥 | 不拥有控件、不参与布局 |
 | `y901-backend-win32` | Win32、D3D11/WARP、IME、DPI、原生弹层、UIA | 实现 runtime 契约；不反向污染 UI |
 | `y901-backend-x11` | 自研 X11 协议、EGL/GLES3（运行期加载）、软件上屏、AT-SPI | 不链接 Xlib/xcb，不编译 C |
+| `y901-backend-wayland` | 实验性 `xdg-shell`、`wl_shm` 软件上屏、基础 `wl_seat`、机会式 text-input/DnD | 仅 Linux；默认不启用；不是 X11 的等价替代 |
 | `y901-backend-web` | wasm32、Canvas 2D / WebGL2、DOM 输入、显式字体注册、ARIA | 目标条件依赖；桌面不编译 |
 | `y901-extras` | 可选终端 Grid/VT/PTY | 仅 `terminal`/`extras` feature 进入依赖图 |
 | `y901-shell` | 后端选择、`create_runtime()`、剪贴板/文件对话框/通知等 OS 适配、Web 导出入口 | composition root，不承载业务逻辑 |
@@ -105,9 +106,9 @@ y901-shell（组合根、平台选择、剪贴板/文件对话框/通知/密钥/
 |---|---|---|
 | Windows 10/11 + Win32/D3D11 | T1 | 参考平台；CI 编译/单测/集成；本轮真实 GPU/Narrator 未重验 |
 | Linux + X11（含 XWayland） | T2 | 尽力支持；CI 编译/单测；真实 X11/Orca 未重验 |
+| Linux + 原生 Wayland | Experimental | 独立 opt-in 后端；Weston 首帧/seat 冒烟通过；剪贴板/IME/键盘布局/无障碍等未完成 |
 | Web / wasm32 | T3 | 编译/feature 矩阵/release 体积门禁；真实浏览器/IME/读屏器 NOT VERIFIED |
 | macOS | 不支持 | 无后端，仅有设计说明 |
-| 原生 Wayland | 不支持 | 无后端；通过 XWayland 运行 |
 
 平台边界与限制见 [PLATFORMS.md](PLATFORMS.md)、[WASM.md](WASM.md)、
 [BACKEND_GUIDE.md](BACKEND_GUIDE.md) 与 [ACCESSIBILITY.md](ACCESSIBILITY.md)。
@@ -115,15 +116,18 @@ y901-shell（组合根、平台选择、剪贴板/文件对话框/通知/密钥/
 ## 7. Feature 与依赖隔离
 
 - Workspace 的 `default` feature 为空；能力由 `y901` 转发到 shell 与对应后端。
-- `shaping` 转发到 render 与 Win32/X11/Web 后端；`webgl`、`web-editable-mirror`
-  只影响 Web 目标；`terminal` 隔离 PTY/VT 依赖；`a11y` 按平台启用 UIA/AT-SPI/ARIA。
+- `shaping` 转发到 render 与 Win32/X11/Wayland/Web 后端（Wayland 为弱转发）；
+  `wayland` 只影响 Linux 目标；`webgl`、`web-editable-mirror` 只影响 Web 目标；
+  `terminal` 隔离 PTY/VT 依赖；`a11y` 按平台启用 UIA/AT-SPI/ARIA（Wayland
+  后端尚未接入 AT-SPI）。
 - 原生依赖通过 `cfg(target_os)` / `cfg(target_arch)` 隔离，WASM 不引入原生后端。
 - 完整矩阵与自动守卫见 [FEATURES.md](FEATURES.md) 与
   `scripts/check-feature-graph.ps1`。
 
 ## 8. 工程质量与验证
 
-`.github/workflows/ci.yml` 覆盖 Windows、Linux/X11、WASM 与依赖/许可证检查；还包括
+`.github/workflows/ci.yml` 覆盖 Windows、Linux/X11、Linux/Wayland（实验性）、WASM
+与依赖/许可证检查；还包括
 feature graph、架构白名单、文档链接、版本一致性、打包检查、golden contracts、
 确定性鲁棒性语料（fuzzing 的 CI 替代品）和微基准框架。真实 GPU、屏幕阅读器、
 浏览器 e2e 与手工平台验收不能被编译结果替代，须单独记录为已验证或 NOT VERIFIED。
@@ -134,10 +138,13 @@ feature graph、架构白名单、文档链接、版本一致性、打包检查�
 ## 9. 明确未完成项
 
 - 完整 deterministic 跨平台 fallback 验收、CFF OTC 与 variable font 验证；
-  macOS/原生 Wayland 仍无 locator；系统字体后台热更新与真实设备验收未完成。
+  macOS 仍无 locator；Wayland 后端暂用保守的 `resolve_font_path` /
+  `platform_fallback_paths`，不宣称已接入 LinuxFontLocator；系统字体后台热更新
+  与真实设备验收未完成。
 - 实时系统主题监听与完整触摸/笔/Raw Input。
 - X11 完整 XKB group 切换、真实驱动下的 GPU 恢复验收及跨屏 DPI 全面验收。
-- macOS、原生 Wayland、Android、iOS 后端。
+- macOS、Android、iOS 后端；原生 Wayland 的剪贴板/IME/键盘布局/无障碍/GPU
+  等生产级能力。
 - 真实设备/屏幕阅读器/浏览器性能与兼容性验收。
 
 这些项目不得在发布说明或文档中被描述成已经支持。

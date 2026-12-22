@@ -11,7 +11,8 @@ checkout with `cargo run -p y901 --example hello`.
 |---|---|
 | Rust **1.92+** | The repository pins the toolchain with `rust-toolchain.toml`. |
 | Windows 10/11 | Tier 1 platform. Building does not need Visual Studio or the Windows SDK. The default build produces an executable that uses the VC++ runtime; install the [VC++ redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) if the exe fails to start. |
-| Linux with X11 | Tier 2. Run inside an X session (or Xvfb for headless). Wayland works through XWayland. |
+| Linux with X11 | Tier 2. Run inside an X session (or Xvfb for headless). Wayland works through XWayland by default. |
+| Linux with native Wayland | Experimental, opt-in. Enable the `wayland` feature and set `Y901_BACKEND=wayland`; the default Linux backend stays X11/XWayland. See [design/wayland-backend.md](design/wayland-backend.md). |
 
 No C/C++ compiler is required for Y901 itself: the framework is pure Rust end to end.
 

@@ -243,10 +243,13 @@ pwsh -NoProfile -File scripts/check-packaging.ps1
 
 - Windows 真实 Toast 显示（需注册 AUMID）、真实 GPU、设备丢失、多显示器 DPI、
   Narrator/UIA 验收本轮未做（**NOT VERIFIED**）。
-- Linux 真实 X11/Orca/AT-SPI、多屏 DPI 真机验收与真实输入法未验证（**NOT VERIFIED**）；原生
-  Wayland 未实现，只能经 XWayland 使用 X11 后端。
+- Linux 真实 X11/Orca/AT-SPI、多屏 DPI 真机验收与真实输入法未验证（**NOT VERIFIED**）；
+  默认 Linux 路径仍是 X11/XWayland。
+- 原生 Wayland 仅有 opt-in 实验性后端：基础窗口/首帧/seat 已冒烟，键盘布局、
+  剪贴板、IME、分数缩放、无障碍、原生弹层与 GPU 未实现或未验证
+  （**NOT VERIFIED**）。见 [design/wayland-backend.md](design/wayland-backend.md)。
 - Web 当前浏览器、WebGL2 上下文丢失、IME 与读屏器未验收（**NOT VERIFIED**）。
-- macOS 与原生 Wayland 后端未实现。
+- macOS 后端未实现。
 - 系统主题实时跟随需显式 `Options::theme_mode(ThemeMode::System)`，只覆盖内置
   主题且 X11 依赖 XSettings 轮询；字体 locator 的启动/刷新范围与运行期字体切换
   仍有上述能力边界。

@@ -23,8 +23,9 @@ release-ready state.
 |---|---|---|
 | T1 | Windows / Win32 + D3D11 | Reference platform |
 | T2 | Linux / X11 (Wayland via XWayland) | Best effort |
+| Experimental | Linux / native Wayland (opt-in `wayland` feature) | Experimental only; default stays X11/XWayland |
 | T3 | Web / wasm32 | Demo and reach tier; current browser/a11y acceptance NOT VERIFIED |
-| Out of scope | macOS, native Wayland backend | Not promised |
+| Out of scope | macOS | Not promised |
 
 See [docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) for the
 full support matrix.
@@ -47,6 +48,8 @@ y901 = { version = "0.15.0", features = ["terminal"] } # optional terminal exten
 For unreleased changes in this worktree, use a path or git dependency; pin
 `0.15.0` for the latest published release. Web-only experimental features
 `webgl` and `web-editable-mirror` are forwarded through the facade as explicit opt-ins.
+The experimental native Wayland backend is not part of the published `0.15.0`
+release; use a path/git dependency with `features = ["wayland"]` on Linux.
 
 The default dependency graph contains no terminal widget, VT parser, PTY or process
 spawning crate. Terminal support lives in `y901-extras` and is opt-in.
@@ -123,6 +126,7 @@ for native and Web build steps.
 | `y901-runtime` | Host/runtime contracts, frames and font configuration |
 | `y901-backend-win32` | Win32, D3D11, IME and DPI backend |
 | `y901-backend-x11` | X11 and EGL/GLES3 backend |
+| `y901-backend-wayland` | Experimental Linux Wayland backend (`xdg-shell` + `wl_shm` + `wl_seat`; opt-in) |
 | `y901-backend-web` | wasm32 and browser backend |
 | `y901-shell` | Runtime composition, clipboard, file dialogs, notifications, secrets and screenshots |
 | `y901-extras` | Optional subsystem extensions, including terminal support |
@@ -163,7 +167,11 @@ still a separate manual verification step.
   have not been re-run for this candidate; old evidence is historical. Text selection
   is not yet exposed as AccessKit `TextRun`/`TextSelection`, and there is no general
   live-announcement queue.
-- macOS and native Wayland backends are not implemented. Wayland runs through XWayland.
+- macOS has no backend. Native Wayland is an experimental opt-in backend (`y901/wayland`,
+  Linux only); the default Linux path remains X11/XWayland. Clipboard, IME, keyboard
+  layouts beyond the built-in US mapping, fractional scaling, multi-output migration,
+  AT-SPI accessibility, native popups and GPU/dmabuf are not implemented or not verified.
+  See [docs/design/wayland-backend.md](https://github.com/901548/y901/blob/main/docs/design/wayland-backend.md).
 - The declarative `y901::app` layer is experimental v1 in the `0.15.0` candidate and is
   not part of the published `0.14.0` API. Message-driven updates rebuild the whole root tree,
   popups close during rebuilds, in-progress IME composition is cancelled, and incremental
@@ -178,8 +186,7 @@ still a separate manual verification step.
   remains a manual acceptance item). X11 dead-key/Compose input is implemented with the
   system Compose table and a built-in western fallback; full XKB group switching,
   hardware validation of X11 GPU recovery, CFF OTC and complete color-glyph support remain
-  incomplete. Production font locating is
-  into every backend.
+  incomplete. Production font locating is not fully wired into every backend.
 - The API is still 0.x; breaking changes bump the minor version and ship migration notes.
 
 ## Documentation

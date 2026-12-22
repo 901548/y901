@@ -14,7 +14,7 @@
   运行时；`run` / `run_session` 返回错误而不是 panic，错误格式为：
 
   ```text
-  当前平台（{OS} {ARCH}）尚未实现后端；当前支持 Windows/Win32、Linux/X11 与 Web/wasm32，见 docs/PLATFORMS.md
+  当前平台（{OS} {ARCH}）尚未实现后端；当前支持 Windows/Win32、Linux/X11、Linux/Wayland（实验性）与 Web/wasm32，见 docs/PLATFORMS.md
   ```
 
 - 没有 `y901-backend-macos` 或其他 macOS 专用实现；`y901` 的 X11 后端只对

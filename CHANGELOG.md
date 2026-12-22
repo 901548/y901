@@ -8,6 +8,20 @@ guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
 
 ### Added
 
+- **Experimental native Wayland backend** (`y901-backend-wayland`, Linux only):
+  opt-in `wayland` feature builds a pure-Rust `xdg-shell` + `wl_shm` window
+  backend with CPU presentation, double buffering, `wl_buffer.release`
+  retire-on-release lifetime handling, `wp_viewporter`, opportunistic
+  `wp_fractional_scale_v1`, basic `wl_seat` pointer/keyboard input with client
+  repeat, basic `zwp_text_input_v3` preedit/commit, and receive-side
+  `wl_data_device` URI-list handling. `Y901_BACKEND=wayland` selects it
+  explicitly; auto-selection only occurs when `WAYLAND_DISPLAY` is set and
+  `DISPLAY` is not, and the default Linux backend remains X11/XWayland.
+  Keyboard layouts are still a built-in US mapping; clipboard sync, full IME,
+  fractional-scale and multi-output acceptance, AT-SPI, native `xdg_popup`,
+  cursor shapes, touch, fractional GPU/dmabuf and platform file dialogs or
+  notifications remain **NOT IMPLEMENTED / NOT VERIFIED**. Weston 9 headless
+  first-frame and X11-backend seat smoke tests pass on the current tree.
 - **X11 dead keys and Compose input**: X11 key mapping now applies
   Shift/AltGr/CapsLock from the XKB core keyboard map and decodes Unicode,
   legacy-script, keypad and F1–F24 keysyms without adding dependencies. Dead

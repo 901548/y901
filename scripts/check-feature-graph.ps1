@@ -160,11 +160,13 @@ try {
     Assert-FeatureSet $packages 'y901' 'devtools' @('y901-shell/devtools')
     Assert-FeatureSet $packages 'y901' 'webgl' @('y901-shell/webgl')
     Assert-FeatureSet $packages 'y901' 'web-editable-mirror' @('y901-shell/web-editable-mirror')
+    Assert-FeatureSet $packages 'y901' 'wayland' @('y901-shell/wayland')
 
     Assert-FeatureSet $packages 'y901-shell' 'shaping' @(
         'y901-render/shaping',
         'y901-backend-win32/shaping',
         'y901-backend-x11/shaping',
+        'y901-backend-wayland?/shaping',
         'y901-backend-web/shaping'
     )
     Assert-FeatureSet $packages 'y901-shell' 'a11y' @(
@@ -182,11 +184,17 @@ try {
         'a11y',
         'y901-backend-web/web-editable-mirror'
     )
+    Assert-FeatureSet $packages 'y901-shell' 'wayland' @('dep:y901-backend-wayland')
 
     Assert-FeatureSet $packages 'y901-render' 'shaping' @('dep:rustybuzz')
     Assert-FeatureSet $packages 'y901-widgets' 'shaping' @('y901-render/shaping')
     Assert-FeatureSet $packages 'y901-backend-win32' 'shaping' @('y901-render/shaping')
     Assert-FeatureSet $packages 'y901-backend-x11' 'shaping' @('y901-render/shaping')
+    Assert-FeatureSet $packages 'y901-backend-wayland' 'shaping' @('y901-render/shaping')
+    Assert-FeatureSet $packages 'y901-backend-wayland' 'a11y' @(
+        'dep:y901-a11y',
+        'y901-a11y/unix-atspi'
+    )
     Assert-FeatureSet $packages 'y901-backend-web' 'shaping' @('y901-render/shaping')
     Assert-FeatureSet $packages 'y901-backend-web' 'a11y' @('dep:y901-a11y')
     Assert-FeatureSet $packages 'y901-backend-web' 'webgl' @()
@@ -198,6 +206,7 @@ try {
         Assert-DependencyTarget $packages $consumer 'y901-backend-x11' 'target_os = "linux"'
         Assert-DependencyTarget $packages $consumer 'y901-backend-web' 'target_arch = "wasm32"'
     }
+    Assert-DependencyTarget $packages 'y901-shell' 'y901-backend-wayland' 'target_os = "linux"'
 
     # 4) No intra-crate feature cycles.
     foreach ($package in ($packages.Values | Sort-Object name)) {
@@ -236,7 +245,7 @@ try {
     $defaultTree = Invoke-CargoTree (@('--no-default-features') + $treeCommon)
     Assert-TreeExcludes $defaultTree @(
         'rustybuzz', 'accesskit', 'accesskit_windows', 'accesskit_unix',
-        'portable-pty', 'y901-extras'
+        'portable-pty', 'y901-extras', 'y901-backend-wayland', 'wayrs-client'
     ) 'y901 default feature graph'
 
     $shapingTree = Invoke-CargoTree (@('--no-default-features', '--features', 'shaping') + $treeCommon)
@@ -257,6 +266,13 @@ try {
     $terminalTree = Invoke-CargoTree (@('--no-default-features', '--features', 'terminal') + $treeCommon)
     Assert-TreeContains $terminalTree 'y901-extras' 'y901/terminal feature graph'
 
+    $isUnixHost = ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Unix)
+    if ($isUnixHost) {
+        $waylandTree = Invoke-CargoTree (@('--no-default-features', '--features', 'wayland') + $treeCommon)
+        Assert-TreeContains $waylandTree 'y901-backend-wayland' 'Unix y901/wayland feature graph'
+        Assert-TreeContains $waylandTree 'wayrs-client' 'Unix y901/wayland feature graph'
+    }
+
     # 6) wasm32 feature graph must stay browser-only.
     $wasmInstalled = $false
     try {
@@ -276,7 +292,8 @@ try {
         $wasmDefault = Invoke-CargoTree (@('--no-default-features') + $wasmCommon)
         Assert-TreeContains $wasmDefault 'y901-backend-web' 'wasm32 y901 default feature graph'
         Assert-TreeExcludes $wasmDefault @(
-            'y901-backend-win32', 'y901-backend-x11', 'windows-sys',
+            'y901-backend-win32', 'y901-backend-x11', 'y901-backend-wayland',
+            'windows-sys', 'wayrs-client', 'wayrs-protocols',
             'rustybuzz', 'accesskit', 'accesskit_windows', 'accesskit_unix',
             'portable-pty', 'y901-extras'
         ) 'wasm32 y901 default feature graph'
@@ -289,9 +306,18 @@ try {
         Assert-TreeContains $wasmFull 'rustybuzz' 'wasm32 y901 combined feature graph'
         Assert-TreeContains $wasmFull 'accesskit' 'wasm32 y901 combined feature graph'
         Assert-TreeExcludes $wasmFull @(
-            'y901-backend-win32', 'y901-backend-x11', 'windows-sys',
+            'y901-backend-win32', 'y901-backend-x11', 'y901-backend-wayland',
+            'windows-sys', 'wayrs-client', 'wayrs-protocols',
             'accesskit_windows', 'accesskit_unix'
         ) 'wasm32 y901 combined feature graph'
+
+        $wasmWayland = Invoke-CargoTree (@(
+            '--no-default-features',
+            '--features', 'wayland'
+        ) + $wasmCommon)
+        Assert-TreeExcludes $wasmWayland @(
+            'y901-backend-wayland', 'wayrs-client', 'wayrs-protocols'
+        ) 'wasm32 y901/wayland feature graph'
     }
     else {
         Write-Host '[feature-graph] NOTE: wasm32-unknown-unknown is not installed; wasm tree checks skipped'

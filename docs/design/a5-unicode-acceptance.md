@@ -32,7 +32,7 @@ UTF-8 source range、glyph ownership、grapheme association 一直到 UI 几何�
 
 - 生产 font fallback、自动重选或复杂脚本上下文安全切面。
 - TTC/OTC 非零 face index 的生产 runtime 验证。
-- macOS、原生 Wayland、真实屏幕阅读器与性能验收。
+- macOS、原生 Wayland 平台服务（键盘布局/IME/剪贴板）、真实屏幕阅读器与性能验收。
 - A2/A3 之外的公开 mapping API 或生产 layout 行为变更。
 
 ## 2. 固定字体 fixture

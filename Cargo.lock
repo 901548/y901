@@ -883,6 +883,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1360,6 +1369,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "wayrs-client"
+version = "1.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce7a46942472add8b391a170bbec77bdab6f7deb93e46da388b285f9c8f7fc7e"
+dependencies = [
+ "wayrs-core",
+ "wayrs-scanner",
+]
+
+[[package]]
+name = "wayrs-core"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "015f4f9bd84931309d0c55437de7e436719f291ef44d828c078f39ca5cd6675d"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "wayrs-proto-parser"
+version = "3.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32d194009c93a29750e7edc4055ac16324c97d2cdff99448b2800f15aaf26e81"
+dependencies = [
+ "quick-xml",
+]
+
+[[package]]
+name = "wayrs-protocols"
+version = "0.14.11+1.45"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28e7bc60d2bcad468fc6ee5864b54b57989bba29674e25164dca77fca1382884"
+dependencies = [
+ "wayrs-client",
+]
+
+[[package]]
+name = "wayrs-scanner"
+version = "0.15.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16b2f7c560a8d7cbca6af14443be51fb386acd02a558724c85dac8c7bf368d28"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "wayrs-proto-parser",
+]
+
+[[package]]
 name = "web-time"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1630,6 +1687,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "y901-backend-wayland"
+version = "0.15.0"
+dependencies = [
+ "libc",
+ "wayrs-client",
+ "wayrs-protocols",
+ "y901-a11y",
+ "y901-render",
+ "y901-runtime",
+ "y901-ui",
+]
+
+[[package]]
 name = "y901-backend-web"
 version = "0.15.0"
 dependencies = [
@@ -1717,6 +1787,7 @@ dependencies = [
  "wasm-bindgen",
  "web-time",
  "windows-sys 0.59.0",
+ "y901-backend-wayland",
  "y901-backend-web",
  "y901-backend-win32",
  "y901-backend-x11",

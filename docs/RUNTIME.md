@@ -243,7 +243,8 @@ Task          y901_runtime::task（TaskRuntime / TaskSpawner / JoinHandle）
 - Windows 真实硬件 GPU/设备丢失、跨显示器 DPI 与 Narrator/UIA 本轮未验证
   （**NOT VERIFIED**）。
 - Linux 真实 X11、Orca/AT-SPI、多屏 DPI 与真实输入法本轮未验证
-  （**NOT VERIFIED**）；原生 Wayland 未实现，只能经 XWayland 使用 X11 后端。
+  （**NOT VERIFIED**）；默认 Linux 路径仍是 X11/XWayland。原生 Wayland 是 opt-in
+  实验性后端，平台服务与输入能力仍有明确缺口。
 - Web 当前浏览器、IME、WebGL2 上下文丢失恢复与读屏器本轮未验证
   （**NOT VERIFIED**）。
 - macOS 后端未实现；`system_theme()` 为快照，实时跟随是

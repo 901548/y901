@@ -158,7 +158,14 @@ jobs:
           cargo test --locked --workspace --lib
           cargo test --locked -p y901-render --lib --features shaping
           cargo test --locked -p y901-backend-x11 --lib --features shaping,a11y
+          cargo test --locked -p y901-backend-wayland --lib --features shaping
           cargo test --locked -p y901 --lib --features shaping,a11y
+          cargo check --locked -p y901 --lib --features wayland
+      - name: Wayland compositor smoke tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends weston
+          bash scripts/wayland-smoke.sh
       - name: Integration and robustness tests
         run: |
           cargo test --locked -p y901 --test app_runtime_loop
