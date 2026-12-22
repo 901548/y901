@@ -55,7 +55,7 @@ cargo run --manifest-path templates/y901-app/Cargo.toml
 | T1 | Windows / Win32 + D3D11 | 参考平台 |
 | T2 | Linux / X11（Wayland 经 XWayland） | 尽力支持 |
 | Experimental | Linux / 原生 Wayland（opt-in `wayland` feature） | 仅实验；默认仍是 X11/XWayland |
-| T3 | Web / wasm32 | 演示与触达；真实浏览器/读屏器本轮 NOT VERIFIED |
+| T3 | Web / wasm32 | 演示与触达；无头 Chrome CPU 2D dev 冒烟通过；WebGL/IME/输入/读屏器本轮 NOT VERIFIED |
 | 出范围 | macOS | 不承诺 |
 
 未启用 `wayland` feature 时，Wayland 环境通过 XWayland 运行。原生 Wayland 是
@@ -86,6 +86,14 @@ python -m http.server 8000 --directory www
 打开 `http://127.0.0.1:8000/`。开发者诊断页为 `www/debug.html`，ARIA 示例页为
 `www/a11y-form.html`。Web 后端仍是 T3 演示层级。
 
+如需在真实无头浏览器中验证 dev/debug bundle 的启动、字体加载与首帧（需要
+Node.js 与 Chrome/Chromium）：
+
+```powershell
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools
+node scripts/web-smoke.mjs
+```
+
 ## 仓库范围
 
 `main` 分支只保留框架源码、公开文档、发布脚本、一个最小示例、应用模板以及
@@ -98,7 +106,9 @@ python -m http.server 8000 --directory www
 
 - shaping 仍为显式开启；默认路径继续使用等宽 cell 兼容模型。
 - 彩色字形、连字符断词、两端对齐和逐语言穷尽的排版验证尚未完成。
-- Web 后端为 Tier 3，浏览器原生弹层、生产级读屏器验收和部分剪贴板权限路径仍有限制。
+- Web 后端为 Tier 3。无头 Chrome 冒烟只覆盖 CPU Canvas 2D dev bundle；WebGL、IME、
+  真实输入、跨浏览器行为、浏览器原生弹层、生产级读屏器验收和部分剪贴板权限
+  路径仍有限制或 NOT VERIFIED。
 - Windows Narrator/UIA、Linux AT-SPI/Orca 与 Web 真人读屏器验收未在本次候选版本上重跑；
   旧证据只代表历史版本。原生 AccessKit 已映射文本 selection/caret，Web 只读 ARIA
   镜像不复制选区。

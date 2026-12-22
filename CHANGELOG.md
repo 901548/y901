@@ -22,6 +22,14 @@ guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
   cursor shapes, touch, fractional GPU/dmabuf and platform file dialogs or
   notifications remain **NOT IMPLEMENTED / NOT VERIFIED**. Weston 9 headless
   first-frame and X11-backend seat smoke tests pass on the current tree.
+- **Headless Web smoke test**: `scripts/web-smoke.mjs` (Node built-ins only)
+  serves the dev/`-DevTools` bundle with `application/wasm`, injects a fixed
+  fixture font, launches an installed Chrome/Chromium headlessly, and asserts
+  `debug.html` mounts with the Canvas 2D backend, a non-zero canvas, a
+  successful debug snapshot, no frame error, HTTP 200 for HTML/JS/wasm/font,
+  and a non-empty screenshot. It is an opt-in local/available-environment check,
+  not a CI requirement; WebGL, IME, real input, cross-browser and screen-reader
+  acceptance remain **NOT VERIFIED**.
 - **X11 dead keys and Compose input**: X11 key mapping now applies
   Shift/AltGr/CapsLock from the XKB core keyboard map and decodes Unicode,
   legacy-script, keypad and F1–F24 keysyms without adding dependencies. Dead

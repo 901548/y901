@@ -77,11 +77,34 @@ python -m http.server 8000 --directory www
 - `http://127.0.0.1:8000/a11y-form.html`：隐藏 ARIA 镜像示例，需要 `-A11y` 或
   含 `web-editable-mirror` 的构建。
 
+## 无头浏览器冒烟
+
+在装有 Chrome/Chromium 与 Node.js 的开发机上，可对 dev/`-DevTools` bundle
+执行真实浏览器冒烟：
+
+```powershell
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools
+node scripts/web-smoke.mjs
+```
+
+脚本启动本地 HTTP 服务（`application/wasm`），加载 `www/debug.html`，注入
+`crates/y901-render/testdata/fonts/DejaVuSans.ttf` 作为页面字体，断言：
+
+- `Y901 debug ready` 标题与 `mount-state=mounted`；
+- Canvas 2D backend、非零 canvas 尺寸、最近帧 `error=none`；
+- debug 快照状态成功；
+- HTML、JS、wasm 和字体均以 HTTP 200 提供；
+- 截图写入 `target/web-smoke/debug.png` 且不是空文件。
+
+可用 `--chrome` / `CHROME_PATH` 指定浏览器，`--out-dir` 改变截图目录；
+无浏览器环境可加 `--allow-missing-chrome` 明确记为 SKIP。该冒烟不覆盖
+WebGL、IME、真实输入、跨浏览器或读屏器；这些仍为 **NOT VERIFIED**。
+
 ## 验证边界
 
 - CI 覆盖 wasm32 workspace 编译、feature 组合编译、feature graph 和 release bundle
   体积/导出门禁。
-- 当前仓库没有自动浏览器 smoke 或真实读屏器验收脚本；这些项目为
-  **NOT VERIFIED**，不能用编译成功替代。
+- 浏览器 smoke 是本地/可用环境脚本，尚未加入 CI；WebGL、IME、真实输入、
+  跨浏览器与真实读屏器仍为 **NOT VERIFIED**，不能用编译成功替代。
 - Web 后端仍是 T3 演示与触达层级，不作为生产环境承诺。功能细节与限制见
   [WASM.md](../WASM.md) 与 [PLATFORMS.md](../PLATFORMS.md)。

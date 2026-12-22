@@ -59,6 +59,26 @@ pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools
 1.5 MiB；`pkg-a11y-editable` 为实验性包，不进入发布预算矩阵。当前实测基线见
 [PERFORMANCE.md](PERFORMANCE.md)。
 
+## 无头浏览器冒烟
+
+开发构建后，可用仓库内的无依赖 Node 脚本在真实 Chrome/Chromium 中启动
+`debug.html`，验证 wasm 加载、固定字体加载、Canvas 2D 首帧、运行时挂载和
+调试快照：
+
+```powershell
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools
+node scripts/web-smoke.mjs
+```
+
+脚本只使用 Node 内置模块，通过本地 HTTP 提供 `www/pkg`（`application/wasm`）
+与仓库内固定字体 fixture，要求 Chrome/Chromium 已安装；可用 `--chrome` 或
+`CHROME_PATH` 指定路径。成功后输出 canvas 尺寸、backend、frame error 和截图路径。
+没有浏览器时脚本返回非零；CI/无浏览器环境可显式使用
+`--allow-missing-chrome` 记为 SKIP。
+
+该脚本验证的是 dev/`-DevTools` 的 CPU Canvas 2D 路径，不等于 WebGL、IME、
+真实鼠标/键盘交互、跨浏览器或真人读屏器验收。
+
 ## 运行
 
 ```bash
@@ -134,8 +154,10 @@ Web 端不会把原生 input 的 `value` 复制到镜像，避免敏感文本泄
 - Web 是 T3 演示与触达层级，不是生产环境承诺。
 - 浏览器内的独立 OS 弹层不可用。
 - 剪贴板权限、全屏和 IME 行为受浏览器安全模型限制。
-- 浏览器 smoke、IME 与真人读屏器验收为 **NOT VERIFIED**，不能由编译或
-  release 体积门禁替代。
+- 无头 Chrome 已对 dev/`-DevTools` 的 CPU Canvas 2D bundle 做启动、字体加载与
+  首帧冒烟（见 `scripts/web-smoke.mjs`）；WebGL、IME、真实交互、跨浏览器与
+  真人读屏器验收仍为 **NOT VERIFIED**，不能由编译、release 体积门禁或该冒烟
+  脚本替代。
 - 整屏动画仍受 CPU 软光栅限制。
 - 不支持在浏览器中 spawn 进程；`TerminalWidget::attach_shell` 会返回错误。
 - `system_theme()` 是媒体查询快照；`Options::theme_mode(ThemeMode::System)` 会监听

@@ -24,7 +24,7 @@ release-ready state.
 | T1 | Windows / Win32 + D3D11 | Reference platform |
 | T2 | Linux / X11 (Wayland via XWayland) | Best effort |
 | Experimental | Linux / native Wayland (opt-in `wayland` feature) | Experimental only; default stays X11/XWayland |
-| T3 | Web / wasm32 | Demo and reach tier; current browser/a11y acceptance NOT VERIFIED |
+| T3 | Web / wasm32 | Demo and reach tier; headless Chrome CPU 2D dev smoke passes; WebGL/IME/input/screen-reader acceptance NOT VERIFIED |
 | Out of scope | macOS | Not promised |
 
 See [docs/PLATFORMS.md](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) for the
@@ -144,6 +144,14 @@ python -m http.server 8000 --directory www
 Open `http://127.0.0.1:8000/`. Use `www/debug.html` for diagnostics and
 `www/a11y-form.html` for the optional ARIA mirror.
 
+For a real headless-browser startup/first-frame check of the dev/debug bundle
+(requires Node.js and Chrome/Chromium):
+
+```powershell
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools
+node scripts/web-smoke.mjs
+```
+
 ## Repository scope
 
 The `main` branch is intentionally framework-focused: framework sources, public docs,
@@ -161,11 +169,14 @@ still a separate manual verification step.
   monospace advances and `NSimSun`-style layout.
 - Color glyph painting is not complete; hyphenation, justification and exhaustive
   script-by-script typographic validation are not implemented.
-- The Web backend is Tier 3. Browser popups, production screen-reader validation and
-  some clipboard permission paths remain limited.
+- The Web backend is Tier 3. A headless Chrome smoke test covers the CPU Canvas 2D
+  dev bundle, but WebGL, IME, real input, cross-browser behavior, browser popups,
+  production screen-reader validation and some clipboard permission paths remain
+  limited or NOT VERIFIED.
 - Current-Windows Narrator/UIA, Linux Orca/AT-SPI and browser screen-reader acceptance
-  have not been re-run for this candidate; old evidence is historical. Text selection
-  is not yet exposed as AccessKit `TextRun`/`TextSelection`, and there is no general
+  have not been re-run for this candidate; old evidence is historical. Native
+  AccessKit exposes text selection/caret through `TextRun`/`TextSelection`; the Web
+  read-only ARIA mirror does not copy selection, and there is no general
   live-announcement queue.
 - macOS has no backend. Native Wayland is an experimental opt-in backend (`y901/wayland`,
   Linux only); the default Linux path remains X11/XWayland. Clipboard, IME, keyboard
