@@ -31,6 +31,27 @@ cargo test -p y901-shell --test no_c_deps
 
 调试探针说明见 `docs/runbooks/win32-debug.md`。
 
+## Windows UIA 自动化验收
+
+`scripts/uia-smoke.ps1` 构建 `crates/y901/examples/a11y_smoke.rs`，以
+`Y901_FORCE_SOFT=1` 启动真实窗口，并用 Windows UI Automation
+(`System.Windows.Automation`) 客户端检查：
+
+- 按 PID 与标题找到窗口；
+- 按钮 `InvokePattern` 触发点击并把状态文本更新为 `Clicks: 1`；
+- 复选框 `TogglePattern` 从 Off 切到 On；
+- 文本框 `ValuePattern` 从 `hello` 改为 `world`；
+- 密码节点 `IsPassword=true`，且口令原文不出现在 UIA 树中；
+- 滑块 `RangeValuePattern` 从 0.4 改为 0.7。
+
+```powershell
+pwsh -NoProfile -File scripts/uia-smoke.ps1 -TargetDir <独立 target 目录>
+```
+
+省略 `-TargetDir` 时使用 `CARGO_TARGET_DIR`，否则使用仓库内 `target/`。该脚本
+需要交互式 Windows 桌面，不是无头 CI 项。它验证真实 HWND 的 UIA 树与动作回派，
+但 **不替代 Narrator 人工朗读、焦点顺序和完整控件矩阵验收**（**NOT VERIFIED**）。
+
 ## 原生文件对话框手工验收
 
 `y901::file_dialog` 的自动化测试只创建并配置 Common Item Dialog，不弹出窗口。

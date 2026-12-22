@@ -48,6 +48,14 @@ cargo run --manifest-path templates/y901-app/Cargo.toml
 
 模板说明见 [templates/y901-app/README.md](https://github.com/901548/y901/blob/main/templates/y901-app/README.md)。
 
+Windows 可用 `scripts/uia-smoke.ps1` 构建并启动 `a11y_smoke` 示例真实窗口，通过
+Windows UI Automation 驱动按钮、复选框、文本框、滑块并检查密码脱敏。它是自动化
+冒烟，不是 Narrator 人工验收：
+
+```powershell
+pwsh -NoProfile -File scripts/uia-smoke.ps1 -TargetDir <独立 target 目录>
+```
+
 ## 平台
 
 | 层级 | 平台 | 状态 |
@@ -118,7 +126,8 @@ node scripts/web-smoke.mjs --page a11y-form
   dev bundle，另可用 `--page a11y-form` 检查隐藏 ARIA 镜像的序列化 DOM 契约；
   真实 GPU/驱动、上下文丢失恢复、IME、真实输入、跨浏览器行为、浏览器原生弹层、
   生产级读屏器验收和部分剪贴板权限路径仍有限制或 NOT VERIFIED。
-- Windows Narrator/UIA、Linux AT-SPI/Orca 与 Web 真人读屏器验收未在本次候选版本上重跑；
+- Windows 已有真实 HWND 的 UIA 自动化冒烟（`scripts/uia-smoke.ps1`），但 Narrator
+  朗读/焦点顺序、Linux AT-SPI/Orca 与 Web 真人读屏器验收未在本次候选版本上重跑；
   旧证据只代表历史版本。原生 AccessKit 已映射文本 selection/caret，Web 只读 ARIA
   镜像不复制选区。
 - `system_theme()` 为快照；`Options::theme_mode(ThemeMode::System)` 支持

@@ -40,6 +40,15 @@ guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
   `form-summary` table/header/row/cell identities plus its active descendant.
   It is an opt-in DOM-contract check only; Chrome AXTree, keyboard/IME,
   screen-reader and human acceptance remain **NOT VERIFIED**.
+- **Windows UIA acceptance smoke**: `scripts/uia-smoke.ps1` builds the
+  `a11y_smoke` example, launches a real HWND with `Y901_FORCE_SOFT=1`, and drives
+  the Windows UI Automation tree through `System.Windows.Automation`: window
+  discovery by PID/title, button `InvokePattern` updating its status text,
+  checkbox `TogglePattern`, text-input `ValuePattern`, password
+  `IsPassword=true` with the secret absent from the UIA tree, and slider
+  `RangeValuePattern`. It exercises the real UIA automation surface but does not
+  replace Narrator read-aloud, focus-order or full control-matrix acceptance
+  (**NOT VERIFIED**).
 - **X11 dead keys and Compose input**: X11 key mapping now applies
   Shift/AltGr/CapsLock from the XKB core keyboard map and decodes Unicode,
   legacy-script, keypad and F1–F24 keysyms without adding dependencies. Dead

@@ -96,7 +96,11 @@ AccessKit 的 `NodeId` 由 Y901 节点 id 的 FNV-1a 64 哈希生成，碰撞时
 - 原生弹层拥有独立 UIA 根；桥与表面销毁顺序已加固，避免读屏器短暂持有已失效节点。
 - 动作队列为有界队列（上限 256，满时丢最旧），推送时保存最新树供新客户端初始化并
   触发 UIA 事件。
-- 当前测试主要覆盖队列/初始树与合成消息，未替代真实 HWND/读屏器验收。
+- `scripts/uia-smoke.ps1` 在当前 Windows 桌面启动 `a11y_smoke` 示例的真实 HWND，
+  并通过 Windows UI Automation 客户端驱动 `InvokePattern` / `TogglePattern` /
+  `ValuePattern` / `RangeValuePattern`，同时断言密码节点 `IsPassword=true` 且 UIA
+  树中不出现口令原文。该冒烟覆盖真实 HWND 的 UIA 树与动作回派，但不等同于
+  Narrator 朗读、焦点顺序和完整控件矩阵的人工验收（**NOT VERIFIED**）。
 
 ### 2.2 Linux AT-SPI
 
@@ -172,19 +176,25 @@ AccessKit 的 `NodeId` 由 Y901 节点 id 的 FNV-1a 64 哈希生成，碰撞时
   节点的 live 语义，不承诺任意文本主动播报。
 - 平台对 `described_by` 的解析不保证完整；复杂关系应以平台最低公共能力为准。
 - macOS `NSAccessibility` 未实现，因此 macOS 没有无障碍后端。
-- 真实 Windows Narrator/UIA、Linux Orca/AT-SPI、Web 当前浏览器读屏器验收本轮均未
-  重跑（**NOT VERIFIED**）。[A11Y_ACCEPTANCE.md](A11Y_ACCEPTANCE.md) 是已归档说明，
-  不能作为新版本证据。
+- 真实 Windows UIA 自动化冒烟已在当前源码上通过（覆盖范围见 §6），但 Narrator
+  人工朗读、焦点顺序与完整控件矩阵仍未验收（**NOT VERIFIED**）。Linux
+  Orca/AT-SPI 与 Web 当前浏览器读屏器验收本轮也未重跑（**NOT VERIFIED**）。
+  [A11Y_ACCEPTANCE.md](A11Y_ACCEPTANCE.md) 是已归档说明，不能作为新版本证据。
 
 ## 6. 测试方法
 
-分三层验证，不要把结果混写：
+分四层验证，不要把结果混写：
 
 1. **纯映射测试**：在普通单元测试中构造 `Semantics`/`NodeInfo`，断言 AccessKit
    角色、动作、关系、敏感脱敏、`NodeId` 稳定性与 ARIA 属性映射。
 2. **平台适配器测试**：在对应后端测试动作队列、弹层独立根、fail-open、销毁顺序与
    合成事件；这些测试仍不等同于真实系统读屏器。
-3. **真实读屏器验收**：必须在目标版本的 Windows Narrator/UIA、Linux Orca/AT-SPI
+3. **真实平台自动化冒烟**：在 Windows 桌面运行
+   `pwsh -NoProfile -File scripts/uia-smoke.ps1 -TargetDir <独立 target 目录>`。
+   脚本构建并启动 `crates/y901/examples/a11y_smoke.rs`，通过 Windows UI Automation
+   查找真实窗口、调用按钮/复选框/文本框/滑块模式，并检查密码脱敏。它证明 UIA
+   自动化客户端能看到并操作真实 HWND，但不证明 Narrator 朗读质量。
+4. **真实读屏器验收**：必须在目标版本的 Windows Narrator、Linux Orca/AT-SPI
    与 Web 浏览器/读屏器环境中另行执行并记录证据；未执行就明确写 **NOT VERIFIED**。
 
 相关文档：[PLATFORMS.md](PLATFORMS.md)、[STATUS.md](STATUS.md)、

@@ -94,6 +94,15 @@ cargo run --manifest-path templates/y901-app/Cargo.toml
 See [templates/y901-app/README.md](https://github.com/901548/y901/blob/main/templates/y901-app/README.md)
 for native and Web build steps.
 
+On Windows, `scripts/uia-smoke.ps1` builds the `a11y_smoke` example, launches a
+real window, and drives the Windows UI Automation tree (button invoke, checkbox
+toggle, text value, slider range, password redaction). It is an automation smoke,
+not a Narrator acceptance:
+
+```powershell
+pwsh -NoProfile -File scripts/uia-smoke.ps1 -TargetDir <independent target dir>
+```
+
 ## Feature highlights
 
 - Retained-mode widgets with layout, focus, keyboard navigation, overlays, native popups
@@ -183,11 +192,12 @@ still a separate manual verification step.
   behavior, context-loss recovery, IME, real input, cross-browser behavior, browser
   popups, production screen-reader validation and some clipboard permission paths
   remain limited or NOT VERIFIED.
-- Current-Windows Narrator/UIA, Linux Orca/AT-SPI and browser screen-reader acceptance
-  have not been re-run for this candidate; old evidence is historical. Native
-  AccessKit exposes text selection/caret through `TextRun`/`TextSelection`; the Web
-  read-only ARIA mirror does not copy selection, and there is no general
-  live-announcement queue.
+- Windows UI Automation is covered by an automated real-HWND smoke
+  (`scripts/uia-smoke.ps1`), but Narrator read-aloud/focus-order acceptance, Linux
+  Orca/AT-SPI and browser screen-reader acceptance have not been re-run for this
+  candidate; old evidence is historical. Native AccessKit exposes text
+  selection/caret through `TextRun`/`TextSelection`; the Web read-only ARIA mirror
+  does not copy selection, and there is no general live-announcement queue.
 - macOS has no backend. Native Wayland is an experimental opt-in backend (`y901/wayland`,
   Linux only); the default Linux path remains X11/XWayland. Clipboard, IME, keyboard
   layouts beyond the built-in US mapping, fractional scaling, multi-output migration,

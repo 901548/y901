@@ -39,7 +39,8 @@
   支持过滤器、多选、默认扩展名与覆盖确认）与 WinRT Toast 系统通知（标题、
   正文与可选 AppUserModelID）；其他平台返回显式不支持。
 - **Accessibility**：AccessKit 语义映射、Win32 UIA、X11 AT-SPI、Web ARIA 隐藏
-  镜像；敏感字段脱敏和主要适配器生命周期已加固。
+  镜像；敏感字段脱敏和主要适配器生命周期已加固。Windows 真实 HWND 的 UIA
+  自动化冒烟覆盖按钮/复选框/文本/密码/滑块；Narrator 人工验收仍未执行。
 - **工程设施**：13 crate（12 个已发布 + 实验性 Wayland 后端）、MSRV 1.92、
   零 C 源码守卫、feature graph 守卫、架构
   白名单、文档链接审计、打包检查、集成/golden/鲁棒性测试、框架微基准与
@@ -73,7 +74,7 @@
 
 | Tier | 平台 | 当前状态 |
 |---|---|---|
-| T1 | Windows / Win32 + D3D11 | 参考平台；CI 编译/单测/集成测试；真实硬件与 Narrator 未在本轮重验 |
+| T1 | Windows / Win32 + D3D11 | 参考平台；CI 编译/单测/集成测试；UIA 自动化冒烟通过，真实硬件与 Narrator 未重验 |
 | T2 | Linux / X11 | 尽力支持；CI 编译/单测；真实 X11/Orca 未在本轮重验；Wayland 默认经 XWayland |
 | Experimental | Linux / 原生 Wayland | opt-in；Weston 首帧/seat 冒烟通过；剪贴板/IME/键盘布局/无障碍/分数缩放未验证 |
 | T3 | Web / wasm32 | 编译/feature 矩阵/release 体积门禁；无头 Chrome CPU 2D 与 WebGL2/SwiftShader dev 冒烟通过；真实 GPU/IME/输入/读屏器 NOT VERIFIED |
@@ -108,6 +109,9 @@ node scripts/web-smoke.mjs --pkg-dir www/pkg-webgl --expect-backend webgl2
 # 隐藏 ARIA 镜像的序列化 DOM 冒烟（可选，非读屏器验收）
 pwsh scripts/web-build.ps1 -Profile dev -A11y
 node scripts/web-smoke.mjs --page a11y-form
+
+# Windows 真实 HWND 的 UIA 树/动作冒烟（可选，交互式桌面，非 Narrator 验收）
+pwsh -NoProfile -File scripts/uia-smoke.ps1 -TargetDir <独立 target 目录>
 ```
 
 CI 矩阵与 Web 体积预算见 `.github/workflows/ci.yml` 与

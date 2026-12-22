@@ -7,7 +7,7 @@
 
 | Tier | 平台 | 后端 | 编译 / CI | 自动化测试 | 本轮真实运行 | 承诺 |
 |---|---|---|---|---|---|---|
-| T1 | Windows 10/11 x86_64 | Win32 + D3D11/WARP + 软件路径 | Windows CI 全 workspace check/clippy/tests | 单元、集成、golden、鲁棒性、shaping、UIA 功能单测 | 未做当前版本真机/GPU/Narrator 验收（NOT VERIFIED） | 参考平台，发布阻断 |
+| T1 | Windows 10/11 x86_64 | Win32 + D3D11/WARP + 软件路径 | Windows CI 全 workspace check/clippy/tests | 单元、集成、golden、鲁棒性、shaping、UIA 功能单测与真实 HWND UIA 冒烟 | 真实 UIA 树/动作冒烟通过；真机/GPU/Narrator 未验收（NOT VERIFIED） | 参考平台，发布阻断 |
 | T2 | Linux x86_64 + X11 | X11 协议 + 可选 EGL/GLES3 + 软件上屏 | Linux CI check/clippy/tests | 单元、特征组合、零 C、wasm 同步检查 | 真实 X11/Orca/多屏未在本轮验证（NOT VERIFIED） | 尽力支持 |
 | Experimental | Linux x86_64 + 原生 Wayland | `xdg-shell` + `wl_shm` + `wl_seat`（可选 feature） | Linux 目标 check/clippy；默认 feature 不引入 | crate 单元测试 + Weston 首帧/seat 冒烟 | 剪贴板、IME、分数缩放、无障碍、多输出未验证（NOT VERIFIED） | 仅实验，不承诺 |
 | T3 | Web / wasm32 | Canvas 2D 或可选 WebGL2 | wasm32 CI 编译 + feature 矩阵 + release bundle 预算 | 宿主端单元测试、导出检查、体积门禁、无头 Chrome dev 冒烟脚本 | 无头 Chrome CPU 2D 与 WebGL2/SwiftShader 启动/首帧通过；真实 GPU/IME/输入/读屏器未验证（NOT VERIFIED） | 演示与触达 |
@@ -42,8 +42,9 @@ XWayland 使用 T2 的 X11 后端；原生 Wayland 是独立的实验性后端�
   `TextEngine`。
 - 已知缺口：`system_theme()` 为快照；`Options::theme_mode(ThemeMode::System)` 可
   opt-in 实时跟随窗口消息（只覆盖内置主题）；完整触摸/笔/Raw Input 未实现。
-  文本 selection/caret 已通过共享 AccessKit 桥映射，但真实 Narrator/UIA 验收未在
-  本轮重跑。
+  文本 selection/caret 已通过共享 AccessKit 桥映射；`scripts/uia-smoke.ps1` 已在
+  当前源码上通过真实 HWND 的 UIA 树与动作冒烟（按钮、复选框、文本框、密码脱敏、
+  滑块），但 Narrator 人工朗读/焦点顺序验收未在本轮重跑。
 
 ## Linux / X11
 
