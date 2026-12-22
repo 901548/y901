@@ -128,7 +128,10 @@ PlatformRuntime
   `Y901_X11_DPI_POLL_MS` 轮询缩放并重建软后端。多输出时使用窗口根坐标选择所在
   活动输出的物理 DPI，未命中或更高优先级缩放来源存在时回退既有策略。真实多屏
   硬件上的跨屏 DPI 切换仍未验证（**NOT VERIFIED**）。
-- 键盘实现基础 keysym/modifier；完整 XKB、死键与 Compose 仍有限。IBus 通过自研
+- 键盘按 keymap → keysym → `Key`/`char` 映射，支持 Shift / AltGr / CapsLock、
+  Unicode 与 legacy keysym、数字键盘及 F1–F24；死键与 `Multi_key` 通过系统
+  Compose 表（`XCOMPOSEFILE`、locale `compose.dir`/`locale.alias` 与有界 include）
+  及内置西欧后备解析，IME 优先于 Compose。完整 XKB group/布局切换仍有限。IBus 通过自研
   raw D-Bus 连接，连接失败降级为 `NoIme` 且不吞普通按键；弹层使用独立 IME 上下文。
 - 剪贴板走 X11 selection；文件拖放仅实现 XDND 接收端 copy。
 - 无障碍走 AT-SPI；主窗口与原生弹层的 root bounds/focus 已接入，弹层 adapter

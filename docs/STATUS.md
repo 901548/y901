@@ -55,8 +55,10 @@
   `SetTextSelection`）；Web 只读 ARIA 镜像不复制选区。`system_theme()` 仍是
   快照；`Options::theme_mode(ThemeMode::System)` 提供 Win32/X11/Web 的 opt-in
   实时系统主题跟随（只覆盖内置主题）。X11 已提供有界 GPU 初始化/提交重试与 CPU
-  保底，但真实驱动恢复仍为 **NOT VERIFIED**；X11 完整 XKB、原生 Wayland 与 macOS
-  后端未实现。Win32 文件对话框与 Toast 通知已完成 COM/WinRT
+  保底，但真实驱动恢复仍为 **NOT VERIFIED**；X11 键盘支持 Shift / AltGr /
+  CapsLock、Unicode 与 legacy keysym、死键/Compose（系统 Compose 表与内置西欧
+  后备）及 IBus 路径，完整 XKB group 切换、原生 Wayland 与 macOS 后端未实现。
+  Win32 文件对话框与 Toast 通知已完成 COM/WinRT
   配置自动化测试，但真实交互/显示未在本轮手工验收（桌面应用 Toast 需注册
   AppUserModelID）。
 

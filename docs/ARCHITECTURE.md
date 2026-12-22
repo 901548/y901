@@ -136,7 +136,7 @@ feature graph、架构白名单、文档链接、版本一致性、打包检查�
 - 完整 deterministic 跨平台 fallback 验收、CFF OTC 与 variable font 验证；
   macOS/原生 Wayland 仍无 locator；系统字体后台热更新与真实设备验收未完成。
 - 实时系统主题监听与完整触摸/笔/Raw Input。
-- X11 完整 XKB、死键/Compose、真实驱动下的 GPU 恢复验收及跨屏 DPI 全面验收。
+- X11 完整 XKB group 切换、真实驱动下的 GPU 恢复验收及跨屏 DPI 全面验收。
 - macOS、原生 Wayland、Android、iOS 后端。
 - 真实设备/屏幕阅读器/浏览器性能与兼容性验收。
 

@@ -8,6 +8,17 @@ guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
 
 ### Added
 
+- **X11 dead keys and Compose input**: X11 key mapping now applies
+  Shift/AltGr/CapsLock from the XKB core keyboard map and decodes Unicode,
+  legacy-script, keypad and F1–F24 keysyms without adding dependencies. Dead
+  keys and `Multi_key` sequences use
+  a bounded parser for the system Compose table (`XCOMPOSEFILE`, locale
+  `compose.dir`/`locale.alias` lookup and guarded includes) with a built-in
+  western fallback. Compose runs after IME filtering and before normal key
+  mapping, commits ordered `RawEvent::Char` events without synthetic
+  `KeyDown`/`KeyUp`, ignores auto-repeat of prefixes, and cancels on focus or
+  keymap changes. Full XKB group switching and real-hardware layout/IME
+  acceptance remain **NOT VERIFIED**.
 - **X11 multi-output runtime DPI selection**: runtime scale refresh now uses the
   main window's root-window origin to select the active XRandR output containing
   it when more than one output is present, preserving environment / XSettings /

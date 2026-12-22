@@ -175,8 +175,10 @@ still a separate manual verification step.
   switching remains a manual acceptance item). Win32 native file dialogs and toast
   notifications are implemented (automated tests cover COM/WinRT setup and
   configuration; real interactive display requires a registered AppUserModelID and
-  remains a manual acceptance item). Full XKB, hardware validation of X11 GPU recovery,
-  CFF OTC and complete color-glyph support remain incomplete. Production font locating is
+  remains a manual acceptance item). X11 dead-key/Compose input is implemented with the
+  system Compose table and a built-in western fallback; full XKB group switching,
+  hardware validation of X11 GPU recovery, CFF OTC and complete color-glyph support remain
+  incomplete. Production font locating is
   into every backend.
 - The API is still 0.x; breaking changes bump the minor version and ship migration notes.
 

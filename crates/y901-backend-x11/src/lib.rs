@@ -27,6 +27,9 @@ mod a11y;
 /// X11 剪贴板（PRIMARY / CLIPBOARD 选择属主）。
 pub mod clipboard;
 #[cfg(unix)]
+/// X11 Compose / dead-key 状态机（私有）。
+mod compose;
+#[cfg(unix)]
 /// X11 连接、请求发送与响应/事件读取。
 pub mod conn;
 /// X11 事件与错误包的解码。
@@ -44,6 +47,8 @@ mod gpu;
 pub mod ime;
 /// keycode → keysym → 平台无关 `Key` 的映射。
 pub mod keys;
+/// 生成的私有 X11 keysym 表（无 C 依赖）。
+mod keys_data;
 #[cfg(unix)]
 /// X11 原生弹层表面（override-redirect，实验性）。
 mod popup_surface;

@@ -222,7 +222,7 @@
 - 系统主题实时跟随是 opt-in：`Options::theme_mode(ThemeMode::System)`；X11 依赖
   1 秒 XSettings 轮询与桌面设置管理器，环境变量 `Y901_SYSTEM_THEME` /
   `GTK_THEME` 会固定主题、不随桌面变化。
-- X11 完整 XKB、真实驱动下的 GPU 恢复验收、原生 Wayland 与 macOS 后端均未完成。
+- X11 完整 XKB group 切换、真实驱动下的 GPU 恢复验收、原生 Wayland 与 macOS 后端均未完成。
 - 所有真实硬件/GPU/输入法/读屏器验收状态见 [PLATFORMS.md](PLATFORMS.md)；本轮未做
   的项目均为 **NOT VERIFIED**。
 

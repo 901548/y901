@@ -169,7 +169,8 @@ RawEvent::Ime { text, composition, epoch }
 - **Linux/X11**：`ime` 模块基于 D-Bus 的 IBus 客户端（独立线程 + 非阻塞
   `try_recv`），失焦/切换 owner 时 reset；IBus 不可用或 D-Bus 不可达时降级为
   `NoIme`，按键原样放行，行为与无 IME 完全一致。真实中文输入法运行验收为
-  **NOT VERIFIED**；完整 XKB/死键/Compose 仍有限。
+  **NOT VERIFIED**；X11 已支持死键/Compose（系统 Compose 表 + 内置西欧后备，
+  IME 仍优先），完整 XKB group 切换与真实布局验收仍未完成。
 - **Web**：隐藏 `input`/`textarea` 承接浏览器 IME，支持 `composition` 与
   `web-editable-mirror` 下的可编辑镜像；真实浏览器 IME 与读屏器验收为
   **NOT VERIFIED**。

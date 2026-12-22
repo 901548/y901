@@ -179,8 +179,9 @@ Web 镜像不复制敏感原生 input 的 `value`，只维护可访问角色、�
 
 生产边界：Win32 原生通知（WinRT Toast，需 AUMID）与文件对话框已实现（真实交互仍为
 手工验收项）；系统主题实时跟随是 `Options::theme_mode(ThemeMode::System)` 的
-opt-in 能力且只覆盖内置主题，完整触摸/笔/Raw Input 尚未实现；X11 完整 XKB、
-死键/Compose 尚未实现，X11 GPU 虽有有界重试但真实驱动恢复未验收；Win32/X11
+opt-in 能力且只覆盖内置主题，完整触摸/笔/Raw Input 尚未实现；X11 已支持
+死键/Compose 序列（系统 Compose 表 + 内置西欧后备），但完整 XKB group 切换尚未
+实现，X11 GPU 虽有有界重试但真实驱动恢复未验收；Win32/X11
 自研引擎已接入字体 locator，但系统字体热更新、完整 deterministic fallback、
 CFF OTC 和完整彩色字形仍未验收。`system_theme()` 仍是快照。
 
@@ -200,6 +201,6 @@ harfbuzz-sys、freetype-sys、skia 等绑定同样禁止。`windows-sys` 等平�
 - 彩色字形支持不完整。
 - 连字符断词、两端对齐和逐脚本穷尽的排版验证未完成。
 - Web 是 T3，真人读屏器、部分剪贴板权限和浏览器弹层仍有限制。
-- 系统主题自动跟随仅覆盖内置主题且需 opt-in；X11 完整 XKB 与真实 GPU 恢复验收、原生
+- 系统主题自动跟随仅覆盖内置主题且需 opt-in；X11 完整 XKB group 切换与真实 GPU 恢复验收、原生
   Wayland 与 macOS 后端未实现；真实平台读屏器验收未完成。
 - API 仍是 0.x。

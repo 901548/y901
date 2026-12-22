@@ -25,6 +25,7 @@ use y901_ui::{
     PopupPointerOwner, Pos, Size, UiTree,
 };
 
+use crate::compose::{ComposeFeed, ComposeState};
 use crate::conn::Connection;
 use crate::encode::{
     encode_change_property, encode_configure_window, encode_create_gc, encode_create_window,
@@ -34,7 +35,7 @@ use crate::gpu::{X11GpuBackend, X11GpuInitError};
 use crate::ime::{ImeClient, KeyOutcome};
 use crate::popup_surface::{NativePopupSurface, NativePopupSurfaceIdentity, PopupInput, PopupPoll};
 
-use crate::keys::{keysym_to_key, modifiers_from_state, Keymap};
+use crate::keys::{is_modifier_keysym, keysym_to_key, modifiers_from_state, Keymap};
 use crate::X11Event;
 
 /// 焦点恢复是异步收口，不在事件热路径阻塞；失败后最多每 100ms 重试一次。
@@ -932,6 +933,10 @@ pub struct X11Window {
     pressed_keys: [bool; 256],
     /// 最近一次**真实** KeyRelease（用于识别 X11 的 release+press 自动重复）。
     last_release: Option<(u8, std::time::Instant)>,
+    /// dead key / `Multi_key` 的待完成序列；每个窗口独立。
+    compose: ComposeState,
+    /// 哪些物理键的 KeyPress 已被 Compose 消费，对应 KeyRelease 必须一并吞掉。
+    compose_pressed: [bool; 256],
     /// **XDND（拖放）原子**（`None` = 服务器不肯 intern，拖放整体关闭）。
     xdnd_atoms: Option<XdndAtoms>,
     /// 当前这次拖放的中间状态（`None` = 没有拖放在进行）。
@@ -2238,6 +2243,8 @@ impl X11Window {
             last_native_popup_ids: Vec::new(),
             pressed_keys: [false; 256],
             last_release: None,
+            compose: ComposeState::new(),
+            compose_pressed: [false; 256],
             xdnd_atoms,
             xdnd_drag: None,
             #[cfg(feature = "a11y")]
@@ -2945,6 +2952,7 @@ impl X11Window {
             // 活动上下文已随表面 Drop。先进入 Unavailable，等下一帧按树 owner
             // 决定恢复主窗口还是重建后的弹层，不能直接把旧事件交给主上下文。
             self.active_ime_target = ImeTarget::Unavailable;
+            self.reset_compose_pending();
             // 表面身份已经失效。即使同一轮 X11 poll 已经把旧上下文的 Commit
             // 放进输出队列，runtime 也必须按新世代把它丢掉。
             self.ime_epoch.advance();
@@ -3049,6 +3057,7 @@ impl X11Window {
             // 所有独立上下文已经 drop；若应用仍持有焦点，恢复主窗口上下文。
             self.set_active_ime_target(ImeTarget::Main);
         }
+        self.reset_compose_pending();
         self.last_native_popup_ids.clear();
         self.popup_cursor_now = CursorShape::Default;
         self.popup_cursor_applied = None;
@@ -3285,9 +3294,9 @@ impl X11Window {
                 epoch: self.ime_epoch.current(),
             });
         }
-        // 外部失焦收不到 KeyRelease，清掉按下位，避免回来后首次按键被误判 repeat。
-        self.pressed_keys.fill(false);
-        self.last_release = None;
+        // 外部失焦收不到 KeyRelease，清掉按下位与 Compose 待定序列，避免
+        // 回来后首次按键被误判 repeat，或死键序列跨窗口泄漏。
+        self.reset_key_input_state();
         self.request_pointer_capture_lost();
         self.dismiss_native_popups = true;
         if let Some(event) = lifecycle_transition(&mut self.active, false) {
@@ -3776,6 +3785,7 @@ impl X11Window {
         if self.ime_focused {
             self.focus_out_active_ime();
         }
+        self.reset_compose_pending();
         self.ime = ime;
         self.ime_focused = false;
         self.last_ime_owner = None;
@@ -3937,6 +3947,9 @@ impl X11Window {
     }
 
     fn reset_ime_target_after_focus_change(&mut self, target: &ImeTarget) {
+        // 控件/窗口焦点变化放弃未完成的 dead key 序列；保留物理键的 release
+        // 抑制状态，避免按住 dead key 时产生没有 KeyDown 的孤立 KeyUp。
+        self.reset_compose_pending();
         self.discard_ime_target_events(target);
         match target {
             ImeTarget::Main => self.ime.reset(),
@@ -3965,6 +3978,7 @@ impl X11Window {
             self.focus_out_active_ime();
         }
         self.active_ime_target = target;
+        self.reset_compose_pending();
         // 新旧 owner 的事件绝不能共享世代，尤其是旧弹层上下文在 Drop 前已经
         // 投递到 channel 的 Commit/Preedit。
         self.ime_epoch.advance();
@@ -4433,6 +4447,7 @@ impl X11Window {
     ///
     /// 失败时保留旧表并记一条诊断；不会 panic，也不让事件循环中断。
     fn reload_keymap(&mut self) {
+        self.reset_compose_pending();
         let info = self.conn.info().clone();
         let count = info
             .max_keycode
@@ -4720,6 +4735,33 @@ impl X11Window {
         };
     }
 
+    /// 真正失焦后收口全部键盘状态。
+    ///
+    /// 外部失焦收不到 KeyRelease，必须同时清掉按下位与 Compose 的释放抑制表，
+    /// 否则回来后第一次按键会被当成 repeat，或被误吞一次 KeyUp。
+    fn reset_key_input_state(&mut self) {
+        self.pressed_keys.fill(false);
+        self.last_release = None;
+        self.compose.reset();
+        self.compose_pressed.fill(false);
+    }
+
+    /// 只取消未完成的 Compose 序列，保留物理按键的 release 抑制状态。
+    ///
+    /// 用于 IME owner 切换、MappingNotify 等“焦点/映射变了但按键可能仍按着”
+    /// 的路径：后续 KeyRelease 仍必须吞掉，不能制造没有 KeyDown 的 KeyUp。
+    fn reset_compose_pending(&mut self) {
+        self.compose.reset();
+    }
+
+    /// IME 消费按键后，取消 Compose 待定序列并收口被抑制的 release。
+    fn note_ime_consumed_key(&mut self, keycode: u8, pressed: bool) {
+        self.compose.reset();
+        if !pressed && std::mem::take(&mut self.compose_pressed[keycode as usize]) {
+            self.note_key_release(keycode);
+        }
+    }
+
     /// 主窗口按键交给主上下文过滤。
     fn filter_ime_key(&mut self, keycode: u8, state: u16, pressed: bool) -> bool {
         self.filter_ime_key_at(None, keycode, state, pressed)
@@ -4748,11 +4790,7 @@ impl X11Window {
         state: u16,
         pressed: bool,
     ) -> bool {
-        let Some(ks) = self.keymap.keysym_for_level(
-            keycode,
-            state & 1 != 0,
-            crate::keys::altgr_from_state(state),
-        ) else {
+        let Some(ks) = self.keymap.keysym_for_state(keycode, state) else {
             return false;
         };
         let keyval = crate::keys::ibus_keyval(ks);
@@ -4795,42 +4833,80 @@ impl X11Window {
         outcome == KeyOutcome::Consumed
     }
 
-    /// 把 keycode/state 映射为框架按键事件。
+    /// 处理一个 keycode/state，并把零到多条框架事件追加到 `out`。
+    ///
+    /// 顺序固定为 **IME → Compose → 普通按键**：poll 已先做 IME 过滤，
+    /// 这里先尝试 dead key / `Multi_key` 序列，未命中才走普通映射。
+    /// Compose 提交的每个 Unicode scalar 是一条 `RawEvent::Char`。
     ///
     /// `allow_fullscreen_escape` 只对主窗口为真；弹层里的 Esc 应交给控件
-    /// （关菜单），不能触发全屏退出。
-    fn map_key_event(
+    /// （关菜单），不能触发全屏退出。Compose 组字中的 Esc 先取消序列并被
+    /// 吞掉，不能顺带退出全屏。
+    fn handle_key_event(
         &mut self,
         pressed: bool,
         keycode: u8,
         state: u16,
         allow_fullscreen_escape: bool,
-    ) -> Option<RawEvent> {
-        let ks = self.keymap.keysym_for_level(
-            keycode,
-            state & 1 != 0,
-            crate::keys::altgr_from_state(state),
-        )?;
-        let key = keysym_to_key(ks)?;
+        out: &mut Vec<RawEvent>,
+    ) {
+        if !pressed && std::mem::take(&mut self.compose_pressed[keycode as usize]) {
+            self.note_key_release(keycode);
+            return;
+        }
+        let Some(ks) = self.keymap.keysym_for_state(keycode, state) else {
+            return;
+        };
         if pressed {
+            // 修饰键不参与序列；组字期间按下/松开 Shift 等既不能取消序列，
+            // 也不能生成普通 KeyDown/KeyUp。
+            if is_modifier_keysym(ks) {
+                return;
+            }
+            if self.compose.is_composing() || self.compose.starts_with(ks) {
+                let repeat = self.note_key_press(keycode);
+                self.compose_pressed[keycode as usize] = true;
+                // 长按重复的 dead key 不能重复喂入前缀（否则第二次按下会把
+                // 已开始的序列当成不匹配而取消）。
+                if !repeat {
+                    match self.compose.feed(ks) {
+                        ComposeFeed::Consumed => {}
+                        ComposeFeed::Commit(text) => {
+                            out.extend(text.chars().map(|c| RawEvent::Char { c }));
+                        }
+                        ComposeFeed::Ignored => {
+                            // starts_with/is_composing 已排除该分支；保留显式
+                            // 处理，避免未来改动时静默吞键。
+                            debug_assert!(false, "Compose feed ignored after acceptance");
+                        }
+                    }
+                }
+                return;
+            }
+            let Some(key) = keysym_to_key(ks) else {
+                return;
+            };
             let repeat = self.note_key_press(keycode);
             // borderless fullscreen 没有标题栏与关闭按钮，必须给用户一条出路。
             // 只在主窗口且全屏下生效；普通窗口/弹层里的 Esc 仍是普通按键。
             if allow_fullscreen_escape && self.fullscreen && key == Key::Escape {
                 self.want_exit_fs.set(true);
-                return None;
+                return;
             }
-            Some(RawEvent::KeyDown {
+            out.push(RawEvent::KeyDown {
                 key,
                 mods: modifiers_from_state(state),
                 repeat,
-            })
+            });
         } else {
+            let Some(key) = keysym_to_key(ks) else {
+                return;
+            };
             self.note_key_release(keycode);
-            Some(RawEvent::KeyUp {
+            out.push(RawEvent::KeyUp {
                 key,
                 mods: modifiers_from_state(state),
-            })
+            });
         }
     }
 
@@ -4890,12 +4966,10 @@ impl X11Window {
                     h: h as u32,
                 }
             }
-            X11Event::Key {
-                pressed,
-                keycode,
-                state,
-                ..
-            } => return self.map_key_event(*pressed, *keycode, *state, true),
+            // 键盘在 poll 中先经 IME，再交给 `handle_key_event`（Compose 可能
+            // 一次提交多个字符，不能压成单个 `Option<RawEvent>`）。这里保留
+            // 显式分支，防止未来误把按键落进通用映射。
+            X11Event::Key { .. } => return None,
             X11Event::Button {
                 pressed,
                 button,
@@ -5758,9 +5832,8 @@ impl EventSource for X11Window {
                                         }
                                         // 失焦期间收不到 KeyRelease（Alt-Tab、
                                         // 原生弹层关闭等），即使只是内部转移，
-                                        // 也要清掉按下位。
-                                        self.pressed_keys.fill(false);
-                                        self.last_release = None;
+                                        // 也要清掉按下位与未完成的 Compose 序列。
+                                        self.reset_key_input_state();
                                         if let Some(event) =
                                             lifecycle_transition(&mut self.active, true)
                                         {
@@ -5803,8 +5876,11 @@ impl EventSource for X11Window {
                         } = e
                         {
                             if self.filter_ime_key(*keycode, *state, *pressed) {
+                                self.note_ime_consumed_key(*keycode, *pressed);
                                 continue;
                             }
+                            self.handle_key_event(*pressed, *keycode, *state, true, &mut out);
+                            continue;
                         }
                         let pointer_meta = match e {
                             X11Event::Button {
@@ -5903,13 +5979,12 @@ impl EventSource for X11Window {
                                             if self.filter_ime_key_for_popup(
                                                 &popup_id, keycode, state, pressed,
                                             ) {
+                                                self.note_ime_consumed_key(keycode, pressed);
                                                 continue;
                                             }
-                                            if let Some(raw) =
-                                                self.map_key_event(pressed, keycode, state, false)
-                                            {
-                                                out.push(raw);
-                                            }
+                                            self.handle_key_event(
+                                                pressed, keycode, state, false, &mut out,
+                                            );
                                         }
                                     }
                                 }
@@ -8978,5 +9053,458 @@ mod pointer_capture_loss_tests {
             Some(&PopupPointerOwner::Main),
             None,
         ));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod compose_key_tests {
+    use super::{CreateArgs, X11Window};
+    use crate::compose::ComposeState;
+    use crate::conn::Connection;
+    use crate::encode::{encode_send_event, synth_key_event};
+    use crate::ime::{ImeClient, ImeEvent, KeyOutcome};
+    use crate::keys::Keymap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use y901_runtime::{EventSource, RawEvent};
+    use y901_ui::{Key, Modifiers, Size};
+
+    const KC_DEAD_ACUTE: u8 = 8;
+    const KC_E: u8 = 9;
+    const KC_X: u8 = 10;
+    const KC_O: u8 = 11;
+    const KC_C: u8 = 12;
+    const KC_ESCAPE: u8 = 13;
+    const KC_SHIFT: u8 = 14;
+    const KC_SPACE: u8 = 15;
+    const KC_MULTI: u8 = 16;
+    const KC_A: u8 = 17;
+    const KC_B: u8 = 18;
+
+    const TEST_COMPOSE: &str = r#"
+<dead_acute> <e> : "é"
+<dead_acute> <E> : "É"
+<dead_acute> <space> : "'"
+<Multi_key> <o> <c> : "©"
+<Multi_key> <a> : "A"
+<Multi_key> <a> <b> : "AB"
+"#;
+
+    fn require_display(test_name: &str) -> Option<String> {
+        match std::env::var("DISPLAY") {
+            Ok(display) if !display.is_empty() => Some(display),
+            _ => {
+                if std::env::var_os("CI").is_some() {
+                    panic!("{test_name} 需要 DISPLAY；CI 必须运行在 Xvfb 下");
+                }
+                eprintln!("[x11-test] 跳过 {test_name}：没有 DISPLAY");
+                None
+            }
+        }
+    }
+
+    fn test_keymap() -> Keymap {
+        let rows: [[u32; 4]; 11] = [
+            [0xFE51, 0xFE51, 0, 0], // dead_acute
+            [0x65, 0x45, 0, 0],     // e / E
+            [0x78, 0x58, 0, 0],     // x / X
+            [0x6F, 0x4F, 0, 0],     // o / O
+            [0x63, 0x43, 0, 0],     // c / C
+            [0xFF1B, 0xFF1B, 0, 0], // Escape
+            [0xFFE1, 0xFFE1, 0, 0], // Shift_L
+            [0x20, 0x20, 0, 0],     // space
+            [0xFF20, 0xFF20, 0, 0], // Multi_key
+            [0x61, 0x41, 0, 0],     // a / A
+            [0x62, 0x42, 0, 0],     // b / B
+        ];
+        let mut keysyms = Vec::with_capacity(rows.len() * 4);
+        for row in rows {
+            keysyms.extend_from_slice(&row);
+        }
+        Keymap {
+            first_keycode: KC_DEAD_ACUTE,
+            keysyms_per_keycode: 4,
+            keysyms,
+        }
+    }
+
+    fn compose_window(display: &str) -> X11Window {
+        let (cell_w, cell_h) = y901_render::cell_metrics_for(15.0);
+        let cell = Size::new(cell_w, cell_h);
+        let engine = y901_render::MyFontEngine::new(crate::test_fonts::latin(), 15.0, cell)
+            .expect("字形引擎");
+        let soft = y901_render::soft::SoftBackend::new(240, 160, Box::new(engine), cell, None)
+            .expect("软光栅器");
+        let mut window = X11Window::create(CreateArgs {
+            display,
+            width: 240,
+            height: 160,
+            title: "compose key test",
+            soft,
+            fullscreen: false,
+        })
+        .expect("建窗");
+        window.keymap = test_keymap();
+        window.compose = ComposeState::from_test_source(TEST_COMPOSE);
+        window.compose_pressed.fill(false);
+        window
+    }
+
+    fn send_key(injector: &mut Connection, wid: u32, keycode: u8, state: u16, pressed: bool) {
+        let event = synth_key_event(wid, keycode, state, 5, 5, pressed);
+        injector
+            .send(&encode_send_event(wid, 0, &event))
+            .expect("发送合成按键");
+    }
+
+    fn tap(injector: &mut Connection, wid: u32, keycode: u8, state: u16) {
+        send_key(injector, wid, keycode, state, true);
+        send_key(injector, wid, keycode, state, false);
+    }
+
+    fn sync_injector(injector: &mut Connection) {
+        injector.flush().expect("flush 合成按键");
+        let errors = injector.sync().expect("同步合成按键");
+        assert!(errors.is_empty(), "合成按键产生 X 错误：{errors:?}");
+    }
+
+    fn drain_window(window: &mut X11Window) {
+        for _ in 0..16 {
+            let batch = window.poll(10);
+            if batch.is_empty() {
+                break;
+            }
+        }
+    }
+
+    fn pump(window: &mut X11Window, duration: Duration) -> Vec<RawEvent> {
+        let deadline = Instant::now() + duration;
+        let mut out = Vec::new();
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = (deadline - now).as_millis().clamp(1, 25) as u32;
+            out.extend(window.poll(remaining));
+        }
+        out
+    }
+
+    fn key_events(events: &[RawEvent]) -> Vec<RawEvent> {
+        events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    RawEvent::Char { .. } | RawEvent::KeyDown { .. } | RawEvent::KeyUp { .. }
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    struct GateIme {
+        consume: Arc<AtomicBool>,
+    }
+
+    impl ImeClient for GateIme {
+        fn available(&self) -> bool {
+            true
+        }
+
+        fn filter_key(
+            &mut self,
+            _keyval: u32,
+            _keycode: u32,
+            _state: u32,
+            _pressed: bool,
+        ) -> KeyOutcome {
+            if self.consume.load(Ordering::SeqCst) {
+                KeyOutcome::Consumed
+            } else {
+                KeyOutcome::Forward
+            }
+        }
+
+        fn set_cursor_location(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) {}
+
+        fn focus_in(&mut self) {}
+
+        fn focus_out(&mut self) {}
+
+        fn take_events(&mut self) -> Vec<ImeEvent> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn compose_dead_acute_e_emits_only_committed_character() {
+        let Some(display) = require_display("compose_dead_acute_e_emits_only_committed_character")
+        else {
+            return;
+        };
+        let mut window = compose_window(&display);
+        let wid = window.wid;
+        let mut injector = Connection::connect(&display).expect("连接注入端");
+        drain_window(&mut window);
+
+        tap(&mut injector, wid, KC_DEAD_ACUTE, 0);
+        tap(&mut injector, wid, KC_E, 0);
+        sync_injector(&mut injector);
+
+        let events = key_events(&pump(&mut window, Duration::from_millis(80)));
+        assert_eq!(
+            events,
+            vec![RawEvent::Char { c: 'é' }],
+            "dead_acute + e 只提交一个字符，且死键/目标键都不产生 KeyDown/KeyUp"
+        );
+        assert!(!window.compose.is_composing());
+        assert!(
+            window.compose_pressed.iter().all(|pressed| !pressed),
+            "释放后 Compose 抑制表必须清空"
+        );
+    }
+
+    #[test]
+    fn compose_shift_selects_uppercase_and_modifier_does_not_cancel() {
+        let Some(display) =
+            require_display("compose_shift_selects_uppercase_and_modifier_does_not_cancel")
+        else {
+            return;
+        };
+        let mut window = compose_window(&display);
+        let wid = window.wid;
+        let mut injector = Connection::connect(&display).expect("连接注入端");
+        drain_window(&mut window);
+
+        tap(&mut injector, wid, KC_DEAD_ACUTE, 0);
+        send_key(&mut injector, wid, KC_SHIFT, 0, true);
+        tap(&mut injector, wid, KC_E, 0x01);
+        send_key(&mut injector, wid, KC_SHIFT, 0x01, false);
+        sync_injector(&mut injector);
+
+        let events = key_events(&pump(&mut window, Duration::from_millis(80)));
+        assert_eq!(events, vec![RawEvent::Char { c: 'É' }]);
+        assert!(!window.compose.is_composing());
+    }
+
+    #[test]
+    fn compose_invalid_key_cancels_and_consumes_then_normal_key_works() {
+        let Some(display) =
+            require_display("compose_invalid_key_cancels_and_consumes_then_normal_key_works")
+        else {
+            return;
+        };
+        let mut window = compose_window(&display);
+        let wid = window.wid;
+        let mut injector = Connection::connect(&display).expect("连接注入端");
+        drain_window(&mut window);
+
+        tap(&mut injector, wid, KC_DEAD_ACUTE, 0);
+        tap(&mut injector, wid, KC_X, 0);
+        sync_injector(&mut injector);
+
+        let events = key_events(&pump(&mut window, Duration::from_millis(80)));
+        assert!(events.is_empty(), "死键序列失配时触发键被吞掉，不产生文本");
+        assert!(!window.compose.is_composing());
+
+        tap(&mut injector, wid, KC_E, 0);
+        sync_injector(&mut injector);
+        let events = key_events(&pump(&mut window, Duration::from_millis(80)));
+        assert_eq!(
+            events,
+            vec![
+                RawEvent::KeyDown {
+                    key: Key::Char('e'),
+                    mods: Modifiers::default(),
+                    repeat: false,
+                },
+                RawEvent::KeyUp {
+                    key: Key::Char('e'),
+                    mods: Modifiers::default(),
+                },
+            ],
+            "序列取消后必须恢复正常映射，不能残留死键状态"
+        );
+    }
+
+    #[test]
+    fn compose_escape_cancels_without_exiting_fullscreen() {
+        let Some(display) = require_display("compose_escape_cancels_without_exiting_fullscreen")
+        else {
+            return;
+        };
+        let mut window = compose_window(&display);
+        let wid = window.wid;
+        let mut injector = Connection::connect(&display).expect("连接注入端");
+        window.fullscreen = true;
+        drain_window(&mut window);
+
+        tap(&mut injector, wid, KC_DEAD_ACUTE, 0);
+        tap(&mut injector, wid, KC_ESCAPE, 0);
+        sync_injector(&mut injector);
+
+        let events = key_events(&pump(&mut window, Duration::from_millis(80)));
+        assert!(events.is_empty(), "组字中的 Escape 取消序列并被吞掉");
+        assert!(!window.compose.is_composing());
+        assert!(
+            !window.want_exit_fs.get(),
+            "组字中的 Escape 不得触发全屏退出"
+        );
+
+        tap(&mut injector, wid, KC_ESCAPE, 0);
+        sync_injector(&mut injector);
+        let _ = pump(&mut window, Duration::from_millis(80));
+        assert!(
+            window.want_exit_fs.get(),
+            "空闲状态下的 Escape 仍保留全屏退出行为"
+        );
+    }
+
+    #[test]
+    fn compose_multi_key_waits_for_longest_prefix_and_commits_multiple_scalars() {
+        let Some(display) = require_display(
+            "compose_multi_key_waits_for_longest_prefix_and_commits_multiple_scalars",
+        ) else {
+            return;
+        };
+        let mut window = compose_window(&display);
+        let wid = window.wid;
+        let mut injector = Connection::connect(&display).expect("连接注入端");
+        drain_window(&mut window);
+
+        tap(&mut injector, wid, KC_MULTI, 0);
+        tap(&mut injector, wid, KC_O, 0);
+        tap(&mut injector, wid, KC_C, 0);
+        sync_injector(&mut injector);
+        let events = key_events(&pump(&mut window, Duration::from_millis(80)));
+        assert_eq!(events, vec![RawEvent::Char { c: '©' }]);
+
+        tap(&mut injector, wid, KC_MULTI, 0);
+        tap(&mut injector, wid, KC_A, 0);
+        sync_injector(&mut injector);
+        let events = key_events(&pump(&mut window, Duration::from_millis(80)));
+        assert!(
+            events.is_empty(),
+            "<Multi_key><a> 是更长序列的前缀时必须继续等待"
+        );
+        assert!(window.compose.is_composing());
+
+        tap(&mut injector, wid, KC_B, 0);
+        sync_injector(&mut injector);
+        let events = key_events(&pump(&mut window, Duration::from_millis(80)));
+        assert_eq!(
+            events,
+            vec![RawEvent::Char { c: 'A' }, RawEvent::Char { c: 'B' }],
+            "多 scalar 结果按顺序拆成连续 Char 事件"
+        );
+        assert!(!window.compose.is_composing());
+    }
+
+    #[test]
+    fn compose_auto_repeat_does_not_duplicate_prefix() {
+        let Some(display) = require_display("compose_auto_repeat_does_not_duplicate_prefix") else {
+            return;
+        };
+        let mut window = compose_window(&display);
+        let wid = window.wid;
+        let mut injector = Connection::connect(&display).expect("连接注入端");
+        drain_window(&mut window);
+
+        send_key(&mut injector, wid, KC_DEAD_ACUTE, 0, true);
+        send_key(&mut injector, wid, KC_DEAD_ACUTE, 0, true);
+        tap(&mut injector, wid, KC_E, 0);
+        send_key(&mut injector, wid, KC_DEAD_ACUTE, 0, false);
+        sync_injector(&mut injector);
+
+        let events = key_events(&pump(&mut window, Duration::from_millis(80)));
+        assert_eq!(
+            events,
+            vec![RawEvent::Char { c: 'é' }],
+            "重复的 dead_acute KeyPress 不得把已开始的前缀再次喂入而取消"
+        );
+    }
+
+    #[test]
+    fn compose_space_uses_dead_key_standalone_result() {
+        let Some(display) = require_display("compose_space_uses_dead_key_standalone_result") else {
+            return;
+        };
+        let mut window = compose_window(&display);
+        let wid = window.wid;
+        let mut injector = Connection::connect(&display).expect("连接注入端");
+        drain_window(&mut window);
+
+        tap(&mut injector, wid, KC_DEAD_ACUTE, 0);
+        tap(&mut injector, wid, KC_SPACE, 0);
+        sync_injector(&mut injector);
+
+        let events = key_events(&pump(&mut window, Duration::from_millis(80)));
+        assert_eq!(events, vec![RawEvent::Char { c: '\'' }]);
+    }
+
+    #[test]
+    fn ime_consumed_key_cancels_pending_compose_and_wins_over_it() {
+        let Some(display) =
+            require_display("ime_consumed_key_cancels_pending_compose_and_wins_over_it")
+        else {
+            return;
+        };
+        let mut window = compose_window(&display);
+        let wid = window.wid;
+        let mut injector = Connection::connect(&display).expect("连接注入端");
+        drain_window(&mut window);
+
+        let consume = Arc::new(AtomicBool::new(false));
+        window.set_ime(Box::new(GateIme {
+            consume: Arc::clone(&consume),
+        }));
+
+        send_key(&mut injector, wid, KC_DEAD_ACUTE, 0, true);
+        sync_injector(&mut injector);
+        let _ = pump(&mut window, Duration::from_millis(80));
+        assert!(window.compose.is_composing());
+        assert!(window.compose_pressed[KC_DEAD_ACUTE as usize]);
+
+        consume.store(true, Ordering::SeqCst);
+        send_key(&mut injector, wid, KC_DEAD_ACUTE, 0, false);
+        sync_injector(&mut injector);
+        let events = key_events(&pump(&mut window, Duration::from_millis(80)));
+        assert!(events.is_empty());
+        assert!(!window.compose.is_composing());
+        assert!(
+            !window.compose_pressed[KC_DEAD_ACUTE as usize],
+            "IME 吞掉释放时也必须清掉 Compose 抑制位"
+        );
+
+        tap(&mut injector, wid, KC_E, 0);
+        sync_injector(&mut injector);
+        let events = key_events(&pump(&mut window, Duration::from_millis(80)));
+        assert!(
+            events.is_empty(),
+            "IME 消费期间按键不得进入 Compose 或普通映射"
+        );
+
+        consume.store(false, Ordering::SeqCst);
+        tap(&mut injector, wid, KC_E, 0);
+        sync_injector(&mut injector);
+        let events = key_events(&pump(&mut window, Duration::from_millis(80)));
+        assert_eq!(
+            events,
+            vec![
+                RawEvent::KeyDown {
+                    key: Key::Char('e'),
+                    mods: Modifiers::default(),
+                    repeat: false,
+                },
+                RawEvent::KeyUp {
+                    key: Key::Char('e'),
+                    mods: Modifiers::default(),
+                },
+            ],
+            "IME 取消后的死键序列不得残留"
+        );
     }
 }
