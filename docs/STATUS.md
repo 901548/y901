@@ -34,7 +34,7 @@
 - **Renderer 与平台**：SoftBackend、共享 GPU 场景录制、D3D11/EGL-GLES3/WebGL2
   上屏、device loss 恢复路径（D3D/Web）、Web release 体积门禁；
   实验性 `y901-backend-wayland`（`xdg-shell` + `wl_shm` + 基础 `wl_seat` +
-  UTF-8 文本剪贴板，opt-in Linux feature）。
+  `wl_pointer.set_cursor` 指针光标与 UTF-8 文本剪贴板，opt-in Linux feature）。
 - **平台系统集成**：Windows 原生文件对话框（打开文件、保存文件、选择目录，
   支持过滤器、多选、默认扩展名与覆盖确认）与 WinRT Toast 系统通知（标题、
   正文与可选 AppUserModelID）；其他平台返回显式不支持。
@@ -68,9 +68,10 @@
   保底，但真实驱动恢复仍为 **NOT VERIFIED**；X11 键盘支持 Shift / AltGr /
   CapsLock、Unicode 与 legacy keysym、死键/Compose（系统 Compose 表与内置西欧
   后备）及 IBus 路径，完整 XKB group 切换与 macOS 后端未实现。
-  原生 Wayland 后端是实验性 opt-in：基础建窗/首帧/seat/双窗口剪贴板已做真实
-  Weston 冒烟，但剪贴板仅限 UTF-8 文本，完整 IME、US 以外键盘布局、分数缩放、
-  无障碍、原生弹层与 GPU 仍未完成。
+  原生 Wayland 后端是实验性 opt-in：基础建窗/首帧/seat/双窗口剪贴板与六形状
+  光标已做真实 Weston 冒烟，但剪贴板仅限 UTF-8 文本，指针光标仅验证内置形状，
+  真实桌面 Xcursor 主题视觉、高 DPI/fractional 渲染与 `wp_cursor_shape_v1` 未验证；
+  完整 IME、US 以外键盘布局、分数缩放、无障碍、原生弹层与 GPU 仍未完成。
   Win32 文件对话框与 Toast 通知已完成 COM/WinRT
   配置自动化测试，但真实交互/显示未在本轮手工验收（桌面应用 Toast 需注册
   AppUserModelID）。
@@ -81,7 +82,7 @@
 |---|---|---|
 | T1 | Windows / Win32 + D3D11 | 参考平台；CI 编译/单测/集成测试；UIA 自动化冒烟通过，真实硬件与 Narrator 未重验 |
 | T2 | Linux / X11 | 尽力支持；CI 编译/单测；真实 X11/Orca 未在本轮重验；Wayland 默认经 XWayland |
-| Experimental | Linux / 原生 Wayland | opt-in；Weston 首帧/seat/双窗口剪贴板冒烟通过；剪贴板仅 UTF-8 文本；IME/键盘布局/无障碍/分数缩放未验证 |
+| Experimental | Linux / 原生 Wayland | opt-in；Weston 首帧/seat/双窗口剪贴板/六形状光标冒烟通过；剪贴板仅 UTF-8 文本；真实桌面光标主题/高 DPI、IME/键盘布局/无障碍/分数缩放未验证 |
 | T3 | Web / wasm32 | 编译/feature 矩阵/release 体积门禁；无头 Chrome CPU 2D、WebGL2/SwiftShader 与 ARIA DOM+AXTree 冒烟通过；真实 GPU/IME/输入/真人读屏器 NOT VERIFIED |
 | 不支持 | macOS | 无后端；设计说明见 `docs/design/`，不承诺 |
 

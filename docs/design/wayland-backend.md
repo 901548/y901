@@ -2,12 +2,14 @@
 
 > 状态：**Experimental / 实验性**。`y901-backend-wayland` 已实现基础原生
 > Wayland 窗口、`wl_shm` 软件上屏、`wl_seat` 指针/键盘、`xdg-shell` 生命周期与
-> `wl_data_device` UTF-8 文本剪贴板，并在真实 Weston compositor 下通过首帧、seat
-> 与双窗口剪贴板冒烟测试。它不是 X11 后端的替代品，也没有达到与 Win32/X11 相同的
-> 支持承诺；默认 Linux 后端仍是 X11。
+> `wl_data_device` UTF-8 文本剪贴板，以及 `wl_pointer.set_cursor` 客户端光标形状
+> （Xcursor 主题解析 + 内置后备）。它在真实 Weston compositor 下通过首帧、seat、
+> 双窗口剪贴板与六形状光标冒烟测试。它不是 X11 后端的替代品，也没有达到与
+> Win32/X11 相同的支持承诺；默认 Linux 后端仍是 X11。
 >
-> **不得**把本文描述为“Wayland 支持已完成”。剪贴板仅覆盖 UTF-8 文本，完整 IME、
-> 分数缩放、真实键盘布局、无障碍、原生弹层与平台服务仍有明确缺口，见 §6。
+> **不得**把本文描述为“Wayland 支持已完成”。剪贴板仅覆盖 UTF-8 文本；光标仅
+> 验证内置形状，真实桌面 Xcursor 主题视觉与高 DPI 渲染、完整 IME、分数缩放、
+> 真实键盘布局、无障碍、原生弹层与平台服务仍有明确缺口，见 §6。
 
 ## 1. 支持等级与启用方式
 
@@ -28,8 +30,9 @@ Wayland 必须显式设置 `Y901_BACKEND=wayland`。
 Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可用。shell 的
 `system_clipboard()` 与窗口后端使用同一选择规则：启用 `wayland` feature 且选择
 原生 Wayland 时，UTF-8 文本剪贴板经当前获得键盘焦点的 Wayland 窗口桥接；文件
-对话框、通知、系统主题与光标等仍以 Win32/X11/Web 路径为主，不会因启用 Wayland
-窗口后端而自动获得。
+对话框、通知与系统主题等仍以 Win32/X11/Web 路径为主，不会因启用 Wayland 窗口
+后端而自动获得。指针光标形状由窗口后端通过客户端侧 `wl_pointer.set_cursor`
+提供（Xcursor 主题搜索 + 六种内置形状），不依赖 X11/XWayland。
 
 ## 2. 架构
 
@@ -57,6 +60,15 @@ Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可�
   compositor 发出 `cancelled`。没有焦点窗口时 fail closed，不伪造 serial。
 - **逻辑/物理像素**：整棵 UI 树按物理像素布局；`wl_pointer` 的逻辑坐标乘以
   当前 scale 后进入 UI。IME 光标矩形反向除以 scale，转换为 surface-local 坐标。
+- **指针光标**：按 `XCURSOR_THEME` / `XCURSOR_SIZE` / `XCURSOR_PATH` /
+  `XDG_DATA_DIRS` / `HOME` 搜索并解析 Xcursor 主题（含 `Inherits` 链、字节/尺寸
+  上限与畸形输入拒绝）；主题缺失时回退到 6 种内置形状（`Default`、`Pointer`、
+  `Text`、`ResizeHorizontal`、`ResizeVertical`、`Grab`）。每个形状缓存独立的
+  `wl_shm` ARGB8888 `wl_surface`，按窗口 scale 选择 `wl_surface.set_buffer_scale`
+  与 surface-local 热点。仅在 `wl_pointer.enter` 记录最新 serial 后才调用
+  `wl_pointer.set_cursor(serial, surface, hotspot_x, hotspot_y)`；leave、失焦或
+  seat 移除会清空 serial 与应用状态，scale 变化时先取消光标再重建表面，窗口销毁
+  前取消光标并销毁缓存表面。没有使用 `wp_cursor_shape_v1`。
 - **唤醒**：`Waker` 通过非阻塞 pipe 唤醒 `poll`，支持 runtime 任务/命令在窗口
   空闲时立即推进。
 
@@ -78,7 +90,7 @@ Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可�
 | 多输出整数缩放 | 取所有 `wl_output` 的最大整数 scale 作后备 | 未做多输出迁移验收 |
 | `wp_presentation` | 仅能力探测；帧节流使用 frame callback | **NOT USED / NOT VERIFIED** |
 | `xdg_popup` 原生弹层 | **否**；应用浮层仍在同一主 surface 内绘制 | — |
-| 光标形状 / `wp_cursor_shape_v1` | **否** | — |
+| 光标形状 / `wp_cursor_shape_v1` | 客户端侧 `wl_pointer.set_cursor`：Xcursor 主题解析 + 6 种内置形状、`wl_shm` 表面、buffer scale 与热点 | Weston X11 后端 + `xdotool` 六区域六形状冒烟通过；真实桌面 Xcursor 主题视觉、高 DPI/fractional 渲染与 `wp_cursor_shape_v1` 未验证 |
 | 触摸 | **否** | — |
 | 无障碍（AT-SPI） | **否**；`a11y` feature 只有依赖占位，未接入与验收 | — |
 | GPU / dmabuf | **否**；只有 CPU `wl_shm` | — |
@@ -101,6 +113,9 @@ Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可�
   协议，不伪造更新。
 - 关闭请求映射为 `RawEvent::Close`；窗口错误通过 `take_forced_close` 与
   `render` 的 `Err` 传播，不 panic。
+- 指针光标在 `after_frame` 按最近指针坐标调用 `tree.cursor_at`；同形状复用缓存
+  表面，新 enter、形状变化或 scale 变化才重新提交 `set_cursor`。单形状表面创建
+  失败只记录一次并保持上一光标，不把窗口置为终止。
 - 键盘 `Enter` / `Key` / `Modifiers` 与指针 `Enter` / `Button` 更新剪贴板桥的最近
   输入 serial；`wl_keyboard.leave` 销毁 selection offer 并使桥失焦，自有
   `wl_data_source` 不随失焦销毁，以便继续应答其他客户端的 `send`。
@@ -110,29 +125,33 @@ Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可�
 
 ## 5. 已执行的运行验证
 
-验证日期：2026-12-22。测试环境：WSL2 Ubuntu 22.04，Weston 9.0.0；独立
+验证日期：2026-12-23。测试环境：WSL2 Ubuntu 22.04，Weston 9.0.0；独立
 `CARGO_TARGET_DIR`（`D:` 盘）。所有结果来自当前工作树，不是历史报告。
 
 | 验证 | 命令要点 | 结果 |
 |---|---|---|
-| crate 单元测试 | `cargo test -p y901-backend-wayland --lib` | 30 passed, 0 failed, 3 ignored |
+| crate 单元测试 | `cargo test -p y901-backend-wayland --lib` | 39 passed, 0 failed, 4 ignored |
 | Weston headless 首帧 | `wayland_smoke_presents_first_frame_and_acknowledges_callback -- --ignored` | 1 passed；320×200 首帧 `Presented`，收到 frame callback；`viewport=true`、`seat=false` |
 | Weston X11 后端 seat | 同上，`wayland_smoke_exposes_pointer_and_keyboard_when_seat_present` | 1 passed；`seat=true pointer=true keyboard=true` |
 | Weston X11 后端剪贴板 | 同上，`wayland_smoke_clipboard_roundtrips_between_focused_windows` | 1 passed；窗口 A 写入，窗口 B 经独立连接读取且内容逐字节一致；B 接管后 A 的 data source 收到 cancelled 并清理 |
+| Weston X11 后端光标 | 同上，`wayland_smoke_applies_pointer_cursor_shapes` | 1 passed；全屏 800×600，`xdotool` 注入六个区域；`Default`/`Pointer`/`Text`/`ResizeHorizontal`/`ResizeVertical`/`Grab` 均经 `wl_pointer.set_cursor` 应用，6 个 24×24 表面与热点精确匹配；`scale=1`、`buffer_scale=1` |
 
 运行脚本思路：为测试进程创建私有 `XDG_RUNTIME_DIR`，以
 `weston --backend=headless-backend.so`（或 `x11-backend.so --use-pixman`）启动
 临时 compositor，等待 socket 后执行 ignored 测试；测试结束杀掉 compositor。
 headless 后端不提供 `wl_seat`，所以 seat 测试必须使用 X11/Wayland 后端或带
 seat 的桌面 compositor。在 Xvfb 下执行
-`xvfb-run -a bash scripts/wayland-smoke.sh` 时，三条 ignored 冒烟测试均通过；
-脚本会依次启动 headless Weston 与 X11 后端 Weston。
+`xvfb-run -a bash scripts/wayland-smoke.sh` 时，四条 ignored 冒烟测试均通过；
+脚本会依次启动 headless Weston 与 X11 后端 Weston。X11 后端冒烟需要
+`xdotool` 注入真实指针位置，CI 会安装 `weston` 与 `xdotool`。
 
-这些验证只覆盖“建窗 + 首帧 + frame callback”、“seat 能力探测”和“两个聚焦
-窗口之间的 UTF-8 文本剪贴板读写与取消清理”，**不覆盖**完整 IME、分数缩放、
-真实键盘布局、触摸、无障碍、弹层 grab、多输出迁移或 GPU。剪贴板验证也不覆盖
-真实桌面应用互操作、`PRIMARY` selection、图像/富文本或系统剪贴板管理器。不得用
-编译通过或上述冒烟测试替代这些验收。
+这些验证只覆盖“建窗 + 首帧 + frame callback”、“seat 能力探测”、“两个聚焦
+窗口之间的 UTF-8 文本剪贴板读写与取消清理”和“六种内置光标形状的应用、表面
+缓存、缓冲尺寸与热点”，**不覆盖**完整 IME、分数缩放、真实键盘布局、触摸、
+无障碍、弹层 grab、多输出迁移或 GPU。剪贴板验证不覆盖真实桌面应用互操作、
+`PRIMARY` selection、图像/富文本或系统剪贴板管理器；光标验证不覆盖真实桌面
+Xcursor 主题视觉、高 DPI/fractional 渲染、`wp_cursor_shape_v1` 或硬件光标平面。
+不得用编译通过或上述冒烟测试替代这些验收。
 
 ## 6. 明确缺口（本轮不扩大范围）
 
@@ -144,8 +163,10 @@ seat 的桌面 compositor。在 Xvfb 下执行
    content purpose/hint 的控件级映射。
 4. **分数缩放**：协议路径已实现但 Weston 9 缺少该协议，未做真实 compositor
    验收；多输出迁移与每-surface scale 未验证。
-5. **平台服务**：文件对话框、通知、系统主题、光标等仍依赖 X11/Win32/Web；
-   原生 Wayland 会话没有等价服务（UTF-8 文本剪贴板除外）。
+5. **平台服务与光标视觉**：文件对话框、通知与系统主题仍依赖 X11/Win32/Web；
+   原生 Wayland 会话没有等价服务。指针光标已由客户端侧 Xcursor 主题/内置后备
+   实现，但真实桌面主题视觉、高 DPI/fractional 渲染与 `wp_cursor_shape_v1`
+   尚未验收。
 6. **无障碍**：AT-SPI 未接入；`a11y` feature 不构成 Wayland 无障碍支持。
 7. **原生弹层**：没有 `xdg_popup`；浮层在主 surface 内绘制，与 X11 原生弹层
    语义不同。
@@ -171,7 +192,7 @@ seat 的桌面 compositor。在 Xvfb 下执行
 Linux/WSL 上可执行：
 
 ```bash
-export CARGO_TARGET_DIR=/mnt/d/901548-targets/y901-wayland-clipboard
+export CARGO_TARGET_DIR=/mnt/d/901548-targets/y901-wayland-cursor
 cargo test --locked -p y901-backend-wayland --lib
 ```
 
@@ -179,14 +200,15 @@ cargo test --locked -p y901-backend-wayland --lib
 自带脚本会依次启动 headless Weston 与（存在 `DISPLAY` 时）X11 后端 Weston：
 
 ```bash
-CARGO_TARGET_DIR=/mnt/d/901548-targets/y901-wayland-clipboard \
+CARGO_TARGET_DIR=/mnt/d/901548-targets/y901-wayland-cursor \
   bash scripts/wayland-smoke.sh
 ```
 
 脚本为每次运行创建私有 `XDG_RUNTIME_DIR` 与唯一 socket，不会连接用户正在使用
 的 compositor。headless 模式验证首帧；X11 模式验证 `wl_seat` 的 pointer/keyboard
-能力与双窗口剪贴板往返。没有 `DISPLAY` 时脚本明确跳过 seat 与剪贴板测试；此时
-只能标记 **NOT VERIFIED**，不能写成通过。CI 在 Xvfb 下执行同一脚本。
+能力、双窗口剪贴板往返与六种光标形状。脚本需要 `weston` 与 `xdotool`；没有
+`DISPLAY` 时明确跳过 seat、剪贴板与光标测试，此时只能标记 **NOT VERIFIED**，
+不能写成通过。CI 在 Xvfb 下执行同一脚本。
 
 ## 9. 相关文档
 

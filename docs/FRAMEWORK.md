@@ -28,7 +28,7 @@ Y901 是 retained-mode、跨平台、纯 Rust GUI 框架，目标是在不引入
 | `y901-runtime` | `Host`、运行时、窗口会话、帧和字体契约 |
 | `y901-backend-win32` | Win32、D3D11、IME、DPI |
 | `y901-backend-x11` | X11、可选 EGL/GLES3、软件上屏 |
-| `y901-backend-wayland` | 实验性原生 Wayland（`xdg-shell` + `wl_shm` + `wl_seat` + UTF-8 文本剪贴板；opt-in） |
+| `y901-backend-wayland` | 实验性原生 Wayland（`xdg-shell` + `wl_shm` + `wl_seat` + `wl_pointer.set_cursor` 指针光标 + UTF-8 文本剪贴板；opt-in） |
 | `y901-backend-web` | wasm32、Canvas 2D、可选 WebGL2 |
 | `y901-shell` | 平台选择、运行时组合和系统集成适配 |
 | `y901-extras` | 可选的子系统扩展，当前包括终端 |
@@ -207,5 +207,6 @@ harfbuzz-sys、freetype-sys、skia 等绑定同样禁止。`windows-sys` 等平�
 - Web 是 T3，真人读屏器、部分剪贴板权限和浏览器弹层仍有限制。
 - 系统主题自动跟随仅覆盖内置主题且需 opt-in；X11 完整 XKB group 切换与真实 GPU
   恢复验收未完成；原生 Wayland 实验性后端的剪贴板仅支持 UTF-8 文本，键盘布局、
-  完整 IME、无障碍等仍有缺口，macOS 后端未实现；真实平台读屏器验收未完成。
+  完整 IME、无障碍等仍有缺口，客户端指针光标仅完成 Xcursor 主题/六种内置形状路径
+  且真实桌面主题视觉与高 DPI 未验证，macOS 后端未实现；真实平台读屏器验收未完成。
 - API 仍是 0.x。

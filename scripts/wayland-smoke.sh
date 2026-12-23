@@ -3,8 +3,9 @@
 #
 # Usage: bash scripts/wayland-smoke.sh
 #
-# Requirements: weston and cargo on PATH. The seat and clipboard tests
-# additionally require a usable DISPLAY (CI uses Xvfb; WSL users can use WSLg).
+# Requirements: weston, cargo and xdotool on PATH. The seat, clipboard and cursor
+# tests additionally require a usable DISPLAY (CI uses Xvfb; WSL users can use
+# WSLg).
 # The script never touches a user's real compositor: each backend runs with a
 # private XDG_RUNTIME_DIR and a unique socket, and the temporary compositor is
 # killed on exit.
@@ -15,6 +16,11 @@ manifest="$root/Cargo.toml"
 
 if ! command -v weston >/dev/null 2>&1; then
   echo "[wayland-smoke] weston not found; install weston to run runtime smoke tests" >&2
+  exit 1
+fi
+
+if ! command -v xdotool >/dev/null 2>&1; then
+  echo "[wayland-smoke] xdotool not found; install xdotool to run cursor smoke tests" >&2
   exit 1
 fi
 
@@ -97,6 +103,9 @@ if [ -n "${DISPLAY:-}" ]; then
   run_with_weston clipboard \
     wayland_smoke_clipboard_roundtrips_between_focused_windows \
     --backend=x11-backend.so --use-pixman
+  run_with_weston cursor \
+    wayland_smoke_applies_pointer_cursor_shapes \
+    --backend=x11-backend.so --use-pixman
 else
-  echo "[wayland-smoke] DISPLAY is not set; skipping seat and clipboard smoke tests" >&2
+  echo "[wayland-smoke] DISPLAY is not set; skipping seat, clipboard and cursor smoke tests" >&2
 fi

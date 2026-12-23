@@ -32,8 +32,9 @@ use y901_render::MyFontEngine;
 use y901_runtime::window::{RenderOutcome, WindowBackend};
 use y901_runtime::{Host, Options, RawEvent, Waker, WindowAttributes, WindowEvent};
 use y901_ui::theme::Theme;
-use y901_ui::{Modifiers, MouseButton, Size, UiTree};
+use y901_ui::{Cursor, Modifiers, MouseButton, Pos, Size, UiTree};
 
+use crate::cursor::{self, CursorTheme};
 use crate::keymap;
 use crate::shm::ShmBuffer;
 
@@ -55,6 +56,7 @@ pub(crate) struct WaylandCapabilities {
     pub(crate) maximized: bool,
     pub(crate) keymap_bytes: usize,
     pub(crate) clipboard_mime_types: usize,
+    pub(crate) cursor_shape: Option<Cursor>,
     pub(crate) frames_acknowledged: u64,
     pub(crate) configure_acks: u64,
 }
@@ -101,6 +103,9 @@ struct State {
     pointer: Option<WlPointer>,
     keyboard: Option<WlKeyboard>,
     pointer_focus: bool,
+    pointer_enter_serial: Option<u32>,
+    cursor_applied: Option<Cursor>,
+    cursor_error_shape: Option<Cursor>,
     keyboard_focus: bool,
     last_pointer: Option<(f32, f32)>,
     mods: Modifiers,
@@ -149,6 +154,9 @@ impl State {
             pointer: None,
             keyboard: None,
             pointer_focus: false,
+            pointer_enter_serial: None,
+            cursor_applied: None,
+            cursor_error_shape: None,
             keyboard_focus: false,
             last_pointer: None,
             mods: Modifiers::default(),
@@ -190,6 +198,7 @@ impl State {
 
 /// 当前线程的 Wayland 连接与所有协议对象。
 struct ProtocolObjects {
+    compositor: WlCompositor,
     shm: WlShm,
     xdg_wm_base: XdgWmBase,
     seat: Option<WlSeat>,
@@ -204,6 +213,13 @@ struct ProtocolObjects {
     toplevel: XdgToplevel,
     viewport: Option<WpViewport>,
     fractional: Option<WpFractionalScaleV1>,
+}
+
+struct CursorSurface {
+    surface: WlSurface,
+    buffer: ShmBuffer,
+    hotspot_x: i32,
+    hotspot_y: i32,
 }
 
 /// 跨线程唤醒：向 pipe 写一个字节，使 `poll` 立即返回。
@@ -291,6 +307,9 @@ pub(crate) struct WaylandWindow {
     /// 避免在 compositor 读取共享内存时 munmap 造成 use-after-free。
     retired_buffers: Vec<ShmBuffer>,
     next_buffer: usize,
+    cursor_theme: CursorTheme,
+    cursor_surfaces: [Option<CursorSurface>; cursor::CURSOR_SHAPE_COUNT],
+    cursor_scale: u32,
 }
 
 const MAX_SURFACE_DIM: u32 = 16384;
@@ -545,6 +564,7 @@ impl WaylandWindow {
             conn,
             state,
             objects: ProtocolObjects {
+                compositor,
                 shm,
                 xdg_wm_base,
                 seat,
@@ -582,6 +602,9 @@ impl WaylandWindow {
             buffers: [None, None],
             retired_buffers: Vec::new(),
             next_buffer: 0,
+            cursor_theme: CursorTheme::from_env(),
+            cursor_surfaces: std::array::from_fn(|_| None),
+            cursor_scale: cursor::cursor_scale(scale),
         };
         eprintln!(
             "[y901] Wayland 后端就绪：逻辑 {}x{} 物理 {}x{} scale={:.2} buffer_scale={} viewport={} seat={} pointer={} keyboard={} text_input={} data_device={}",
@@ -620,6 +643,7 @@ impl WaylandWindow {
         caps.clipboard_mime_types = self.state.selection_mimes.len();
         caps.frames_acknowledged = self.state.frame_acknowledged;
         caps.configure_acks = self.state.configure_ack_count;
+        caps.cursor_shape = self.state.cursor_applied;
         caps
     }
 
@@ -995,6 +1019,123 @@ impl WaylandWindow {
             current.next_at = next;
         }
     }
+    fn destroy_cursor_surfaces(&mut self) {
+        for slot in &mut self.cursor_surfaces {
+            if let Some(mut cursor) = slot.take() {
+                cursor.surface.destroy(&mut self.conn);
+                cursor.buffer.destroy(&mut self.conn);
+            }
+        }
+    }
+
+    fn sync_cursor_scale(&mut self) {
+        let target_scale = cursor::cursor_scale(self.scale);
+        if self.cursor_scale == target_scale {
+            return;
+        }
+        if self.state.pointer_focus {
+            if let (Some(pointer), Some(serial)) =
+                (self.state.pointer, self.state.pointer_enter_serial)
+            {
+                pointer.set_cursor(&mut self.conn, serial, None, 0, 0);
+            }
+        }
+        self.destroy_cursor_surfaces();
+        self.cursor_scale = target_scale;
+        self.state.cursor_applied = None;
+        self.state.cursor_error_shape = None;
+    }
+
+    fn create_cursor_surface(
+        &mut self,
+        image: &cursor::CursorImage,
+        params: cursor::CursorSurfaceParams,
+    ) -> Result<CursorSurface, String> {
+        let surface = self.objects.compositor.create_surface(&mut self.conn);
+        let mut buffer =
+            match ShmBuffer::new(&mut self.conn, &self.objects.shm, image.width, image.height) {
+                Ok(buffer) => buffer,
+                Err(error) => {
+                    surface.destroy(&mut self.conn);
+                    return Err(error);
+                }
+            };
+        if let Err(error) = buffer.copy_from(&image.pixels) {
+            buffer.destroy(&mut self.conn);
+            surface.destroy(&mut self.conn);
+            return Err(error);
+        }
+        surface.set_buffer_scale(&mut self.conn, params.buffer_scale);
+        surface.attach(&mut self.conn, buffer.wl_buffer(), 0, 0);
+        surface.damage_buffer(
+            &mut self.conn,
+            0,
+            0,
+            image.width.min(i32::MAX as u32) as i32,
+            image.height.min(i32::MAX as u32) as i32,
+        );
+        surface.commit(&mut self.conn);
+        Ok(CursorSurface {
+            surface,
+            buffer,
+            hotspot_x: params.hotspot_x,
+            hotspot_y: params.hotspot_y,
+        })
+    }
+
+    fn apply_cursor(&mut self, tree: &mut UiTree) {
+        if self.terminated {
+            return;
+        }
+        self.sync_cursor_scale();
+        if !self.state.pointer_focus {
+            return;
+        }
+        let (Some(pointer), Some(serial), Some((x, y))) = (
+            self.state.pointer,
+            self.state.pointer_enter_serial,
+            self.state.last_pointer,
+        ) else {
+            return;
+        };
+        let shape = tree.cursor_at(Pos::new(x, y));
+        let index = cursor::cursor_index(shape);
+        if self.state.cursor_error_shape == Some(shape) {
+            return;
+        }
+        if self.state.cursor_applied == Some(shape) && self.cursor_surfaces[index].is_some() {
+            return;
+        }
+        if self.cursor_surfaces[index].is_none() {
+            let logical_size = self.cursor_theme.logical_size();
+            let requested_size = logical_size.saturating_mul(self.cursor_scale);
+            let image = self.cursor_theme.image(shape, requested_size).clone();
+            let params = cursor::cursor_surface_params(&image, logical_size, self.cursor_scale);
+            match self.create_cursor_surface(&image, params) {
+                Ok(surface) => self.cursor_surfaces[index] = Some(surface),
+                Err(error) => {
+                    eprintln!(
+                        "[y901] Wayland 创建 {shape:?} 光标表面失败，保持上一个光标：{error}"
+                    );
+                    self.state.cursor_error_shape = Some(shape);
+                    return;
+                }
+            }
+        }
+        let Some(surface) = self.cursor_surfaces[index].as_ref() else {
+            return;
+        };
+        let (cursor_surface, hotspot_x, hotspot_y) =
+            (surface.surface, surface.hotspot_x, surface.hotspot_y);
+        pointer.set_cursor(
+            &mut self.conn,
+            serial,
+            Some(cursor_surface),
+            hotspot_x,
+            hotspot_y,
+        );
+        self.state.cursor_applied = Some(shape);
+    }
 }
 
 impl WindowBackend for WaylandWindow {
@@ -1249,6 +1390,7 @@ impl WindowBackend for WaylandWindow {
                 }
             }
         }
+        self.apply_cursor(tree);
         let _ = self.flush();
     }
 }
@@ -1291,6 +1433,14 @@ impl Drop for WaylandWindow {
             offer.destroy(&mut self.conn);
         }
         self.destroy_clipboard_sources();
+        if self.state.pointer_focus {
+            if let (Some(pointer), Some(serial)) =
+                (self.state.pointer, self.state.pointer_enter_serial)
+            {
+                pointer.set_cursor(&mut self.conn, serial, None, 0, 0);
+            }
+        }
+        self.destroy_cursor_surfaces();
 
         if let Some(viewport) = self.objects.viewport.take() {
             viewport.destroy(&mut self.conn);
@@ -1416,6 +1566,9 @@ fn seat_callback(ctx: EventCtx<State, WlSeat>) {
                     handle.release(ctx.conn);
                 }
                 ctx.state.pointer_focus = false;
+                ctx.state.pointer_enter_serial = None;
+                ctx.state.cursor_applied = None;
+                ctx.state.cursor_error_shape = None;
                 ctx.state.last_pointer = None;
             }
         }
@@ -1464,6 +1617,9 @@ fn pointer_callback(ctx: EventCtx<State, WlPointer>) {
                 bridge.update_serial(serial);
             }
             ctx.state.pointer_focus = true;
+            ctx.state.pointer_enter_serial = Some(serial);
+            ctx.state.cursor_applied = None;
+            ctx.state.cursor_error_shape = None;
             let x = surface_x.as_f32() * scale;
             let y = surface_y.as_f32() * scale;
             ctx.state.last_pointer = Some((x, y));
@@ -1471,6 +1627,9 @@ fn pointer_callback(ctx: EventCtx<State, WlPointer>) {
         }
         wl_pointer::Event::Leave(_) => {
             ctx.state.pointer_focus = false;
+            ctx.state.pointer_enter_serial = None;
+            ctx.state.cursor_applied = None;
+            ctx.state.cursor_error_shape = None;
         }
         wl_pointer::Event::Motion(wl_pointer::MotionArgs {
             surface_x,
@@ -1947,7 +2106,180 @@ fn build_soft(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use y901_ui::Flex;
+    use std::process::Command as ProcessCommand;
+
+    use y901_ui::layout::LayoutCache;
+    use y901_ui::{Command, Constraints, Flex, Rect, RenderCtx, TextMetrics, Widget};
+
+    struct NoopHost;
+
+    impl Host for NoopHost {
+        fn idle(&mut self, _tree: &mut UiTree) {}
+
+        fn command(&mut self, _tree: &mut UiTree, _cmd: Command) -> bool {
+            false
+        }
+    }
+
+    struct CursorGrid {
+        id: &'static str,
+        rect: Rect,
+    }
+
+    impl CursorGrid {
+        fn new(id: &'static str) -> Self {
+            Self {
+                id,
+                rect: Rect::ZERO,
+            }
+        }
+    }
+
+    impl Widget for CursorGrid {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.max
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn cursor_at(&self, pos: Pos) -> Cursor {
+            let column = (((pos.x - self.rect.x) / (self.rect.w / 3.0).max(1.0)) as usize).min(2);
+            let row = usize::from(pos.y >= self.rect.y + self.rect.h * 0.5);
+            match (row, column) {
+                (0, 0) => Cursor::Default,
+                (0, 1) => Cursor::Pointer,
+                (0, 2) => Cursor::Text,
+                (1, 0) => Cursor::ResizeHorizontal,
+                (1, 1) => Cursor::ResizeVertical,
+                _ => Cursor::Grab,
+            }
+        }
+    }
+
+    fn xdotool(args: &[&str]) -> String {
+        let output = ProcessCommand::new("xdotool")
+            .args(args)
+            .output()
+            .unwrap_or_else(|error| panic!("真实 Wayland 光标冒烟需要 xdotool：{error}"));
+        assert!(
+            output.status.success(),
+            "xdotool {:?} 失败：{}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn weston_x11_window() -> (String, u32, u32) {
+        let ids = xdotool(&["search", "--onlyvisible", "--class", "Weston Compositor"]);
+        let id = ids
+            .lines()
+            .next()
+            .expect("未找到 Weston 的 X11 后端窗口")
+            .to_string();
+        let geometry = xdotool(&["getwindowgeometry", "--shell", &id]);
+        let mut width = None;
+        let mut height = None;
+        for line in geometry.lines() {
+            if let Some(value) = line.strip_prefix("WIDTH=") {
+                width = value.trim().parse::<u32>().ok();
+            }
+            if let Some(value) = line.strip_prefix("HEIGHT=") {
+                height = value.trim().parse::<u32>().ok();
+            }
+        }
+        (
+            id,
+            width.expect("xdotool 未返回 Weston 窗口宽度"),
+            height.expect("xdotool 未返回 Weston 窗口高度"),
+        )
+    }
+
+    fn cursor_base_hotspot(cursor: Cursor) -> (i32, i32) {
+        match cursor {
+            Cursor::Default => (2, 2),
+            Cursor::Pointer => (11, 2),
+            Cursor::Text | Cursor::ResizeHorizontal | Cursor::ResizeVertical | Cursor::Grab => {
+                (12, 12)
+            }
+        }
+    }
+
+    fn wait_for_cursor_shape(window: &mut WaylandWindow, tree: &mut UiTree, expected: Cursor) {
+        let mut host = NoopHost;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let _ = window.wait_events(20);
+            assert!(
+                !window.take_forced_close(),
+                "等待 {expected:?} 光标时窗口被强制关闭：{:?}",
+                window.capabilities()
+            );
+            window.after_frame(tree, &mut host);
+            if window.state.pointer_focus
+                && window.state.cursor_applied == Some(expected)
+                && window.cursor_surfaces[cursor::cursor_index(expected)].is_some()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "4 秒内未应用 {expected:?} 光标：caps={:?} last={:?} applied={:?}",
+                window.capabilities(),
+                window.state.last_pointer,
+                window.state.cursor_applied
+            );
+        }
+        let caps = window.capabilities();
+        assert_eq!(caps.cursor_shape, Some(expected));
+        let surface = window.cursor_surfaces[cursor::cursor_index(expected)]
+            .as_ref()
+            .expect("已应用光标必须保留对应表面");
+        let target_size = 24u32 * window.cursor_scale;
+        assert!(target_size <= 256, "Xvfb 冒烟不应进入 256px 上限");
+        assert_eq!(
+            (surface.buffer.width, surface.buffer.height),
+            (target_size, target_size)
+        );
+        assert_eq!(
+            (surface.hotspot_x, surface.hotspot_y),
+            cursor_base_hotspot(expected)
+        );
+    }
+
+    fn wait_for_frame_ack(window: &mut WaylandWindow) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && window.capabilities().frames_acknowledged == 0 {
+            let _ = window.wait_events(20);
+            assert!(
+                !window.take_forced_close(),
+                "等待首帧回调时窗口被强制关闭：{:?}",
+                window.capabilities()
+            );
+        }
+        assert!(
+            window.capabilities().frames_acknowledged >= 1,
+            "3 秒内未收到首帧 frame callback：{:?}",
+            window.capabilities()
+        );
+    }
 
     fn present_first_frame(window: &mut WaylandWindow, title: &str) {
         let mut tree = UiTree::new(Box::new(Flex::column(title)));
@@ -2275,6 +2607,63 @@ mod tests {
             crate::clipboard_get_text(),
             Ok(replacement.to_string()),
             "焦点仍在窗口 B，应读取其本地新 selection"
+        );
+    }
+
+    /// 真实 compositor 冒烟：全屏窗口按区域切换六种内置光标，
+    /// 通过 xdotool 注入 X11 指针位置并确认 `wl_pointer.set_cursor` 生效。
+    #[test]
+    #[ignore = "需要带 wl_seat 的 compositor 与 xdotool；用 scripts/wayland-smoke.sh 运行"]
+    fn wayland_smoke_applies_pointer_cursor_shapes() {
+        let options = Options::new("Y901 Wayland cursor smoke", 800, 600).fullscreen(true);
+        let mut window = WaylandWindow::create(&options).expect("创建 Wayland 窗口失败");
+        assert!(
+            window.capabilities().pointer,
+            "compositor 未暴露 wl_pointer：{:?}",
+            window.capabilities()
+        );
+        window.cursor_theme = CursorTheme::with_config(Vec::new(), "default", 24);
+        window.state.cursor_applied = None;
+        window.state.cursor_error_shape = None;
+
+        let mut tree = UiTree::new(Box::new(CursorGrid::new("cursor-grid")));
+        let (width, height) = window.viewport();
+        tree.layout(Size::new(width as f32, height as f32), window.soft_mut());
+        tree.invalidate_all();
+        assert_eq!(
+            window.render(&mut tree).expect("全屏首帧渲染失败"),
+            RenderOutcome::Presented
+        );
+        wait_for_frame_ack(&mut window);
+
+        let (window_id, x11_width, x11_height) = weston_x11_window();
+        assert!(
+            x11_width >= 300 && x11_height >= 200,
+            "Weston X11 窗口过小：{x11_width}x{x11_height}"
+        );
+        let columns = [x11_width / 6, x11_width / 2, x11_width - x11_width / 6];
+        let rows = [x11_height / 4, x11_height - x11_height / 4];
+        let cases = [
+            (columns[0], rows[0], Cursor::Default),
+            (columns[1], rows[0], Cursor::Pointer),
+            (columns[2], rows[0], Cursor::Text),
+            (columns[0], rows[1], Cursor::ResizeHorizontal),
+            (columns[1], rows[1], Cursor::ResizeVertical),
+            (columns[2], rows[1], Cursor::Grab),
+        ];
+        for (x, y, expected) in cases {
+            let x = x.to_string();
+            let y = y.to_string();
+            xdotool(&["mousemove", "--sync", "--window", &window_id, &x, &y]);
+            wait_for_cursor_shape(&mut window, &mut tree, expected);
+        }
+        assert_eq!(
+            window
+                .cursor_surfaces
+                .iter()
+                .filter(|slot| slot.is_some())
+                .count(),
+            6
         );
     }
 }

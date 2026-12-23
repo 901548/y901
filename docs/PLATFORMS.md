@@ -9,7 +9,7 @@
 |---|---|---|---|---|---|---|
 | T1 | Windows 10/11 x86_64 | Win32 + D3D11/WARP + 软件路径 | Windows CI 全 workspace check/clippy/tests | 单元、集成、golden、鲁棒性、shaping、UIA 功能单测与真实 HWND UIA 冒烟 | 真实 UIA 树/动作冒烟通过；真机/GPU/Narrator 未验收（NOT VERIFIED） | 参考平台，发布阻断 |
 | T2 | Linux x86_64 + X11 | X11 协议 + 可选 EGL/GLES3 + 软件上屏 | Linux CI check/clippy/tests | 单元、特征组合、零 C、wasm 同步检查、私有总线 AT-SPI 树/动作冒烟 | Xvfb/AT-SPI 自动化冒烟通过；真实桌面/Orca/多屏未验证（NOT VERIFIED） | 尽力支持 |
-| Experimental | Linux x86_64 + 原生 Wayland | `xdg-shell` + `wl_shm` + `wl_seat` + UTF-8 文本剪贴板（可选 feature） | Linux 目标 check/clippy；默认 feature 不引入 | crate 单元测试 + Weston 首帧/seat/双窗口剪贴板冒烟 | 剪贴板仅 UTF-8 文本；完整 IME、非 US 键盘布局、分数缩放、无障碍、多输出未验证（NOT VERIFIED） | 仅实验，不承诺 |
+| Experimental | Linux x86_64 + 原生 Wayland | `xdg-shell` + `wl_shm` + `wl_seat` + `wl_pointer.set_cursor`（Xcursor 主题 + 6 内置形状）+ UTF-8 文本剪贴板（可选 feature） | Linux 目标 check/clippy；默认 feature 不引入 | crate 单元测试 + Weston 首帧/seat/双窗口剪贴板/六形状光标冒烟 | 剪贴板仅 UTF-8 文本；真实桌面 Xcursor 主题视觉、高 DPI/fractional 光标渲染与 `wp_cursor_shape_v1` 未验证；完整 IME、非 US 键盘布局、分数缩放、无障碍、多输出未验证（NOT VERIFIED） | 仅实验，不承诺 |
 | T3 | Web / wasm32 | Canvas 2D 或可选 WebGL2 | wasm32 CI 编译 + feature 矩阵 + release bundle 预算 | 宿主端单元测试、导出检查、体积门禁、无头 Chrome dev 冒烟脚本 | 无头 Chrome CPU 2D 与 WebGL2/SwiftShader 启动/首帧通过；真实 GPU/IME/输入/读屏器未验证（NOT VERIFIED） | 演示与触达 |
 | 不支持 | macOS | 无后端 | 不编译 | 无 | 未实现 | 不承诺（见设计说明） |
 | 不支持 | Android / iOS | 无后端 | 不编译 | 无 | 未实现 | 不承诺 |
@@ -83,15 +83,18 @@ XWayland 使用 T2 的 X11 后端；原生 Wayland 是独立的实验性后端�
 - 已实现：`xdg-shell` 顶层生命周期、`wl_shm` CPU 上屏、`wl_seat` 指针/键盘基础
   事件、客户端按键重复、`wp_viewporter`、机会式 `wp_fractional_scale_v1` /
   `zwp_text_input_v3` / `wl_data_device` UTF-8 文本剪贴板（路由到当前焦点窗口）与
-  文件拖放（URI 接收）。
+  文件拖放（URI 接收），以及客户端侧 `wl_pointer.set_cursor` 指针光标（Xcursor 主题
+  搜索 + 六种内置形状、`wl_shm` 表面、buffer scale 与热点）。
 - 真实运行验证：Weston 9 headless 首帧与 frame callback；Weston X11 后端
   `seat=true pointer=true keyboard=true`；双窗口跨连接 UTF-8 文本剪贴板往返与
-  `wl_data_source` cancelled 清理。三项都由当前工作树的 ignored 测试在临时
-  compositor 下执行，不依赖系统已安装输入法或桌面。
+  `wl_data_source` cancelled 清理；`xdotool` 注入六区域验证六种内置光标形状的
+  24×24 表面与热点。四项都由当前工作树的 ignored 测试在临时 compositor 下执行，
+  不依赖系统已安装输入法或桌面。
 - 明确缺口：键盘布局固定 US、无 Dead keys/Compose/XKB group；剪贴板仅支持 UTF-8
   文本，不处理图像/富文本/PRIMARY，真实桌面应用与输入法互操作未验收；IME 无真实
-  输入法验收；分数缩放与多输出迁移未验证；无 `xdg_popup`、光标形状、触摸、
-  AT-SPI、GPU/dmabuf；平台文件对话框/通知仍为 X11/Win32/Web 路径。详见
+  输入法验收；分数缩放与多输出迁移未验证；真实桌面 Xcursor 主题视觉、高 DPI/
+  fractional 光标渲染与 `wp_cursor_shape_v1` 未验证；无 `xdg_popup`、触摸、AT-SPI、
+  GPU/dmabuf；平台文件对话框/通知仍为 X11/Win32/Web 路径。详见
   [design/wayland-backend.md](design/wayland-backend.md)。
 
 ## Web / wasm32

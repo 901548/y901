@@ -164,7 +164,7 @@ jobs:
       - name: Wayland compositor smoke tests
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends weston
+          sudo apt-get install -y --no-install-recommends weston xdotool
           bash scripts/wayland-smoke.sh
       - name: Integration and robustness tests
         run: |

@@ -16,15 +16,18 @@ guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
   repeat, basic `zwp_text_input_v3` preedit/commit, and receive-side
   `wl_data_device` URI-list handling, plus UTF-8 text clipboard selection routed
   to the keyboard-focused window with bounded pipe reads and source cancellation
-  cleanup. `Y901_BACKEND=wayland` selects it explicitly; auto-selection only
+  cleanup, and client-side `wl_pointer.set_cursor` pointer cursors with Xcursor
+  theme parsing plus six deterministic built-in shapes, buffer scale and hotspot
+  caching. `Y901_BACKEND=wayland` selects it explicitly; auto-selection only
   occurs when `WAYLAND_DISPLAY` is set and `DISPLAY` is not, and the default
   Linux backend remains X11/XWayland. Keyboard layouts are still a built-in US
   mapping; clipboard coverage is UTF-8 text only (no image, rich text or
   `PRIMARY`), and full IME, fractional-scale and multi-output acceptance, AT-SPI,
-  native `xdg_popup`, cursor shapes, touch, fractional GPU/dmabuf and platform
-  file dialogs or notifications remain **NOT IMPLEMENTED / NOT VERIFIED**.
+  native `xdg_popup`, touch, fractional GPU/dmabuf, platform file dialogs or
+  notifications, real desktop Xcursor theme visuals, high-DPI/fractional cursor
+  rendering and `wp_cursor_shape_v1` remain **NOT IMPLEMENTED / NOT VERIFIED**.
   Weston 9 headless first-frame, X11-backend seat and two-window clipboard
-  roundtrip smoke tests pass on the current tree.
+  roundtrip and six-shape pointer cursor smoke tests pass on the current tree.
 - **Headless Web smoke test**: `scripts/web-smoke.mjs` (Node built-ins only)
   serves the dev/`-DevTools` bundle with `application/wasm`, injects a fixed
   fixture font, launches an installed Chrome/Chromium headlessly, and asserts
