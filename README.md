@@ -144,7 +144,7 @@ bash scripts/atspi-smoke.sh --target-dir <independent target dir>
 | `y901-runtime` | Host/runtime contracts, frames and font configuration |
 | `y901-backend-win32` | Win32, D3D11, IME and DPI backend |
 | `y901-backend-x11` | X11 and EGL/GLES3 backend |
-| `y901-backend-wayland` | Experimental Linux Wayland backend (`xdg-shell` + `wl_shm` + `wl_seat`; opt-in) |
+| `y901-backend-wayland` | Experimental Linux Wayland backend (`xdg-shell` + `wl_shm` + `wl_seat` + UTF-8 text clipboard; opt-in) |
 | `y901-backend-web` | wasm32 and browser backend |
 | `y901-shell` | Runtime composition, clipboard, file dialogs, notifications, secrets and screenshots |
 | `y901-extras` | Optional subsystem extensions, including terminal support |
@@ -208,9 +208,10 @@ still a separate manual verification step.
   selection/caret through `TextRun`/`TextSelection`; the Web read-only ARIA mirror
   does not copy selection, and there is no general live-announcement queue.
 - macOS has no backend. Native Wayland is an experimental opt-in backend (`y901/wayland`,
-  Linux only); the default Linux path remains X11/XWayland. Clipboard, IME, keyboard
-  layouts beyond the built-in US mapping, fractional scaling, multi-output migration,
-  AT-SPI accessibility, native popups and GPU/dmabuf are not implemented or not verified.
+  Linux only); the default Linux path remains X11/XWayland. Clipboard covers UTF-8 text
+  only; full IME, keyboard layouts beyond the built-in US mapping, fractional scaling,
+  multi-output migration, AT-SPI accessibility, native popups and GPU/dmabuf are not
+  implemented or not verified.
   See [docs/design/wayland-backend.md](https://github.com/901548/y901/blob/main/docs/design/wayland-backend.md).
 - The declarative `y901::app` layer is experimental v1 in the `0.15.0` candidate and is
   not part of the published `0.14.0` API. Message-driven updates rebuild the whole root tree,

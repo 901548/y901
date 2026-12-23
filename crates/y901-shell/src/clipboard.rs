@@ -6,6 +6,7 @@
 //! |---|---|---|
 //! | Windows | `OpenClipboard` / `SetClipboardData(CF_UNICODETEXT)` | 同步 API |
 //! | Linux | X11 Selections（`SelectionRequest` 必须实时应答） | **必须独立线程** |
+//! | Linux 原生 Wayland | `wl_data_device` selection（路由到当前焦点窗口） | 同步外观 + 窗口事件循环提交 |
 //! | macOS | `NSPasteboard` | 本轮未实现 |
 //!
 //! 业务层只看到 `Clipboard` trait，不知道上面这些差异。
@@ -235,37 +236,86 @@ mod win {
     }
 }
 
-// ============================ Linux / X11 ============================
+// ============================ Linux（X11 / 原生 Wayland） ============================
 #[cfg(target_os = "linux")]
 mod linux {
     use super::Clipboard;
     use y901_backend_x11::clipboard as x11_bridge;
 
-    /// 基于 X11 Selections 的剪贴板（内部是一个独立线程）。
+    enum LinuxClipboardKind {
+        X11(x11_bridge::X11Clipboard),
+        #[cfg(feature = "wayland")]
+        Wayland,
+    }
+
+    /// Linux 剪贴板：按与窗口后端相同的规则选择 X11 Selections 或原生 Wayland。
     pub struct LinuxClipboard {
-        inner: x11_bridge::X11Clipboard,
+        kind: LinuxClipboardKind,
     }
 
     impl LinuxClipboard {
-        /// 启动剪贴板线程（自己的 X 连接 + 隐藏 1×1 窗口）。
+        /// 按 `Y901_BACKEND` / `WAYLAND_DISPLAY` / `DISPLAY` 选择实现。
+        ///
+        /// X11 路径启动独立线程（自己的 X 连接 + 隐藏 1×1 窗口）；Wayland
+        /// 路径返回进程内桥接句柄，由当前获得键盘焦点的 Wayland 窗口应答。
         pub fn start() -> Result<Self, String> {
-            let display = std::env::var("DISPLAY").unwrap_or_default();
-            if display.is_empty() {
-                return Err("DISPLAY 未设置".to_string());
+            match crate::configured_linux_backend()? {
+                crate::LinuxBackend::X11 => {
+                    let display = std::env::var("DISPLAY").unwrap_or_default();
+                    if display.is_empty() {
+                        return Err("DISPLAY 未设置".to_string());
+                    }
+                    Ok(Self {
+                        kind: LinuxClipboardKind::X11(x11_bridge::X11Clipboard::start(&display)?),
+                    })
+                }
+                crate::LinuxBackend::Wayland => {
+                    #[cfg(feature = "wayland")]
+                    {
+                        Ok(Self {
+                            kind: LinuxClipboardKind::Wayland,
+                        })
+                    }
+                    #[cfg(not(feature = "wayland"))]
+                    {
+                        Err("Y901_BACKEND=wayland，但当前构建未启用 `wayland` feature".to_string())
+                    }
+                }
             }
-            Ok(Self {
-                inner: x11_bridge::X11Clipboard::start(&display)?,
-            })
         }
     }
 
     impl Clipboard for LinuxClipboard {
         fn get_text(&self) -> Result<String, String> {
-            self.inner.get(x11_bridge::Selection::Clipboard)
+            match &self.kind {
+                LinuxClipboardKind::X11(inner) => inner.get(x11_bridge::Selection::Clipboard),
+                #[cfg(feature = "wayland")]
+                LinuxClipboardKind::Wayland => y901_backend_wayland::clipboard_get_text(),
+            }
         }
         fn set_text(&self, text: &str) -> Result<(), String> {
-            self.inner.set(x11_bridge::Selection::Clipboard, text)
+            match &self.kind {
+                LinuxClipboardKind::X11(inner) => inner.set(x11_bridge::Selection::Clipboard, text),
+                #[cfg(feature = "wayland")]
+                LinuxClipboardKind::Wayland => y901_backend_wayland::clipboard_set_text(text),
+            }
         }
+    }
+
+    #[cfg(all(test, feature = "wayland"))]
+    #[test]
+    fn wayland_clipboard_routes_to_backend_and_requires_focus() {
+        let clipboard = LinuxClipboard {
+            kind: LinuxClipboardKind::Wayland,
+        };
+        let read_error = clipboard
+            .get_text()
+            .expect_err("没有焦点窗口时读取必须 fail closed");
+        assert!(read_error.contains("焦点"), "{read_error}");
+        let write_error = clipboard
+            .set_text("x")
+            .expect_err("没有焦点窗口时写入必须 fail closed");
+        assert!(write_error.contains("焦点"), "{write_error}");
     }
 }
 

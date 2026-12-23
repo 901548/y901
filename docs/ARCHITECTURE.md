@@ -42,7 +42,7 @@ y901-shell（组合根、平台选择、剪贴板/文件对话框/通知/密钥/
 | `y901-a11y`（feature-gated） | `Semantics` → AccessKit，Windows UIA / Linux AT-SPI 桥 | 不拥有控件、不参与布局 |
 | `y901-backend-win32` | Win32、D3D11/WARP、IME、DPI、原生弹层、UIA | 实现 runtime 契约；不反向污染 UI |
 | `y901-backend-x11` | 自研 X11 协议、EGL/GLES3（运行期加载）、软件上屏、AT-SPI | 不链接 Xlib/xcb，不编译 C |
-| `y901-backend-wayland` | 实验性 `xdg-shell`、`wl_shm` 软件上屏、基础 `wl_seat`、机会式 text-input/DnD | 仅 Linux；默认不启用；不是 X11 的等价替代 |
+| `y901-backend-wayland` | 实验性 `xdg-shell`、`wl_shm` 软件上屏、基础 `wl_seat`、UTF-8 `wl_data_device` 剪贴板、机会式 text-input/DnD | 仅 Linux；默认不启用；不是 X11 的等价替代 |
 | `y901-backend-web` | wasm32、Canvas 2D / WebGL2、DOM 输入、显式字体注册、ARIA | 目标条件依赖；桌面不编译 |
 | `y901-extras` | 可选终端 Grid/VT/PTY | 仅 `terminal`/`extras` feature 进入依赖图 |
 | `y901-shell` | 后端选择、`create_runtime()`、剪贴板/文件对话框/通知等 OS 适配、Web 导出入口 | composition root，不承载业务逻辑 |
@@ -106,7 +106,7 @@ y901-shell（组合根、平台选择、剪贴板/文件对话框/通知/密钥/
 |---|---|---|
 | Windows 10/11 + Win32/D3D11 | T1 | 参考平台；CI 编译/单测/集成；本轮真实 GPU/Narrator 未重验 |
 | Linux + X11（含 XWayland） | T2 | 尽力支持；CI 编译/单测；真实 X11/Orca 未重验 |
-| Linux + 原生 Wayland | Experimental | 独立 opt-in 后端；Weston 首帧/seat 冒烟通过；剪贴板/IME/键盘布局/无障碍等未完成 |
+| Linux + 原生 Wayland | Experimental | 独立 opt-in 后端；Weston 首帧/seat/双窗口剪贴板冒烟通过；剪贴板仅 UTF-8 文本，完整 IME/键盘布局/无障碍等未完成 |
 | Web / wasm32 | T3 | 编译/feature 矩阵/release 体积门禁；真实浏览器/IME/读屏器 NOT VERIFIED |
 | macOS | 不支持 | 无后端，仅有设计说明 |
 
@@ -144,8 +144,8 @@ feature graph、架构白名单、文档链接、版本一致性、打包检查�
   与真实设备验收未完成。
 - 实时系统主题监听与完整触摸/笔/Raw Input。
 - X11 完整 XKB group 切换、真实驱动下的 GPU 恢复验收及跨屏 DPI 全面验收。
-- macOS、Android、iOS 后端；原生 Wayland 的剪贴板/IME/键盘布局/无障碍/GPU
-  等生产级能力。
+- macOS、Android、iOS 后端；原生 Wayland 的完整剪贴板（图像/富文本/PRIMARY）/
+  IME/键盘布局/无障碍/GPU 等生产级能力。
 - 真实设备/屏幕阅读器/浏览器性能与兼容性验收。
 
 这些项目不得在发布说明或文档中被描述成已经支持。

@@ -14,14 +14,17 @@ guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
   retire-on-release lifetime handling, `wp_viewporter`, opportunistic
   `wp_fractional_scale_v1`, basic `wl_seat` pointer/keyboard input with client
   repeat, basic `zwp_text_input_v3` preedit/commit, and receive-side
-  `wl_data_device` URI-list handling. `Y901_BACKEND=wayland` selects it
-  explicitly; auto-selection only occurs when `WAYLAND_DISPLAY` is set and
-  `DISPLAY` is not, and the default Linux backend remains X11/XWayland.
-  Keyboard layouts are still a built-in US mapping; clipboard sync, full IME,
-  fractional-scale and multi-output acceptance, AT-SPI, native `xdg_popup`,
-  cursor shapes, touch, fractional GPU/dmabuf and platform file dialogs or
-  notifications remain **NOT IMPLEMENTED / NOT VERIFIED**. Weston 9 headless
-  first-frame and X11-backend seat smoke tests pass on the current tree.
+  `wl_data_device` URI-list handling, plus UTF-8 text clipboard selection routed
+  to the keyboard-focused window with bounded pipe reads and source cancellation
+  cleanup. `Y901_BACKEND=wayland` selects it explicitly; auto-selection only
+  occurs when `WAYLAND_DISPLAY` is set and `DISPLAY` is not, and the default
+  Linux backend remains X11/XWayland. Keyboard layouts are still a built-in US
+  mapping; clipboard coverage is UTF-8 text only (no image, rich text or
+  `PRIMARY`), and full IME, fractional-scale and multi-output acceptance, AT-SPI,
+  native `xdg_popup`, cursor shapes, touch, fractional GPU/dmabuf and platform
+  file dialogs or notifications remain **NOT IMPLEMENTED / NOT VERIFIED**.
+  Weston 9 headless first-frame, X11-backend seat and two-window clipboard
+  roundtrip smoke tests pass on the current tree.
 - **Headless Web smoke test**: `scripts/web-smoke.mjs` (Node built-ins only)
   serves the dev/`-DevTools` bundle with `application/wasm`, injects a fixed
   fixture font, launches an installed Chrome/Chromium headlessly, and asserts

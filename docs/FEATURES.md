@@ -104,7 +104,7 @@ Y901 的可选能力全部采用显式 feature。默认构建只保留通用 GUI
 - `DISPLAY` 与 `WAYLAND_DISPLAY` 同时存在时选 X11/XWayland；想用原生 Wayland
   必须显式指定。未编译本 feature 时显式请求 Wayland 返回可读错误，不静默回退。
 - 能力与缺口见 [design/wayland-backend.md](design/wayland-backend.md)。不要把
-  实验性窗口/`wl_shm`/基础 seat 支持等同于完整 Wayland 桌面支持。
+  实验性窗口/`wl_shm`/基础 seat/UTF-8 文本剪贴板支持等同于完整 Wayland 桌面支持。
 
 ## 3. 默认依赖图与平台隔离
 

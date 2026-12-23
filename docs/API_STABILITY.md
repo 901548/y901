@@ -114,6 +114,7 @@ Y901 采用 Rust/Cargo 生态的 `0.x` SemVer 约定：
 | `y901_runtime::session`（`WindowId`、`SessionHandle`、`SessionEvent`、`WindowRequest`、`SessionError` 等） | Level 3 | Stable（0.x 策略） | 运行期多窗口会话契约。后端不支持时通过 `SessionError::Unsupported` 等错误返回，不暴露平台句柄；Web 后端固定单 canvas，不提供桌面式多窗口会话。 |
 | `y901_render::backend_font`（`FontContext`、`FontResourceId`、`ResolvedFaceId`、`FaceSlot`、`FontCatalog`、`FontLocator` 等） | Level 3 | **doc(hidden)** | T1 后端字体集成桥，使用 `#[doc(hidden)] pub`；没有在 `y901` 根单独命名 re-export，但可通过公开的 `y901::render::backend_font` 路径访问。模块文档明确不在 T1 承诺 SemVer 稳定；同时仍承担公开可达接口的兼容责任。后续已加入 TTF/TTC/CFF OTC face 验证、collection face index，并将私有 DirectWrite/Linux locator 接入 Win32/X11 自研引擎生产构造路径；完整跨平台 fallback、平台 locator 发现真实系统 CFF OTC 与真实设备验收尚未完成，不应被外部项目当作完整生产字体系统。 |
 | `y901_backend_web::font_registry`（`ExplicitFontRegistry`、`FontRegistrationId`、`FontRole`、`FontRegistrationSpec`、`FontRegistryError`） | Level 3 | Stable（0.x 策略；Web 专用） | Web 显式字体适配器，只接受调用方提供的字体 bytes 与可选 collection face index；不枚举系统字体，也不使用 CSS `FontFace` 匹配。跨浏览器真实运行验收为 **NOT VERIFIED**，变更仍需迁移说明。 |
+| `y901_backend_wayland`（`WaylandRuntime`、`SUPPORT_STATUS`、`clipboard_get_text`、`clipboard_set_text`） | Level 3 | **Experimental**；剪贴板桥为 `#[doc(hidden)]` | 仅 Linux 编译的实验性后端。`clipboard_get_text` / `clipboard_set_text` 是供 `y901-shell` 使用的低层集成桥，不构成稳定应用 API，无焦点窗口时 fail closed；UTF-8 文本剪贴板已通过 crate 单测与 Weston 双窗口冒烟，图像/富文本/PRIMARY 与真实桌面互操作未验收。 |
 | `y901_a11y`（`a11y` feature） | Level 3 | Stable（0.x 策略） | AccessKit 桥与 Web ARIA 映射层。Windows UIA、Linux AT-SPI、Web ARIA 适配器按目标平台启用；原生 AccessKit 已映射文本 selection/caret（合成 `TextRun` + `SetTextSelection`），Web 只读 ARIA 镜像不复制选区。真实读屏器验收未在当前版本重验。 |
 | `y901::terminal` / `y901::extras`（`terminal` / `extras` feature） | Level 3 | Stable（0.x 策略） | 可选终端扩展，默认不编译、不引入 `portable-pty`；`extras` 是 `terminal` 的兼容别名。 |
 | `devtools` / `desktop-debug` | Level 3 | Stable（0.x 策略；调试专用） | 默认关闭的开发者诊断能力；不应在发布构建启用。facade `y901` 只暴露 `devtools`，由它转发到 `y901-shell/devtools`；没有对外的直接 `desktop-debug` feature。 |
@@ -160,8 +161,8 @@ Y901 采用 Rust/Cargo 生态的 `0.x` SemVer 约定：
 - TTC 的 face 1 与 CFF OTC 的 face 0/1 已验证；平台 locator 发现真实系统
   CFF OTC 仍未验收（**NOT VERIFIED**）。
 - macOS 未实现；原生 Wayland 是 Linux 专用、默认关闭的实验性后端，默认 Linux
-  路径仍是 X11/XWayland，剪贴板/IME/键盘布局等平台服务仍有明确缺口。详细平台
-  边界见 [PLATFORMS.md](PLATFORMS.md) 与
+  路径仍是 X11/XWayland，剪贴板仅支持 UTF-8 文本，完整 IME/键盘布局等平台服务
+  仍有明确缺口。详细平台边界见 [PLATFORMS.md](PLATFORMS.md) 与
   [design/wayland-backend.md](design/wayland-backend.md)。
 
 相关文档：

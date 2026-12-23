@@ -138,8 +138,8 @@ node scripts/web-smoke.mjs --page a11y-form
   项）；完整 XKB、X11 GPU 恢复的真实驱动验收、平台 locator 发现真实系统 CFF OTC
   与完整彩色字形尚未完成；生产字体定位尚未完整接入所有后端。
 - macOS 没有后端；原生 Wayland 是 opt-in 实验性后端（`y901/wayland`，仅 Linux），
-  默认 Linux 路径仍是 X11/XWayland。剪贴板、IME、非 US 键盘布局、分数缩放、
-  多输出迁移、AT-SPI、原生弹层与 GPU/dmabuf 未实现或未验证。
+  默认 Linux 路径仍是 X11/XWayland。剪贴板仅支持 UTF-8 文本；完整 IME、非 US
+  键盘布局、分数缩放、多输出迁移、AT-SPI、原生弹层与 GPU/dmabuf 未实现或未验证。
 - API 仍是 0.x；破坏性变更升 minor 版本，并提供迁移说明。
 
 ## 文档

@@ -7,7 +7,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -76,6 +75,13 @@ struct FileDropResult {
     y: f32,
 }
 
+#[derive(Debug)]
+struct OwnedClipboardSource {
+    source: WlDataSource,
+    text: Arc<str>,
+    generation: u64,
+}
+
 /// 协议事件回调与窗口线程之间的共享状态。
 struct State {
     events: Vec<RawEvent>,
@@ -120,6 +126,9 @@ struct State {
     dnd_mimes: Vec<String>,
     dnd_position: (f32, f32),
     drop_tx: mpsc::Sender<FileDropResult>,
+
+    clipboard: Option<Arc<crate::clipboard::ClipboardBridge>>,
+    clipboard_sources: HashMap<wayrs_client::core::ObjectId, OwnedClipboardSource>,
 }
 
 impl State {
@@ -163,6 +172,8 @@ impl State {
             dnd_mimes: Vec::new(),
             dnd_position: (0.0, 0.0),
             drop_tx,
+            clipboard: None,
+            clipboard_sources: HashMap::new(),
         }
     }
 
@@ -185,6 +196,7 @@ struct ProtocolObjects {
     viewporter: Option<WpViewporter>,
     fractional_manager: Option<WpFractionalScaleManagerV1>,
     text_input_manager: Option<ZwpTextInputManagerV3>,
+    data_device_manager: Option<WlDataDeviceManager>,
     data_device: Option<WlDataDevice>,
     outputs: Vec<WlOutput>,
     surface: WlSurface,
@@ -198,7 +210,6 @@ struct ProtocolObjects {
 struct WakePipe {
     read: OwnedFd,
     write: OwnedFd,
-    woken: AtomicBool,
 }
 
 impl WakePipe {
@@ -214,7 +225,6 @@ impl WakePipe {
         Ok(Self {
             read: unsafe { OwnedFd::from_raw_fd(fds[0]) },
             write: unsafe { OwnedFd::from_raw_fd(fds[1]) },
-            woken: AtomicBool::new(false),
         })
     }
 
@@ -223,7 +233,6 @@ impl WakePipe {
     }
 
     fn drain(&self) {
-        self.woken.store(false, Ordering::SeqCst);
         let mut buf = [0u8; 64];
         loop {
             let n =
@@ -237,12 +246,16 @@ impl WakePipe {
 
 impl Waker for WakePipe {
     fn wake(&self) {
-        if self.woken.swap(true, Ordering::SeqCst) {
-            return;
-        }
         let byte = 1u8;
-        unsafe {
-            libc::write(self.write.as_raw_fd(), (&byte as *const u8).cast(), 1);
+        loop {
+            let written =
+                unsafe { libc::write(self.write.as_raw_fd(), (&byte as *const u8).cast(), 1) };
+            if written >= 0 {
+                return;
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return;
+            }
         }
     }
 }
@@ -300,6 +313,7 @@ impl WaylandWindow {
         })?;
         conn.blocking_roundtrip()
             .map_err(|error| format!("Wayland 初始 roundtrip 失败：{error}"))?;
+        let wake = Arc::new(WakePipe::new()?);
 
         let compositor = conn
             .bind_singleton::<WlCompositor>(4)
@@ -399,6 +413,10 @@ impl WaylandWindow {
             }
             _ => None,
         };
+        if data_device.is_some() {
+            let waker: Arc<dyn Waker> = wake.clone();
+            state.clipboard = Some(crate::clipboard::global_hub().register(waker));
+        }
         let text_input = match (text_input_manager, seat) {
             (Some(manager), Some(seat)) => {
                 let input = manager.get_text_input(&mut conn, seat);
@@ -519,8 +537,6 @@ impl WaylandWindow {
 
         conn.dispatch_events(&mut state);
 
-        let wake = Arc::new(WakePipe::new()?);
-
         let mut capabilities = state.capabilities;
         capabilities.pointer = state.pointer.is_some();
         capabilities.keyboard = state.keyboard.is_some();
@@ -535,6 +551,7 @@ impl WaylandWindow {
                 viewporter,
                 fractional_manager,
                 text_input_manager,
+                data_device_manager,
                 data_device,
                 outputs,
                 surface,
@@ -755,7 +772,86 @@ impl WaylandWindow {
         None
     }
 
+    fn apply_clipboard_commands(&mut self) {
+        let Some(bridge) = self.state.clipboard.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let Some(command) = bridge.take_pending_set() else {
+            return;
+        };
+        let (Some(manager), Some(device)) =
+            (self.objects.data_device_manager, self.objects.data_device)
+        else {
+            bridge.fail_set(
+                command.generation,
+                "Wayland 剪贴板不可写：wl_data_device 不可用".to_string(),
+            );
+            return;
+        };
+
+        let source = manager.create_data_source(&mut self.conn);
+        self.conn.set_callback_for(source, data_source_callback);
+        for mime in crate::clipboard::CLIPBOARD_MIME_TYPES {
+            source.offer(
+                &mut self.conn,
+                std::ffi::CString::new(mime).expect("static clipboard mime"),
+            );
+        }
+        device.set_selection(&mut self.conn, Some(source), command.serial);
+        self.state.clipboard_sources.insert(
+            source.id(),
+            OwnedClipboardSource {
+                source,
+                text: command.text,
+                generation: command.generation,
+            },
+        );
+    }
+
+    fn start_pending_clipboard_fetch(&mut self) {
+        let Some(bridge) = self.state.clipboard.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let Some(request) = bridge.request_fetch() else {
+            return;
+        };
+        let Some(offer) = self.state.selection_offer else {
+            bridge.finish_remote_read(
+                request.generation,
+                Err("Wayland selection offer 已失效".to_string()),
+            );
+            return;
+        };
+        let Ok(mime) = std::ffi::CString::new(request.mime) else {
+            bridge.finish_remote_read(
+                request.generation,
+                Err("Wayland selection MIME 含 NUL 字节".to_string()),
+            );
+            return;
+        };
+        match create_pipe() {
+            Ok((read_fd, write_fd)) => {
+                offer.receive(&mut self.conn, mime, write_fd);
+                crate::clipboard::spawn_remote_read(read_fd, bridge, request.generation);
+            }
+            Err(error) => {
+                bridge.finish_remote_read(
+                    request.generation,
+                    Err(format!("创建 Wayland 剪贴板读取 pipe 失败：{error}")),
+                );
+            }
+        }
+    }
+
+    fn destroy_clipboard_sources(&mut self) {
+        for (_, entry) in self.state.clipboard_sources.drain() {
+            entry.source.destroy(&mut self.conn);
+        }
+    }
+
     fn process_state(&mut self) -> Vec<RawEvent> {
+        self.apply_clipboard_commands();
+
         let mut raws = std::mem::take(&mut self.state.events);
 
         while let Ok(drop) = self.drop_rx.try_recv() {
@@ -861,6 +957,7 @@ impl WaylandWindow {
             self.fail(error);
         }
 
+        self.start_pending_clipboard_fetch();
         let _ = self.flush();
         raws
     }
@@ -1170,8 +1267,31 @@ fn cancel_ime_composition(state: &mut State) {
     });
 }
 
+fn clear_selection_offer(conn: &mut Connection<State>, state: &mut State) {
+    if let Some(offer) = state.selection_offer.take() {
+        offer.destroy(conn);
+        state.offers.remove(&offer.id());
+        state.offer_mimes.remove(&offer.id());
+    }
+    state.selection_mimes.clear();
+    if let Some(bridge) = &state.clipboard {
+        bridge.set_focused(false);
+    }
+}
+
 impl Drop for WaylandWindow {
     fn drop(&mut self) {
+        if let Some(bridge) = self.state.clipboard.take() {
+            bridge.set_focused(false);
+        }
+        if let Some(offer) = self.state.selection_offer.take() {
+            offer.destroy(&mut self.conn);
+        }
+        if let Some(offer) = self.state.dnd_offer.take() {
+            offer.destroy(&mut self.conn);
+        }
+        self.destroy_clipboard_sources();
+
         if let Some(viewport) = self.objects.viewport.take() {
             viewport.destroy(&mut self.conn);
         }
@@ -1325,6 +1445,7 @@ fn seat_callback(ctx: EventCtx<State, WlSeat>) {
                 cancel_ime_composition(ctx.state);
                 ctx.state.pending_preedit = None;
                 ctx.state.pending_commit = None;
+                clear_selection_offer(ctx.conn, ctx.state);
             }
         }
     }
@@ -1334,10 +1455,14 @@ fn pointer_callback(ctx: EventCtx<State, WlPointer>) {
     let scale = ctx.state.scale;
     match ctx.event {
         wl_pointer::Event::Enter(wl_pointer::EnterArgs {
+            serial,
             surface_x,
             surface_y,
             ..
         }) => {
+            if let Some(bridge) = &ctx.state.clipboard {
+                bridge.update_serial(serial);
+            }
             ctx.state.pointer_focus = true;
             let x = surface_x.as_f32() * scale;
             let y = surface_y.as_f32() * scale;
@@ -1357,7 +1482,15 @@ fn pointer_callback(ctx: EventCtx<State, WlPointer>) {
             ctx.state.last_pointer = Some((x, y));
             ctx.state.push_event(RawEvent::MouseMove { x, y });
         }
-        wl_pointer::Event::Button(wl_pointer::ButtonArgs { button, state, .. }) => {
+        wl_pointer::Event::Button(wl_pointer::ButtonArgs {
+            serial,
+            button,
+            state,
+            ..
+        }) => {
+            if let Some(bridge) = &ctx.state.clipboard {
+                bridge.update_serial(serial);
+            }
             let Some((x, y)) = ctx.state.last_pointer else {
                 return;
             };
@@ -1420,14 +1553,19 @@ fn keyboard_callback(ctx: EventCtx<State, WlKeyboard>) {
                 }
             }
         }
-        wl_keyboard::Event::Enter(_) => {
+        wl_keyboard::Event::Enter(wl_keyboard::EnterArgs { serial, .. }) => {
             ctx.state.keyboard_focus = true;
+            if let Some(bridge) = &ctx.state.clipboard {
+                bridge.update_serial(serial);
+                bridge.set_focused(true);
+            }
             ctx.state.pressed_keys.clear();
             ctx.state.repeat = None;
             ctx.state.ime_epoch = ctx.state.ime_epoch.wrapping_add(1).max(1);
         }
         wl_keyboard::Event::Leave(_) => {
             ctx.state.keyboard_focus = false;
+            clear_selection_offer(ctx.conn, ctx.state);
             ctx.state.pressed_keys.clear();
             ctx.state.repeat = None;
             ctx.state.mods = Modifiers::default();
@@ -1444,7 +1582,12 @@ fn keyboard_callback(ctx: EventCtx<State, WlKeyboard>) {
             ctx.state.pending_preedit = None;
             ctx.state.pending_commit = None;
         }
-        wl_keyboard::Event::Key(wl_keyboard::KeyArgs { key, state, .. }) => {
+        wl_keyboard::Event::Key(wl_keyboard::KeyArgs {
+            serial, key, state, ..
+        }) => {
+            if let Some(bridge) = &ctx.state.clipboard {
+                bridge.update_serial(serial);
+            }
             let mods = ctx.state.mods;
             let caps = ctx.state.caps_lock;
             match state {
@@ -1484,10 +1627,14 @@ fn keyboard_callback(ctx: EventCtx<State, WlKeyboard>) {
             }
         }
         wl_keyboard::Event::Modifiers(wl_keyboard::ModifiersArgs {
+            serial,
             mods_depressed,
             mods_latched,
             ..
         }) => {
+            if let Some(bridge) = &ctx.state.clipboard {
+                bridge.update_serial(serial);
+            }
             let (mods, caps) = keymap::modifiers_from_xkb(mods_depressed, mods_latched);
             ctx.state.mods = mods;
             ctx.state.caps_lock = caps;
@@ -1522,19 +1669,26 @@ fn data_device_callback(ctx: EventCtx<State, WlDataDevice>) {
         }
         wl_data_device::Event::Selection(id) => {
             if let Some(previous) = ctx.state.selection_offer.take() {
-                if Some(previous.id()) != id {
-                    previous.destroy(ctx.conn);
-                    ctx.state.offers.remove(&previous.id());
-                    ctx.state.offer_mimes.remove(&previous.id());
-                }
+                previous.destroy(ctx.conn);
+                ctx.state.offers.remove(&previous.id());
+                ctx.state.offer_mimes.remove(&previous.id());
             }
             ctx.state.selection_mimes.clear();
             if let Some(id) = id {
                 let Some(offer) = ctx.state.offers.get(&id).copied() else {
+                    if let Some(bridge) = &ctx.state.clipboard {
+                        bridge.on_selection_cleared();
+                    }
                     return;
                 };
-                ctx.state.selection_mimes = ctx.state.offer_mimes.remove(&id).unwrap_or_default();
+                let mimes = ctx.state.offer_mimes.remove(&id).unwrap_or_default();
+                ctx.state.selection_mimes = mimes.clone();
                 ctx.state.selection_offer = Some(offer);
+                if let Some(bridge) = &ctx.state.clipboard {
+                    bridge.on_selection(&mimes);
+                }
+            } else if let Some(bridge) = &ctx.state.clipboard {
+                bridge.on_selection_cleared();
             }
         }
         wl_data_device::Event::Enter(wl_data_device::EnterArgs {
@@ -1599,6 +1753,27 @@ fn data_device_callback(ctx: EventCtx<State, WlDataDevice>) {
                 }
             }
             ctx.state.dnd_mimes.clear();
+        }
+        _ => {}
+    }
+}
+
+fn data_source_callback(ctx: EventCtx<State, WlDataSource>) {
+    match ctx.event {
+        wl_data_source::Event::Send(args) => {
+            let Some(entry) = ctx.state.clipboard_sources.get(&ctx.proxy.id()) else {
+                drop(args.fd);
+                return;
+            };
+            crate::clipboard::write_pipe_async(args.fd, Arc::clone(&entry.text));
+        }
+        wl_data_source::Event::Cancelled => {
+            if let Some(entry) = ctx.state.clipboard_sources.remove(&ctx.proxy.id()) {
+                ctx.proxy.destroy(ctx.conn);
+                if let Some(bridge) = &ctx.state.clipboard {
+                    bridge.on_owned_cancelled(entry.generation);
+                }
+            }
         }
         _ => {}
     }
@@ -1774,6 +1949,54 @@ mod tests {
     use super::*;
     use y901_ui::Flex;
 
+    fn present_first_frame(window: &mut WaylandWindow, title: &str) {
+        let mut tree = UiTree::new(Box::new(Flex::column(title)));
+        let (width, height) = window.viewport();
+        tree.layout(Size::new(width as f32, height as f32), window.soft_mut());
+        tree.invalidate_all();
+        assert_eq!(
+            window.render(&mut tree).expect("首帧渲染失败"),
+            RenderOutcome::Presented,
+            "{title} 首帧必须真正提交"
+        );
+    }
+
+    fn clipboard_bridge(window: &WaylandWindow) -> Arc<crate::clipboard::ClipboardBridge> {
+        Arc::clone(
+            window
+                .state
+                .clipboard
+                .as_ref()
+                .expect("窗口没有登记剪贴板桥"),
+        )
+    }
+
+    #[test]
+    fn wake_pipe_notifies_and_drains_repeatedly() {
+        let wake = WakePipe::new().expect("创建唤醒 pipe");
+        let (read_fd, _) = wake.as_raw_fds();
+        let mut fd = libc::pollfd {
+            fd: read_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        for _ in 0..3 {
+            assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 0);
+            wake.wake();
+            assert_eq!(
+                unsafe { libc::poll(&mut fd, 1, 1000) },
+                1,
+                "wake 必须让 poll 就绪"
+            );
+            wake.drain();
+            assert_eq!(
+                unsafe { libc::poll(&mut fd, 1, 0) },
+                0,
+                "drain 后不应遗留可读字节"
+            );
+        }
+    }
+
     #[test]
     fn physical_dimensions_round_and_reject_oversized_surfaces() {
         assert_eq!(physical_dimensions(800, 600, 1.0), Ok((800, 600)));
@@ -1923,6 +2146,135 @@ mod tests {
         assert!(
             caps.pointer && caps.keyboard,
             "wl_seat 未同时提供 pointer 与 keyboard 能力：{caps:?}"
+        );
+    }
+
+    /// 两个独立 Wayland 连接之间的真实剪贴板往返：
+    /// 窗口 A 获得焦点并写入 selection，窗口 B 获得焦点的同时读取 A 的 source。
+    #[test]
+    #[ignore = "需要带 wl_seat 的 compositor；用 scripts/wayland-smoke.sh 运行"]
+    fn wayland_smoke_clipboard_roundtrips_between_focused_windows() {
+        let text = "Y901 Wayland 剪贴板跨窗口文本\n第二行";
+
+        let options_a = Options::new("Y901 Wayland clipboard A", 320, 200);
+        let mut window_a = WaylandWindow::create(&options_a).expect("创建窗口 A 失败");
+        present_first_frame(&mut window_a, "clipboard-a");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let _ = window_a.wait_events(50);
+            if window_a.state.keyboard_focus && clipboard_bridge(&window_a).test_has_serial() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "窗口 A 未在 3 秒内获得键盘焦点与输入 serial：{:?}",
+                window_a.capabilities()
+            );
+        }
+
+        crate::clipboard_set_text(text).expect("窗口 A 写入 selection 失败");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while window_a.state.clipboard_sources.is_empty() && Instant::now() < deadline {
+            let _ = window_a.wait_events(20);
+        }
+        assert!(
+            !window_a.state.clipboard_sources.is_empty(),
+            "窗口 A 没有创建 wl_data_source"
+        );
+        assert_eq!(
+            crate::clipboard_get_text(),
+            Ok(text.to_string()),
+            "窗口 A 本地缓存应立即可读"
+        );
+
+        let options_b = Options::new("Y901 Wayland clipboard B", 320, 200);
+        let mut window_b = WaylandWindow::create(&options_b).expect("创建窗口 B 失败");
+        present_first_frame(&mut window_b, "clipboard-b");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let _ = window_a.wait_events(10);
+            let _ = window_b.wait_events(10);
+            if !window_a.state.keyboard_focus
+                && window_b.state.keyboard_focus
+                && window_b.state.selection_offer.is_some()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "窗口 B 未在 3 秒内获得焦点与 selection offer：A={:?} B={:?}",
+                window_a.capabilities(),
+                window_b.capabilities()
+            );
+        }
+        assert!(
+            window_b
+                .state
+                .selection_mimes
+                .iter()
+                .any(|mime| mime.eq_ignore_ascii_case("text/plain;charset=utf-8")),
+            "窗口 B 未看到 UTF-8 文本 MIME：{:?}",
+            window_b.state.selection_mimes
+        );
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::clipboard_get_text());
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut result = None;
+        while Instant::now() < deadline && result.is_none() {
+            let _ = window_a.wait_events(10);
+            let _ = window_b.wait_events(10);
+            match rx.try_recv() {
+                Ok(value) => result = Some(value),
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("剪贴板读取线程意外退出");
+                }
+            }
+        }
+        let got = result
+            .expect("3 秒内没有完成跨连接剪贴板读取")
+            .expect("窗口 B 读取窗口 A 的 selection 失败");
+        assert_eq!(got, text, "跨连接剪贴板内容必须逐字节一致");
+        assert!(
+            window_b.state.clipboard_sources.is_empty(),
+            "窗口 B 不应通过本地写入缓存伪造读取结果"
+        );
+        assert_eq!(
+            clipboard_bridge(&window_b)
+                .test_remote_ready_text()
+                .as_deref(),
+            Some(text),
+            "窗口 B 的远端 selection 缓存应来自 wl_data_offer.receive"
+        );
+
+        let replacement = "窗口 B 接管 selection";
+        crate::clipboard_set_text(replacement).expect("窗口 B 写入 selection 失败");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let _ = window_a.wait_events(10);
+            let _ = window_b.wait_events(10);
+            if !window_b.state.clipboard_sources.is_empty()
+                && window_a.state.clipboard_sources.is_empty()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "窗口 B 接管后未在 3 秒内完成 source 创建与 A 的 cancelled 清理：\
+                 A_sources={} B_sources={}",
+                window_a.state.clipboard_sources.len(),
+                window_b.state.clipboard_sources.len()
+            );
+        }
+        assert_eq!(
+            crate::clipboard_get_text(),
+            Ok(replacement.to_string()),
+            "焦点仍在窗口 B，应读取其本地新 selection"
         );
     }
 }

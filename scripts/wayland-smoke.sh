@@ -3,10 +3,11 @@
 #
 # Usage: bash scripts/wayland-smoke.sh
 #
-# Requirements: weston and cargo on PATH. The seat test additionally requires a
-# usable DISPLAY (CI uses Xvfb; WSL users can use WSLg). The script never touches
-# a user's real compositor: each backend runs with a private XDG_RUNTIME_DIR and
-# a unique socket, and the temporary compositor is killed on exit.
+# Requirements: weston and cargo on PATH. The seat and clipboard tests
+# additionally require a usable DISPLAY (CI uses Xvfb; WSL users can use WSLg).
+# The script never touches a user's real compositor: each backend runs with a
+# private XDG_RUNTIME_DIR and a unique socket, and the temporary compositor is
+# killed on exit.
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -93,6 +94,9 @@ if [ -n "${DISPLAY:-}" ]; then
   run_with_weston seat \
     wayland_smoke_exposes_pointer_and_keyboard_when_seat_present \
     --backend=x11-backend.so --use-pixman
+  run_with_weston clipboard \
+    wayland_smoke_clipboard_roundtrips_between_focused_windows \
+    --backend=x11-backend.so --use-pixman
 else
-  echo "[wayland-smoke] DISPLAY is not set; skipping wl_seat smoke test" >&2
+  echo "[wayland-smoke] DISPLAY is not set; skipping seat and clipboard smoke tests" >&2
 fi

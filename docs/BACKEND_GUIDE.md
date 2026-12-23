@@ -208,6 +208,11 @@ SoftBackend 是确定性几何/绘制参考实现；GPU 后端必须保持同一
 手势/指针统一经 `RawEvent` 与 `UiTree`；窗口失活或挂起时通过
 `pointer_capture_lost` 清理控件捕获状态。平台不得维护第二份焦点/语义事实源。
 
+原生 Wayland（实验性，`wayland` feature）：剪贴板通过 `wl_data_device` 读写 UTF-8
+文本，由当前获得键盘焦点的窗口提交 `set_selection` 并应答 `data_source.send`；
+没有焦点窗口时 fail closed；图像、富文本与 `PRIMARY` 尚未实现。文件对话框、通知、
+系统主题与光标仍没有原生 Wayland 路径。
+
 ## 7. 扩展新后端的步骤
 
 1. 新建独立后端 crate，实现 `PlatformRuntime` 与 `WindowBackend`，把平台事件翻译为
@@ -245,9 +250,10 @@ pwsh -NoProfile -File scripts/check-packaging.ps1
   Narrator/UIA 验收本轮未做（**NOT VERIFIED**）。
 - Linux 真实 X11/Orca/AT-SPI、多屏 DPI 真机验收与真实输入法未验证（**NOT VERIFIED**）；
   默认 Linux 路径仍是 X11/XWayland。
-- 原生 Wayland 仅有 opt-in 实验性后端：基础窗口/首帧/seat 已冒烟，键盘布局、
-  剪贴板、IME、分数缩放、无障碍、原生弹层与 GPU 未实现或未验证
-  （**NOT VERIFIED**）。见 [design/wayland-backend.md](design/wayland-backend.md)。
+- 原生 Wayland 仅有 opt-in 实验性后端：基础窗口/首帧/seat/双窗口剪贴板已冒烟，
+  剪贴板仅支持 UTF-8 文本；键盘布局、完整 IME、分数缩放、无障碍、原生弹层与 GPU
+  未实现或未验证（**NOT VERIFIED**）。见
+  [design/wayland-backend.md](design/wayland-backend.md)。
 - Web 当前浏览器、WebGL2 上下文丢失、IME 与读屏器未验收（**NOT VERIFIED**）。
 - macOS 后端未实现。
 - 系统主题实时跟随需显式 `Options::theme_mode(ThemeMode::System)`，只覆盖内置

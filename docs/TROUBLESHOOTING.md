@@ -135,8 +135,9 @@ Y901_BACKEND=wayland，但当前构建未启用 `wayland` feature；请启用 `y
 **处理**：
 
 - Linux Wayland 会话：使用默认 X11/XWayland 路径，或启用 `y901/wayland` 并设置
-  `Y901_BACKEND=wayland`。原生路径仍是实验性：键盘布局固定 US，剪贴板、IME、
-  分数缩放、无障碍、原生弹层与 GPU 未实现或未验证（**NOT VERIFIED**）。
+  `Y901_BACKEND=wayland`。原生路径仍是实验性：剪贴板仅支持 UTF-8 文本且需要焦点
+  窗口，键盘布局固定 US，IME、分数缩放、无障碍、原生弹层与 GPU 未实现或未验证
+  （**NOT VERIFIED**）。
 - macOS：当前没有受支持的 Y901 原生后端，也没有承诺的兼容层。不要让应用
   回退到未编译的 X11 后端。
 - Web/wasm32 可以在浏览器中运行，但它属于 T3 且不是原生桌面后端；当前浏览器

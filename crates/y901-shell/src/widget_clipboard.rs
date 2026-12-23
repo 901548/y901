@@ -25,7 +25,8 @@ pub struct WidgetClipboard {
 impl WidgetClipboard {
     /// 用系统剪贴板构造（常用入口）。
     ///
-    /// 副作用：Linux 下会在首次调用时启动剪贴板线程。
+    /// 副作用：Linux/X11 路径在构造时启动独立剪贴板线程；原生 Wayland 路径复用
+    /// 当前焦点窗口的事件循环桥。
     pub fn system() -> Self {
         Self {
             inner: system_clipboard(),

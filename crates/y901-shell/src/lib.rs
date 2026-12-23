@@ -134,16 +134,7 @@ pub fn try_create_runtime() -> Result<Box<dyn PlatformRuntime>, String> {
 
     #[cfg(target_os = "linux")]
     {
-        let requested = std::env::var("Y901_BACKEND")
-            .ok()
-            .map(|value| value.trim().to_ascii_lowercase())
-            .filter(|value| !value.is_empty());
-        let backend = select_linux_backend(
-            requested.as_deref(),
-            std::env::var_os("WAYLAND_DISPLAY").is_some(),
-            std::env::var_os("DISPLAY").is_some(),
-            cfg!(feature = "wayland"),
-        )?;
+        let backend = configured_linux_backend()?;
         match backend {
             LinuxBackend::X11 => Ok(Box::new(y901_backend_x11::runtime::X11Runtime)),
             LinuxBackend::Wayland => {
@@ -181,6 +172,21 @@ pub fn try_create_runtime() -> Result<Box<dyn PlatformRuntime>, String> {
     {
         Ok(Box::new(UnsupportedRuntime))
     }
+}
+
+/// 按当前环境变量选择 Linux 窗口后端与剪贴板后端。
+#[cfg(target_os = "linux")]
+pub(crate) fn configured_linux_backend() -> Result<LinuxBackend, String> {
+    let requested = std::env::var("Y901_BACKEND")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    select_linux_backend(
+        requested.as_deref(),
+        std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        std::env::var_os("DISPLAY").is_some(),
+        cfg!(feature = "wayland"),
+    )
 }
 
 /// Linux 桌面后端选择结果。
