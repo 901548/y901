@@ -218,7 +218,9 @@ German QWERTZ/AltGr/CapsLock/dead_acute 已有真实 Weston 冒烟，但不覆�
 没有焦点窗口时 fail closed；图像、富文本与 `PRIMARY` 尚未实现。指针光标通过
 客户端侧 `wl_pointer.set_cursor` 提供 Xcursor 主题搜索与六种内置形状；真实桌面
 主题视觉、高 DPI/fractional 渲染与 `wp_cursor_shape_v1` 未验收。文件对话框、通知
-与系统主题仍没有原生 Wayland 路径。
+与系统主题仍没有原生 Wayland 路径。`wp_presentation` v1..=2 已用于记录
+`clock_id`、presented/discarded 计数、刷新周期与提交到呈现延迟，但这些只属于
+crate-private 诊断，不改变 frame callback 节流，也不构成自适应帧调度。
 
 ## 7. 扩展新后端的步骤
 
@@ -261,7 +263,8 @@ pwsh -NoProfile -File scripts/check-packaging.ps1
   指针光标与 German keymap/dead-key 已冒烟，剪贴板仅支持 UTF-8 文本；真实桌面
   Xcursor 主题视觉、高 DPI/fractional 光标渲染、`wp_cursor_shape_v1`、完整 IME、
   非 Latin 布局与真实桌面多布局切换、分数缩放、无障碍、原生弹层与 GPU 未实现或
-  未验证（**NOT VERIFIED**）。见
+  未验证（**NOT VERIFIED**）；`wp_presentation` 反馈只做诊断，自适应帧调度与
+  presentation queue 未实现。见
   [design/wayland-backend.md](design/wayland-backend.md)。
 - Web 当前浏览器、WebGL2 上下文丢失、IME 与读屏器未验收（**NOT VERIFIED**）。
 - macOS 后端未实现。

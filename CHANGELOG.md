@@ -12,7 +12,10 @@ guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
   opt-in `wayland` feature builds a pure-Rust `xdg-shell` + `wl_shm` window
   backend with CPU presentation, double buffering, `wl_buffer.release`
   retire-on-release lifetime handling, `wp_viewporter`, opportunistic
-  `wp_fractional_scale_v1`, basic `wl_seat` pointer/keyboard input with client
+  `wp_fractional_scale_v1`, `wp_presentation` v1..=2 feedback diagnostics
+  (clock id, presented/discarded counts, refresh period, sequence/flags and
+  submit-to-present latency; scheduling still uses frame callbacks and adaptive
+  pacing is not implemented), basic `wl_seat` pointer/keyboard input with client
   repeat, basic `zwp_text_input_v3` preedit/commit, and receive-side
   `wl_data_device` URI-list handling, plus UTF-8 text clipboard selection routed
   to the keyboard-focused window with bounded pipe reads and source cancellation
@@ -30,9 +33,9 @@ guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
   `xdg_popup`, touch, fractional GPU/dmabuf, platform file dialogs or
   notifications, real desktop Xcursor theme visuals, high-DPI/fractional cursor
   rendering and `wp_cursor_shape_v1` remain **NOT IMPLEMENTED / NOT VERIFIED**.
-  Weston 9 headless first-frame, X11-backend seat, two-window clipboard
-  roundtrip, six-shape pointer cursor, and German QWERTZ/AltGr/CapsLock/dead-key
-  smoke tests pass on the current tree.
+  Weston 9 headless first-frame with presentation feedback, X11-backend seat,
+  two-window clipboard roundtrip, six-shape pointer cursor, and German
+  QWERTZ/AltGr/CapsLock/dead-key smoke tests pass on the current tree.
 - **Headless Web smoke test**: `scripts/web-smoke.mjs` (Node built-ins only)
   serves the dev/`-DevTools` bundle with `application/wasm`, injects a fixed
   fixture font, launches an installed Chrome/Chromium headlessly, and asserts

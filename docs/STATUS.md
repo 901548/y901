@@ -34,7 +34,8 @@
 - **Renderer 与平台**：SoftBackend、共享 GPU 场景录制、D3D11/EGL-GLES3/WebGL2
   上屏、device loss 恢复路径（D3D/Web）、Web release 体积门禁；
   实验性 `y901-backend-wayland`（`xdg-shell` + `wl_shm` + 基础 `wl_seat` +
-  `wl_pointer.set_cursor` 指针光标与 UTF-8 文本剪贴板，opt-in Linux feature）。
+  `wl_pointer.set_cursor` 指针光标、UTF-8 文本剪贴板与 `wp_presentation` 反馈
+  诊断，opt-in Linux feature）。
 - **平台系统集成**：Windows 原生文件对话框（打开文件、保存文件、选择目录，
   支持过滤器、多选、默认扩展名与覆盖确认）与 WinRT Toast 系统通知（标题、
   正文与可选 AppUserModelID）；其他平台返回显式不支持。
@@ -72,8 +73,10 @@
   光标、German XKB keymap/AltGr/CapsLock/dead-key 已做真实 Weston 冒烟；私有纯
   Rust XKB keymap 解析与本地 Compose 已接入，但剪贴板仅限 UTF-8 文本，指针光标仅
   验证内置形状，真实桌面 Xcursor 主题视觉、高 DPI/fractional 渲染与
-  `wp_cursor_shape_v1` 未验证；完整 IME、非 Latin 布局、真实桌面多 group/多布局
-  切换、分数缩放、无障碍、原生弹层与 GPU 仍未完成。
+  `wp_cursor_shape_v1` 未验证；`wp_presentation` feedback 已记录 clock id、
+  presented/discarded、刷新周期与提交到呈现延迟，但仅用于诊断且未实现自适应帧
+  调度；完整 IME、非 Latin 布局、真实桌面多 group/多布局切换、分数缩放、无障碍、
+  原生弹层与 GPU 仍未完成。
   Win32 文件对话框与 Toast 通知已完成 COM/WinRT
   配置自动化测试，但真实交互/显示未在本轮手工验收（桌面应用 Toast 需注册
   AppUserModelID）。
@@ -84,7 +87,7 @@
 |---|---|---|
 | T1 | Windows / Win32 + D3D11 | 参考平台；CI 编译/单测/集成测试；UIA 自动化冒烟通过，真实硬件与 Narrator 未重验 |
 | T2 | Linux / X11 | 尽力支持；CI 编译/单测；真实 X11/Orca 未在本轮重验；Wayland 默认经 XWayland |
-| Experimental | Linux / 原生 Wayland | opt-in；Weston 首帧/seat/双窗口剪贴板/六形状光标/German keymap 冒烟通过；XKB keymap/dead-key Compose 为私有实现；剪贴板仅 UTF-8 文本；真实桌面光标主题/高 DPI、完整 IME/非 Latin 与真实桌面多布局切换/无障碍/分数缩放未验证 |
+| Experimental | Linux / 原生 Wayland | opt-in；Weston 首帧/presentation feedback/seat/双窗口剪贴板/六形状光标/German keymap 冒烟通过；XKB keymap/dead-key Compose 为私有实现；剪贴板仅 UTF-8 文本；`wp_presentation` 仅诊断、无自适应帧调度；真实桌面光标主题/高 DPI、完整 IME/非 Latin 与真实桌面多布局切换/无障碍/分数缩放未验证 |
 | T3 | Web / wasm32 | 编译/feature 矩阵/release 体积门禁；无头 Chrome CPU 2D、WebGL2/SwiftShader 与 ARIA DOM+AXTree 冒烟通过；真实 GPU/IME/输入/真人读屏器 NOT VERIFIED |
 | 不支持 | macOS | 无后端；设计说明见 `docs/design/`，不承诺 |
 
@@ -105,7 +108,7 @@ pwsh -NoProfile -File scripts/check-architecture.ps1
 pwsh -NoProfile -File scripts/check-feature-graph.ps1
 pwsh -NoProfile -File scripts/check-doc-links.ps1
 pwsh -NoProfile -File scripts/check-packaging.ps1
-# Linux/WSL：真实 Weston 首帧、seat 与双窗口剪贴板冒烟（可选）
+# Linux/WSL：真实 Weston 首帧/presentation feedback、seat 与双窗口剪贴板冒烟（可选）
 bash scripts/wayland-smoke.sh
 
 # 有 Chrome 与 Node.js 的开发机：无头浏览器 dev bundle 冒烟（可选）

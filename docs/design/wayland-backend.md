@@ -4,7 +4,8 @@
 > Wayland 窗口、`wl_shm` 软件上屏、`wl_seat` 指针/键盘、`xdg-shell` 生命周期与
 > `wl_data_device` UTF-8 文本剪贴板，以及 `wl_pointer.set_cursor` 客户端光标形状
 > （Xcursor 主题解析 + 内置后备）。键盘已接入私有纯 Rust XKB keymap 解析与
-> dead-key/Compose 状态机。它在真实 Weston compositor 下通过首帧、seat、双窗口
+> dead-key/Compose 状态机，并通过 `wp_presentation` feedback 记录呈现延迟与刷新
+> 周期诊断。它在真实 Weston compositor 下通过首帧、seat、双窗口
 > 剪贴板、六形状光标与 German QWERTZ/AltGr/CapsLock/dead-key 冒烟测试。它不是
 > X11 后端的替代品，也没有达到与 Win32/X11 相同的支持承诺；默认 Linux 后端仍是
 > X11。
@@ -47,14 +48,22 @@ Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可�
   `State`，与 X11 的每窗口线程模型一致；多窗口会话由 runtime 的
   `run_session` / `run_many` 调度，不共享可变连接。
 - **协议实现**：纯 Rust `wayrs-client` + `wayrs-protocols`；依赖只在 Linux 上
-  解析，不引入 C/C++ 源码构建。`libc` 仅用于 `poll`、`pipe2`、`memfd_create`
-  与 `mmap` 系统调用。
+  解析，不引入 C/C++ 源码构建。`libc` 仅用于 `poll`、`pipe2`、`memfd_create`、
+  `mmap` 与 `clock_gettime` 系统调用。
 - **上屏**：`SoftBackend` 生成 ARGB8888 像素，复制到 `memfd` 支撑的
   `wl_shm` buffer；双缓冲 + `wl_buffer.release` 回收。resize 时旧 buffer 先进入
   retire 列表，只有收到 `release` 后才销毁并 `munmap`，避免 compositor 仍读取
   共享内存时释放造成 use-after-free。
 - **帧节流**：每帧提交 `wl_surface.frame` callback；没有可用 buffer 时返回
   `RenderOutcome::RetryScheduled`，不阻塞 UI 线程。
+- **呈现反馈**：绑定 `wp_presentation`（v1..=2）并记录 `clock_id`；每次有效渲染
+  在 `wl_surface.commit` 前请求一次性 `wp_presentation_feedback`，最多保留 64 个
+  待定 feedback。`presented` / `discarded` 计数保存在 crate-private 能力摘要中；
+  `presented` 解析 64 位秒与纳秒时间戳、刷新周期、sequence 与 flags，并用
+  `clock_gettime` 在同一 clock 读取提交时间计算呈现延迟。时间戳非法、clock 不可读
+  或 presented 早于提交时间时保持延迟未知。feedback 是一次性对象，compositor 发送
+  终态事件后自动销毁；达到待定上限时跳过新 feedback 请求，不阻塞渲染。该反馈仅
+  用于统计/诊断，帧调度仍使用 frame callback，不实现自适应帧调度或呈现队列。
 - **剪贴板**：`wl_data_device` selection 属于获得键盘焦点的连接；进程内
   `ClipboardHub` 将 `y901_shell::clipboard` 的同步调用路由到当前焦点窗口。窗口在
   输入事件中记录 serial，在事件循环推进时提交 `set_selection`；远端 selection
@@ -102,7 +111,7 @@ Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可�
 | `wp_viewporter` | 是（逻辑 destination + buffer scale 1） | Weston headless `viewport=true` 路径通过 |
 | `wp_fractional_scale_v1` | 协议存在且 viewporter 可用时启用 | Weston 9 无该协议；**NOT VERIFIED** |
 | 多输出整数缩放 | 取所有 `wl_output` 的最大整数 scale 作后备 | 未做多输出迁移验收 |
-| `wp_presentation` | 仅能力探测；帧节流使用 frame callback | **NOT USED / NOT VERIFIED** |
+| `wp_presentation` | 绑定 v1..=2，记录 `clock_id`；每个渲染提交请求一次性 feedback，统计 presented/discarded，解析刷新周期、sequence/flags 并以同一 clock 计算提交到呈现延迟；最多 64 个待定；仅诊断，节流仍用 frame callback | Weston 9 headless 首帧冒烟通过：收到 `clock_id` 与 `presented`、刷新周期及延迟有值、`discarded == 0`、待定项清空；真实桌面多输出/可变刷新率与自适应调度未验收 |
 | `xdg_popup` 原生弹层 | **否**；应用浮层仍在同一主 surface 内绘制 | — |
 | 光标形状 / `wp_cursor_shape_v1` | 客户端侧 `wl_pointer.set_cursor`：Xcursor 主题解析 + 6 种内置形状、`wl_shm` 表面、buffer scale 与热点 | Weston X11 后端 + `xdotool` 六区域六形状冒烟通过；真实桌面 Xcursor 主题视觉、高 DPI/fractional 渲染与 `wp_cursor_shape_v1` 未验证 |
 | 触摸 | **否** | — |
@@ -113,7 +122,7 @@ Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可�
 
 - 启动时绑定 `wl_compositor`、`wl_shm`、`xdg_wm_base`，机会式绑定
   `wl_seat`、`wp_viewporter`、`wp_fractional_scale_v1`、
-  `zwp_text_input_manager_v3`、`wl_data_device_manager`。
+  `wp_presentation`、`zwp_text_input_manager_v3`、`wl_data_device_manager`。
 - `xdg_wm_base.ping` 立即 `pong`；`xdg_surface.configure` 与
   `xdg_toplevel.configure` 合并处理，ack 最后一个 serial。
 - `width/height == 0` 的 configure 保留客户端当前逻辑尺寸；非零时采用 compositor
@@ -149,14 +158,15 @@ Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可�
 ## 5. 已执行的运行验证
 
 验证日期：2026-12-23。测试环境：WSL2 Ubuntu 22.04，Weston 9.0.0；独立
-`CARGO_TARGET_DIR`（`D:` 盘）。所有结果来自当前工作树，不是历史报告。
+`CARGO_TARGET_DIR`（工作树外，不复用其他任务缓存）。所有结果来自当前工作树，
+不是历史报告。
 
 | 验证 | 命令要点 | 结果 |
 |---|---|---|
-| crate 单元测试 | `cargo test --locked -p y901-backend-wayland --lib` | 69 passed, 0 failed, 5 ignored（共 74） |
-| crate shaping 测试 | `cargo test --locked -p y901-backend-wayland --lib --features shaping` | 69 passed, 0 failed, 5 ignored |
+| crate 单元测试 | `cargo test --locked -p y901-backend-wayland --lib` | 74 passed, 0 failed, 5 ignored（共 79） |
+| crate shaping 测试 | `cargo test --locked -p y901-backend-wayland --lib --features shaping` | 74 passed, 0 failed, 5 ignored |
 | shell Wayland 测试 | `cargo test --locked -p y901-shell --lib --features wayland` | 46 passed, 0 failed |
-| Weston headless 首帧 | `wayland_smoke_presents_first_frame_and_acknowledges_callback -- --ignored` | 1 passed；320×200 首帧 `Presented`，收到 frame callback；`viewport=true`、`seat=false` |
+| Weston headless 首帧 | `wayland_smoke_presents_first_frame_and_acknowledges_callback -- --ignored` | 1 passed；320×200 首帧 `Presented`，收到 frame callback 与 `wp_presentation` feedback；`clock_id`、刷新周期与延迟有值，`discarded=0`，待定 feedback 清空；`viewport=true`、`seat=false` |
 | Weston X11 后端 seat | 同上，`wayland_smoke_exposes_pointer_and_keyboard_when_seat_present` | 1 passed；`seat=true pointer=true keyboard=true` |
 | Weston X11 后端剪贴板 | 同上，`wayland_smoke_clipboard_roundtrips_between_focused_windows` | 1 passed；窗口 A 写入，窗口 B 经独立连接读取且内容逐字节一致；B 接管后 A 的 data source 收到 cancelled 并清理 |
 | Weston X11 后端光标 | 同上，`wayland_smoke_applies_pointer_cursor_shapes` | 1 passed；全屏 800×600，`xdotool` 注入六个区域；`Default`/`Pointer`/`Text`/`ResizeHorizontal`/`ResizeVertical`/`Grab` 均经 `wl_pointer.set_cursor` 应用，6 个 24×24 表面与热点精确匹配；`scale=1`、`buffer_scale=1` |
@@ -173,10 +183,10 @@ seat 的桌面 compositor。在 Xvfb 下执行
 （`x11-xkb-utils`），因为 Weston 的 X11 后端会继承宿主 X server keymap。脚本会
 在测试后恢复原 X11 布局，CI 会安装 `weston`、`xdotool` 与相应 XKB 工具。
 
-这些验证只覆盖“建窗 + 首帧 + frame callback”、“seat 能力探测”、“两个聚焦
-窗口之间的 UTF-8 文本剪贴板读写与取消清理”和“六种内置光标形状的应用、表面
-缓存、缓冲尺寸与热点”以及“Weston German 单一 group 的 QWERTZ、AltGr、
-CapsLock 与 dead_acute Compose”，**不覆盖**完整 IME、分数缩放、GNOME/KDE
+这些验证只覆盖“建窗 + 首帧 + frame callback + presentation feedback”、“seat
+能力探测”、“两个聚焦窗口之间的 UTF-8 文本剪贴板读写与取消清理”和“六种内置
+光标形状的应用、表面缓存、缓冲尺寸与热点”以及“Weston German 单一 group 的
+QWERTZ、AltGr、CapsLock 与 dead_acute Compose”，**不覆盖**完整 IME、分数缩放、GNOME/KDE
 真实多布局切换、非 Latin 布局、触摸、无障碍、弹层 grab、多输出迁移或 GPU。
 剪贴板验证不覆盖真实桌面应用互操作、
 `PRIMARY` selection、图像/富文本或系统剪贴板管理器；光标验证不覆盖真实桌面
@@ -207,7 +217,9 @@ Xcursor 主题视觉、高 DPI/fractional 渲染、`wp_cursor_shape_v1` 或硬�
    语义不同。
 8. **GPU**：没有 EGL/dmabuf 路径；所有像素经 CPU 软光栅 + `wl_shm`。
 9. **触摸与输入设备热插拔**：只处理 pointer/keyboard 能力变化，无触摸。
-10. **Presentation**：未使用 `wp_presentation` feedback 做延迟/刷新率诊断。
+10. **Presentation**：`wp_presentation` feedback 仅用于延迟/刷新周期统计与诊断；
+    尚未实现自适应帧调度、presentation queue、多输出刷新预测或 deadline pacing，
+    真实桌面多显示器与可变刷新率场景未验收。
 
 ## 7. 设计约束
 
@@ -241,10 +253,11 @@ CARGO_TARGET_DIR=../y901-wayland-target \
 
 脚本为每次运行创建私有 `XDG_RUNTIME_DIR` 与唯一 socket，不会连接用户正在使用
 的 compositor。headless 模式验证首帧；X11 模式验证 `wl_seat` 的 pointer/keyboard
-能力、双窗口剪贴板往返、六种光标形状与 German keymap/dead-key 序列。脚本需要
-`weston`、`xdotool` 以及 keymap 测试所需的 `setxkbmap`；没有 `DISPLAY` 时明确
-跳过 seat、剪贴板、光标与 keymap 测试，此时只能标记 **NOT VERIFIED**，不能写成
-通过。CI 在 Xvfb 下执行同一脚本。
+能力、双窗口剪贴板往返、六种光标形状与 German keymap/dead-key 序列；headless
+模式还会检查 `wp_presentation` 的 `clock_id`、`presented`、刷新周期、延迟、
+无 discarded 与待定项清理。脚本需要 `weston`、`xdotool` 以及 keymap 测试所需的
+`setxkbmap`；没有 `DISPLAY` 时明确跳过 seat、剪贴板、光标与 keymap 测试，此时
+只能标记 **NOT VERIFIED**，不能写成通过。CI 在 Xvfb 下执行同一脚本。
 
 ## 9. 相关文档
 

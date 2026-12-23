@@ -18,7 +18,9 @@ use wayrs_client::{Connection, EventCtx, IoMode};
 use wayrs_protocols::fractional_scale_v1::{
     wp_fractional_scale_v1, WpFractionalScaleManagerV1, WpFractionalScaleV1,
 };
-use wayrs_protocols::presentation_time::WpPresentation;
+use wayrs_protocols::presentation_time::{
+    wp_presentation, wp_presentation_feedback, WpPresentation, WpPresentationFeedback,
+};
 use wayrs_protocols::text_input_unstable_v3::{
     zwp_text_input_v3, ZwpTextInputManagerV3, ZwpTextInputV3,
 };
@@ -51,6 +53,13 @@ pub(crate) struct WaylandCapabilities {
     pub(crate) viewporter: bool,
     pub(crate) fractional_scale: bool,
     pub(crate) presentation: bool,
+    pub(crate) presentation_clock_id: Option<u32>,
+    pub(crate) presentation_presented: u64,
+    pub(crate) presentation_discarded: u64,
+    pub(crate) presentation_last_latency_ns: Option<u64>,
+    pub(crate) presentation_last_refresh_ns: Option<u32>,
+    pub(crate) presentation_last_sequence: u64,
+    pub(crate) presentation_last_flags: u32,
     pub(crate) text_input: bool,
     pub(crate) data_device: bool,
     pub(crate) pointer_focused: bool,
@@ -120,6 +129,15 @@ struct State {
     repeat_delay_ms: i32,
     keymap_bytes: usize,
 
+    presentation_clock_id: Option<u32>,
+    presentation_presented: u64,
+    presentation_discarded: u64,
+    presentation_last_latency_ns: Option<u64>,
+    presentation_last_refresh_ns: Option<u32>,
+    presentation_last_sequence: u64,
+    presentation_last_flags: u32,
+    presentation_pending: HashMap<wayrs_client::core::ObjectId, Option<u64>>,
+
     text_input: Option<ZwpTextInputV3>,
     text_input_enabled: bool,
     ime_epoch: u64,
@@ -172,6 +190,14 @@ impl State {
             repeat_rate_hz: 25,
             repeat_delay_ms: 600,
             keymap_bytes: 0,
+            presentation_clock_id: None,
+            presentation_presented: 0,
+            presentation_discarded: 0,
+            presentation_last_latency_ns: None,
+            presentation_last_refresh_ns: None,
+            presentation_last_sequence: 0,
+            presentation_last_flags: 0,
+            presentation_pending: HashMap::new(),
             text_input: None,
             text_input_enabled: false,
             ime_epoch: 1,
@@ -210,6 +236,7 @@ struct ProtocolObjects {
     seat: Option<WlSeat>,
     viewporter: Option<WpViewporter>,
     fractional_manager: Option<WpFractionalScaleManagerV1>,
+    presentation: Option<WpPresentation>,
     text_input_manager: Option<ZwpTextInputManagerV3>,
     data_device_manager: Option<WlDataDeviceManager>,
     data_device: Option<WlDataDevice>,
@@ -319,6 +346,7 @@ pub(crate) struct WaylandWindow {
 }
 
 const MAX_SURFACE_DIM: u32 = 16384;
+const MAX_PENDING_PRESENTATION_FEEDBACK: usize = 64;
 
 impl WaylandWindow {
     /// 创建顶层窗口。失败时不 panic，返回可读错误。
@@ -361,12 +389,16 @@ impl WaylandWindow {
         // 无法把分数缩放的物理 buffer 映射回逻辑表面。
         let fractional_manager =
             viewporter.and_then(|_| conn.bind_singleton::<WpFractionalScaleManagerV1>(1).ok());
+        let presentation = conn.bind_singleton::<WpPresentation>(1..=2).ok();
         let text_input_manager = conn.bind_singleton::<ZwpTextInputManagerV3>(1).ok();
         let data_device_manager = conn.bind_singleton::<WlDataDeviceManager>(1..=3).ok();
-        let has_presentation = conn
-            .globals()
-            .iter()
-            .any(|global| global.is::<WpPresentation>());
+        if let Some(presentation) = presentation {
+            conn.set_callback_for(presentation, |ctx: EventCtx<State, WpPresentation>| {
+                if let wp_presentation::Event::ClockId(clock_id) = ctx.event {
+                    ctx.state.presentation_clock_id = Some(clock_id);
+                }
+            });
+        }
 
         let (drop_tx, drop_rx) = mpsc::channel::<FileDropResult>();
         let mut state = State::new(drop_tx);
@@ -375,7 +407,7 @@ impl WaylandWindow {
         state.capabilities.seat = seat.is_some();
         state.capabilities.viewporter = viewporter.is_some();
         state.capabilities.fractional_scale = fractional_manager.is_some();
-        state.capabilities.presentation = has_presentation;
+        state.capabilities.presentation = presentation.is_some();
         state.capabilities.text_input = text_input_manager.is_some();
         state.capabilities.data_device = data_device_manager.is_some();
 
@@ -576,6 +608,7 @@ impl WaylandWindow {
                 seat,
                 viewporter,
                 fractional_manager,
+                presentation,
                 text_input_manager,
                 data_device_manager,
                 data_device,
@@ -649,6 +682,13 @@ impl WaylandWindow {
         caps.clipboard_mime_types = self.state.selection_mimes.len();
         caps.frames_acknowledged = self.state.frame_acknowledged;
         caps.configure_acks = self.state.configure_ack_count;
+        caps.presentation_clock_id = self.state.presentation_clock_id;
+        caps.presentation_presented = self.state.presentation_presented;
+        caps.presentation_discarded = self.state.presentation_discarded;
+        caps.presentation_last_latency_ns = self.state.presentation_last_latency_ns;
+        caps.presentation_last_refresh_ns = self.state.presentation_last_refresh_ns;
+        caps.presentation_last_sequence = self.state.presentation_last_sequence;
+        caps.presentation_last_flags = self.state.presentation_last_flags;
         caps.cursor_shape = self.state.cursor_applied;
         caps
     }
@@ -1284,6 +1324,20 @@ impl WindowBackend for WaylandWindow {
                 let wl_callback::Event::Done(_) = ctx.event;
                 ctx.state.frame_acknowledged = ctx.state.frame_acknowledged.saturating_add(1);
             });
+        if let Some(presentation) = self.objects.presentation {
+            if self.state.presentation_pending.len() < MAX_PENDING_PRESENTATION_FEEDBACK {
+                let submitted = self
+                    .state
+                    .presentation_clock_id
+                    .and_then(presentation_clock_now_ns);
+                let feedback = presentation.feedback(&mut self.conn, self.objects.surface);
+                self.state
+                    .presentation_pending
+                    .insert(feedback.id(), submitted);
+                self.conn
+                    .set_callback_for(feedback, presentation_feedback_callback);
+            }
+        }
         self.objects.surface.commit(&mut self.conn);
         self.flush()?;
         Ok(RenderOutcome::Presented)
@@ -1441,6 +1495,9 @@ impl Drop for WaylandWindow {
         }
         if let Some(fractional) = self.objects.fractional.take() {
             fractional.destroy(&mut self.conn);
+        }
+        if let Some(presentation) = self.objects.presentation.take() {
+            presentation.destroy(&mut self.conn);
         }
         self.objects.toplevel.destroy(&mut self.conn);
         self.objects.xdg_surface.destroy(&mut self.conn);
@@ -2087,6 +2144,80 @@ fn text_input_callback(ctx: EventCtx<State, ZwpTextInputV3>) {
     }
 }
 
+fn presentation_feedback_callback(ctx: EventCtx<State, WpPresentationFeedback>) {
+    match ctx.event {
+        wp_presentation_feedback::Event::SyncOutput(_) => {}
+        wp_presentation_feedback::Event::Presented(args) => {
+            record_presentation_presented(ctx.state, ctx.proxy.id(), args);
+        }
+        wp_presentation_feedback::Event::Discarded => {
+            record_presentation_discarded(ctx.state, ctx.proxy.id());
+        }
+        _ => {}
+    }
+}
+
+fn record_presentation_presented(
+    state: &mut State,
+    feedback_id: wayrs_client::core::ObjectId,
+    args: wp_presentation_feedback::PresentedArgs,
+) {
+    let submitted = state.presentation_pending.remove(&feedback_id).flatten();
+    state.presentation_presented = state.presentation_presented.saturating_add(1);
+    state.presentation_last_sequence = ((args.seq_hi as u64) << 32) | args.seq_lo as u64;
+    state.presentation_last_flags = u32::from(args.flags);
+    state.presentation_last_refresh_ns = Some(args.refresh);
+    state.presentation_last_latency_ns = match (
+        submitted,
+        presentation_timestamp_ns(args.tv_sec_hi, args.tv_sec_lo, args.tv_nsec),
+    ) {
+        (Some(submitted), Some(presented)) if presented >= submitted => Some(presented - submitted),
+        (Some(_), Some(_)) => {
+            eprintln!(
+                "[y901] Wayland presentation clock 异常：presented 早于提交时间，忽略本次延迟"
+            );
+            None
+        }
+        _ => None,
+    };
+}
+
+fn record_presentation_discarded(state: &mut State, feedback_id: wayrs_client::core::ObjectId) {
+    state.presentation_pending.remove(&feedback_id);
+    state.presentation_discarded = state.presentation_discarded.saturating_add(1);
+}
+
+fn presentation_timestamp_ns(tv_sec_hi: u32, tv_sec_lo: u32, tv_nsec: u32) -> Option<u64> {
+    if tv_nsec >= 1_000_000_000 {
+        return None;
+    }
+    let seconds = ((tv_sec_hi as u64) << 32) | tv_sec_lo as u64;
+    seconds
+        .checked_mul(1_000_000_000)
+        .and_then(|ns| ns.checked_add(tv_nsec as u64))
+}
+
+fn presentation_clock_now_ns(clock_id: u32) -> Option<u64> {
+    if clock_id > i32::MAX as u32 {
+        return None;
+    }
+    let mut timestamp = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let rc = unsafe { libc::clock_gettime(clock_id as libc::clockid_t, &mut timestamp) };
+    if rc != 0
+        || timestamp.tv_sec < 0
+        || timestamp.tv_nsec < 0
+        || timestamp.tv_nsec >= 1_000_000_000
+    {
+        return None;
+    }
+    (timestamp.tv_sec as u64)
+        .checked_mul(1_000_000_000)?
+        .checked_add(timestamp.tv_nsec as u64)
+}
+
 fn preferred_uri_mime(mimes: &[String]) -> Option<std::ffi::CString> {
     let mime = mimes
         .iter()
@@ -2670,6 +2801,127 @@ mod tests {
         );
     }
 
+    fn test_feedback_id(raw: u32) -> wayrs_client::core::ObjectId {
+        wayrs_client::core::ObjectId(
+            std::num::NonZeroU32::new(raw).expect("feedback object id 必须非零"),
+        )
+    }
+
+    #[test]
+    fn presentation_timestamp_combines_high_low_seconds_and_validates_nsec() {
+        let seconds = (1u64 << 32) | 2;
+        assert_eq!(
+            presentation_timestamp_ns(1, 2, 3),
+            Some(seconds * 1_000_000_000 + 3)
+        );
+        assert_eq!(presentation_timestamp_ns(0, 0, 0), Some(0));
+        assert_eq!(
+            presentation_timestamp_ns(0, 1, 1_000_000_000),
+            None,
+            "tv_nsec 达到 1 秒必须拒绝，而不是接受非法时间戳"
+        );
+        assert_eq!(
+            presentation_timestamp_ns(u32::MAX, u32::MAX, 999_999_999),
+            None,
+            "溢出 u64 纳秒的时间戳必须返回 None"
+        );
+    }
+
+    #[test]
+    fn presentation_clock_now_reads_monotonic_clock_and_rejects_out_of_range_ids() {
+        let now = presentation_clock_now_ns(libc::CLOCK_MONOTONIC as u32)
+            .expect("CLOCK_MONOTONIC 必须可读");
+        assert!(now > 0);
+        assert_eq!(presentation_clock_now_ns(u32::MAX), None);
+    }
+
+    #[test]
+    fn presentation_feedback_records_presented_and_discarded_stats() {
+        let (tx, _rx) = mpsc::channel();
+        let mut state = State::new(tx);
+        let presented_id = test_feedback_id(10);
+        let discarded_id = test_feedback_id(11);
+        state.presentation_pending.insert(presented_id, Some(1_000));
+        state.presentation_pending.insert(discarded_id, Some(2_000));
+
+        record_presentation_presented(
+            &mut state,
+            presented_id,
+            wp_presentation_feedback::PresentedArgs {
+                tv_sec_hi: 0,
+                tv_sec_lo: 0,
+                tv_nsec: 1_250,
+                refresh: 16_666_667,
+                seq_hi: 3,
+                seq_lo: 7,
+                flags: wp_presentation_feedback::Kind::Vsync
+                    | wp_presentation_feedback::Kind::HwClock,
+            },
+        );
+        assert_eq!(state.presentation_presented, 1);
+        assert_eq!(state.presentation_discarded, 0);
+        assert_eq!(state.presentation_last_latency_ns, Some(250));
+        assert_eq!(state.presentation_last_refresh_ns, Some(16_666_667));
+        assert_eq!(state.presentation_last_sequence, (3u64 << 32) | 7);
+        assert_eq!(state.presentation_last_flags, 0x3);
+        assert!(!state.presentation_pending.contains_key(&presented_id));
+
+        record_presentation_discarded(&mut state, discarded_id);
+        assert_eq!(state.presentation_discarded, 1);
+        assert!(state.presentation_pending.is_empty());
+    }
+
+    #[test]
+    fn presentation_feedback_without_submit_time_keeps_latency_unknown() {
+        let (tx, _rx) = mpsc::channel();
+        let mut state = State::new(tx);
+        let feedback_id = test_feedback_id(12);
+        state.presentation_pending.insert(feedback_id, None);
+
+        record_presentation_presented(
+            &mut state,
+            feedback_id,
+            wp_presentation_feedback::PresentedArgs {
+                tv_sec_hi: 0,
+                tv_sec_lo: 0,
+                tv_nsec: 1_000,
+                refresh: 0,
+                seq_hi: 0,
+                seq_lo: 0,
+                flags: wp_presentation_feedback::Kind::empty(),
+            },
+        );
+        assert_eq!(state.presentation_presented, 1);
+        assert_eq!(state.presentation_last_latency_ns, None);
+        assert!(state.presentation_pending.is_empty());
+    }
+
+    #[test]
+    fn presentation_feedback_rejects_timestamp_earlier_than_submit_time() {
+        let (tx, _rx) = mpsc::channel();
+        let mut state = State::new(tx);
+        let feedback_id = test_feedback_id(13);
+        state.presentation_pending.insert(feedback_id, Some(2_000));
+
+        record_presentation_presented(
+            &mut state,
+            feedback_id,
+            wp_presentation_feedback::PresentedArgs {
+                tv_sec_hi: 0,
+                tv_sec_lo: 0,
+                tv_nsec: 1_999,
+                refresh: 16_666_667,
+                seq_hi: 0,
+                seq_lo: 0,
+                flags: wp_presentation_feedback::Kind::empty(),
+            },
+        );
+        assert_eq!(state.presentation_presented, 1);
+        assert_eq!(state.presentation_last_latency_ns, None);
+        assert_eq!(state.presentation_last_refresh_ns, Some(16_666_667));
+        assert!(state.presentation_pending.is_empty());
+    }
+
     #[test]
     fn ime_cancel_emits_one_empty_composition_and_advances_epoch() {
         let (tx, _rx) = mpsc::channel();
@@ -2953,8 +3205,18 @@ mod tests {
             "首帧应真正提交，而不是被跳过或无限重试"
         );
 
+        let caps = window.capabilities();
+        assert!(
+            caps.presentation,
+            "Weston headless 冒烟要求 compositor 提供 wp_presentation：{:?}",
+            caps
+        );
         let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline && window.capabilities().frames_acknowledged == 0 {
+        while Instant::now() < deadline {
+            let caps = window.capabilities();
+            if caps.frames_acknowledged > 0 && caps.presentation_presented > 0 {
+                break;
+            }
             let events = window.wait_events(50).unwrap_or_default();
             assert!(
                 !window.take_forced_close(),
@@ -2966,6 +3228,30 @@ mod tests {
         assert!(
             caps.frames_acknowledged >= 1,
             "3 秒内未收到 frame callback：{caps:?}"
+        );
+        assert!(
+            caps.presentation_clock_id.is_some(),
+            "启用 wp_presentation 后必须收到 clock_id：{caps:?}"
+        );
+        assert!(
+            caps.presentation_presented >= 1,
+            "3 秒内未收到 wp_presentation_feedback.presented：{caps:?}"
+        );
+        assert_eq!(
+            caps.presentation_discarded, 0,
+            "首帧不应被 compositor 丢弃：{caps:?}"
+        );
+        assert!(
+            caps.presentation_last_refresh_ns.is_some(),
+            "presented 后必须记录刷新周期（即使为 0）：{caps:?}"
+        );
+        assert!(
+            caps.presentation_last_latency_ns.is_some(),
+            "clock_id 与首帧提交时间齐备时必须计算出呈现延迟：{caps:?}"
+        );
+        assert!(
+            window.state.presentation_pending.is_empty(),
+            "presented 后必须清理对应 feedback 待定项"
         );
     }
 

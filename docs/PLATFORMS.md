@@ -9,7 +9,7 @@
 |---|---|---|---|---|---|---|
 | T1 | Windows 10/11 x86_64 | Win32 + D3D11/WARP + 软件路径 | Windows CI 全 workspace check/clippy/tests | 单元、集成、golden、鲁棒性、shaping、UIA 功能单测与真实 HWND UIA 冒烟 | 真实 UIA 树/动作冒烟通过；真机/GPU/Narrator 未验收（NOT VERIFIED） | 参考平台，发布阻断 |
 | T2 | Linux x86_64 + X11 | X11 协议 + 可选 EGL/GLES3 + 软件上屏 | Linux CI check/clippy/tests | 单元、特征组合、零 C、wasm 同步检查、私有总线 AT-SPI 树/动作冒烟 | Xvfb/AT-SPI 自动化冒烟通过；真实桌面/Orca/多屏未验证（NOT VERIFIED） | 尽力支持 |
-| Experimental | Linux x86_64 + 原生 Wayland | `xdg-shell` + `wl_shm` + `wl_seat`（私有 XKB keymap/keysym/Compose）+ `wl_pointer.set_cursor`（Xcursor 主题 + 6 内置形状）+ UTF-8 文本剪贴板（可选 feature） | Linux 目标 check/clippy；默认 feature 不引入 | crate 单元测试 + Weston 首帧/seat/双窗口剪贴板/六形状光标/German keymap 冒烟 | Weston German QWERTZ/AltGr/CapsLock/dead-key 冒烟通过；剪贴板仅 UTF-8 文本；真实桌面 Xcursor 主题视觉、高 DPI/fractional 光标渲染与 `wp_cursor_shape_v1` 未验证；完整 IME、非 Latin 布局、真实桌面多布局切换、分数缩放、无障碍、多输出未验证（NOT VERIFIED） | 仅实验，不承诺 |
+| Experimental | Linux x86_64 + 原生 Wayland | `xdg-shell` + `wl_shm` + `wl_seat`（私有 XKB keymap/keysym/Compose）+ `wl_pointer.set_cursor`（Xcursor 主题 + 6 内置形状）+ UTF-8 文本剪贴板（可选 feature）+ `wp_presentation` 反馈诊断（不参与调度） | Linux 目标 check/clippy；默认 feature 不引入 | crate 单元测试 + Weston 首帧/presentation feedback/seat/双窗口剪贴板/六形状光标/German keymap 冒烟 | Weston German QWERTZ/AltGr/CapsLock/dead-key 与首帧 presentation feedback 冒烟通过；剪贴板仅 UTF-8 文本；真实桌面 Xcursor 主题视觉、高 DPI/fractional 光标渲染与 `wp_cursor_shape_v1` 未验证；完整 IME、非 Latin 布局、真实桌面多布局切换、分数缩放、自适应帧调度、无障碍、多输出未验证（NOT VERIFIED） | 仅实验，不承诺 |
 | T3 | Web / wasm32 | Canvas 2D 或可选 WebGL2 | wasm32 CI 编译 + feature 矩阵 + release bundle 预算 | 宿主端单元测试、导出检查、体积门禁、无头 Chrome dev 冒烟脚本 | 无头 Chrome CPU 2D 与 WebGL2/SwiftShader 启动/首帧通过；真实 GPU/IME/输入/读屏器未验证（NOT VERIFIED） | 演示与触达 |
 | 不支持 | macOS | 无后端 | 不编译 | 无 | 未实现 | 不承诺（见设计说明） |
 | 不支持 | Android / iOS | 无后端 | 不编译 | 无 | 未实现 | 不承诺 |
@@ -86,8 +86,12 @@ XWayland 使用 T2 的 X11 后端；原生 Wayland 是独立的实验性后端�
   重复、`wp_viewporter`、机会式 `wp_fractional_scale_v1` / `zwp_text_input_v3` /
   `wl_data_device` UTF-8 文本剪贴板（路由到当前焦点窗口）与文件拖放（URI 接收），
   以及客户端侧 `wl_pointer.set_cursor` 指针光标（Xcursor 主题搜索 + 六种内置形状、
-  `wl_shm` 表面、buffer scale 与热点）。
-- 真实运行验证：Weston 9 headless 首帧与 frame callback；Weston X11 后端
+  `wl_shm` 表面、buffer scale 与热点）；`wp_presentation` v1..=2 记录
+  `clock_id`、presented/discarded 计数、刷新周期与提交到呈现延迟，但只做统计/
+  诊断，帧调度仍使用 `wl_surface.frame` callback。
+- 真实运行验证：Weston 9 headless 首帧与 frame callback 验证
+  `wp_presentation` 的 `clock_id`、`presented`、刷新周期、延迟、`discarded=0`
+  与待定 feedback 清理；Weston X11 后端
   `seat=true pointer=true keyboard=true`；双窗口跨连接 UTF-8 文本剪贴板往返与
   `wl_data_source` cancelled 清理；`xdotool` 注入六区域验证六种内置光标形状的
   24×24 表面与热点；`setxkbmap de` 注入 German 布局后验证物理 Z/Y、AltGr+E=`€`、
@@ -97,7 +101,8 @@ XWayland 使用 T2 的 X11 后端；原生 Wayland 是独立的实验性后端�
   XKB options 与非文本扩展字段仍未验收；剪贴板仅支持 UTF-8 文本，不处理图像/
   富文本/PRIMARY，真实桌面应用与输入法互操作未验收；分数缩放与多输出迁移未验证；
   真实桌面 Xcursor 主题视觉、高 DPI/fractional 光标渲染与 `wp_cursor_shape_v1`
-  未验证；无 `xdg_popup`、触摸、AT-SPI、GPU/dmabuf；平台文件对话框/通知仍为
+  未验证；无自适应帧调度、presentation queue 或多输出刷新预测；无 `xdg_popup`、
+  触摸、AT-SPI、GPU/dmabuf；平台文件对话框/通知仍为
   X11/Win32/Web 路径。详见 [design/wayland-backend.md](design/wayland-backend.md)。
 
 ## Web / wasm32

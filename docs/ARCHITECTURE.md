@@ -106,7 +106,7 @@ y901-shell（组合根、平台选择、剪贴板/文件对话框/通知/密钥/
 |---|---|---|
 | Windows 10/11 + Win32/D3D11 | T1 | 参考平台；CI 编译/单测/集成；本轮真实 GPU/Narrator 未重验 |
 | Linux + X11（含 XWayland） | T2 | 尽力支持；CI 编译/单测；真实 X11/Orca 未重验 |
-| Linux + 原生 Wayland | Experimental | 独立 opt-in 后端；Weston 首帧/seat/双窗口剪贴板/六形状光标/German keymap 冒烟通过；私有 XKB keymap/dead-key Compose 已接入；剪贴板仅 UTF-8 文本，真实桌面光标主题/高 DPI、完整 IME/非 Latin 与真实桌面多布局切换/无障碍等未完成 |
+| Linux + 原生 Wayland | Experimental | 独立 opt-in 后端；Weston 首帧/presentation feedback/seat/双窗口剪贴板/六形状光标/German keymap 冒烟通过；私有 XKB keymap/dead-key Compose 已接入；剪贴板仅 UTF-8 文本，`wp_presentation` 仅作诊断且未实现自适应调度，真实桌面光标主题/高 DPI、完整 IME/非 Latin 与真实桌面多布局切换/无障碍等未完成 |
 | Web / wasm32 | T3 | 编译/feature 矩阵/release 体积门禁；真实浏览器/IME/读屏器 NOT VERIFIED |
 | macOS | 不支持 | 无后端，仅有设计说明 |
 

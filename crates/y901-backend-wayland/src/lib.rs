@@ -6,7 +6,9 @@
 //! - `wl_shm` CPU 软件上屏（与 `SoftBackend` 同一份像素）；
 //! - `wl_seat` 指针/键盘输入、私有 XKB keymap/keysym/Compose dead-key 翻译与
 //!   `wl_pointer.set_cursor` 光标主题/内置形状；
-//! - `wp_viewporter` / `wp_fractional_scale_v1` / `wp_presentation` 能力探测；
+//! - `wp_viewporter` / `wp_fractional_scale_v1` 能力探测，以及
+//!   `wp_presentation` 呈现反馈诊断（clock id、presented/discarded 计数、
+//!   刷新周期与提交到呈现延迟；不参与帧调度）；
 //! - `zwp_text_input_v3` 机会式接入（compositor 提供时）；
 //! - `wl_data_device` UTF-8 文本剪贴板（路由到当前获得键盘焦点的窗口）与接收端
 //!   文件拖放。
