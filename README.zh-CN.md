@@ -69,8 +69,10 @@ pwsh -NoProfile -File scripts/uia-smoke.ps1 -TargetDir <独立 target 目录>
 未启用 `wayland` feature 时，Wayland 环境通过 XWayland 运行。原生 Wayland 是
 Linux 专用、默认关闭的实验性后端；剪贴板仅支持 UTF-8 文本，指针光标通过客户端侧
 `wl_pointer.set_cursor` 提供 Xcursor 主题搜索与六种内置形状，但真实桌面主题视觉、
-高 DPI/fractional 渲染与 `wp_cursor_shape_v1` 未验证；IME、非 US 键盘布局、分数缩放、
-多输出迁移、AT-SPI、原生弹层与 GPU/dmabuf 仍未实现或未验证，详见
+高 DPI/fractional 渲染与 `wp_cursor_shape_v1` 未验证；键盘输入以私有纯 Rust 模块解析
+compositor 下发的 XKB keymap，支持 Shift/AltGr/CapsLock 与 dead-key/Compose 序列，
+并有 Weston German QWERTZ 冒烟；完整 IME、非 Latin 布局、真实桌面多 group/多布局
+切换、分数缩放、多输出迁移、AT-SPI、原生弹层与 GPU/dmabuf 仍未实现或未验证，详见
 [docs/design/wayland-backend.md](https://github.com/901548/y901/blob/main/docs/design/wayland-backend.md)。
 
 ## 组件与能力
@@ -142,8 +144,10 @@ node scripts/web-smoke.mjs --page a11y-form
 - macOS 没有后端；原生 Wayland 是 opt-in 实验性后端（`y901/wayland`，仅 Linux），
   默认 Linux 路径仍是 X11/XWayland。剪贴板仅支持 UTF-8 文本；指针光标通过客户端侧
   `wl_pointer.set_cursor` 提供 Xcursor 主题与六种内置形状，但真实桌面主题视觉、
-  高 DPI/fractional 渲染与 `wp_cursor_shape_v1` 未验证；完整 IME、非 US 键盘布局、
-  分数缩放、多输出迁移、AT-SPI、原生弹层与 GPU/dmabuf 未实现或未验证。
+  高 DPI/fractional 渲染与 `wp_cursor_shape_v1` 未验证；键盘输入支持私有纯 Rust
+  XKB keymap 解析、Shift/AltGr/CapsLock 与 dead-key/Compose，Weston German 冒烟通过；
+  完整 IME、非 Latin 布局、真实桌面多布局切换、分数缩放、多输出迁移、AT-SPI、
+  原生弹层与 GPU/dmabuf 未实现或未验证。
 - API 仍是 0.x；破坏性变更升 minor 版本，并提供迁移说明。
 
 ## 文档

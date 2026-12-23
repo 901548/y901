@@ -212,10 +212,12 @@
 
 Linux 原生 Wayland（opt-in 实验性，`y901/wayland`）支持单窗口、`run_many`、
 动态会话和窗口尺寸/可调整属性；不支持客户端指定顶层位置，没有 `xdg_popup`
-原生弹层、系统主题协议、文件对话框或原生通知。键盘使用内置 US 布局映射，
-IME 只有基础路径，剪贴板仅支持 UTF-8 文本且路由到当前获得键盘焦点的窗口；
-指针光标通过客户端侧 `wl_pointer.set_cursor` 提供 Xcursor 主题搜索与六种内置
-形状（真实桌面主题视觉、高 DPI/fractional 渲染与 `wp_cursor_shape_v1` 未验证）。
+原生弹层、系统主题协议、文件对话框或原生通知。键盘解析 compositor 下发的 XKB
+keymap（私有纯 Rust 实现，含多 group 与 dead-key/Compose），German Weston 冒烟
+通过，但完整 IME、非 Latin 布局与真实桌面多布局切换未验收；剪贴板仅支持 UTF-8
+文本且路由到当前获得键盘焦点的窗口；指针光标通过客户端侧 `wl_pointer.set_cursor`
+提供 Xcursor 主题搜索与六种内置形状（真实桌面主题视觉、高 DPI/fractional 渲染与
+`wp_cursor_shape_v1` 未验证）。
 
 ## 7. 常见限制
 
@@ -231,8 +233,8 @@ IME 只有基础路径，剪贴板仅支持 UTF-8 文本且路由到当前获得
   1 秒 XSettings 轮询与桌面设置管理器，环境变量 `Y901_SYSTEM_THEME` /
   `GTK_THEME` 会固定主题、不随桌面变化。
 - X11 完整 XKB group 切换与真实驱动下的 GPU 恢复验收未完成；原生 Wayland 实验性
-  后端仍有键盘布局/完整 IME/无障碍等缺口，剪贴板仅支持 UTF-8 文本，指针光标仅
-  验证六种内置形状及表面缓存，macOS 后端未实现。
+  后端仍有完整 IME/非 Latin 与真实桌面多布局切换/无障碍等缺口，剪贴板仅支持
+  UTF-8 文本，指针光标仅验证六种内置形状及表面缓存，macOS 后端未实现。
 - 所有真实硬件/GPU/输入法/读屏器验收状态见 [PLATFORMS.md](PLATFORMS.md)；本轮未做
   的项目均为 **NOT VERIFIED**。
 

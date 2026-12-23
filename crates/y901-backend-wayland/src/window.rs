@@ -32,10 +32,12 @@ use y901_render::MyFontEngine;
 use y901_runtime::window::{RenderOutcome, WindowBackend};
 use y901_runtime::{Host, Options, RawEvent, Waker, WindowAttributes, WindowEvent};
 use y901_ui::theme::Theme;
-use y901_ui::{Cursor, Modifiers, MouseButton, Pos, Size, UiTree};
+use y901_ui::{Cursor, Key, MouseButton, Pos, Size, UiTree};
 
+use crate::compose::{ComposeFeed, ComposeState};
 use crate::cursor::{self, CursorTheme};
-use crate::keymap;
+use crate::keymap::{self, ModifierState, XkbKeymap};
+use crate::keysym;
 use crate::shm::ShmBuffer;
 
 /// Wayland 后端能力探测摘要（诊断/测试用）。
@@ -108,9 +110,11 @@ struct State {
     cursor_error_shape: Option<Cursor>,
     keyboard_focus: bool,
     last_pointer: Option<(f32, f32)>,
-    mods: Modifiers,
-    caps_lock: bool,
-    pressed_keys: HashSet<u32>,
+    keyboard_mods: ModifierState,
+    keymap: Option<XkbKeymap>,
+    compose: ComposeState,
+    compose_pressed: HashSet<u32>,
+    pressed_keys: HashMap<u32, Option<Key>>,
     repeat: Option<RepeatState>,
     repeat_rate_hz: i32,
     repeat_delay_ms: i32,
@@ -159,9 +163,11 @@ impl State {
             cursor_error_shape: None,
             keyboard_focus: false,
             last_pointer: None,
-            mods: Modifiers::default(),
-            caps_lock: false,
-            pressed_keys: HashSet::new(),
+            keyboard_mods: ModifierState::default(),
+            keymap: None,
+            compose: ComposeState::new(),
+            compose_pressed: HashSet::new(),
+            pressed_keys: HashMap::new(),
             repeat: None,
             repeat_rate_hz: 25,
             repeat_delay_ms: 600,
@@ -994,30 +1000,7 @@ impl WaylandWindow {
     }
 
     fn emit_due_repeats(&mut self, now: Instant, out: &mut Vec<RawEvent>) {
-        let Some(repeat) = self.state.repeat else {
-            return;
-        };
-        if repeat.rate_hz <= 0 || now < repeat.next_at {
-            return;
-        }
-        let interval = Duration::from_secs_f64(1.0 / repeat.rate_hz as f64);
-        let keycode = repeat.keycode;
-        let mods = self.state.mods;
-        let caps = self.state.caps_lock;
-        if let Some(translated) = keymap::translate(keycode, mods, caps) {
-            out.push(RawEvent::KeyDown {
-                key: translated.key,
-                mods,
-                repeat: true,
-            });
-        }
-        if let Some(current) = self.state.repeat.as_mut() {
-            let mut next = current.next_at + interval;
-            if next <= now {
-                next = now + interval;
-            }
-            current.next_at = next;
-        }
+        emit_repeat(&mut self.state, now, out);
     }
     fn destroy_cursor_surfaces(&mut self) {
         for slot in &mut self.cursor_surfaces {
@@ -1409,6 +1392,17 @@ fn cancel_ime_composition(state: &mut State) {
     });
 }
 
+fn reset_key_state(state: &mut State) {
+    state.pressed_keys.clear();
+    state.repeat = None;
+    state.compose.reset();
+    state.compose_pressed.clear();
+}
+
+fn reset_modifiers(state: &mut State) {
+    state.keyboard_mods = ModifierState::default();
+}
+
 fn clear_selection_offer(conn: &mut Connection<State>, state: &mut State) {
     if let Some(offer) = state.selection_offer.take() {
         offer.destroy(conn);
@@ -1583,10 +1577,10 @@ fn seat_callback(ctx: EventCtx<State, WlSeat>) {
                     handle.release(ctx.conn);
                 }
                 ctx.state.keyboard_focus = false;
-                ctx.state.pressed_keys.clear();
-                ctx.state.repeat = None;
-                ctx.state.mods = Modifiers::default();
-                ctx.state.caps_lock = false;
+                reset_key_state(ctx.state);
+                reset_modifiers(ctx.state);
+                ctx.state.keymap = None;
+                ctx.state.keymap_bytes = 0;
                 ctx.state.ime_epoch = ctx.state.ime_epoch.wrapping_add(1).max(1);
                 if let Some(input) = ctx.state.text_input {
                     if ctx.state.text_input_enabled {
@@ -1659,7 +1653,7 @@ fn pointer_callback(ctx: EventCtx<State, WlPointer>) {
                 0x112 => MouseButton::Middle,
                 _ => return,
             };
-            let mods = ctx.state.mods;
+            let mods = ctx.state.keyboard_mods.framework();
             match state {
                 wl_pointer::ButtonState::Pressed => {
                     ctx.state.push_event(RawEvent::MouseDown {
@@ -1695,20 +1689,157 @@ fn pointer_callback(ctx: EventCtx<State, WlPointer>) {
                 x,
                 y,
                 delta,
-                mods: ctx.state.mods,
+                mods: ctx.state.keyboard_mods.framework(),
             });
         }
         _ => {}
     }
 }
 
+fn handle_key_press(state: &mut State, keycode: u32, now: Instant) {
+    let Some(keysym) = keymap::resolve_keysym(state.keymap.as_ref(), keycode, state.keyboard_mods)
+    else {
+        return;
+    };
+    if keysym::is_modifier_keysym(keysym) {
+        return;
+    }
+    let repeat = state.pressed_keys.contains_key(&keycode);
+    if state.compose.is_composing() || state.compose.starts_with(keysym) {
+        state.pressed_keys.insert(keycode, None);
+        state.compose_pressed.insert(keycode);
+        state.repeat = None;
+        if !repeat {
+            match state.compose.feed(keysym) {
+                ComposeFeed::Consumed | ComposeFeed::Ignored => {}
+                ComposeFeed::Commit(text) => {
+                    for character in text.chars() {
+                        state.push_event(RawEvent::Char { c: character });
+                    }
+                }
+            }
+        }
+        return;
+    }
+    let Some(translated) = keymap::translate_keysym(keysym) else {
+        return;
+    };
+    state.pressed_keys.insert(keycode, Some(translated.key));
+    let mods = state.keyboard_mods.framework();
+    state.push_event(RawEvent::KeyDown {
+        key: translated.key,
+        mods,
+        repeat,
+    });
+    if !repeat && state.repeat_rate_hz > 0 {
+        let delay = state.repeat_delay_ms.max(0) as u64;
+        state.repeat = Some(RepeatState {
+            keycode,
+            next_at: now + Duration::from_millis(delay),
+            rate_hz: state.repeat_rate_hz,
+        });
+    }
+}
+
+fn handle_key_release(state: &mut State, keycode: u32) {
+    let compose_consumed = state.compose_pressed.remove(&keycode);
+    let pressed_key = state.pressed_keys.remove(&keycode).flatten();
+    if state.repeat.is_some_and(|repeat| repeat.keycode == keycode) {
+        state.repeat = None;
+    }
+    if compose_consumed {
+        return;
+    }
+    let key = if let Some(key) = pressed_key {
+        key
+    } else {
+        let Some(keysym) =
+            keymap::resolve_keysym(state.keymap.as_ref(), keycode, state.keyboard_mods)
+        else {
+            return;
+        };
+        if keysym::is_modifier_keysym(keysym) {
+            return;
+        }
+        let Some(translated) = keymap::translate_keysym(keysym) else {
+            return;
+        };
+        translated.key
+    };
+    state.push_event(RawEvent::KeyUp {
+        key,
+        mods: state.keyboard_mods.framework(),
+    });
+}
+
+fn emit_repeat(state: &mut State, now: Instant, out: &mut Vec<RawEvent>) {
+    let Some(repeat) = state.repeat else {
+        return;
+    };
+    if repeat.rate_hz <= 0 || now < repeat.next_at {
+        return;
+    }
+    let interval = Duration::from_secs_f64(1.0 / repeat.rate_hz as f64);
+    let keycode = repeat.keycode;
+    let mods = state.keyboard_mods.framework();
+    let Some(keysym) = keymap::resolve_keysym(state.keymap.as_ref(), keycode, state.keyboard_mods)
+    else {
+        state.repeat = None;
+        return;
+    };
+    if keysym::is_modifier_keysym(keysym) || keysym::is_compose_prefix_keysym(keysym) {
+        state.repeat = None;
+        return;
+    }
+    let Some(translated) = keymap::translate_keysym(keysym) else {
+        state.repeat = None;
+        return;
+    };
+    out.push(RawEvent::KeyDown {
+        key: translated.key,
+        mods,
+        repeat: true,
+    });
+    if let Some(stored) = state.pressed_keys.get_mut(&keycode) {
+        *stored = Some(translated.key);
+    }
+    if let Some(current) = state.repeat.as_mut() {
+        let mut next = current.next_at + interval;
+        if next <= now {
+            next = now + interval;
+        }
+        current.next_at = next;
+    }
+}
+
 fn keyboard_callback(ctx: EventCtx<State, WlKeyboard>) {
     match ctx.event {
         wl_keyboard::Event::Keymap(wl_keyboard::KeymapArgs { format, fd, size }) => {
-            if format == wl_keyboard::KeymapFormat::XkbV1 {
-                ctx.state.keymap_bytes = size as usize;
-                if let Ok(text) = read_keymap(fd, size as usize) {
-                    ctx.state.keymap_bytes = text.len();
+            reset_key_state(ctx.state);
+            ctx.state.keymap = None;
+            ctx.state.keymap_bytes = 0;
+            if format != wl_keyboard::KeymapFormat::XkbV1 {
+                return;
+            }
+            match read_keymap(fd, size as usize) {
+                Ok(bytes) => match keymap::decode_keymap_bytes(bytes) {
+                    Ok(text) => match XkbKeymap::parse(&text) {
+                        Ok(parsed) => {
+                            ctx.state.keymap = Some(parsed);
+                            ctx.state.keymap_bytes = text.len();
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "[y901] Wayland keymap 解析失败，回退内置 US 映射：{error:?}"
+                            );
+                        }
+                    },
+                    Err(error) => {
+                        eprintln!("[y901] Wayland keymap 编码无效，回退内置 US 映射：{error:?}");
+                    }
+                },
+                Err(error) => {
+                    eprintln!("[y901] 读取 Wayland keymap 失败，回退内置 US 映射：{error}");
                 }
             }
         }
@@ -1718,17 +1849,15 @@ fn keyboard_callback(ctx: EventCtx<State, WlKeyboard>) {
                 bridge.update_serial(serial);
                 bridge.set_focused(true);
             }
-            ctx.state.pressed_keys.clear();
-            ctx.state.repeat = None;
+            reset_key_state(ctx.state);
+            reset_modifiers(ctx.state);
             ctx.state.ime_epoch = ctx.state.ime_epoch.wrapping_add(1).max(1);
         }
         wl_keyboard::Event::Leave(_) => {
             ctx.state.keyboard_focus = false;
             clear_selection_offer(ctx.conn, ctx.state);
-            ctx.state.pressed_keys.clear();
-            ctx.state.repeat = None;
-            ctx.state.mods = Modifiers::default();
-            ctx.state.caps_lock = false;
+            reset_key_state(ctx.state);
+            reset_modifiers(ctx.state);
             ctx.state.ime_epoch = ctx.state.ime_epoch.wrapping_add(1).max(1);
             if let Some(input) = ctx.state.text_input {
                 if ctx.state.text_input_enabled {
@@ -1747,56 +1876,25 @@ fn keyboard_callback(ctx: EventCtx<State, WlKeyboard>) {
             if let Some(bridge) = &ctx.state.clipboard {
                 bridge.update_serial(serial);
             }
-            let mods = ctx.state.mods;
-            let caps = ctx.state.caps_lock;
-            match state {
-                wl_keyboard::KeyState::Pressed => {
-                    let Some(translated) = keymap::translate(key, mods, caps) else {
-                        return;
-                    };
-                    let repeat = ctx.state.pressed_keys.contains(&key);
-                    ctx.state.pressed_keys.insert(key);
-                    ctx.state.push_event(RawEvent::KeyDown {
-                        key: translated.key,
-                        mods,
-                        repeat,
-                    });
-                    if !repeat && ctx.state.repeat_rate_hz > 0 {
-                        let delay = ctx.state.repeat_delay_ms.max(0) as u64;
-                        ctx.state.repeat = Some(RepeatState {
-                            keycode: key,
-                            next_at: Instant::now() + Duration::from_millis(delay),
-                            rate_hz: ctx.state.repeat_rate_hz,
-                        });
-                    }
-                }
-                wl_keyboard::KeyState::Released => {
-                    ctx.state.pressed_keys.remove(&key);
-                    if ctx.state.repeat.is_some_and(|repeat| repeat.keycode == key) {
-                        ctx.state.repeat = None;
-                    }
-                    if let Some(translated) = keymap::translate(key, mods, caps) {
-                        ctx.state.push_event(RawEvent::KeyUp {
-                            key: translated.key,
-                            mods,
-                        });
-                    }
-                }
-                _ => {}
+            if matches!(state, wl_keyboard::KeyState::Pressed) {
+                handle_key_press(ctx.state, key, Instant::now());
+            } else if matches!(state, wl_keyboard::KeyState::Released) {
+                handle_key_release(ctx.state, key);
             }
         }
         wl_keyboard::Event::Modifiers(wl_keyboard::ModifiersArgs {
             serial,
             mods_depressed,
             mods_latched,
+            mods_locked,
+            group,
             ..
         }) => {
             if let Some(bridge) = &ctx.state.clipboard {
                 bridge.update_serial(serial);
             }
-            let (mods, caps) = keymap::modifiers_from_xkb(mods_depressed, mods_latched);
-            ctx.state.mods = mods;
-            ctx.state.caps_lock = caps;
+            ctx.state.keyboard_mods =
+                ModifierState::new(mods_depressed, mods_latched, mods_locked, group);
         }
         wl_keyboard::Event::RepeatInfo(wl_keyboard::RepeatInfoArgs { rate, delay }) => {
             ctx.state.repeat_rate_hz = rate.max(0);
@@ -2045,24 +2143,32 @@ fn read_all_fd(fd: OwnedFd, limit: usize) -> Vec<u8> {
     bytes
 }
 
-fn read_keymap(fd: OwnedFd, size: usize) -> io::Result<String> {
+fn read_keymap(fd: OwnedFd, size: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let limit = size.clamp(1, 8 * 1024 * 1024);
+    if size == 0 {
+        return Err("keymap 大小为 0".to_string());
+    }
+    if size > keymap::MAX_KEYMAP_BYTES {
+        return Err(format!(
+            "keymap 大小 {size} 超过上限 {}",
+            keymap::MAX_KEYMAP_BYTES
+        ));
+    }
     let mut file = std::fs::File::from(fd);
-    let mut bytes = vec![0u8; limit];
-    let mut read = 0;
-    while read < limit {
+    let mut bytes = vec![0u8; size];
+    let mut read = 0usize;
+    while read < size {
         match file.read(&mut bytes[read..]) {
             Ok(0) => break,
             Ok(n) => read += n,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
+            Err(error) => return Err(format!("读取 keymap 失败：{error}")),
         }
     }
-    bytes.truncate(read);
-    Ok(String::from_utf8_lossy(&bytes)
-        .trim_end_matches('\0')
-        .to_string())
+    if read != size {
+        return Err(format!("keymap 截断：期望 {size} 字节，实际 {read} 字节"));
+    }
+    Ok(bytes)
 }
 
 fn build_soft(
@@ -2106,10 +2212,101 @@ fn build_soft(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
     use std::process::Command as ProcessCommand;
 
     use y901_ui::layout::LayoutCache;
-    use y901_ui::{Command, Constraints, Flex, Rect, RenderCtx, TextMetrics, Widget};
+    use y901_ui::{
+        Command, Constraints, Flex, Key, Modifiers, Rect, RenderCtx, TextMetrics, Widget,
+    };
+
+    const KEYMAP_TEST_DE: &str = r#"
+    xkb_keymap {
+        xkb_keycodes "test" {
+            <ESC> = 9;
+            <AE12> = 21;
+            <AD01> = 24;
+            <AD03> = 26;
+            <LFSH> = 50;
+            <RALT> = 108;
+        };
+        xkb_types "test" {
+            virtual_modifiers LevelThree;
+            type "ONE_LEVEL" { modifiers= none; };
+            type "TWO_LEVEL" { modifiers= Shift; map[Shift]= 2; };
+            type "ALPHABETIC" {
+                modifiers= Shift+Lock;
+                map[Shift]= 2;
+                map[Lock]= 2;
+            };
+            type "FOUR_LEVEL_SEMIALPHABETIC" {
+                modifiers= Shift+Lock+LevelThree;
+                map[Shift]= 2;
+                map[Lock]= 2;
+                map[LevelThree]= 3;
+                map[Shift+LevelThree]= 4;
+                map[Lock+LevelThree]= 3;
+                preserve[Lock+LevelThree]= Lock;
+                map[Shift+Lock+LevelThree]= 4;
+                preserve[Shift+Lock+LevelThree]= Lock;
+            };
+        };
+        xkb_compatibility "test" {};
+        xkb_symbols "test" {
+            key <ESC> { [ Escape ] };
+            key <AE12> { [ dead_acute, dead_grave ] };
+            key <AD01> { [ q, Q, at, Greek_OMEGA ] };
+            key <AD03> { [ e, E, EuroSign, EuroSign ] };
+            key <LFSH> { [ Shift_L ] };
+            key <RALT> { type= "ONE_LEVEL", [ ISO_Level3_Shift ] };
+        };
+    };
+    "#;
+
+    const SHIFT: u32 = 1 << 0;
+    const LOCK: u32 = 1 << 1;
+    const LEVEL3: u32 = 1 << 7;
+
+    fn test_state(keymap: Option<XkbKeymap>) -> State {
+        let (tx, _rx) = mpsc::channel();
+        let mut state = State::new(tx);
+        state.keymap = keymap;
+        state.repeat_delay_ms = 0;
+        state
+    }
+
+    fn click_key(state: &mut State, keycode: u32, now: Instant) {
+        handle_key_press(state, keycode, now);
+        handle_key_release(state, keycode);
+    }
+
+    fn assert_click_char(
+        state: &mut State,
+        keycode: u32,
+        expected: char,
+        expected_mods: Modifiers,
+    ) {
+        state.events.clear();
+        let now = Instant::now();
+        handle_key_press(state, keycode, now);
+        handle_key_release(state, keycode);
+        assert_eq!(
+            state.events,
+            vec![
+                RawEvent::KeyDown {
+                    key: Key::Char(expected),
+                    mods: expected_mods,
+                    repeat: false,
+                },
+                RawEvent::KeyUp {
+                    key: Key::Char(expected),
+                    mods: expected_mods,
+                },
+            ]
+        );
+    }
 
     struct NoopHost;
 
@@ -2281,6 +2478,92 @@ mod tests {
         );
     }
 
+    fn is_key_or_text_event(event: &RawEvent) -> bool {
+        matches!(
+            event,
+            RawEvent::KeyDown { .. } | RawEvent::KeyUp { .. } | RawEvent::Char { .. }
+        )
+    }
+
+    fn settle_key_events(window: &mut WaylandWindow, duration: Duration) -> Vec<RawEvent> {
+        let deadline = Instant::now() + duration;
+        let mut events = Vec::new();
+        while Instant::now() < deadline {
+            if let Some(batch) = window.wait_events(10) {
+                events.extend(batch.into_iter().filter(is_key_or_text_event));
+            }
+            assert!(
+                !window.take_forced_close(),
+                "等待键盘事件时窗口被强制关闭：{:?}",
+                window.capabilities()
+            );
+        }
+        events
+    }
+
+    fn collect_key_events(
+        window: &mut WaylandWindow,
+        minimum: usize,
+        timeout: Duration,
+    ) -> Vec<RawEvent> {
+        let deadline = Instant::now() + timeout;
+        let mut events = Vec::new();
+        loop {
+            if let Some(batch) = window.wait_events(20) {
+                events.extend(batch.into_iter().filter(is_key_or_text_event));
+            }
+            assert!(
+                !window.take_forced_close(),
+                "等待键盘事件时窗口被强制关闭：{:?}",
+                window.capabilities()
+            );
+            if events.len() >= minimum
+                && window.state.pressed_keys.is_empty()
+                && window.state.compose_pressed.is_empty()
+            {
+                events.extend(settle_key_events(window, Duration::from_millis(60)));
+                return events;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待键盘事件超时：events={events:?} caps={:?}",
+                window.capabilities()
+            );
+        }
+    }
+
+    fn wait_for_german_keyboard_focus(window: &mut WaylandWindow) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let _ = window.wait_events(20);
+            assert!(
+                !window.take_forced_close(),
+                "等待键盘焦点时窗口被强制关闭：{:?}",
+                window.capabilities()
+            );
+            if window.state.keyboard_focus
+                && window.state.keymap.is_some()
+                && window.state.keymap_bytes > 0
+                && window
+                    .state
+                    .keymap
+                    .as_ref()
+                    .and_then(|keymap| {
+                        keymap::resolve_keysym(Some(keymap), 44, ModifierState::default())
+                    })
+                    .and_then(crate::keysym::keysym_to_char)
+                    == Some('y')
+            {
+                return;
+            }
+        }
+        panic!(
+            "5 秒内未获得键盘焦点与 German keymap：caps={:?} keymap_loaded={}",
+            window.capabilities(),
+            window.state.keymap.is_some()
+        );
+    }
+
     fn present_first_frame(window: &mut WaylandWindow, title: &str) {
         let mut tree = UiTree::new(Box::new(Flex::column(title)));
         let (width, height) = window.viewport();
@@ -2414,6 +2697,235 @@ mod tests {
         assert_eq!(uri.as_bytes(), b"text/uri-list;charset=utf-8");
         assert!(preferred_uri_mime(&["text/plain;charset=utf-8".to_string()]).is_none());
         assert!(preferred_uri_mime(&["image/png".to_string()]).is_none());
+    }
+
+    #[test]
+    fn keyboard_translates_non_us_layout_with_modifiers() {
+        let keymap = XkbKeymap::parse(KEYMAP_TEST_DE).expect("测试 keymap 应解析成功");
+        let mut state = test_state(Some(keymap));
+        let none = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            ..none
+        };
+
+        assert_click_char(&mut state, 16, 'q', none);
+        state.keyboard_mods = ModifierState::new(SHIFT, 0, 0, 0);
+        assert_click_char(&mut state, 16, 'Q', shift);
+        state.keyboard_mods = ModifierState::new(LEVEL3, 0, 0, 0);
+        assert_click_char(&mut state, 16, '@', none);
+        assert_click_char(&mut state, 18, '€', none);
+        state.keyboard_mods = ModifierState::new(SHIFT | LEVEL3, 0, 0, 0);
+        assert_click_char(&mut state, 16, 'Ω', shift);
+        state.keyboard_mods = ModifierState::new(0, 0, LOCK, 0);
+        assert_click_char(&mut state, 16, 'Q', none);
+        assert_click_char(&mut state, 18, 'E', none);
+        state.keyboard_mods = ModifierState::new(LEVEL3, 0, LOCK, 0);
+        assert_click_char(&mut state, 16, '@', none);
+        assert_click_char(&mut state, 18, '€', none);
+        state.keyboard_mods = ModifierState::new(SHIFT, 0, LOCK, 0);
+        assert_click_char(&mut state, 16, 'q', shift);
+    }
+
+    #[test]
+    fn keyboard_dead_key_compose_commits_and_swallows_releases() {
+        let keymap = XkbKeymap::parse(KEYMAP_TEST_DE).expect("测试 keymap 应解析成功");
+        let mut state = test_state(Some(keymap));
+        state.compose = ComposeState::from_test_source(r#"<dead_acute> <e> : "e\u0301""#);
+        let now = Instant::now();
+
+        handle_key_press(&mut state, 13, now);
+        assert!(state.events.is_empty(), "dead key 不能产生 KeyDown");
+        assert!(state.compose.is_composing());
+        assert!(state.repeat.is_none(), "dead key 不能进入自动重复");
+        assert!(state.compose_pressed.contains(&13));
+
+        handle_key_press(&mut state, 13, now + Duration::from_millis(500));
+        assert!(
+            state.events.is_empty(),
+            "重复按下 dead key 不能重复提交或取消"
+        );
+        assert!(state.compose.is_composing());
+
+        handle_key_release(&mut state, 13);
+        assert!(state.events.is_empty(), "dead key 的 KeyUp 必须被吞掉");
+        assert!(state.compose.is_composing(), "释放前缀不能取消序列");
+        assert!(!state.compose_pressed.contains(&13));
+
+        handle_key_press(&mut state, 42, now);
+        handle_key_release(&mut state, 42);
+        assert!(state.events.is_empty(), "修饰键不能生成 KeyDown/KeyUp");
+        assert!(state.compose.is_composing(), "修饰键不能取消 Compose");
+
+        handle_key_press(&mut state, 18, now);
+        assert_eq!(
+            state.events,
+            vec![RawEvent::Char { c: 'e' }, RawEvent::Char { c: '\u{0301}' },],
+            "多 scalar Compose 结果按顺序逐字符提交，不能产生 KeyDown"
+        );
+        assert!(state.compose_pressed.contains(&18));
+        assert!(!state.compose.is_composing());
+
+        state.events.clear();
+        handle_key_release(&mut state, 18);
+        assert!(state.events.is_empty(), "Compose 目标键的 KeyUp 必须被吞掉");
+        assert!(state.pressed_keys.is_empty());
+        assert!(state.compose_pressed.is_empty());
+    }
+
+    #[test]
+    fn keyboard_compose_cancel_swallows_cancel_key() {
+        let keymap = XkbKeymap::parse(KEYMAP_TEST_DE).expect("测试 keymap 应解析成功");
+        let mut state = test_state(Some(keymap));
+        state.compose = ComposeState::from_test_source(r#"<dead_acute> <e> : "é""#);
+        let now = Instant::now();
+
+        handle_key_press(&mut state, 13, now);
+        handle_key_release(&mut state, 13);
+        assert!(state.compose.is_composing());
+
+        handle_key_press(&mut state, 1, now);
+        assert!(state.events.is_empty(), "取消序列的 Esc 不能泄漏为 KeyDown");
+        assert!(state.compose_pressed.contains(&1));
+        assert!(!state.compose.is_composing());
+        handle_key_release(&mut state, 1);
+        assert!(state.events.is_empty(), "取消键的 KeyUp 也必须被吞掉");
+    }
+
+    #[test]
+    fn keyboard_uses_us_fallback_only_when_keymap_is_absent() {
+        let now = Instant::now();
+
+        let mut fallback = test_state(None);
+        click_key(&mut fallback, 30, now);
+        assert_eq!(
+            fallback.events,
+            vec![
+                RawEvent::KeyDown {
+                    key: Key::Char('a'),
+                    mods: Modifiers::default(),
+                    repeat: false,
+                },
+                RawEvent::KeyUp {
+                    key: Key::Char('a'),
+                    mods: Modifiers::default(),
+                },
+            ]
+        );
+
+        let keymap = XkbKeymap::parse(KEYMAP_TEST_DE).expect("测试 keymap 应解析成功");
+        let mut mapped = test_state(Some(keymap));
+        click_key(&mut mapped, 30, now);
+        assert!(
+            mapped.events.is_empty(),
+            "有效 keymap 下未映射键必须返回空，不得偷偷回退 US"
+        );
+    }
+
+    #[test]
+    fn keyboard_repeat_re_resolves_layout_and_stops_for_dead_keys() {
+        let keymap = XkbKeymap::parse(KEYMAP_TEST_DE).expect("测试 keymap 应解析成功");
+        let mut state = test_state(Some(keymap));
+        let now = Instant::now();
+        state.repeat_rate_hz = 25;
+        state.repeat_delay_ms = 0;
+
+        handle_key_press(&mut state, 16, now);
+        assert!(state.repeat.is_some());
+        state.events.clear();
+        state.keyboard_mods = ModifierState::new(SHIFT | LEVEL3, 0, 0, 0);
+
+        let mut repeat_events = Vec::new();
+        emit_repeat(&mut state, now, &mut repeat_events);
+        assert_eq!(
+            repeat_events,
+            vec![RawEvent::KeyDown {
+                key: Key::Char('Ω'),
+                mods: Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                },
+                repeat: true,
+            }],
+            "重复事件必须按当前修饰键重新解析布局"
+        );
+
+        handle_key_release(&mut state, 16);
+        state.events.clear();
+        state.repeat = Some(RepeatState {
+            keycode: 13,
+            next_at: now,
+            rate_hz: 25,
+        });
+        let mut dead_repeat = Vec::new();
+        emit_repeat(&mut state, now, &mut dead_repeat);
+        assert!(dead_repeat.is_empty(), "dead key 不能被重复提交");
+        assert!(state.repeat.is_none());
+    }
+
+    #[test]
+    fn keyboard_key_up_keeps_the_translation_from_key_down() {
+        let keymap = XkbKeymap::parse(KEYMAP_TEST_DE).expect("测试 keymap 应解析成功");
+        let mut state = test_state(Some(keymap));
+        let now = Instant::now();
+        state.keyboard_mods = ModifierState::new(LEVEL3, 0, 0, 0);
+
+        handle_key_press(&mut state, 18, now);
+        assert_eq!(
+            state.events,
+            vec![RawEvent::KeyDown {
+                key: Key::Char('€'),
+                mods: Modifiers::default(),
+                repeat: false,
+            }]
+        );
+
+        state.events.clear();
+        state.keyboard_mods = ModifierState::default();
+        handle_key_release(&mut state, 18);
+        assert_eq!(
+            state.events,
+            vec![RawEvent::KeyUp {
+                key: Key::Char('€'),
+                mods: Modifiers::default(),
+            }],
+            "修饰键先于主键释放时，KeyUp 必须沿用 KeyDown 的翻译"
+        );
+        assert!(state.pressed_keys.is_empty());
+    }
+
+    #[test]
+    fn read_keymap_requires_exact_bounded_bytes() {
+        let bytes = b"xkb_keymap {};\0".to_vec();
+        let (mut writer, reader) = UnixStream::pair().expect("创建测试 pipe");
+        writer.write_all(&bytes).expect("写入测试 keymap");
+        writer.shutdown(Shutdown::Write).expect("关闭写端");
+        let fd: OwnedFd = reader.into();
+        let read = read_keymap(fd, bytes.len()).expect("应读取完整 keymap");
+        assert_eq!(read, bytes);
+        assert_eq!(
+            keymap::decode_keymap_bytes(read),
+            Ok("xkb_keymap {};".to_string())
+        );
+
+        let (mut writer, reader) = UnixStream::pair().expect("创建截断 pipe");
+        writer.write_all(b"abc").expect("写入截断数据");
+        writer.shutdown(Shutdown::Write).expect("关闭写端");
+        let fd: OwnedFd = reader.into();
+        let error = read_keymap(fd, 5).expect_err("短于 size 的 keymap 必须拒绝");
+        assert!(error.contains("截断"), "{error}");
+
+        let (_writer, reader) = UnixStream::pair().expect("创建空 pipe");
+        let fd: OwnedFd = reader.into();
+        assert!(read_keymap(fd, 0)
+            .expect_err("size 为 0 必须拒绝")
+            .contains('0'));
+
+        let (_writer, reader) = UnixStream::pair().expect("创建超限 pipe");
+        let fd: OwnedFd = reader.into();
+        let error =
+            read_keymap(fd, keymap::MAX_KEYMAP_BYTES + 1).expect_err("超过上限的 keymap 必须拒绝");
+        assert!(error.contains("上限"), "{error}");
     }
 
     /// 真实 compositor 冒烟测试：建窗、首帧上屏、收到 frame callback。
@@ -2664,6 +3176,173 @@ mod tests {
                 .filter(|slot| slot.is_some())
                 .count(),
             6
+        );
+    }
+
+    /// 真实 compositor 冒烟：German QWERTZ、AltGr、Dead key/Compose 与 CapsLock。
+    ///
+    /// 由 `scripts/wayland-smoke.sh` 以 `XKB_DEFAULT_LAYOUT=de` 启动 Weston，
+    /// 再通过 xdotool 向 Weston 的 X11 后端注入物理键。
+    #[test]
+    #[ignore = "需要带 wl_seat 的 compositor 与 xdotool；用 scripts/wayland-smoke.sh 运行"]
+    fn wayland_smoke_translates_non_us_keymap_and_dead_keys() {
+        let options = Options::new("Y901 Wayland keymap smoke", 800, 600).fullscreen(true);
+        let mut window = WaylandWindow::create(&options).expect("创建 Wayland 窗口失败");
+        present_first_frame(&mut window, "keymap-de");
+        wait_for_frame_ack(&mut window);
+
+        let (window_id, width, height) = weston_x11_window();
+        let center_x = (width / 2).to_string();
+        let center_y = (height / 2).to_string();
+        xdotool(&["windowfocus", "--sync", &window_id]);
+        xdotool(&[
+            "mousemove",
+            "--sync",
+            "--window",
+            &window_id,
+            &center_x,
+            &center_y,
+        ]);
+        xdotool(&["click", "1"]);
+        wait_for_german_keyboard_focus(&mut window);
+        let _ = settle_key_events(&mut window, Duration::from_millis(120));
+        assert!(
+            window.state.pressed_keys.is_empty(),
+            "聚焦后不应遗留按下的键：{:?}",
+            window.state.pressed_keys
+        );
+
+        // 通过 X11 keycode 注入物理按键位置；宿主 X server 同样是 German 布局，
+        // 因此不能用 "z"/"y" 这类 keysym 名称，否则会先经过宿主布局再映射一次。
+        xdotool(&["key", "52"]);
+        assert_eq!(
+            collect_key_events(&mut window, 2, Duration::from_secs(3)),
+            vec![
+                RawEvent::KeyDown {
+                    key: Key::Char('y'),
+                    mods: Modifiers::default(),
+                    repeat: false,
+                },
+                RawEvent::KeyUp {
+                    key: Key::Char('y'),
+                    mods: Modifiers::default(),
+                },
+            ],
+            "German QWERTZ 的物理 Z 键应输出 y"
+        );
+
+        xdotool(&["key", "29"]);
+        assert_eq!(
+            collect_key_events(&mut window, 2, Duration::from_secs(3)),
+            vec![
+                RawEvent::KeyDown {
+                    key: Key::Char('z'),
+                    mods: Modifiers::default(),
+                    repeat: false,
+                },
+                RawEvent::KeyUp {
+                    key: Key::Char('z'),
+                    mods: Modifiers::default(),
+                },
+            ],
+            "German QWERTZ 的物理 Y 键应输出 z"
+        );
+
+        xdotool(&["key", "108+26"]);
+        assert_eq!(
+            collect_key_events(&mut window, 2, Duration::from_secs(3)),
+            vec![
+                RawEvent::KeyDown {
+                    key: Key::Char('€'),
+                    mods: Modifiers::default(),
+                    repeat: false,
+                },
+                RawEvent::KeyUp {
+                    key: Key::Char('€'),
+                    mods: Modifiers::default(),
+                },
+            ],
+            "AltGr+E 应输出 EuroSign"
+        );
+
+        xdotool(&["key", "21"]);
+        let dead_key_events = settle_key_events(&mut window, Duration::from_millis(200));
+        assert!(
+            dead_key_events.is_empty(),
+            "dead_acute 本身不能产生 KeyDown/KeyUp/Char：{dead_key_events:?}"
+        );
+        assert!(
+            window.state.compose.is_composing(),
+            "dead_acute 应进入 Compose 状态"
+        );
+
+        xdotool(&["key", "26"]);
+        let composed = collect_key_events(&mut window, 1, Duration::from_secs(3));
+        assert_eq!(
+            composed,
+            vec![RawEvent::Char { c: 'é' }],
+            "dead_acute + e 只能提交一个组合字符，且不泄漏 KeyDown/KeyUp"
+        );
+        assert!(!window.state.compose.is_composing());
+        assert!(window.state.pressed_keys.is_empty());
+        assert!(window.state.compose_pressed.is_empty());
+
+        xdotool(&["key", "66"]);
+        let _ = settle_key_events(&mut window, Duration::from_millis(150));
+        xdotool(&["key", "108+24"]);
+        assert_eq!(
+            collect_key_events(&mut window, 2, Duration::from_secs(3)),
+            vec![
+                RawEvent::KeyDown {
+                    key: Key::Char('@'),
+                    mods: Modifiers::default(),
+                    repeat: false,
+                },
+                RawEvent::KeyUp {
+                    key: Key::Char('@'),
+                    mods: Modifiers::default(),
+                },
+            ],
+            "CapsLock+AltGr+Q 在 German 布局下应输出 @"
+        );
+
+        xdotool(&["key", "50+108+24"]);
+        assert_eq!(
+            collect_key_events(&mut window, 2, Duration::from_secs(3)),
+            vec![
+                RawEvent::KeyDown {
+                    key: Key::Char('Ω'),
+                    mods: Modifiers {
+                        shift: true,
+                        ..Modifiers::default()
+                    },
+                    repeat: false,
+                },
+                RawEvent::KeyUp {
+                    key: Key::Char('Ω'),
+                    mods: Modifiers::default(),
+                },
+            ],
+            "Shift+CapsLock+AltGr+Q 在 German 布局下应输出 Ω"
+        );
+
+        xdotool(&["key", "66"]);
+        let _ = settle_key_events(&mut window, Duration::from_millis(150));
+        xdotool(&["key", "24"]);
+        assert_eq!(
+            collect_key_events(&mut window, 2, Duration::from_secs(3)),
+            vec![
+                RawEvent::KeyDown {
+                    key: Key::Char('q'),
+                    mods: Modifiers::default(),
+                    repeat: false,
+                },
+                RawEvent::KeyUp {
+                    key: Key::Char('q'),
+                    mods: Modifiers::default(),
+                },
+            ],
+            "关闭 CapsLock 后 German Q 键应恢复小写"
         );
     }
 }

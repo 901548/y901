@@ -3,13 +3,16 @@
 > 状态：**Experimental / 实验性**。`y901-backend-wayland` 已实现基础原生
 > Wayland 窗口、`wl_shm` 软件上屏、`wl_seat` 指针/键盘、`xdg-shell` 生命周期与
 > `wl_data_device` UTF-8 文本剪贴板，以及 `wl_pointer.set_cursor` 客户端光标形状
-> （Xcursor 主题解析 + 内置后备）。它在真实 Weston compositor 下通过首帧、seat、
-> 双窗口剪贴板与六形状光标冒烟测试。它不是 X11 后端的替代品，也没有达到与
-> Win32/X11 相同的支持承诺；默认 Linux 后端仍是 X11。
+> （Xcursor 主题解析 + 内置后备）。键盘已接入私有纯 Rust XKB keymap 解析与
+> dead-key/Compose 状态机。它在真实 Weston compositor 下通过首帧、seat、双窗口
+> 剪贴板、六形状光标与 German QWERTZ/AltGr/CapsLock/dead-key 冒烟测试。它不是
+> X11 后端的替代品，也没有达到与 Win32/X11 相同的支持承诺；默认 Linux 后端仍是
+> X11。
 >
 > **不得**把本文描述为“Wayland 支持已完成”。剪贴板仅覆盖 UTF-8 文本；光标仅
-> 验证内置形状，真实桌面 Xcursor 主题视觉与高 DPI 渲染、完整 IME、分数缩放、
-> 真实键盘布局、无障碍、原生弹层与平台服务仍有明确缺口，见 §6。
+> 验证内置形状，真实桌面 Xcursor 主题视觉与高 DPI 渲染、完整 IME、GNOME/KDE 等
+> 真实桌面多布局切换与非 Latin 布局、分数缩放、无障碍、原生弹层与平台服务仍有
+> 明确缺口，见 §6。
 
 ## 1. 支持等级与启用方式
 
@@ -69,6 +72,17 @@ Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可�
   `wl_pointer.set_cursor(serial, surface, hotspot_x, hotspot_y)`；leave、失焦或
   seat 移除会清空 serial 与应用状态，scale 变化时先取消光标再重建表面，窗口销毁
   前取消光标并销毁缓存表面。没有使用 `wp_cursor_shape_v1`。
+- **键盘与 Compose**：私有 `keymap` 模块解析 compositor 下发的展开后 XKB 文本
+  keymap（`xkb_keycodes` / `xkb_types` / `xkb_symbols`、key alias、最多 8 个
+  group 与 type map/preserve）。`xkb_compatibility` / `xkb_geometry` 与 key 内的
+  `repeat` / `action` 等非文本字段按跳过处理，`include` 按 fail-closed 拒绝；只有
+  未收到 keymap 或 keymap 不可解析时才回退内置 US，一旦加载有效 keymap，未映射
+  物理键不产生事件。`keysym` 模块解码 ASCII/Latin-1、Unicode、legacy、数字键盘
+  与导航/功能 keysym；`compose` 模块从 `XCOMPOSEFILE` 或 locale
+  `compose.dir`/`locale.alias` 解析有界 Compose 表并提供内置西欧后备，处理 dead
+  key 与 `Multi_key` 序列。KeyDown 的翻译结果会保存到 KeyUp；重复按键按当前
+  modifiers/group 重新解析且 dead key 不重复；失焦清空 pressed、repeat、Compose
+  与 keymap 状态。
 - **唤醒**：`Waker` 通过非阻塞 pipe 唤醒 `poll`，支持 runtime 任务/命令在窗口
   空闲时立即推进。
 
@@ -79,9 +93,9 @@ Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可�
 | `xdg-shell` 顶层窗口 / configure / ack / close | 是 | Weston headless 首帧通过 |
 | `wl_compositor` + `wl_surface` 生命周期 | 是 | 同上 |
 | `wl_shm` + `wl_buffer` release | 是（双缓冲、retire-on-release） | 首帧提交与 frame callback 通过 |
-| `wl_seat` / `wl_pointer` / `wl_keyboard` 基础事件 | 是 | Weston X11 后端 seat 冒烟通过；未做真实输入注入 |
-| 键盘重复 | 客户端按 `repeat_info` 实现 | 未做真实按键注入验收 |
-| XKB keymap 解析 / 布局切换 / 死键 / Compose | **否**：读取 keymap 字节但当前使用 evdev→US 布局内置映射 | **NOT VERIFIED**；非 US 布局会错误映射 |
+| `wl_seat` / `wl_pointer` / `wl_keyboard` 基础事件 | 是 | Weston X11 后端 seat 冒烟与 German keymap 按键注入冒烟通过 |
+| 键盘重复 | 客户端按 `repeat_info` 实现，重复时按当前 modifiers/group 重解析；dead key 不重复 | 单测覆盖；未做真实长按重复验收（**NOT VERIFIED**） |
+| XKB keymap 解析 / 多 group / 死键 / Compose | 是：私有纯 Rust 有界 XKB 文本解析（keycodes/types/symbols、别名、最多 8 group、type map/preserve）、keysym 转换与本地 Compose 状态机；无有效 keymap 时才回退 US | crate 单测 + Weston German QWERTZ/AltGr/CapsLock/dead_acute 冒烟通过；非 Latin 布局、GNOME/KDE 真实多布局切换与完整 IME 未验收 |
 | `zwp_text_input_v3` preedit/commit | 基础接入（enable/disable、光标矩形、preedit/commit） | Weston 9 无该协议；**NOT VERIFIED** |
 | `wl_data_device` 文件拖放（URI list、接收端 copy） | 基础接入 | 未做真实 DnD 注入；**NOT VERIFIED** |
 | 剪贴板 selection 读写 | UTF-8 文本（`text/plain;charset=utf-8` / `UTF8_STRING` / `text/plain`），路由到焦点窗口，后台 pipe 有界读取 | Weston X11 后端双窗口跨连接读写与 source cancelled 清理冒烟通过；图像/富文本/PRIMARY 与真实桌面互操作未验收 |
@@ -119,6 +133,15 @@ Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可�
 - 键盘 `Enter` / `Key` / `Modifiers` 与指针 `Enter` / `Button` 更新剪贴板桥的最近
   输入 serial；`wl_keyboard.leave` 销毁 selection offer 并使桥失焦，自有
   `wl_data_source` 不随失焦销毁，以便继续应答其他客户端的 `send`。
+- `wl_keyboard.modifiers` 的 depressed/latched/locked 与 group 进入
+  `ModifierState`；Shift/AltGr/CapsLock 由 XKB type map、level 与 preserve 语义
+  决定。CapsLock 不冒充框架 `Modifiers::shift`，只用于 keysym 选择与字母大写
+  变换。`wl_keyboard.keymap` 以精确 `size` 读取，限制 8 MiB 并校验严格 UTF-8；
+  截断、非法编码或无可用键定义都会回退内置 US 并记录诊断。
+- dead key / `Multi_key` 前缀与目标键不产生 `KeyDown`/`KeyUp`，只提交有序
+  `RawEvent::Char`；修饰键不取消序列，导航/取消键会结束并消费该序列。Compose
+  输出是已提交文本，不借用 IBus/IME 世代号；完整 `zwp_text_input_v3` 输入法链路
+  仍是独立路径，未做真实输入法验收。
 - 写入在窗口事件循环中创建 `wl_data_source`、声明三种 UTF-8 文本 MIME 并发送
   `set_selection`；窗口退出时销毁未取消的 data source。读取由后台线程消费 pipe，
   过期 generation 的结果会被丢弃。
@@ -130,33 +153,45 @@ Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可�
 
 | 验证 | 命令要点 | 结果 |
 |---|---|---|
-| crate 单元测试 | `cargo test -p y901-backend-wayland --lib` | 39 passed, 0 failed, 4 ignored |
+| crate 单元测试 | `cargo test --locked -p y901-backend-wayland --lib` | 69 passed, 0 failed, 5 ignored（共 74） |
+| crate shaping 测试 | `cargo test --locked -p y901-backend-wayland --lib --features shaping` | 69 passed, 0 failed, 5 ignored |
+| shell Wayland 测试 | `cargo test --locked -p y901-shell --lib --features wayland` | 46 passed, 0 failed |
 | Weston headless 首帧 | `wayland_smoke_presents_first_frame_and_acknowledges_callback -- --ignored` | 1 passed；320×200 首帧 `Presented`，收到 frame callback；`viewport=true`、`seat=false` |
 | Weston X11 后端 seat | 同上，`wayland_smoke_exposes_pointer_and_keyboard_when_seat_present` | 1 passed；`seat=true pointer=true keyboard=true` |
 | Weston X11 后端剪贴板 | 同上，`wayland_smoke_clipboard_roundtrips_between_focused_windows` | 1 passed；窗口 A 写入，窗口 B 经独立连接读取且内容逐字节一致；B 接管后 A 的 data source 收到 cancelled 并清理 |
 | Weston X11 后端光标 | 同上，`wayland_smoke_applies_pointer_cursor_shapes` | 1 passed；全屏 800×600，`xdotool` 注入六个区域；`Default`/`Pointer`/`Text`/`ResizeHorizontal`/`ResizeVertical`/`Grab` 均经 `wl_pointer.set_cursor` 应用，6 个 24×24 表面与热点精确匹配；`scale=1`、`buffer_scale=1` |
+| Weston X11 后端 German 键盘 | 同上，`wayland_smoke_translates_non_us_keymap_and_dead_keys` | 1 passed；German QWERTZ 的物理 Z/Y 键输出 `y`/`z`，AltGr+E 输出 `€`，`dead_acute`+e 输出单个 `é`，CapsLock+AltGr+Q 输出 `@`，Shift+CapsLock+AltGr+Q 输出 `Ω`，关闭 CapsLock 后恢复 `q` |
 
 运行脚本思路：为测试进程创建私有 `XDG_RUNTIME_DIR`，以
 `weston --backend=headless-backend.so`（或 `x11-backend.so --use-pixman`）启动
 临时 compositor，等待 socket 后执行 ignored 测试；测试结束杀掉 compositor。
 headless 后端不提供 `wl_seat`，所以 seat 测试必须使用 X11/Wayland 后端或带
 seat 的桌面 compositor。在 Xvfb 下执行
-`xvfb-run -a bash scripts/wayland-smoke.sh` 时，四条 ignored 冒烟测试均通过；
+`xvfb-run -a bash scripts/wayland-smoke.sh` 时，五条 ignored 冒烟测试均通过；
 脚本会依次启动 headless Weston 与 X11 后端 Weston。X11 后端冒烟需要
-`xdotool` 注入真实指针位置，CI 会安装 `weston` 与 `xdotool`。
+`xdotool` 注入真实指针/按键位置；German keymap 冒烟还需要 `setxkbmap`
+（`x11-xkb-utils`），因为 Weston 的 X11 后端会继承宿主 X server keymap。脚本会
+在测试后恢复原 X11 布局，CI 会安装 `weston`、`xdotool` 与相应 XKB 工具。
 
 这些验证只覆盖“建窗 + 首帧 + frame callback”、“seat 能力探测”、“两个聚焦
 窗口之间的 UTF-8 文本剪贴板读写与取消清理”和“六种内置光标形状的应用、表面
-缓存、缓冲尺寸与热点”，**不覆盖**完整 IME、分数缩放、真实键盘布局、触摸、
-无障碍、弹层 grab、多输出迁移或 GPU。剪贴板验证不覆盖真实桌面应用互操作、
+缓存、缓冲尺寸与热点”以及“Weston German 单一 group 的 QWERTZ、AltGr、
+CapsLock 与 dead_acute Compose”，**不覆盖**完整 IME、分数缩放、GNOME/KDE
+真实多布局切换、非 Latin 布局、触摸、无障碍、弹层 grab、多输出迁移或 GPU。
+剪贴板验证不覆盖真实桌面应用互操作、
 `PRIMARY` selection、图像/富文本或系统剪贴板管理器；光标验证不覆盖真实桌面
 Xcursor 主题视觉、高 DPI/fractional 渲染、`wp_cursor_shape_v1` 或硬件光标平面。
 不得用编译通过或上述冒烟测试替代这些验收。
 
 ## 6. 明确缺口（本轮不扩大范围）
 
-1. **键盘布局**：当前 `evdev` 码位映射固定为 US 布局；Dead keys、Compose、
-   group 切换与非拉丁布局未实现。真实桌面输入可能错误，使用前必须评估。
+1. **键盘与输入法覆盖**：私有 XKB 解析器支持 compositor 展开后的标准
+   `xkb_keycodes`/`xkb_types`/`xkb_symbols`、别名、最多 8 group 与 type
+   map/preserve；不解析 `include`，跳过 `xkb_compatibility`/`xkb_geometry` 及
+   key 内 `repeat`/`action`/`virtualMods` 等扩展字段。真实 Weston 冒烟只覆盖
+   German 单 group；GNOME/KDE 多 group 切换、非 Latin 布局、自定义 XKB options、
+   Compose 文件之外的 dead-key 组合及与系统输入法的协作均为 **NOT VERIFIED**。
+   本地 Compose/dead-key 状态机不替代完整 IME。
 2. **剪贴板**：仅实现 UTF-8 文本 selection（不处理图像、富文本、`PRIMARY`）；
    没有真实桌面应用互操作、剪贴板管理器或命令行工具验收。
 3. **IME**：`zwp_text_input_v3` 只有基础路径；没有真实输入法验收，也没有
@@ -192,7 +227,7 @@ Xcursor 主题视觉、高 DPI/fractional 渲染、`wp_cursor_shape_v1` 或硬�
 Linux/WSL 上可执行：
 
 ```bash
-export CARGO_TARGET_DIR=/mnt/d/901548-targets/y901-wayland-cursor
+export CARGO_TARGET_DIR=../y901-wayland-target
 cargo test --locked -p y901-backend-wayland --lib
 ```
 
@@ -200,15 +235,16 @@ cargo test --locked -p y901-backend-wayland --lib
 自带脚本会依次启动 headless Weston 与（存在 `DISPLAY` 时）X11 后端 Weston：
 
 ```bash
-CARGO_TARGET_DIR=/mnt/d/901548-targets/y901-wayland-cursor \
+CARGO_TARGET_DIR=../y901-wayland-target \
   bash scripts/wayland-smoke.sh
 ```
 
 脚本为每次运行创建私有 `XDG_RUNTIME_DIR` 与唯一 socket，不会连接用户正在使用
 的 compositor。headless 模式验证首帧；X11 模式验证 `wl_seat` 的 pointer/keyboard
-能力、双窗口剪贴板往返与六种光标形状。脚本需要 `weston` 与 `xdotool`；没有
-`DISPLAY` 时明确跳过 seat、剪贴板与光标测试，此时只能标记 **NOT VERIFIED**，
-不能写成通过。CI 在 Xvfb 下执行同一脚本。
+能力、双窗口剪贴板往返、六种光标形状与 German keymap/dead-key 序列。脚本需要
+`weston`、`xdotool` 以及 keymap 测试所需的 `setxkbmap`；没有 `DISPLAY` 时明确
+跳过 seat、剪贴板、光标与 keymap 测试，此时只能标记 **NOT VERIFIED**，不能写成
+通过。CI 在 Xvfb 下执行同一脚本。
 
 ## 9. 相关文档
 

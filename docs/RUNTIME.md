@@ -244,9 +244,10 @@ Task          y901_runtime::task（TaskRuntime / TaskSpawner / JoinHandle）
   （**NOT VERIFIED**）。
 - Linux 真实 X11、Orca/AT-SPI、多屏 DPI 与真实输入法本轮未验证
   （**NOT VERIFIED**）；默认 Linux 路径仍是 X11/XWayland。原生 Wayland 是 opt-in
-  实验性后端，UTF-8 文本剪贴板之外的平台服务与输入能力仍有明确缺口；客户端指针
-  光标已实现 Xcursor 主题与六种内置形状，但真实桌面主题视觉、高 DPI/fractional
-  渲染与 `wp_cursor_shape_v1` 未验证。
+  实验性后端，已接入私有 XKB keymap/dead-key Compose 与 German Weston 冒烟，
+  但完整 IME、非 Latin 布局、真实桌面多布局切换与 UTF-8 文本剪贴板之外的平台服务
+  仍有明确缺口；客户端指针光标已实现 Xcursor 主题与六种内置形状，但真实桌面主题
+  视觉、高 DPI/fractional 渲染与 `wp_cursor_shape_v1` 未验证。
 - Web 当前浏览器、IME、WebGL2 上下文丢失恢复与读屏器本轮未验证
   （**NOT VERIFIED**）。
 - macOS 后端未实现；`system_theme()` 为快照，实时跟随是

@@ -144,7 +144,7 @@ bash scripts/atspi-smoke.sh --target-dir <independent target dir>
 | `y901-runtime` | Host/runtime contracts, frames and font configuration |
 | `y901-backend-win32` | Win32, D3D11, IME and DPI backend |
 | `y901-backend-x11` | X11 and EGL/GLES3 backend |
-| `y901-backend-wayland` | Experimental Linux Wayland backend (`xdg-shell` + `wl_shm` + `wl_seat` + `wl_pointer.set_cursor` pointer cursors + UTF-8 text clipboard; opt-in) |
+| `y901-backend-wayland` | Experimental Linux Wayland backend (`xdg-shell` + `wl_shm` + XKB keymap/Compose input + `wl_pointer.set_cursor` pointer cursors + UTF-8 text clipboard; opt-in) |
 | `y901-backend-web` | wasm32 and browser backend |
 | `y901-shell` | Runtime composition, clipboard, file dialogs, notifications, secrets and screenshots |
 | `y901-extras` | Optional subsystem extensions, including terminal support |
@@ -211,10 +211,12 @@ still a separate manual verification step.
   Linux only); the default Linux path remains X11/XWayland. Clipboard covers UTF-8 text
   only; pointer cursors are implemented client-side via `wl_pointer.set_cursor` with
   Xcursor theme search and six built-in shapes, but real desktop theme visuals,
-  high-DPI/fractional rendering and `wp_cursor_shape_v1` are not verified. Full IME,
-  keyboard layouts beyond the built-in US mapping, fractional scaling, multi-output
-  migration, AT-SPI accessibility, native popups and GPU/dmabuf are not implemented or
-  not verified.
+  high-DPI/fractional rendering and `wp_cursor_shape_v1` are not verified. Keyboard
+  input parses the compositor-provided XKB keymap in a private pure-Rust module and
+  supports Shift/AltGr/CapsLock plus dead-key/Compose sequences, with a Weston German
+  QWERTZ smoke; full IME, non-Latin layouts, real-desktop multi-group/layout switching,
+  fractional scaling, multi-output migration, AT-SPI accessibility, native popups and
+  GPU/dmabuf are not implemented or not verified.
   See [docs/design/wayland-backend.md](https://github.com/901548/y901/blob/main/docs/design/wayland-backend.md).
 - The declarative `y901::app` layer is experimental v1 in the `0.15.0` candidate and is
   not part of the published `0.14.0` API. Message-driven updates rebuild the whole root tree,
