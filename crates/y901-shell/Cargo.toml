@@ -11,7 +11,7 @@ keywords = ["gui", "application", "desktop", "windowing"]
 categories = ["gui"]
 
 [target.'cfg(target_os = "windows")'.dependencies]
-y901-backend-win32 = { path = "../y901-backend-win32", version = "0.15.0" }
+y901-backend-win32 = { path = "../y901-backend-win32", version = "0.16.0" }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security_Cryptography",
@@ -25,27 +25,27 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-y901-backend-x11 = { path = "../y901-backend-x11", version = "0.15.0" }
+y901-backend-x11 = { path = "../y901-backend-x11", version = "0.16.0" }
 # 实验性原生 Wayland。默认不启用：Linux 默认后端仍是 X11。
-y901-backend-wayland = { path = "../y901-backend-wayland", version = "0.15.0", optional = true }
+y901-backend-wayland = { path = "../y901-backend-wayland", version = "0.16.0", optional = true }
 
 [dependencies]
-y901-runtime = { path = "../y901-runtime", version = "0.15.0" }
+y901-runtime = { path = "../y901-runtime", version = "0.16.0" }
 # 截图编码（纯 Rust）
 png = "0.18"
-y901-ui = { path = "../y901-ui", version = "0.15.0" }
-y901-render = { path = "../y901-render", version = "0.15.0" }
-y901-widgets = { path = "../y901-widgets", version = "0.15.0" }
+y901-ui = { path = "../y901-ui", version = "0.16.0" }
+y901-render = { path = "../y901-render", version = "0.16.0" }
+y901-widgets = { path = "../y901-widgets", version = "0.16.0" }
 
 # **仅 wasm32**：浏览器后端。桌面构建完全不依赖它。
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # version 必须写：crates.io 打包要求所有依赖都有版本约束（path 会被剥掉）。
 # 少了它 `cargo publish -p y901-shell` 会直接失败：
 #   "all dependencies must have a version requirement specified when packaging"
-y901-backend-web = { path = "../y901-backend-web", version = "0.15.0" }
-y901-runtime = { path = "../y901-runtime", version = "0.15.0" }
-y901-ui = { path = "../y901-ui", version = "0.15.0" }
-y901-render = { path = "../y901-render", version = "0.15.0" }
+y901-backend-web = { path = "../y901-backend-web", version = "0.16.0" }
+y901-runtime = { path = "../y901-runtime", version = "0.16.0" }
+y901-ui = { path = "../y901-ui", version = "0.16.0" }
+y901-render = { path = "../y901-render", version = "0.16.0" }
 wasm-bindgen = "0.2"
 
 # wasm-pack 需要 cdylib 才能产出 .wasm；rlib 保留给桌面示例与测试链接。
@@ -73,7 +73,12 @@ wayland = ["dep:y901-backend-wayland"]
 # **必须带上 web**：`y901-backend-web` 只有 wasm32 才存在，但 feature 引用允许指向
 # 目标条件依赖 —— 少了它，浏览器用户开 `y901/a11y` 时镜像代码根本不参与编译，
 # 现象是"开了 feature 但读屏器仍然什么都读不到"。
-a11y = ["y901-backend-win32/a11y", "y901-backend-x11/a11y", "y901-backend-web/a11y"]
+a11y = [
+    "y901-backend-win32/a11y",
+    "y901-backend-x11/a11y",
+    "y901-backend-wayland?/a11y",
+    "y901-backend-web/a11y",
+]
 # 实验性 Web M5-B：单个非敏感单行 TextInput / 多行 TextArea 改由 ARIA 镜像持有唯一焦点。
 # 桌面构建忽略；默认关闭，发布门禁不启用。
 web-editable-mirror = ["a11y", "y901-backend-web/web-editable-mirror"]

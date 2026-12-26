@@ -4,13 +4,12 @@
 //! `Home` / `End` 跳到两端、`PageUp` / `PageDown` 按 10% 移动、滚轮按步进调整。
 //! 滑块中心允许超出轨道两端半个滑块宽度 —— 这是滑块的常规观感（0 与 1 位置更易命中）。
 
+use y901_ui::theme::ThemeTokens;
 use y901_ui::{
-    Axis, Color, Constraints, EventCtx, EventResult, Key, Rect, RenderCtx, Role, Semantics, Size,
-    State, TextMetrics, UiEvent, Widget,
+    Axis, Constraints, EventCtx, EventResult, Key, Rect, RenderCtx, Role, Semantics, Size, State,
+    TextMetrics, UiEvent, Widget,
 };
 
-/// 轨道高度。
-const TRACK_H: f32 = 4.0;
 /// 把任意输入收敛到 `0..=1`，**非法值（NaN / ±∞）归 0**。
 ///
 /// 为什么不能只用 `clamp`：`f32::clamp` 对 NaN 返回 NaN（IEEE 语义），
@@ -25,41 +24,23 @@ fn sane(v: f32) -> f32 {
     }
 }
 
-/// 滑块直径。
-const THUMB: f32 = 16.0;
 /// 默认步进（与无障碍 `value_step` 同源）。
 const DEFAULT_STEP: f32 = 0.01;
 /// 翻页键每次移动的比例。
 const PAGE_STEP: f32 = 0.1;
-/// 命中滑块的水平容差（半径 + 2px）。
-// 真死代码：拖拽用整个轨道的 rect 判命中，不需要“带宽度的提帝区”；
-// 保留它仅为 `hits_thumb` 的测试可读性，下一轮一并删除。
-// 归类：内部常量 —— `HIT_R` 与 `hits_thumb` 成对，仅后者在用时被内联
-#[allow(dead_code)] // 预留 API：当前未接线，留作未来拆分/扩展使用
-const HIT_R: f32 = THUMB * 0.5 + 2.0;
-
-// ===================== DPI 缩放（下面三个函数）=====================
-//
-// **为何尺寸要随 scale**：滑块与轨道是**触控/鼠标目标**，
-// 125% DPI 下文字与其他控件都放大 25%，而 16px 的滑块不变 → 它会变得难点。
-//
-// **为何 `2.0` 不乘 scale**：那是**命中容差**（手指/鼠标精度补偿），
-// 属于**输入设备属性**，不是视觉尺寸；放大它会让相邻控件命中区重叠。
-// `Slider` 没有 `&self` 公开几何 API（`track`/`thumb`/`value_at`/`hits_thumb` 均私有）→ **不加缓存**。
-
-/// 轨道厚度（逻辑像素 × DPI 缩放）。
-fn track_h(scale: f32) -> f32 {
-    TRACK_H * scale
+/// 轨道厚度（来自 `spacing.xs`，按 DPI 缩放）。
+fn track_h(tokens: ThemeTokens, scale: f32) -> f32 {
+    tokens.spacing.xs.max(0.0) * scale.max(0.0)
 }
 
-/// 滑块边长（逻辑像素 × DPI 缩放）。
-fn thumb_size(scale: f32) -> f32 {
-    THUMB * scale
+/// 滑块边长（来自 `control.icon_size`，按 DPI 缩放）。
+fn thumb_size(tokens: ThemeTokens, scale: f32) -> f32 {
+    tokens.control.icon_size.max(0.0) * scale.max(0.0)
 }
 
 /// 滑块命中半径：**随滑块变大，但固定容差 2px 不变**。
-fn hit_r(scale: f32) -> f32 {
-    thumb_size(scale) * 0.5 + 2.0
+fn hit_r(tokens: ThemeTokens, scale: f32) -> f32 {
+    thumb_size(tokens, scale) * 0.5 + 2.0
 }
 
 /// 水平滑块。
@@ -76,6 +57,7 @@ pub struct Slider {
     change_command: Option<y901_ui::Command>,
     rect: Rect,
     focused: bool,
+    focus_visible: bool,
     hovered: bool,
     dragging: bool,
     item: y901_ui::FlexItem,
@@ -95,6 +77,7 @@ impl Slider {
             change_command: None,
             rect: Rect::ZERO,
             focused: false,
+            focus_visible: false,
             hovered: false,
             dragging: false,
             item: y901_ui::FlexItem::default(),
@@ -194,8 +177,8 @@ impl Slider {
     }
 
     /// 轨道矩形（水平铺满、垂直居中）。
-    fn track(&self, scale: f32) -> Rect {
-        let h = track_h(scale).min(self.rect.h);
+    fn track(&self, tokens: ThemeTokens, scale: f32) -> Rect {
+        let h = track_h(tokens, scale).min(self.rect.h).max(0.0);
         Rect::new(
             self.rect.x,
             self.rect.y + (self.rect.h - h) * 0.5,
@@ -212,9 +195,9 @@ impl Slider {
     }
 
     /// 滑块矩形（正方形，垂直居中）。
-    fn thumb(&self, scale: f32) -> Rect {
+    fn thumb(&self, tokens: ThemeTokens, scale: f32) -> Rect {
         let cx = self.thumb_center_x(scale);
-        let t = thumb_size(scale);
+        let t = thumb_size(tokens, scale);
         Rect::new(cx - t * 0.5, self.rect.y + (self.rect.h - t) * 0.5, t, t)
     }
 
@@ -233,14 +216,22 @@ impl Slider {
     // 测试 API：仅 slider 单元测试调用，作为“命中判定语义”的可执行文档。
     // 归类：内部实现 —— `hits_thumb` 已被等价逻辑取代，保留作对照
     #[allow(dead_code)] // 预留 API：当前未接线，留作未来拆分/扩展使用
-    fn hits_thumb(&self, x: f32, y: f32, scale: f32) -> bool {
-        let t = self.thumb(scale);
-        // **固定容差 2.0 与 `HIT_R` 里的 `+2.0` 是同一含义**（输入精度补偿），
-        // 统一走 `hit_r(scale)`：它 = 滑块半径（随 scale）+ 2px（不随 scale）。
+    fn hits_thumb(&self, x: f32, y: f32, tokens: ThemeTokens, scale: f32) -> bool {
+        let t = self.thumb(tokens, scale);
+        // **固定容差 2.0 由 `hit_r` 承担**（输入精度补偿），
+        // 半径随滑块 token 与 scale 变化。
         // 水平方向的 `±t.h*0.5`已由 `hit_r` 的 `thumb_size*0.5` 覆盖，所以水平也用它。
-        let r = hit_r(scale);
+        let r = hit_r(tokens, scale);
         x >= t.x - 2.0 && x <= t.right() + 2.0 && (y - (t.y + t.h * 0.5)).abs() <= r
     }
+}
+
+/// Slider 跨整树重建时保留的活动拖拽状态。
+///
+/// 指针捕获由 `UiTree` 按稳定 id 迁移；只有拖拽位同时保留，重建后的滑杆
+/// 才能继续把移动换算成数值并在松手时释放捕获。
+struct SliderState {
+    dragging: bool,
 }
 
 impl Widget for Slider {
@@ -267,7 +258,10 @@ impl Widget for Slider {
         c: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        c.constrain(Size::new(c.max.w, thumb_size(m.scale())))
+        let tokens = m.theme_tokens();
+        let scale = m.scale();
+        let h = thumb_size(tokens, scale).max(tokens.control.height.max(0.0) * scale.max(0.0));
+        c.constrain(Size::new(c.max.w, h))
     }
 
     fn arrange(
@@ -289,6 +283,19 @@ impl Widget for Slider {
 
     fn pointer_capture_lost(&mut self) {
         self.dragging = false;
+    }
+
+    fn save_state(&self) -> Option<Box<dyn std::any::Any>> {
+        Some(Box::new(SliderState {
+            dragging: self.dragging,
+        }))
+    }
+
+    fn restore_state(&mut self, state: Box<dyn std::any::Any>) {
+        let Ok(state) = state.downcast::<SliderState>() else {
+            return;
+        };
+        self.dragging = state.dragging;
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
@@ -337,7 +344,11 @@ impl Widget for Slider {
                     EventResult::Ignored
                 }
             }
-            UiEvent::MouseUp { pos, .. } => {
+            UiEvent::MouseUp {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } => {
                 if self.dragging {
                     self.dragging = false;
                     ctx.release_pointer_capture();
@@ -353,8 +364,14 @@ impl Widget for Slider {
                 }
             }
             UiEvent::Focus(focused) => {
-                self.focused = *focused;
-                EventResult::Redraw
+                let visible = *focused && ctx.is_focus_visible();
+                if self.focused == *focused && self.focus_visible == visible {
+                    EventResult::Ignored
+                } else {
+                    self.focused = *focused;
+                    self.focus_visible = visible;
+                    EventResult::Redraw
+                }
             }
             UiEvent::Wheel { delta, pos, mods } => {
                 if !self.rect.contains(*pos) || *delta == 0.0 || mods.ctrl || mods.alt {
@@ -428,6 +445,8 @@ impl Widget for Slider {
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
+        let tokens = *ctx.theme().tokens();
+        let scale = ctx.scale().max(0.0);
         let visual_state = if self.disabled {
             State::Disabled
         } else if self.dragging {
@@ -441,36 +460,49 @@ impl Widget for Slider {
         };
         let normal = ctx.theme().style(Role::BUTTON, visual_state);
         let accent = ctx.theme().style(Role::BUTTON, State::Selected);
-        let track = self.track(ctx.scale());
-        if track.w <= 0.0 {
+        let track = self.track(tokens, scale);
+        if track.w <= 0.0 || track.h <= 0.0 {
             return;
         }
+        if self.disabled {
+            ctx.push_opacity(tokens.disabled_alpha());
+        }
+        let track_radius = (tokens.radius.sm.max(0.0) * scale).min(track.h * 0.5);
 
         // 轨道
-        ctx.fill_round_rect(track, normal.bg, track_h(ctx.scale()) * 0.5);
+        ctx.fill_round_rect(track, normal.bg, track_radius);
         // 已填充部分（从左侧到滑块中心）
-        let filled = (self.thumb_center_x(ctx.scale()) - track.x).clamp(0.0, track.w);
+        let filled = (self.thumb_center_x(scale) - track.x).clamp(0.0, track.w);
         if filled > 0.0 {
             ctx.fill_round_rect(
                 Rect::new(track.x, track.y, filled, track.h),
                 if self.disabled { normal.fg } else { accent.bg },
-                track_h(ctx.scale()) * 0.5,
+                track_radius,
             );
         }
 
-        // 滑块：外圈边框 + 内圆，焦点时边框用焦点色
-        let thumb = self.thumb(ctx.scale());
+        // 滑块：外圈边框 + 内圆，焦点时边框用焦点色。
+        let thumb = self.thumb(tokens, scale);
         let border = if self.disabled || matches!(visual_state, State::Focused | State::Pressed) {
             normal.fg
         } else {
             accent.bg
         };
-        ctx.fill_round_rect(thumb, border, thumb_size(ctx.scale()) * 0.5);
-        // 内圈内缩 2px 是**描边宽度**（不随 scale），所以口径是 `t - 4.0`。
-        let t = thumb_size(ctx.scale());
-        let inner = Rect::new(thumb.x + 2.0, thumb.y + 2.0, t - 4.0, t - 4.0);
-        ctx.fill_round_rect(inner, normal.bg, (t - 4.0) * 0.5);
-        let _ = Color::WHITE;
+        let thumb_radius = (tokens.radius.lg.max(0.0) * scale).min(thumb.w.min(thumb.h) * 0.5);
+        ctx.fill_round_rect(thumb, border, thumb_radius);
+        let inset = tokens.border.emphasis.max(0.0) * scale;
+        let inner_w = (thumb.w - inset * 2.0).max(0.0);
+        let inner_h = (thumb.h - inset * 2.0).max(0.0);
+        if inner_w > 0.0 && inner_h > 0.0 {
+            let inner = Rect::new(thumb.x + inset, thumb.y + inset, inner_w, inner_h);
+            ctx.fill_round_rect(inner, normal.bg, (thumb_radius - inset).max(0.0));
+        }
+        if self.focused && self.focus_visible && !self.disabled {
+            crate::style::paint_focus_ring(ctx, self.rect, tokens.radius.md.max(0.0) * scale);
+        }
+        if self.disabled {
+            ctx.pop_opacity();
+        }
     }
 
     fn semantics(&self) -> Semantics {
@@ -499,7 +531,7 @@ mod tests {
     use y901_render::soft::SoftBackend;
     use y901_render::MyFontEngine;
     use y901_ui::layout::LayoutCache;
-    use y901_ui::{Modifiers, Pos};
+    use y901_ui::{Color, Modifiers, Pos, TextStyle, Theme};
 
     const W: u32 = 200;
     const H: u32 = 40;
@@ -642,6 +674,64 @@ mod tests {
     }
 
     #[test]
+    fn state_roundtrip_continues_active_drag_and_releases_capture() {
+        use y901_ui::{MouseButton, PointerCapture};
+
+        let mut source = Slider::new("s", 0.25);
+        source.rect = Rect::new(0.0, 0.0, 100.0, 20.0);
+        let mut down_ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        assert_eq!(
+            source.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(25.0, 10.0),
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(source.dragging);
+        assert_eq!(
+            down_ctx.pointer_capture,
+            Some(PointerCapture::Capture("s".to_string()))
+        );
+        let state = source.save_state().expect("slider state");
+
+        let mut restored = Slider::new("s", 0.9);
+        restored.rect = Rect::new(0.0, 0.0, 100.0, 20.0);
+        restored.restore_state(state);
+        assert!(restored.dragging, "活动拖拽必须随快照迁移");
+
+        let mut move_ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        assert_eq!(
+            restored.event(
+                &mut move_ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(75.0, 10.0),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!((restored.value() - 0.75).abs() < 1e-6);
+
+        let mut up_ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        assert_eq!(
+            restored.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(75.0, 10.0),
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(!restored.dragging);
+        assert_eq!(up_ctx.pointer_capture, Some(PointerCapture::Release));
+    }
+
+    #[test]
     fn pointer_press_drag_release_manage_capture_and_hover() {
         use y901_ui::{MouseButton, PointerCapture};
 
@@ -741,6 +831,25 @@ mod tests {
             ),
             EventResult::Redraw,
             "MouseLeave 不得取消已捕获的拖动"
+        );
+        assert!((sl.value() - 0.5).abs() < 1e-6);
+
+        let mut wrong_ctx = EventCtx::new(None, Size::new(200.0, 40.0));
+        assert_eq!(
+            sl.event(
+                &mut wrong_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(50.0, 10.0),
+                    button: MouseButton::Right,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(sl.dragging, "非左键抬起不得结束左键滑块拖拽");
+        assert!(
+            wrong_ctx.pointer_capture.is_none(),
+            "被忽略的抬起不得释放捕获"
         );
         assert!((sl.value() - 0.5).abs() < 1e-6);
 
@@ -1134,9 +1243,18 @@ mod tests {
         let mut sl = Slider::new("s", 0.5);
         sl.rect = Rect::new(0.0, 0.0, 100.0, 20.0);
         let cx = sl.thumb_center_x(1.0);
-        assert!(sl.hits_thumb(cx, 10.0, 1.0), "滑块中心应命中");
-        assert!(sl.hits_thumb(cx + 6.0, 10.0, 1.0), "滑块右缘附近应命中");
-        assert!(!sl.hits_thumb(cx + 40.0, 10.0, 1.0), "远离滑块不应命中");
+        assert!(
+            sl.hits_thumb(cx, 10.0, ThemeTokens::DEFAULT, 1.0),
+            "滑块中心应命中"
+        );
+        assert!(
+            sl.hits_thumb(cx + 6.0, 10.0, ThemeTokens::DEFAULT, 1.0),
+            "滑块右缘附近应命中"
+        );
+        assert!(
+            !sl.hits_thumb(cx + 40.0, 10.0, ThemeTokens::DEFAULT, 1.0),
+            "远离滑块不应命中"
+        );
     }
 
     fn key(k: Key, shift: bool, ctrl: bool) -> UiEvent {
@@ -1326,5 +1444,320 @@ mod tests {
         assert!((step - 0.01).abs() < 1e-6, "负步进应被忽略");
         let sl = Slider::new("s", 0.5).step(2.0);
         assert_eq!(sl.semantics().value_step, Some(1.0), "步进上限为 1");
+    }
+
+    #[derive(Clone, Copy)]
+    struct RecordedFill {
+        rect: Rect,
+        color: Color,
+        radius: f32,
+        opacity: f32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct RecordedStroke {
+        rect: Rect,
+        color: Color,
+        width: f32,
+        radius: f32,
+        opacity: f32,
+    }
+
+    struct TokenRecorder {
+        theme: Theme,
+        scale: f32,
+        fills: Vec<RecordedFill>,
+        strokes: Vec<RecordedStroke>,
+        opacity_stack: Vec<f32>,
+        opacity_pushes: Vec<f32>,
+        opacity_mismatch: bool,
+    }
+
+    impl TokenRecorder {
+        fn new(theme: Theme, scale: f32) -> Self {
+            Self {
+                theme,
+                scale,
+                fills: Vec::new(),
+                strokes: Vec::new(),
+                opacity_stack: Vec::new(),
+                opacity_pushes: Vec::new(),
+                opacity_mismatch: false,
+            }
+        }
+
+        fn current_opacity(&self) -> f32 {
+            self.opacity_stack.last().copied().unwrap_or(1.0)
+        }
+    }
+
+    impl TextMetrics for TokenRecorder {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(
+                text.chars().count() as f32 * 7.0 * self.scale,
+                14.0 * self.scale,
+            )
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            14.0 * self.scale
+        }
+
+        fn scale(&self) -> f32 {
+            self.scale
+        }
+
+        fn theme_tokens(&self) -> ThemeTokens {
+            *self.theme.tokens()
+        }
+    }
+
+    impl RenderCtx for TokenRecorder {
+        fn size(&self) -> Size {
+            Size::new(200.0, 100.0)
+        }
+
+        fn fill_rect(&mut self, rect: Rect, color: Color) {
+            self.fills.push(RecordedFill {
+                rect,
+                color,
+                radius: 0.0,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn fill_round_rect(&mut self, rect: Rect, color: Color, radius: f32) {
+            self.fills.push(RecordedFill {
+                rect,
+                color,
+                radius,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
+            self.strokes.push(RecordedStroke {
+                rect,
+                color,
+                width,
+                radius: 0.0,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn stroke_round_rect(&mut self, rect: Rect, color: Color, width: f32, radius: f32) {
+            self.strokes.push(RecordedStroke {
+                rect,
+                color,
+                width,
+                radius,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+            text.chars().count() as f32 * 7.0 * self.scale
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+
+        fn push_opacity(&mut self, opacity: f32) {
+            self.opacity_stack.push(opacity);
+            self.opacity_pushes.push(opacity);
+        }
+
+        fn pop_opacity(&mut self) {
+            if self.opacity_stack.pop().is_none() {
+                self.opacity_mismatch = true;
+            }
+        }
+
+        fn theme(&self) -> &Theme {
+            &self.theme
+        }
+    }
+
+    fn custom_tokens() -> ThemeTokens {
+        let mut tokens = ThemeTokens::DEFAULT;
+        tokens.spacing.xs = 5.0;
+        tokens.control.height = 30.0;
+        tokens.control.icon_size = 20.0;
+        tokens.radius.sm = 3.0;
+        tokens.radius.md = 6.0;
+        tokens.radius.lg = 10.0;
+        tokens.border.emphasis = 4.0;
+        tokens.focus_ring.width = 4.0;
+        tokens.focus_ring.offset = 3.0;
+        tokens.focus_ring.color = Color::rgba(1.0, 0.9, 0.2, 1.0);
+        tokens.disabled_opacity = 0.7;
+        tokens
+    }
+
+    #[test]
+    fn theme_tokens_drive_geometry_and_focus_ring_visibility() {
+        let tokens = custom_tokens();
+        let theme = Theme::DARK.with_tokens(tokens);
+        let metrics = TokenRecorder::new(theme, 1.0);
+        let mut cache = LayoutCache::new();
+        let mut slider = Slider::new("s", 0.5);
+
+        let measured = Widget::measure(
+            &mut slider,
+            &metrics,
+            Constraints::loose(Size::new(120.0, 80.0)),
+            &mut cache,
+        );
+        assert_eq!(
+            measured,
+            Size::new(120.0, tokens.control.height),
+            "measure 高度必须来自 control.height 且能容纳滑块"
+        );
+
+        let rect = Rect::new(5.0, 5.0, measured.w, measured.h);
+        Widget::arrange(&mut slider, rect, &metrics, &mut cache);
+        let mut recorder = TokenRecorder::new(theme, 1.0);
+        Widget::render(&mut slider, &mut recorder);
+
+        let normal = theme.style(Role::BUTTON, State::Normal);
+        let accent = theme.style(Role::BUTTON, State::Selected);
+        let track_h = tokens.spacing.xs;
+        let track = Rect::new(rect.x, rect.y + (rect.h - track_h) * 0.5, rect.w, track_h);
+        let track_fill = recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect == track && fill.color == normal.bg)
+            .expect("轨道");
+        assert_eq!(
+            track_fill.radius,
+            tokens.radius.sm.min(track_h * 0.5),
+            "轨道圆角必须来自 radius.sm 并保持胶囊上限"
+        );
+
+        let thumb_size = tokens.control.icon_size;
+        let center_x = rect.x + rect.w * 0.5;
+        let thumb = Rect::new(
+            center_x - thumb_size * 0.5,
+            rect.y + (rect.h - thumb_size) * 0.5,
+            thumb_size,
+            thumb_size,
+        );
+        let thumb_fill = recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect == thumb && fill.color == accent.bg)
+            .expect("滑块外圈");
+        assert_eq!(
+            thumb_fill.radius,
+            tokens.radius.lg.min(thumb_size * 0.5),
+            "滑块圆角必须来自 radius.lg"
+        );
+        let inset = tokens.border.emphasis;
+        let inner = recorder
+            .fills
+            .iter()
+            .find(|fill| {
+                fill.rect
+                    == Rect::new(
+                        thumb.x + inset,
+                        thumb.y + inset,
+                        thumb.w - inset * 2.0,
+                        thumb.h - inset * 2.0,
+                    )
+            })
+            .expect("滑块内圈尺寸必须来自 border.emphasis");
+        assert_eq!(inner.radius, thumb_fill.radius - inset);
+
+        let mut focus_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus_ctx.focus_visible = true;
+        assert_eq!(
+            Widget::event(&mut slider, &mut focus_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            Widget::event(&mut slider, &mut focus_ctx, &UiEvent::Focus(true)),
+            EventResult::Ignored
+        );
+        let mut keyboard = TokenRecorder::new(theme, 1.0);
+        Widget::render(&mut slider, &mut keyboard);
+        let rings: Vec<_> = keyboard
+            .strokes
+            .iter()
+            .filter(|stroke| stroke.color == tokens.focus_ring.color)
+            .collect();
+        assert_eq!(rings.len(), 1, "键盘焦点必须绘制唯一焦点环");
+        let ring = rings[0];
+        assert_eq!(ring.width, tokens.focus_ring.width);
+        assert_eq!(
+            ring.rect,
+            Rect::new(
+                rect.x + tokens.focus_ring.offset,
+                rect.y + tokens.focus_ring.offset,
+                rect.w - tokens.focus_ring.offset * 2.0,
+                rect.h - tokens.focus_ring.offset * 2.0,
+            )
+        );
+        assert_eq!(
+            ring.radius,
+            (tokens.radius.md - tokens.focus_ring.offset).max(0.0)
+        );
+
+        let mut pointer_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        pointer_ctx.focus_visible = false;
+        assert_eq!(
+            Widget::event(&mut slider, &mut pointer_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw,
+            "仅 focus-visible 变化也必须重绘"
+        );
+        let mut pointer = TokenRecorder::new(theme, 1.0);
+        Widget::render(&mut slider, &mut pointer);
+        assert!(
+            pointer
+                .strokes
+                .iter()
+                .all(|stroke| stroke.color != tokens.focus_ring.color),
+            "指针来源聚焦不得绘制焦点环"
+        );
+    }
+
+    #[test]
+    fn disabled_slider_applies_disabled_opacity_token() {
+        let tokens = custom_tokens();
+        let theme = Theme::DARK.with_tokens(tokens);
+        let metrics = TokenRecorder::new(theme, 1.0);
+        let mut cache = LayoutCache::new();
+        let mut slider = Slider::new("s", 0.5).disabled(true);
+        let measured = Widget::measure(
+            &mut slider,
+            &metrics,
+            Constraints::loose(Size::new(120.0, 80.0)),
+            &mut cache,
+        );
+        Widget::arrange(
+            &mut slider,
+            Rect::new(0.0, 0.0, measured.w, measured.h),
+            &metrics,
+            &mut cache,
+        );
+
+        let mut recorder = TokenRecorder::new(theme, 1.0);
+        Widget::render(&mut slider, &mut recorder);
+        assert_eq!(recorder.opacity_pushes, vec![tokens.disabled_opacity]);
+        assert!(recorder.opacity_stack.is_empty());
+        assert!(!recorder.opacity_mismatch);
+        assert!(!recorder.fills.is_empty());
+        assert!(recorder
+            .fills
+            .iter()
+            .all(|fill| fill.opacity == tokens.disabled_opacity));
+        assert!(recorder
+            .strokes
+            .iter()
+            .all(|stroke| stroke.opacity == tokens.disabled_opacity));
+        assert!(recorder
+            .strokes
+            .iter()
+            .all(|stroke| stroke.color != tokens.focus_ring.color));
     }
 }

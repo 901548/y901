@@ -14,9 +14,10 @@ use crate::event::{
 };
 use crate::event::{EventResult, UiEvent};
 use crate::geometry::{Pos, Rect, Size};
+use crate::text_store::{TextStoreCapabilities, TextStoreSnapshot};
 use crate::widget::{
-    ActionSpec, Axis, EventCtx, InputKind, PopupKind, RenderCtx, Role, Semantics, TextMetrics,
-    Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
+    ActionSpec, Axis, EventCtx, InputKind, LiveRegion, PopupKind, RenderCtx, Role, Semantics,
+    TextMetrics, Visibility, Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
 };
 
 /// 对外暴露的节点快照。RPC 的 `get_tree` 直接序列化它。
@@ -42,6 +43,59 @@ pub struct NodeInfo {
     pub active_descendant: Option<String>,
     /// 子节点。
     pub children: Vec<NodeInfo>,
+}
+
+/// 应用级 live announcement 的优先级。
+///
+/// 与 [`LiveRegion`] 的关系：`LiveRegion` 描述任一语义节点自身的播报方式，
+/// 本枚举只用于 [`UiTree::announce`] 的应用级公告队列。它刻意不包含 `Off`：
+/// "发一条不播报的公告"没有意义，调用方应直接不调用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AnnouncementPriority {
+    /// 礼貌播报：等当前朗读结束后再说（状态栏、保存成功等）。
+    Polite,
+    /// 立即播报：打断当前朗读（错误、危险操作等）。
+    Assertive,
+}
+
+impl AnnouncementPriority {
+    /// 对应的语义 live 级别。
+    pub const fn live_region(self) -> LiveRegion {
+        match self {
+            AnnouncementPriority::Polite => LiveRegion::Polite,
+            AnnouncementPriority::Assertive => LiveRegion::Assertive,
+        }
+    }
+
+    /// 对应的 ARIA/AccessKit 角色。
+    pub const fn role(self) -> Role {
+        match self {
+            AnnouncementPriority::Polite => Role::STATUS,
+            AnnouncementPriority::Assertive => Role::ALERT,
+        }
+    }
+
+    /// 稳定字符串标识（诊断与平台适配）。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AnnouncementPriority::Polite => "polite",
+            AnnouncementPriority::Assertive => "assertive",
+        }
+    }
+}
+
+/// 一条应用级 live announcement。
+///
+/// `sequence` 由 [`UiTree::announce`] 单调分配；平台适配层可据此判断是否
+/// 已经消费过该公告，而不必比较文本（相同文本可能是有意的再次播报）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Announcement {
+    /// 单调递增序号（从 1 开始）。
+    pub sequence: u64,
+    /// 实际播报文本（首尾空白已去除，保证非空）。
+    pub text: String,
+    /// 播报优先级。
+    pub priority: AnnouncementPriority,
 }
 
 impl NodeInfo {
@@ -75,6 +129,15 @@ pub const DEBUG_QUERY_MAX_LIMIT: usize = 4096;
 /// 选择器仍可能遍历整棵树。该预算把帧边界上的遍历成本也封顶；达到预算后
 /// 查询返回已遍历前缀的命中结果，不报错。
 pub const DEBUG_QUERY_MAX_VISITED: usize = 16_384;
+
+/// 公告历史最多保留的条数。公告是"最近发生了什么"的窗口，不是审计日志；
+/// 无界增长只会让长期运行的应用慢慢泄漏内存。
+const MAX_ANNOUNCEMENTS: usize = 32;
+
+/// 语义快照里 polite live 虚拟节点的稳定 id。
+pub const ANNOUNCEMENT_POLITE_ID: &str = "__y901_live_polite";
+/// 语义快照里 assertive live 虚拟节点的稳定 id。
+pub const ANNOUNCEMENT_ASSERTIVE_ID: &str = "__y901_live_assertive";
 
 /// 调试查询命中的节点来源。
 ///
@@ -393,7 +456,7 @@ mod dirty_bounds_tests {
 /// 因为浮层不在普通节点索引里。坐标是**绝对屏幕坐标**（浮层的 `arrange`
 /// 用的就是 `place_popup` 返回的屏幕矩形）。
 fn deepest_at(node: &dyn Widget, pos: Pos) -> Option<&dyn Widget> {
-    if !node.is_open() {
+    if !node_is_visible(node) {
         return None;
     }
     let visible = match node.clip() {
@@ -637,6 +700,7 @@ struct FocusScope {
 /// 会话不拥有指针捕获——源控件仍自行捕获指针，树只在会话结束时清理状态。
 struct DragSession {
     pointer: PointerId,
+    button: Option<MouseButton>,
     payload: crate::event::DragPayload,
     source: String,
     target: Option<String>,
@@ -965,6 +1029,10 @@ pub struct UiTree {
     /// 时刻开始扣减时间，而不是把调度前已经流逝的 `dt` 一并算进去。
     timer_last_tick_at: Option<Instant>,
     root: Box<dyn Widget>,
+    /// 应用级 live announcement 历史（最新的在末尾）。
+    announcements: Vec<Announcement>,
+    /// 公告序号；清空历史也不回退，保证同一进程内不重复。
+    announcement_seq: u64,
     /// Overlay 层的浮层（按开启顺序，后开的在上）。
     popups: Vec<Popup>,
     /// 浮层宿主策略；默认窗口内，平台可按需切换为原生表面。
@@ -1450,6 +1518,8 @@ impl UiTree {
             double_click_window: DEFAULT_DOUBLE_CLICK_WINDOW,
             ink_margin: 0.0,
             root,
+            announcements: Vec::new(),
+            announcement_seq: 0,
             popups: Vec::new(),
             popup_hosting: PopupHosting::InWindow,
             native_popup_stack_generation: 0,
@@ -1745,10 +1815,77 @@ impl UiTree {
         self.dirty = DirtyRegion::full();
     }
 
+    /// 发一条应用级 live announcement（供读屏器播报）。
+    ///
+    /// 输入：`text`（首尾空白会被去除；空文本直接忽略）、`priority`。
+    /// 返回：本次公告的单调序号；连续重复的同优先级同文本返回上一次的序号
+    /// （去重），空文本返回 `0`。
+    ///
+    /// 语义：公告会进入 [`Self::snapshot`] 根节点下的稳定 live 虚拟节点，
+    /// AccessKit / ARIA 适配层无需轮询控件即可消费。最近 `MAX_ANNOUNCEMENTS`
+    /// 条会保留在 [`Self::announcements`] 中供诊断与平台桥接查询。
+    ///
+    /// 副作用：请求一次整窗重绘，确保无障碍镜像在下一次帧边界拿到新公告。
+    /// 公告不是高频路径；正常 UI 不应每帧调用。
+    pub fn announce(&mut self, text: impl Into<String>, priority: AnnouncementPriority) -> u64 {
+        let text = text.into().trim().to_string();
+        if text.is_empty() {
+            return 0;
+        }
+        if let Some(last) = self.announcements.last() {
+            if last.priority == priority && last.text == text {
+                return last.sequence;
+            }
+        }
+        self.announcement_seq = self.announcement_seq.saturating_add(1);
+        let sequence = self.announcement_seq;
+        self.announcements.push(Announcement {
+            sequence,
+            text,
+            priority,
+        });
+        if self.announcements.len() > MAX_ANNOUNCEMENTS {
+            self.announcements.remove(0);
+        }
+        self.invalidate_all();
+        sequence
+    }
+
+    /// 清空公告历史与 live 虚拟节点内容；返回是否确实清掉了内容。
+    ///
+    /// 公告序号不会回退：清空后新公告仍拿更大的 `sequence`，避免平台层
+    /// 把"清空后重发"误判成旧公告。
+    pub fn clear_announcements(&mut self) -> bool {
+        if self.announcements.is_empty() {
+            return false;
+        }
+        self.announcements.clear();
+        self.invalidate_all();
+        true
+    }
+
+    /// 最近公告窗口（按时间顺序，最新在末尾）。
+    pub fn announcements(&self) -> &[Announcement] {
+        &self.announcements
+    }
+
+    /// 某一优先级的最新公告。
+    pub fn latest_announcement(&self, priority: AnnouncementPriority) -> Option<&Announcement> {
+        self.announcements
+            .iter()
+            .rev()
+            .find(|announcement| announcement.priority == priority)
+    }
+
+    /// 已分配的最大公告序号（`0` = 从未发过公告）。
+    pub fn announcement_sequence(&self) -> u64 {
+        self.announcement_seq
+    }
+
     /// 浮层内部的可聚焦控件 id（前序，与树内 `rebuild_focus_order` 同一契约）。
     fn popup_focus_ids(popup: &Popup) -> Vec<String> {
         fn walk(node: &dyn Widget, out: &mut Vec<String>) {
-            if !node.is_open() || node.is_disabled() {
+            if !node_is_visible(node) || node.is_disabled() {
                 return;
             }
             if node.focusable() {
@@ -1766,7 +1903,7 @@ impl UiTree {
     /// 浮层内是否至少有一个打开且可聚焦的控件。
     fn popup_wants_focus(popup: &Popup) -> bool {
         fn walk(node: &dyn Widget) -> bool {
-            if !node.is_open() || node.is_disabled() {
+            if !node_is_visible(node) || node.is_disabled() {
                 return false;
             }
             node.focusable() || node.children().iter().any(|child| walk(child.as_ref()))
@@ -1833,7 +1970,7 @@ impl UiTree {
     fn top_modal_popup_index(&self) -> Option<usize> {
         self.popups
             .iter()
-            .rposition(|popup| popup.modal && popup.widget.is_open())
+            .rposition(|popup| popup.modal && popup_is_visible(popup))
     }
 
     /// 当前最上层的可见 popup：打开且已有非空矩形。
@@ -1844,16 +1981,22 @@ impl UiTree {
         self.popups
             .iter()
             .rev()
-            .find(|popup| popup.widget.is_open() && !popup.rect.is_empty())
+            .find(|popup| popup_is_visible(popup) && !popup.rect.is_empty())
     }
 
-    /// 某个 id 是否属于**打开中**的浮层。
+    /// 某个 id 是否属于**打开且可见**的浮层，并且它在浮层内也处于可见路径。
     ///
     /// `popup_index_of` 故意仍包含关闭中的浮层：关闭、焦点恢复和
-    /// `prev_focus` 重接需要找到它们。输入路由必须使用本方法。
+    /// `prev_focus` 重接需要找到它们；隐藏浮层仍保持打开，但不参与输入路由。
+    /// 输入路由必须使用本方法。
     fn open_popup_index_of(&self, id: &str) -> Option<usize> {
-        self.popup_index_of(id)
-            .filter(|&index| self.popups[index].widget.is_open())
+        self.popups.iter().position(|popup| {
+            if !popup_is_visible(popup) {
+                return false;
+            }
+            let root = popup.widget.as_ref();
+            find_path_in(root, id).is_some_and(|path| path_is_open_in(root, &path))
+        })
     }
 
     /// 解析一次捕获请求。主树优先，其次才是打开中的浮层。
@@ -1933,20 +2076,28 @@ impl UiTree {
                         .is_some_and(|node| node.id() == cap.target)
             }
             CaptureOwner::Popup(id) => {
-                if self.top_modal_popup_index().is_some() {
-                    return false;
+                let modal_index = self.top_modal_popup_index();
+                if let Some(modal_index) = modal_index {
+                    if self
+                        .popups
+                        .get(modal_index)
+                        .is_none_or(|modal| modal.id.as_str() != id.as_str())
+                    {
+                        return false;
+                    }
                 }
                 let Some(index) = self
                     .popups
                     .iter()
-                    .position(|popup| popup.id == *id && popup.widget.is_open())
+                    .position(|popup| popup.id == *id && popup_is_visible(popup))
                 else {
                     return false;
                 };
                 if self.popups[index].rect.is_empty()
-                    || self
-                        .topmost_visible_popup()
-                        .is_none_or(|top| top.id.as_str() != id.as_str())
+                    || (modal_index.is_none()
+                        && self
+                            .topmost_visible_popup()
+                            .is_none_or(|top| top.id.as_str() != id.as_str()))
                 {
                     return false;
                 }
@@ -2072,7 +2223,7 @@ impl UiTree {
                 CaptureOwner::Popup(id) => self
                     .popups
                     .iter()
-                    .find(|popup| popup.id == *id && popup.widget.is_open())
+                    .find(|popup| popup.id == *id && popup_is_visible(popup))
                     .and_then(|popup| find_path_in(popup.widget.as_ref(), &cap.target)),
             };
             let Some(path) = path else {
@@ -2555,7 +2706,7 @@ impl UiTree {
         if let Some(index) = self
             .popups
             .iter()
-            .rposition(|p| p.modal && p.widget.is_open())
+            .rposition(|p| p.modal && popup_is_visible(p))
         {
             let mut candidates = Vec::new();
             if let Some(id) = prev.as_deref() {
@@ -2715,7 +2866,7 @@ impl UiTree {
         self.popups
             .iter()
             .rev()
-            .find(|p| p.native && p.widget.is_open() && !p.rect.is_empty())
+            .find(|p| p.native && popup_is_visible(p) && !p.rect.is_empty())
             .map(|p| NativePopupSurface {
                 id: p.id.clone(),
                 rect: p.rect,
@@ -2837,7 +2988,7 @@ impl UiTree {
         if !self
             .popups
             .iter()
-            .any(|popup| popup.id == id && popup.widget.is_open() && !popup.rect.is_empty())
+            .any(|popup| popup.id == id && popup_is_visible(popup) && !popup.rect.is_empty())
         {
             self.clear_pending_ime();
         }
@@ -2894,7 +3045,7 @@ impl UiTree {
         for popup in self
             .popups
             .iter()
-            .filter(|popup| popup.widget.is_open() && !popup.rect.is_empty())
+            .filter(|popup| popup_is_visible(popup) && !popup.rect.is_empty())
         {
             if layers.len() >= MAX_NATIVE_POPUP_LAYERS || !seen.insert(popup.id.as_str()) {
                 return None;
@@ -3024,6 +3175,25 @@ impl UiTree {
     /// 但要在 `layout` 之后再调 `invalidate`/`invalidate_all` 才会重绘。
     pub fn mark_layout_dirty(&mut self, id: &str) {
         self.cache.mark_dirty(id);
+        // 祖先装饰语义（例如 FormField 把标签/错误挂到子控件）不会改变子节点
+        // 自身的 `revision()`；布局失效时把整棵子树登记进语义复查，让装饰
+        // 目标切换与旧目标清除都能在同一帧推进 revision。
+        let ids = self
+            .find(id)
+            .or_else(|| {
+                self.popups
+                    .iter()
+                    .rev()
+                    .find_map(|popup| find_in(popup.widget.as_ref(), id))
+            })
+            .map(collect_ids);
+        if let Some(ids) = ids {
+            for pending_id in ids {
+                if !self.pending_semantic.contains(&pending_id) {
+                    self.pending_semantic.insert(pending_id);
+                }
+            }
+        }
     }
 
     /// **请求下一次 `layout()` 重新布局整棵树**。
@@ -3073,10 +3243,13 @@ impl UiTree {
     /// - 卸载旧主树（递归 `on_unmount` / `release_textures`），挂载新树；
     /// - 清空节点索引、绘制/命中顺序、焦点路径与布局缓存，并请求下一次布局和整窗重绘；
     /// - 记录替换前的焦点 id；若新主树里存在同 id 且可聚焦、未禁用、路径打开，
-    ///   则重新派发 `Focus(true)` 恢复焦点；
+    ///   则按原焦点来源重新派发 `Focus(true)` 恢复焦点与 `:focus-visible` 可见性；
     /// - 记录替换前主树的指针捕获；若新主树里存在同 id 且未禁用、路径打开的目标，
     ///   则把捕获迁移到新节点，不触发 `pointer_capture_lost`。目标消失或被禁用时
     ///   才按丢失处理并通知旧控件。
+    /// - 活动中的控件间拖放若源或当前目标在新主树里消失/隐藏/禁用，会先按取消
+    ///   语义通知旧目标与旧源，避免松手时向尚未协商的新节点投递 `Drop`；指针捕获
+    ///   仍按稳定 id 正常迁移。
     /// - 作废旧树尚未消费的命令：合成 `Focus(false)`、旧树卸载等产生的命令仍归旧代，
     ///   新树挂载前切换到新代；仅新树后续产生的命令可被 runtime 消费。
     ///
@@ -3107,14 +3280,35 @@ impl UiTree {
         states: Option<WidgetStateMap>,
     ) -> bool {
         let previous_focus = self.focus.clone();
+        let previous_focus_source = self.focus_source;
 
         // 浮层不在主树里，v1 直接关闭；关闭过程会清理捕获、IME 与焦点引用。
         self.close_all_popups();
+
+        // 拖放会话保存的是两个具体控件的交互身份。整树替换后同 id 的新控件
+        // 尚未收到 `DragStart`/`DragEnter`，若源或当前目标已不在新树里，继续
+        // 保留会话会让后续 MouseUp 向未协商过的新控件投递 Drop。先把旧会话
+        // 按取消语义收尾；仍存在的指针捕获由下面按 id 正常迁移。
+        let drag_invalid = self.drag.as_ref().is_some_and(|session| {
+            !widget_identity_available_in(root.as_ref(), &session.source)
+                || session
+                    .target
+                    .as_deref()
+                    .is_some_and(|target| !widget_identity_available_in(root.as_ref(), target))
+        });
+        let cancelled_drag_pointer = if drag_invalid {
+            let pointer = self.drag.as_ref().map(|session| session.pointer);
+            self.cancel_drag_if_any();
+            pointer
+        } else {
+            None
+        };
 
         // 主树内正在进行的拖拽 / 指针捕获按稳定 id 迁移到新树：同 key 的控件
         // 在逻辑上是同一交互目标，整树重建不应粗暴打断手势。旧树里目标不存在
         // 或新树里目标被禁用/关闭时才走 lost 路径。
         let mut preserved_captures = Vec::new();
+        let mut lost_captures = Vec::new();
         for cap in std::mem::take(&mut self.captures) {
             if !matches!(cap.owner, CaptureOwner::Main) {
                 self.notify_capture_lost_in(&cap);
@@ -3127,7 +3321,10 @@ impl UiTree {
             });
             match path {
                 Some(path) => preserved_captures.push((cap, path)),
-                None => self.notify_capture_lost_in(&cap),
+                None => {
+                    self.notify_capture_lost_in(&cap);
+                    lost_captures.push(cap);
+                }
             }
         }
 
@@ -3199,9 +3396,22 @@ impl UiTree {
         if let Some(states) = states {
             self.restore_widget_states(states);
         }
+        // 状态快照可能来自旧树里仍处于拖拽中的实例；这些目标在新树里已经
+        // 被关闭/禁用，捕获没有迁移。恢复后必须再通知新实例一次 lost，
+        // 清掉快照里带回的 dragging/capture_owned，避免重新启用后出现幽灵拖拽。
+        for cap in &lost_captures {
+            self.notify_capture_lost_in(cap);
+        }
 
-        let restored_focus = previous_focus
-            .is_some_and(|id| self.target_is_focusable(&id) && self.set_focus(Some(id)).is_ok());
+        let restored_focus = previous_focus.is_some_and(|id| {
+            self.target_is_focusable(&id)
+                && self
+                    .set_focus_with_source(
+                        Some(id),
+                        previous_focus_source.unwrap_or(FocusSource::Programmatic),
+                    )
+                    .is_ok()
+        });
 
         for (mut cap, path) in preserved_captures {
             cap.path = path;
@@ -3215,6 +3425,11 @@ impl UiTree {
                 if self.capture_for(pointer).is_none() && pointer == PointerId::MOUSE {
                     self.pointer_button = None;
                 }
+            }
+        }
+        if let Some(pointer) = cancelled_drag_pointer {
+            if self.capture_for(pointer).is_none() && pointer == PointerId::MOUSE {
+                self.pointer_button = None;
             }
         }
 
@@ -3295,10 +3510,10 @@ impl UiTree {
         self.focus.is_some() && self.focus_visible
     }
 
-    /// 路径上所有祖先（含根、含自身）是否都处于 open 状态。
+    /// 路径上所有祖先（含根、含自身）是否都处于打开且可见状态。
     ///
     /// 输入：从根开始的子节点下标路径（`find_path` 的返回值）。
-    /// 返回：`true` = 整条路径可见；`false` = 路径越界或任一节点 `is_open() == false`。
+    /// 返回：`true` = 整条路径可见；`false` = 路径越界，或任一节点已关闭/隐藏。
     /// 失败：路径非法时返回 `false`（不 panic）。
     ///
     /// 用途：`set_focus` 用它拒绝"把焦点送进关闭子树"——与 `rebuild_indices` /
@@ -3343,7 +3558,7 @@ impl UiTree {
             if let Some(modal_index) = self
                 .popups
                 .iter()
-                .rposition(|popup| popup.modal && popup.widget.is_open())
+                .rposition(|popup| popup.modal && popup_is_visible(popup))
             {
                 if self.popup_index_of(target) != Some(modal_index) {
                     return Err(FocusError::Vetoed);
@@ -3982,6 +4197,9 @@ impl UiTree {
             counters: &HashMap<String, u64>,
             out: &mut HashMap<String, u64>,
         ) {
+            if !node_is_visible(node) {
+                return;
+            }
             let id = node.id();
             // 多数静态界面没有框架侧 revision 覆盖；跳过每节点的哈希查询。
             let effective = if counters.is_empty() {
@@ -4008,29 +4226,53 @@ impl UiTree {
         if self.pending_semantic.is_empty() {
             return;
         }
-        let ids: Vec<String> = self.pending_semantic.drain().collect();
-        for id in ids {
-            // 先结束不可变借用，再写 map
-            let Some((hash, gen)) = self.find(&id).map(|node| {
+        let mut queue: Vec<String> = self.pending_semantic.drain().collect();
+        let mut queued: HashSet<String> = queue.iter().cloned().collect();
+        while let Some(id) = queue.pop() {
+            queued.remove(&id);
+            // 先结束不可变借用，再写 map。有效语义必须包含祖先装饰，否则
+            // FormField 等包装控件改了标签/错误后，子目标的 revision 不会变化。
+            let Some((hash, gen)) = self.find_any_with_ancestors(&id).map(|(node, ancestors)| {
                 let focused = self.focus.as_deref() == Some(id.as_str());
                 (
-                    semantic_hash(node, focused),
+                    semantic_hash(node, &ancestors, focused),
                     self.generations.get(&id).copied().unwrap_or(0),
                 )
             }) else {
                 continue;
             };
-            match self.last_semantic.get(&id).copied() {
+            let changed = match self.last_semantic.get(&id).copied() {
                 // 同一实例、语义面变了 → bump
                 Some((g, h)) if g == gen && h != hash => {
                     self.last_semantic.insert(id.clone(), (gen, hash));
-                    *self.rev.entry(id).or_insert(0) += 1;
+                    *self.rev.entry(id.clone()).or_insert(0) += 1;
+                    true
                 }
                 // 同一实例、语义面未变 → 什么都不做（hover 走这条）
-                Some((g, _)) if g == gen => {}
+                Some((g, _)) if g == gen => false,
                 // 新实例（generation 不同）或无记录 → 只记基线，不 bump
                 _ => {
-                    self.last_semantic.insert(id, (gen, hash));
+                    self.last_semantic.insert(id.clone(), (gen, hash));
+                    false
+                }
+            };
+            if changed {
+                // 语义变化的祖先可能改变它对后代的装饰；即使后代早先已经在
+                // 本帧队列里检查过，也必须用新装饰再比较一次。
+                let descendants = self
+                    .find_any(&id)
+                    .map(|node| {
+                        let mut ids = collect_ids(node);
+                        if !ids.is_empty() {
+                            ids.remove(0);
+                        }
+                        ids
+                    })
+                    .unwrap_or_default();
+                for child in descendants {
+                    if queued.insert(child.clone()) {
+                        queue.push(child);
+                    }
                 }
             }
         }
@@ -4050,6 +4292,29 @@ impl UiTree {
         let path = self.focus_path.as_ref()?;
         self.node_at_ref(path)
             .and_then(|widget| widget.ime_anchor())
+    }
+
+    /// 当前焦点控件按插入符计算的完整 IME 矩形（不消费显式 pending）。
+    ///
+    /// 没有布局或控件未提供矩形时返回 `None`，不把
+    /// [`UiTree::focused_ime_anchor`] 的点坐标伪造成有高度的矩形。
+    pub fn focused_ime_caret_rect(&self) -> Option<Rect> {
+        let path = self.focus_path.as_ref()?;
+        self.node_at_ref(path)
+            .and_then(|widget| widget.ime_caret_rect())
+    }
+
+    /// 当前焦点控件提供给平台 IME 的有界 surrounding-text 只读快照。
+    ///
+    /// 非文本控件、密码/禁用态、活动组合态或无法构成安全窗口时返回 `None`；
+    /// 调用方不得把 `None` 解释为空文档，也不得自行拼接或猜测文本。
+    pub fn focused_ime_text_store_snapshot(
+        &self,
+        capabilities: TextStoreCapabilities,
+    ) -> Option<TextStoreSnapshot> {
+        let path = self.focus_path.as_ref()?;
+        self.node_at_ref(path)
+            .and_then(|widget| widget.ime_text_store_snapshot(capabilities))
     }
 
     /// Tab 遍历：把焦点移动 `delta` 个可聚焦节点。
@@ -4192,12 +4457,12 @@ impl UiTree {
 
     /// 订阅某个节点的状态变化。
     pub fn subscribe(&mut self, id: &str, interval: std::time::Duration) -> bool {
-        let Some(sem) = self.semantics_with_focus(id) else {
+        let Some((role, rev, sem)) = self.subscription_snapshot(id) else {
             return false;
         };
-        let rev = self.fingerprint_of(id).unwrap_or(0);
 
         if let Some(sub) = self.subscriptions.iter_mut().find(|s| s.id == id) {
+            sub.role = role;
             sub.rev = rev;
             sub.last_sem = sem;
             sub.interval = interval;
@@ -4207,6 +4472,7 @@ impl UiTree {
 
         self.subscriptions.push(Subscription {
             id: id.to_string(),
+            role,
             rev,
             last_sem: sem,
             interval,
@@ -4215,19 +4481,14 @@ impl UiTree {
         true
     }
 
-    /// 取节点语义并把 `focused` 注入为框架真值。
-    fn semantics_with_focus(&self, id: &str) -> Option<crate::widget::Semantics> {
-        let node = self.find_any(id)?;
-        let mut sem = node.semantics();
+    /// 取订阅所需的原子快照：角色、指纹，以及注入了框架焦点的语义。
+    fn subscription_snapshot(&self, id: &str) -> Option<(Role, u64, crate::widget::Semantics)> {
+        let (node, ancestors) = self.find_any_with_ancestors(id)?;
+        let role = node.role();
+        let mut sem = decorate_semantics(node.id(), node.semantics(), &ancestors);
         sem.focused = self.focus.as_deref() == Some(id);
-        Some(sem)
-    }
-
-    /// 节点的语义指纹（含焦点与组件 revision）。
-    fn fingerprint_of(&self, id: &str) -> Option<u64> {
-        let node = self.find_any(id)?;
-        let focused = self.focus.as_deref() == Some(id);
-        Some(fingerprint(node, focused))
+        let rev = fingerprint(node, role, &sem);
+        Some((role, rev, sem))
     }
 
     /// 取消订阅某个节点的 `state_changed` 推送。
@@ -4272,7 +4533,9 @@ impl UiTree {
             // 而 `remove_node` 只把节点从父节点摘掉、并不立即重建索引 ——
             // 于是"已删节点"仍会被 `find` 找到，订阅永远清不掉（实测）。
             // `find_path` 直接遍历**活的控件树**，是"节点此刻是否存在"的可靠判据。
-            if self.find_any(&sub.id).is_some() {
+            // 订阅跟随挂载实例而不是可见性：暂时隐藏的节点仍可能重新显示，
+            // 不能因为这一帧不可见就把订阅永久删掉。
+            if self.find_path(&sub.id).is_some() || self.popup_index_of(&sub.id).is_some() {
                 alive.push(sub);
             } else {
                 dropped += 1;
@@ -4296,13 +4559,12 @@ impl UiTree {
                 continue;
             }
 
-            let Some(sem) = self.semantics_with_focus(&id) else {
+            let Some((role, rev, sem)) = self.subscription_snapshot(&id) else {
                 continue;
             };
-            let rev = self.fingerprint_of(&id).unwrap_or(0);
-            let (last_rev, last_sem, interval) =
+            let (last_role, last_rev, last_sem, interval) =
                 match self.subscriptions.iter().find(|s| s.id == id) {
-                    Some(sub) => (sub.rev, sub.last_sem.clone(), sub.interval),
+                    Some(sub) => (sub.role, sub.rev, sub.last_sem.clone(), sub.interval),
                     None => continue,
                 };
 
@@ -4314,9 +4576,10 @@ impl UiTree {
                 continue;
             }
 
-            let patch = semantic_patch(&last_sem, &sem);
+            let patch = semantic_patch(last_role, &last_sem, role, &sem);
 
             if let Some(sub) = self.subscriptions.iter_mut().find(|s| s.id == id) {
+                sub.role = role;
                 sub.rev = rev;
                 sub.last_sem = sem;
                 sub.next_due = now + interval;
@@ -4366,7 +4629,7 @@ impl UiTree {
             path: &mut Vec<usize>,
             disabled_ancestor: bool,
         ) -> Option<Vec<usize>> {
-            if !node.is_open() {
+            if !node_is_visible(node) {
                 return None;
             }
             let disabled = disabled_ancestor || node.is_disabled();
@@ -4503,7 +4766,7 @@ impl UiTree {
             popup.rect = clamped;
             popup.native = false;
             popup.widget.arrange(clamped, metrics, &mut self.cache);
-            if popup.widget.is_open() && !clamped.is_empty() {
+            if popup_is_visible(popup) && !clamped.is_empty() {
                 visible_popup_count += 1;
                 has_visible_modal |= popup.modal;
                 visible_layers.push((index, old, clamped, natural));
@@ -4557,7 +4820,7 @@ impl UiTree {
             let stale = pending_ime_owner_rect_before.is_none_or(|(index, old_rect)| {
                 self.popups.get(index).is_none_or(|popup| {
                     popup.id.as_str() != owner_id
-                        || !popup.widget.is_open()
+                        || !popup_is_visible(popup)
                         || popup.rect.is_empty()
                         || popup.rect != old_rect
                 })
@@ -4620,7 +4883,7 @@ impl UiTree {
             default_ink: f32,
             out: &mut FastMap<u64, NodeData>,
         ) {
-            if !node.is_open() {
+            if !node_is_visible(node) {
                 return;
             }
             out.insert(
@@ -4718,7 +4981,7 @@ impl UiTree {
             out: &mut Outputs<'_>,
         ) {
             // 关闭的浮层整棵子树都不进索引（不画、不命中、不可聚焦）
-            if !node.is_open() {
+            if !node_is_visible(node) {
                 return;
             }
             let rect = node.rect();
@@ -4884,7 +5147,7 @@ impl UiTree {
             let reachable = self.find_path(&id).is_some()
                 || self
                     .popup_index_of(&id)
-                    .is_some_and(|index| self.popups[index].widget.is_open());
+                    .is_some_and(|index| popup_is_visible(&self.popups[index]));
             if reachable {
                 if self.focus.as_deref() == Some(id.as_str()) {
                     // 面板在 show 后、下一次 layout 前又被 set_focus 到原目标：
@@ -4911,7 +5174,7 @@ impl UiTree {
             disabled_ancestor: bool,
             out: &mut Vec<Vec<usize>>,
         ) {
-            if !node.is_open() {
+            if !node_is_visible(node) {
                 return;
             }
             let disabled = disabled_ancestor || node.is_disabled();
@@ -5014,7 +5277,7 @@ impl UiTree {
                 let viewport = Rect::new(0.0, 0.0, this.viewport.w, this.viewport.h);
                 ctx.push_clip(viewport);
                 // 模态弹层：先铺一层遮罩（与 Dialog 的 0.55 黑一致）
-                if this.popups.iter().any(|p| p.modal && p.widget.is_open()) {
+                if this.popups.iter().any(|p| p.modal && popup_is_visible(p)) {
                     ctx.fill_rect(viewport, crate::Color::rgba(0.0, 0.0, 0.0, 0.55));
                 }
                 // **popup 也要递归渲染：**原先只调 `popup.widget.render(ctx)`，
@@ -5025,7 +5288,7 @@ impl UiTree {
                 let mut popup_rects: Vec<Rect> = Vec::new();
                 let mut popup_clips: Vec<Option<Rect>> = Vec::new();
                 for popup in this.popups.iter_mut() {
-                    if !popup.widget.is_open() {
+                    if !popup_is_visible(popup) {
                         continue;
                     }
                     if popup.native {
@@ -5124,7 +5387,7 @@ impl UiTree {
         let Some(index) = self.popups.iter().position(|p| p.id() == id) else {
             return false;
         };
-        if !self.popups[index].native || !self.popups[index].widget.is_open() {
+        if !self.popups[index].native || !popup_is_visible(&self.popups[index]) {
             return false;
         }
         let rect = self.popups[index].rect;
@@ -5522,7 +5785,7 @@ impl UiTree {
         /// `Some(None)` 表示有命中但其链上没有非默认光标。
         fn walk(node: &dyn Widget, pos: Pos) -> Option<Option<Cursor>> {
             // 1) 关闭节点整棵跳过（与 rebuild_indices 一致）
-            if !node.is_open() {
+            if !node_is_visible(node) {
                 return None;
             }
             // 2) 可见区检查（与 deepest_at 保持同一套几何语义）
@@ -5666,7 +5929,7 @@ impl UiTree {
             .enumerate()
             .rev()
             .find_map(|(index, popup)| {
-                (popup.widget.is_open() && !popup.rect.is_empty() && popup.rect.contains(pos))
+                (popup_is_visible(popup) && !popup.rect.is_empty() && popup.rect.contains(pos))
                     .then_some(index)
             })
     }
@@ -5862,7 +6125,8 @@ impl UiTree {
             | UiEvent::KeyRepeat { .. }
             | UiEvent::KeyUp { .. }
             | UiEvent::Text(_)
-            | UiEvent::Compose(_) => Some(FocusSource::Keyboard),
+            | UiEvent::Compose(_)
+            | UiEvent::ComposeSnapshot(_) => Some(FocusSource::Keyboard),
             _ => None,
         };
         ctx
@@ -5931,21 +6195,57 @@ impl UiTree {
         find_in(self.root.as_ref(), id)
     }
 
-    /// 按 id 查找主树或已打开浮层中的真实控件（只读）。
+    /// 按 id 查找主树或已打开浮层中的真实可见控件（只读）。
+    ///
+    /// 隐藏节点及其隐藏祖先不参与语义读取；原始存在性查询仍应使用
+    /// [`Self::find_path`] 或 [`Self::find`]。
     fn find_any(&self, id: &str) -> Option<&dyn Widget> {
-        self.find(id).or_else(|| {
-            self.popups
-                .iter()
-                .rev()
-                .filter(|popup| popup.widget.is_open())
-                .find_map(|popup| find_in(popup.widget.as_ref(), id))
-        })
+        self.find_any_with_ancestors(id).map(|(node, _)| node)
+    }
+
+    /// 按 id 查找主树或已打开浮层中的真实可见控件，并返回从根到直接父节点的
+    /// 祖先链（不含节点自身）。
+    fn find_any_with_ancestors<'a>(
+        &'a self,
+        id: &str,
+    ) -> Option<(&'a dyn Widget, Vec<&'a dyn Widget>)> {
+        fn with_ancestors<'a>(
+            root: &'a dyn Widget,
+            path: &[usize],
+        ) -> Option<(&'a dyn Widget, Vec<&'a dyn Widget>)> {
+            let mut node = root;
+            let mut ancestors = Vec::with_capacity(path.len());
+            for &slot in path {
+                ancestors.push(node);
+                node = node.children().get(slot)?.as_ref();
+            }
+            Some((node, ancestors))
+        }
+
+        if let Some(path) = self.find_path(id) {
+            if path_is_open_in(self.root.as_ref(), &path) {
+                return with_ancestors(self.root.as_ref(), &path);
+            }
+        }
+        self.popups
+            .iter()
+            .rev()
+            .filter(|popup| popup_is_visible(popup))
+            .find_map(|popup| {
+                let root = popup.widget.as_ref();
+                let path = find_path_in(root, id)?;
+                if !path_is_open_in(root, &path) {
+                    return None;
+                }
+                with_ancestors(root, &path)
+            })
     }
 
     /// 按 id 读取节点语义（只读）。
     ///
     /// 与 [`Self::find`] 不同，这里也会搜索浮层内的真实控件；无障碍合成节点
-    ///（表格虚拟行、列表虚拟项等）不是真实 widget，因此不在此列。
+    ///（表格虚拟行、列表虚拟项等）不是真实 widget，因此不在此列。关闭或隐藏
+    /// 的节点不在语义范围内，返回 `None`。
     ///
     /// 调试工具用它确认 action 是否由节点显式声明，避免把任意动作名直接投给控件。
     pub fn node_semantics(&self, id: &str) -> Option<Semantics> {
@@ -6095,6 +6395,13 @@ impl UiTree {
             }
             UiEvent::MouseUp { button, .. } | UiEvent::PointerUp { button, .. } => {
                 let pointer = event.pointer_id().unwrap_or(PointerId::MOUSE);
+                if self.capture_for(pointer).is_some_and(|cap| {
+                    self.capture_is_valid(cap) && !capture_matches_up(cap, *button)
+                }) {
+                    // 多键同时按下时，另一颗键的抬起不能把当前捕获手势提前
+                    // 释放或改写成捕获目标不认识的手势边界。
+                    return EventResult::Handled;
+                }
                 if pointer == PointerId::MOUSE {
                     self.pointer_button = Some(*button);
                 }
@@ -6151,7 +6458,8 @@ impl UiTree {
                 | UiEvent::KeyRepeat { .. }
                 | UiEvent::KeyUp { .. }
                 | UiEvent::Text(_)
-                | UiEvent::Compose(_) => {
+                | UiEvent::Compose(_)
+                | UiEvent::ComposeSnapshot(_) => {
                     let in_popup = self
                         .focus
                         .as_deref()
@@ -6187,10 +6495,12 @@ impl UiTree {
                 if let Some(cap) = self.capture_for(pointer).cloned() {
                     if self.capture_is_valid(&cap) {
                         let result = self.dispatch_capture(&cap, event);
-                        if is_pointer_up_event(event) {
-                            self.clear_pointer_capture_for(pointer);
-                            if pointer == PointerId::MOUSE {
-                                self.pointer_button = None;
+                        if let Some((_, button)) = pointer_up_parts(event) {
+                            if capture_matches_up(&cap, button) {
+                                self.clear_pointer_capture_for(pointer);
+                                if pointer == PointerId::MOUSE {
+                                    self.pointer_button = None;
+                                }
                             }
                         }
                         return result;
@@ -6221,7 +6531,7 @@ impl UiTree {
                 return EventResult::Handled;
             }
 
-            if self.popups.iter().any(|popup| popup.widget.is_open()) {
+            if self.popups.iter().any(popup_is_visible) {
                 if let Some(index) = self.popup_index_at(pos) {
                     let popup_id = self.popups[index].id.clone();
                     let result = self.dispatch_popup_positional(index, pos, event);
@@ -6412,6 +6722,7 @@ impl UiTree {
                 | UiEvent::KeyUp { .. }
                 | UiEvent::Text(_)
                 | UiEvent::Compose(_)
+                | UiEvent::ComposeSnapshot(_)
                 | UiEvent::Action { .. }
         ) {
             if let Some(fp) = self.focus_path.clone() {
@@ -6431,6 +6742,7 @@ impl UiTree {
                     | UiEvent::KeyUp { .. }
                     | UiEvent::Text(_)
                     | UiEvent::Compose(_)
+                    | UiEvent::ComposeSnapshot(_)
                     | UiEvent::Action { .. }
             ) {
             self.focus.as_deref().and_then(|id| {
@@ -6507,11 +6819,17 @@ impl UiTree {
 
         self.path_buf = path;
 
-        // 指针抬起后无论如何都解除该指针的捕获
-        if let Some(pointer) = pointer_up_pointer(event) {
-            self.clear_pointer_capture_for(pointer);
-            if pointer == PointerId::MOUSE {
-                self.pointer_button = None;
+        // 只有匹配起手按钮的抬起才解除该指针的捕获；不匹配的抬起已在入口
+        // 被吞掉，这里再校验一次以防其他路径误清。
+        if let Some((pointer, button)) = pointer_up_parts(event) {
+            let should_release = self
+                .capture_for(pointer)
+                .is_none_or(|cap| !self.capture_is_valid(cap) || capture_matches_up(cap, button));
+            if should_release {
+                self.clear_pointer_capture_for(pointer);
+                if pointer == PointerId::MOUSE {
+                    self.pointer_button = None;
+                }
             }
         }
 
@@ -6573,7 +6891,7 @@ impl UiTree {
                 CaptureOwner::Popup(id) => self
                     .popups
                     .iter()
-                    .find(|popup| popup.id == *id && popup.widget.is_open())
+                    .find(|popup| popup.id == *id && popup_is_visible(popup))
                     .and_then(|popup| find_in(popup.widget.as_ref(), &cap.target))
                     .is_some_and(|node| node.accepts_pointer_events()),
             };
@@ -6670,9 +6988,16 @@ impl UiTree {
                 }
                 Some(self.update_drag_target(*pos, true))
             }
-            UiEvent::MouseUp { pos, .. } | UiEvent::PointerUp { pos, .. } => {
+            UiEvent::MouseUp { pos, button, .. } | UiEvent::PointerUp { pos, button, .. } => {
                 if event.pointer_id().unwrap_or(PointerId::MOUSE) != pointer {
                     return None;
+                }
+                if !self
+                    .drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.button.is_none_or(|expected| expected == *button))
+                {
+                    return Some(EventResult::Handled);
                 }
                 Some(self.finish_drag(*pos))
             }
@@ -6835,16 +7160,19 @@ impl UiTree {
     /// 从最深命中节点向上冒泡：控件可以只声明 `drop_target` 而不改变命中
     /// 形状。禁用/关闭节点跳过；浮层按现有模态/非模态规则参与。
     fn drop_target_at(&self, pos: Pos, payload: &crate::event::DragPayload) -> Option<String> {
+        if let Some(index) = self.top_modal_popup_index() {
+            let popup = self.popups.get(index)?;
+            if popup.rect.is_empty() || !popup.rect.contains(pos) {
+                return None;
+            }
+            return drop_target_in_popup(popup, pos, payload);
+        }
         if !self.modal_allows(pos) {
             return None;
         }
         if let Some(index) = self.popup_index_at(pos) {
             let popup = self.popups.get(index)?;
-            let hit = deepest_at(popup.widget.as_ref(), pos)?;
-            // 浮层内同样从命中节点向浮层根冒泡，否则包在容器里的目标永远
-            // 收不到拖放（主树分支一直是这么做的）。
-            let path = find_path_in(popup.widget.as_ref(), hit.id())?;
-            return drop_target_along_path(popup.widget.as_ref(), &path, payload);
+            return drop_target_in_popup(popup, pos, payload);
         }
         let hit_index = self.raw_hit_index(pos)?;
         // 还原路径后从命中节点向上找第一个接受者。
@@ -6937,6 +7265,9 @@ impl UiTree {
         pos: Pos,
         event: &UiEvent,
     ) -> EventResult {
+        if !self.popups.get(index).is_some_and(popup_is_visible) {
+            return EventResult::Ignored;
+        }
         let Some(popup_id) = self.popups.get(index).map(|popup| popup.id().to_string()) else {
             return EventResult::Ignored;
         };
@@ -6949,7 +7280,11 @@ impl UiTree {
         let Some(path) = self
             .popups
             .get(index)
-            .and_then(|popup| find_path_in(popup.widget.as_ref(), &hit_id))
+            .filter(|popup| popup_is_visible(popup))
+            .and_then(|popup| {
+                let root = popup.widget.as_ref();
+                find_path_in(root, &hit_id).filter(|path| path_is_open_in(root, path))
+            })
         else {
             return EventResult::Ignored;
         };
@@ -6991,7 +7326,11 @@ impl UiTree {
 
     /// 只把事件投给路径末端（键盘/文本/动作/RPC）。
     fn dispatch_target_only(&mut self, path: &[usize], event: &UiEvent) -> EventResult {
-        // 直接定向投递（RPC / a11y 虚拟动作 / 命令路由）也必须服从同一 disabled 契约。
+        // 直接定向投递（RPC / a11y 虚拟动作 / 命令路由）也必须服从同一
+        // visibility/disabled 契约：隐藏路径（包括被隐藏祖先覆盖的路径）不得收事件。
+        if !path_is_open_in(self.root.as_ref(), path) {
+            return EventResult::Ignored;
+        }
         if is_disabled_gated_event(event) && path_has_disabled(self.root.as_ref(), path) {
             return EventResult::Ignored;
         }
@@ -7062,14 +7401,17 @@ impl UiTree {
     /// AccessKit 的 Focus/Blur 时必须先经过这里，否则 `set_focus` 会因
     /// `find_path` 找不到虚拟 id 而直接拒绝。
     pub fn a11y_focus_target(&self, id: &str) -> Option<String> {
-        if self.find_path(id).is_some() || self.open_popup_index_of(id).is_some() {
+        let visible_main = self
+            .find_path(id)
+            .is_some_and(|path| path_is_open_in(self.root.as_ref(), &path));
+        if visible_main || self.open_popup_index_of(id).is_some() {
             return Some(id.to_string());
         }
         find_virtual_parent(self.root.as_ref(), id).or_else(|| {
             self.popups
                 .iter()
                 .rev()
-                .filter(|popup| popup.widget.is_open())
+                .filter(|popup| popup_is_visible(popup))
                 .find_map(|p| find_virtual_parent(p.widget.as_ref(), id))
         })
     }
@@ -7080,13 +7422,23 @@ impl UiTree {
             self.popups
                 .iter()
                 .rev()
-                .filter(|popup| popup.widget.is_open())
+                .filter(|popup| popup_is_visible(popup))
                 .find_map(|p| translate_virtual(p.widget.as_ref(), id, event))
         })
     }
 
     /// 把事件投给浮层内部的真实控件（只走 Target 阶段，与 `dispatch_to` 同语义）。
     fn dispatch_popup_target(&mut self, index: usize, id: &str, event: &UiEvent) -> EventResult {
+        let target_visible = self.popups.get(index).is_some_and(|popup| {
+            if !popup_is_visible(popup) {
+                return false;
+            }
+            let root = popup.widget.as_ref();
+            find_path_in(root, id).is_some_and(|path| path_is_open_in(root, &path))
+        });
+        if !target_visible {
+            return EventResult::Ignored;
+        }
         let Some(popup_id) = self.popups.get(index).map(|p| p.id().to_string()) else {
             return EventResult::Ignored;
         };
@@ -7241,6 +7593,13 @@ impl UiTree {
         if !target.is_empty() && !self.pending_semantic.contains(&target) {
             self.pending_semantic.insert(target.clone());
         }
+        // 冒泡阶段请求重排的祖先（典型：ScrollView 处理子区域滚轮）也会
+        // 改变自身语义，不能只检查命中的子目标。
+        if let Some(id) = self.relayout_from.clone() {
+            if !id.is_empty() && !self.pending_semantic.contains(&id) {
+                self.pending_semantic.insert(id);
+            }
+        }
 
         let capture_pointer = ctx.pointer_id.unwrap_or(PointerId::MOUSE);
         let capture_kind = ctx.pointer_kind;
@@ -7287,6 +7646,7 @@ impl UiTree {
                 let pos = self.pointer_pos.unwrap_or_else(|| Pos::new(0.0, 0.0));
                 self.drag = Some(DragSession {
                     pointer,
+                    button: capture_button,
                     payload: payload.clone(),
                     source: target.clone(),
                     target: None,
@@ -7396,8 +7756,8 @@ impl UiTree {
 
     /// 导出 Inspector 使用的扁平控件树。
     ///
-    /// 遍历顺序与 [`Self::debug_query_nodes`] 一致：主树前序，随后按打开浮层的
-    /// z-order 从底到顶。关闭节点及其整棵子树会被跳过。返回的节点带父 id，
+    /// 遍历顺序与 [`Self::debug_query_nodes`] 一致：主树前序，随后按可见浮层的
+    /// z-order 从底到顶。关闭或隐藏节点及其整棵子树会被跳过。返回的节点带父 id，
     /// 调用方可以据此重建父链，而不必再次全树搜索。
     ///
     /// `label` 复用语义树快照的脱敏规则：敏感节点固定为 `<redacted>`；
@@ -7419,7 +7779,7 @@ impl UiTree {
             limit: usize,
             out: &mut Vec<DebugInspectNode>,
         ) {
-            if out.len() >= limit || !node.is_open() {
+            if out.len() >= limit || !node_is_visible(node) {
                 return;
             }
             let mut semantics = decorate_semantics(node.id(), node.semantics(), ancestors);
@@ -7524,7 +7884,7 @@ impl UiTree {
         for (z_index, popup) in self
             .popups
             .iter()
-            .filter(|popup| popup.widget.is_open())
+            .filter(|popup| popup_is_visible(popup))
             .enumerate()
         {
             if out.len() >= limit {
@@ -7553,8 +7913,9 @@ impl UiTree {
 
     /// 在完整控件树上执行只读调试查询。
     ///
-    /// 遍历顺序固定为：主树前序深度优先，然后按打开浮层的 z-order（从底到顶）
-    /// 依次遍历各浮层子树。结果受 `query.limit` 与调用方 `limit` 的较小值限制，
+    /// 遍历顺序固定为：主树前序深度优先，然后按可见浮层的 z-order（从底到顶）
+    /// 依次遍历各浮层子树。关闭或隐藏节点及其整棵子树会被跳过。结果受
+    /// `query.limit` 与调用方 `limit` 的较小值限制，
     /// 且最终不超过 [`DEBUG_QUERY_MAX_LIMIT`]；`limit == 0` 返回空结果。
     ///
     /// 敏感节点的 `value` 在匹配前替换为与语义树快照相同的 `<redacted>`，
@@ -7593,6 +7954,9 @@ impl UiTree {
             if out.len() >= limit || *visited >= visited_budget {
                 return;
             }
+            if !node_is_visible(node) {
+                return;
+            }
             *visited = visited.saturating_add(1);
 
             let mut semantics = decorate_semantics(node.id(), node.semantics(), ancestors);
@@ -7620,6 +7984,9 @@ impl UiTree {
 
             ancestors.push(node);
             for child in node.children() {
+                if !node_is_visible(child.as_ref()) {
+                    continue;
+                }
                 walk(
                     child.as_ref(),
                     focus,
@@ -7665,7 +8032,7 @@ impl UiTree {
         for (z_index, popup) in self
             .popups
             .iter()
-            .filter(|popup| popup.widget.is_open())
+            .filter(|popup| popup_is_visible(popup))
             .enumerate()
         {
             if out.len() >= limit || visited >= visited_budget {
@@ -7730,12 +8097,15 @@ impl UiTree {
             };
 
             ancestors.push(node);
-            let children = Json::Arr(
+            let children = Json::Arr(if node_is_visible(node) {
                 node.children()
                     .iter()
+                    .filter(|c| node_is_visible(c.as_ref()))
                     .map(|c| node_json(c.as_ref(), focus, ancestors))
-                    .collect(),
-            );
+                    .collect()
+            } else {
+                Vec::new()
+            });
             ancestors.pop();
 
             Json::obj()
@@ -7784,7 +8154,7 @@ impl UiTree {
         let popups = crate::json::Json::Arr(
             self.popups
                 .iter()
-                .filter(|p| p.widget.is_open())
+                .filter(|p| popup_is_visible(p))
                 .map(|p| {
                     let mut j =
                         node_json(p.widget.as_ref(), self.focus.as_deref(), &mut Vec::new());
@@ -8066,7 +8436,7 @@ impl UiTree {
         let popups = Json::Arr(
             self.popups
                 .iter()
-                .filter(|popup| popup.widget.is_open())
+                .filter(|popup| popup_is_visible(popup))
                 .enumerate()
                 .map(|(z, popup)| {
                     Json::obj()
@@ -8196,6 +8566,9 @@ impl UiTree {
             max: &mut u64,
             nonzero: &mut usize,
         ) {
+            if !node_is_visible(node) {
+                return;
+            }
             let effective = node.revision() + counters.get(node.id()).copied().unwrap_or(0);
             *count += 1;
             *max = (*max).max(effective);
@@ -8214,7 +8587,7 @@ impl UiTree {
             &mut summary.2,
         );
         for popup in &self.popups {
-            if popup.widget.is_open() {
+            if popup_is_visible(popup) {
                 walk(
                     popup.widget.as_ref(),
                     &self.rev,
@@ -8225,6 +8598,42 @@ impl UiTree {
             }
         }
         summary
+    }
+
+    /// 构造一个公告优先级对应的 live 虚拟节点。
+    ///
+    /// 节点 id 固定，因此平台层可以在公告文本变化时继续复用同一个无障碍
+    /// 节点（读屏器据此把变化识别为同一条 live region 的更新，而不是新控件）。
+    fn announcement_node(&self, priority: AnnouncementPriority) -> NodeInfo {
+        let latest = self.latest_announcement(priority);
+        let label = latest
+            .map(|announcement| announcement.text.clone())
+            .unwrap_or_default();
+        let sequence = latest
+            .map(|announcement| announcement.sequence)
+            .unwrap_or(0);
+        let id = match priority {
+            AnnouncementPriority::Polite => ANNOUNCEMENT_POLITE_ID,
+            AnnouncementPriority::Assertive => ANNOUNCEMENT_ASSERTIVE_ID,
+        };
+        let mut semantics = Semantics::default()
+            .exposed(true)
+            .label(label)
+            .live(priority.live_region())
+            .prop("kind", "announcement")
+            .prop("priority", priority.as_str());
+        if sequence > 0 {
+            semantics = semantics.state("sequence", sequence);
+        }
+        NodeInfo {
+            id: id.to_string(),
+            role: priority.role(),
+            rect: Rect::ZERO,
+            focused: false,
+            semantics,
+            active_descendant: None,
+            children: Vec::new(),
+        }
     }
 
     /// 导出语义树快照。
@@ -8259,17 +8668,26 @@ impl UiTree {
                 role = Role::WINDOW;
             }
             ancestors.push(node);
-            let mut children: Vec<NodeInfo> = node
-                .children()
-                .iter()
-                .map(|c| walk(c.as_ref(), focus, false, ancestors))
-                .collect();
+            // 隐藏节点整棵子树都不进入语义树；根节点本身仍保留为窗口锚点，
+            // 但隐藏根不能继续把可见后代暴露给平台。
+            let subtree_visible = node_is_visible(node);
+            let mut children: Vec<NodeInfo> = if subtree_visible {
+                node.children()
+                    .iter()
+                    .filter(|c| node_is_visible(c.as_ref()))
+                    .map(|c| walk(c.as_ref(), focus, false, ancestors))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             // **虚拟化行/项**（表格行、树项…）不是真实 widget，但必须进无障碍树：
             // 否则读屏器进表格念不到任何单元格。它们只在这里出现，不进 `snapshot_json`。
-            children.extend(node.a11y_virtual_children().into_iter().map(|mut info| {
-                info.semantics = decorate_semantics(&info.id, info.semantics, ancestors);
-                info
-            }));
+            if subtree_visible {
+                children.extend(node.a11y_virtual_children().into_iter().map(|mut info| {
+                    info.semantics = decorate_semantics(&info.id, info.semantics, ancestors);
+                    info
+                }));
+            }
             ancestors.pop();
             let mut info = NodeInfo {
                 id: node.id().to_string(),
@@ -8305,7 +8723,7 @@ impl UiTree {
         );
         // 浮层也要进语义树：否则外部工具/无障碍看不见菜单里的项。
         // 挂在根节点的 `children` 末尾（与绘制顺序一致：浮层最后画）。
-        for popup in self.popups.iter().filter(|p| p.widget.is_open()) {
+        for popup in self.popups.iter().filter(|p| popup_is_visible(p)) {
             let mut info = walk(
                 popup.widget.as_ref(),
                 self.focus.as_deref(),
@@ -8317,6 +8735,20 @@ impl UiTree {
             info.rect = popup.rect;
             root.children.push(info);
         }
+        // 应用级公告作为根节点下的稳定 live 虚拟节点暴露。只在有公告时出现：
+        // 空 live region 对用户没有意义，也会让所有既有快照测试凭空多两个节点。
+        // id 冲突时跳过而不是产生重复 id（用户控件占用保留 id 属于配置错误）。
+        if !self.announcements.is_empty() {
+            for priority in [
+                AnnouncementPriority::Polite,
+                AnnouncementPriority::Assertive,
+            ] {
+                let info = self.announcement_node(priority);
+                if root.find(&info.id).is_none() {
+                    root.children.push(info);
+                }
+            }
+        }
         root
     }
 }
@@ -8327,7 +8759,7 @@ fn debug_event_category(event: &UiEvent) -> &'static str {
         UiEvent::KeyRepeat { .. } => "keyRepeat",
         UiEvent::KeyUp { .. } => "keyUp",
         UiEvent::Text(_) => "text",
-        UiEvent::Compose(_) => "composition",
+        UiEvent::Compose(_) | UiEvent::ComposeSnapshot(_) => "composition",
         UiEvent::FileDrop { .. } => "fileDrop",
         UiEvent::Wheel { .. } => "wheel",
         UiEvent::Scroll { .. } => "scroll",
@@ -8392,8 +8824,21 @@ fn decorate_semantics(id: &str, mut semantics: Semantics, ancestors: &[&dyn Widg
     semantics
 }
 
+/// 节点是否同时处于打开且可见状态（参与绘制、命中、焦点与无障碍）。
+fn node_is_visible(node: &dyn Widget) -> bool {
+    node.is_open() && node.visibility() == Visibility::Visible
+}
+
+/// 浮层根节点是否可见；隐藏浮层仍保持打开状态，等待重新显示或显式关闭。
+fn popup_is_visible(popup: &Popup) -> bool {
+    node_is_visible(popup.widget.as_ref())
+}
+
 /// 在真实控件树里找出某个虚拟无障碍节点的父控件 id。
 fn find_virtual_parent(node: &dyn Widget, target: &str) -> Option<String> {
+    if !node_is_visible(node) {
+        return None;
+    }
     if let Some(parent) = node.a11y_virtual_parent(target) {
         return Some(parent);
     }
@@ -8408,6 +8853,9 @@ fn translate_virtual(
     target: &str,
     event: &UiEvent,
 ) -> Option<(String, UiEvent)> {
+    if !node_is_visible(node) {
+        return None;
+    }
     if let Some(parent) = node.a11y_virtual_parent(target) {
         return node
             .a11y_virtual_event(target, event)
@@ -8420,7 +8868,7 @@ fn translate_virtual(
 
 fn focusable_ids(node: &dyn Widget) -> Vec<String> {
     fn walk(node: &dyn Widget, out: &mut Vec<String>) {
-        if !node.is_open() || node.is_disabled() {
+        if !node_is_visible(node) || node.is_disabled() {
             return;
         }
         if node.focusable() {
@@ -8445,7 +8893,7 @@ fn node_at_path_in<'a>(root: &'a dyn Widget, path: &[usize]) -> Option<&'a dyn W
 }
 
 fn path_is_open_in(root: &dyn Widget, path: &[usize]) -> bool {
-    if !root.is_open() {
+    if !node_is_visible(root) {
         return false;
     }
     let mut node = root;
@@ -8453,12 +8901,20 @@ fn path_is_open_in(root: &dyn Widget, path: &[usize]) -> bool {
         let Some(child) = node.children().get(index) else {
             return false;
         };
-        if !child.is_open() {
+        if !node_is_visible(child.as_ref()) {
             return false;
         }
         node = child.as_ref();
     }
     true
+}
+
+fn widget_identity_available_in(root: &dyn Widget, id: &str) -> bool {
+    find_path_in(root, id).is_some_and(|path| {
+        path_is_open_in(root, &path)
+            && node_at_path_in(root, &path)
+                .is_some_and(|node| node.id() == id && !node.is_disabled())
+    })
 }
 
 /// 事件是否受树级 disabled 门控。
@@ -8482,6 +8938,7 @@ fn is_disabled_gated_event(event: &UiEvent) -> bool {
             | UiEvent::KeyUp { .. }
             | UiEvent::Text(_)
             | UiEvent::Compose(_)
+            | UiEvent::ComposeSnapshot(_)
             | UiEvent::Action { .. }
             | UiEvent::Drop { .. }
     )
@@ -8556,11 +9013,23 @@ fn pointer_down_parts(event: &UiEvent) -> Option<(PointerId, MouseButton)> {
 
 /// 抬起类事件的指针身份。
 fn pointer_up_pointer(event: &UiEvent) -> Option<PointerId> {
+    pointer_up_parts(event).map(|(pointer, _)| pointer)
+}
+
+/// 抬起类事件的（指针身份, 按钮）投影。
+fn pointer_up_parts(event: &UiEvent) -> Option<(PointerId, MouseButton)> {
     match event {
-        UiEvent::MouseUp { .. } => Some(PointerId::MOUSE),
-        UiEvent::PointerUp { pointer, .. } => Some(*pointer),
+        UiEvent::MouseUp { button, .. } => Some((PointerId::MOUSE, *button)),
+        UiEvent::PointerUp {
+            pointer, button, ..
+        } => Some((*pointer, *button)),
         _ => None,
     }
+}
+
+/// 当前捕获是否接受这次抬起。`None` 表示历史/未知按钮，保持通配兼容。
+fn capture_matches_up(cap: &CaptureState, button: MouseButton) -> bool {
+    cap.button.is_none_or(|expected| expected == button)
 }
 
 fn is_pointer_up_event(event: &UiEvent) -> bool {
@@ -8619,12 +9088,23 @@ fn find_in<'a>(node: &'a dyn Widget, id: &str) -> Option<&'a dyn Widget> {
 
 /// 节点自身是否是接受该载荷的拖放目标。
 fn drop_target_in(node: &dyn Widget, payload: &crate::event::DragPayload) -> Option<String> {
-    if node.is_disabled() || !node.is_open() {
+    if node.is_disabled() || !node_is_visible(node) {
         return None;
     }
     node.drop_target()
         .filter(|target| target.accepts(payload))
         .map(|_| node.id().to_string())
+}
+
+/// 浮层内同样从命中节点向浮层根冒泡，否则包在容器里的目标永远收不到拖放。
+fn drop_target_in_popup(
+    popup: &Popup,
+    pos: Pos,
+    payload: &crate::event::DragPayload,
+) -> Option<String> {
+    let hit = deepest_at(popup.widget.as_ref(), pos)?;
+    let path = find_path_in(popup.widget.as_ref(), hit.id())?;
+    drop_target_along_path(popup.widget.as_ref(), &path, payload)
 }
 
 /// 沿根到命中节点的路径从深到浅找第一个接受者。
@@ -8688,6 +9168,11 @@ fn broadcast(
     redraw_rects: &mut Vec<Rect>,
     tick_subscribers: &mut usize,
 ) {
+    // 关闭或隐藏的节点及其整棵子树不参与树级广播。隐藏 Spinner/Skeleton
+    // 不应继续制造 Tick 订阅或把隐藏矩形推进脏区列表。
+    if !node_is_visible(node) {
+        return;
+    }
     // `Tick` 是每帧心跳：只发给显式订阅的节点（`wants_tick`），
     // 否则每帧 8 轮 × 全树虚调用。其他广播事件（Focus/Resize）照常全员送达。
     let is_tick = matches!(event, UiEvent::Tick);
@@ -8831,7 +9316,7 @@ fn render_pass(
     clips: &mut Vec<Option<Rect>>,
 ) {
     // 关闭的浮层：整棵子树都不绘制（与 rebuild_indices 共享同一不变量）。
-    if !node.is_open() {
+    if !node_is_visible(node) {
         return;
     }
     // **零尺寸节点不画**：`paint_all`（全量帧）会无条件调用 `render`，而零矩形节点画不出任何
@@ -8929,9 +9414,11 @@ fn render_pass(
 /// 一条语义订阅。
 struct Subscription {
     id: String,
+    /// 上次看到的节点角色；`Widget::role` 虽通常静态，但指纹包含它。
+    role: Role,
     /// 上次看到的指纹（语义面哈希 + 组件 revision）。
     rev: u64,
-    /// 上次推送时的完整语义快照：差分需要 label/value/state/disabled/focused。
+    /// 上次推送时的完整语义快照：差分需要全部对外可见字段。
     last_sem: crate::widget::Semantics,
     /// 最小推送间隔。
     interval: std::time::Duration,
@@ -8941,36 +9428,48 @@ struct Subscription {
 
 /// 节点状态指纹：语义面哈希 + 组件 revision。
 ///
-/// 语义面已含 label/value/state/disabled/sensitive/exposed/focused，
+/// 语义面已含平台出口可消费的全部字段（含 props/无障碍状态/文本选区），
 /// 因此任何对外可见变化都会改变指纹 —— 这正是"要不要推送"的判据。
-fn fingerprint(node: &dyn Widget, focused: bool) -> u64 {
-    let mut sem = node.semantics();
-    sem.focused = focused;
-    crate::tree::hash_semantics(node.role(), &sem)
-        ^ node.revision().wrapping_mul(0x9e37_79b9_7f4a_7c15)
+fn fingerprint(node: &dyn Widget, role: Role, sem: &crate::widget::Semantics) -> u64 {
+    crate::tree::hash_semantics(role, sem) ^ node.revision().wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
 /// 语义差分：只保留外部工具关心的、且真的变了的字段。
 ///
-/// 覆盖 value / state（**拍平**成顶层键）/ disabled / focused / label。
-/// `role` / `actions` / `sensitive` / `exposed` 很少变，靠 get_tree 兜底。
+/// 覆盖与 [`hash_semantics`] 相同的全部语义面：role / label / value /
+/// description / actions / props / state 以及全部无障碍状态与关系字段。
 ///
 /// 拍平是为了让订阅者拿到的形状与 `get_tree` 的 state 一致（`patch.text` 而不是
 /// `patch.state.text`），也保持既有消费者的兼容性。
+///
+/// 敏感节点沿用 `get_tree` 的脱敏形状：value / description 为 `<redacted>`，
+/// state / props 为空对象，text_selection 为 null。敏感标志解除时重新下发
+/// 被遮蔽字段，避免订阅者只看到 `sensitive: false` 却拿不到恢复后的载荷。
 fn semantic_patch(
+    old_role: Role,
     old: &crate::widget::Semantics,
+    new_role: Role,
     new: &crate::widget::Semantics,
 ) -> crate::json::Json {
+    use crate::json::Json;
+
     let sensitive = new.sensitive;
+    let redaction_changed = old.sensitive != new.sensitive;
+    let unredacted = old.sensitive && !new.sensitive;
     let mut out = if sensitive {
-        crate::json::Json::obj()
+        Json::obj()
+    } else if unredacted {
+        diff_state(&Json::Null, &new.state)
     } else {
         diff_state(&old.state, &new.state)
     };
+    if old_role != new_role {
+        out = out.set("role", new_role.as_str());
+    }
     if old.label != new.label {
         out = out.set("label", new.label.as_str());
     }
-    if old.value != new.value {
+    if old.value != new.value || redaction_changed {
         out = out.set(
             "value",
             if sensitive {
@@ -8980,7 +9479,7 @@ fn semantic_patch(
             },
         );
     }
-    if old.description != new.description {
+    if old.description != new.description || redaction_changed {
         out = out.set(
             "description",
             if sensitive {
@@ -8990,8 +9489,8 @@ fn semantic_patch(
             },
         );
     }
-    if sensitive && old.state != new.state && patch_is_empty(&out) {
-        out = out.set("state", crate::json::Json::obj());
+    if sensitive && (old.state != new.state || redaction_changed) {
+        out = out.set("state", Json::obj());
     }
     if old.disabled != new.disabled {
         out = out.set("disabled", new.disabled);
@@ -9000,8 +9499,8 @@ fn semantic_patch(
         out = out.set("focused", new.focused);
     }
     let optional_bool = |value: Option<bool>| match value {
-        Some(value) => crate::json::Json::Bool(value),
-        None => crate::json::Json::Null,
+        Some(value) => Json::Bool(value),
+        None => Json::Null,
     };
     if old.required != new.required {
         out = out.set("required", optional_bool(new.required));
@@ -9013,16 +9512,130 @@ fn semantic_patch(
         out = out.set(
             "orientation",
             match new.orientation {
-                Some(Axis::Horizontal) => crate::json::Json::Str("horizontal".into()),
-                Some(Axis::Vertical) => crate::json::Json::Str("vertical".into()),
-                None => crate::json::Json::Null,
+                Some(Axis::Horizontal) => Json::Str("horizontal".into()),
+                Some(Axis::Vertical) => Json::Str("vertical".into()),
+                None => Json::Null,
+            },
+        );
+    }
+    if old.props != new.props || redaction_changed {
+        let mut props = Json::obj();
+        if !sensitive {
+            for (key, value) in &new.props {
+                props = props.set(key, value.as_str());
+            }
+        }
+        out = out.set("props", props);
+    }
+    if old.exposed_to_ai != new.exposed_to_ai {
+        out = out.set("exposed_to_ai", new.exposed_to_ai);
+    }
+    if old.sensitive != new.sensitive {
+        out = out.set("sensitive", sensitive);
+    }
+    if old.actions != new.actions {
+        out = out.set(
+            "actions",
+            Json::Arr(new.actions.iter().map(ActionSpec::to_json).collect()),
+        );
+    }
+    if old.expanded != new.expanded {
+        out = out.set("expanded", optional_bool(new.expanded));
+    }
+    if old.has_popup != new.has_popup {
+        out = out.set(
+            "has_popup",
+            match new.has_popup {
+                Some(kind) => Json::Str(kind.as_str().into()),
+                None => Json::Null,
+            },
+        );
+    }
+    if old.controls != new.controls {
+        out = out.set(
+            "controls",
+            Json::Arr(new.controls.iter().cloned().map(Json::Str).collect()),
+        );
+    }
+    if old.active_descendant != new.active_descendant {
+        out = out.set(
+            "active_descendant",
+            match new.active_descendant.as_deref() {
+                Some(id) => Json::Str(id.into()),
+                None => Json::Null,
+            },
+        );
+    }
+    if old.checked != new.checked {
+        out = out.set("checked", optional_bool(new.checked));
+    }
+    if old.selected != new.selected {
+        out = out.set("selected", optional_bool(new.selected));
+    }
+    if old.level != new.level {
+        out = out.set(
+            "level",
+            match new.level {
+                Some(level) => Json::Num(f64::from(level)),
+                None => Json::Null,
+            },
+        );
+    }
+    if old.value_range != new.value_range {
+        out = out.set(
+            "value_range",
+            match new.value_range {
+                Some((min, max)) => Json::Arr(vec![Json::Num(min), Json::Num(max)]),
+                None => Json::Null,
+            },
+        );
+    }
+    if old.value_step != new.value_step {
+        out = out.set(
+            "value_step",
+            match new.value_step {
+                Some(step) => Json::Num(step),
+                None => Json::Null,
+            },
+        );
+    }
+    if old.labelled_by != new.labelled_by {
+        out = out.set(
+            "labelled_by",
+            Json::Arr(new.labelled_by.iter().cloned().map(Json::Str).collect()),
+        );
+    }
+    if old.described_by != new.described_by {
+        out = out.set(
+            "described_by",
+            Json::Arr(new.described_by.iter().cloned().map(Json::Str).collect()),
+        );
+    }
+    if old.live != new.live {
+        out = out.set("live", new.live.as_str());
+    }
+    if old.modal != new.modal {
+        out = out.set("modal", optional_bool(new.modal));
+    }
+    if old.text_selection != new.text_selection || redaction_changed {
+        out = out.set(
+            "text_selection",
+            if sensitive {
+                Json::Null
+            } else {
+                match new.text_selection {
+                    Some(selection) => Json::obj()
+                        .set("anchor", selection.anchor)
+                        .set("focus", selection.focus),
+                    None => Json::Null,
+                }
             },
         );
     }
     out
 }
 
-/// 计算两个扁平状态对象的差分（只保留变化的键）。
+/// 计算两个扁平状态对象的差分（变化的新值 + 被删除键的 `null`）。
 fn diff_state(old: &crate::json::Json, new: &crate::json::Json) -> crate::json::Json {
     use crate::json::Json;
 
@@ -9040,6 +9653,17 @@ fn diff_state(old: &crate::json::Json, new: &crate::json::Json) -> crate::json::
             if changed {
                 out.push((key.clone(), value.clone()));
             }
+        }
+        if let Json::Obj(old_map) = old {
+            for (key, _) in old_map {
+                if !map.iter().any(|(new_key, _)| new_key == key) {
+                    out.push((key.clone(), Json::Null));
+                }
+            }
+        }
+    } else if let Json::Obj(old_map) = old {
+        for (key, _) in old_map {
+            out.push((key.clone(), Json::Null));
         }
     }
     Json::Obj(out)
@@ -9107,15 +9731,16 @@ fn mount_recursive(node: &mut dyn Widget, invalidation: &crate::signal::Invalida
 // revision 辅助：语义面哈希 / generation 登记
 // ---------------------------------------------------------------------------
 
-/// 语义面哈希：**对外可见的字段**才参与。
+/// 语义面哈希：**平台出口或工具可消费的字段**都参与。
 ///
-/// 进：role / label / value / actions / state / disabled / sensitive / exposed / focused
-/// 不进：id（身份）、rect（几何）、props（调试信息）
+/// 进：role / label / value / description / actions / props / 所有状态与无障碍字段
+/// （含 modal、active_descendant、text_selection）
+/// 不进：id（身份）、rect（几何）
 ///
 /// `focused` 由调用方传入（框架拥有），组件自报的 `semantics().focused` 会被覆盖。
 /// 用 FNV-1a 增量写入，不构造中间 String（比 to_string 快数倍）。
-fn semantic_hash(node: &dyn Widget, focused: bool) -> u64 {
-    let mut sem = node.semantics();
+fn semantic_hash(node: &dyn Widget, ancestors: &[&dyn Widget], focused: bool) -> u64 {
+    let mut sem = decorate_semantics(node.id(), node.semantics(), ancestors);
     sem.focused = focused;
     crate::tree::hash_semantics(node.role(), &sem)
 }
@@ -9143,6 +9768,12 @@ pub fn hash_semantics(role: Role, sem: &crate::widget::Semantics) -> u64 {
     feed(sem.label.as_bytes());
     feed(sem.value.as_bytes());
     feed(sem.description.as_bytes());
+    // props 会进入 ARIA/AccessKit 属性，也用于公告节点与多行判定；漏掉它会让
+    // 属性变化在动态刷新时静默丢失。
+    for (key, value) in &sem.props {
+        feed(key.as_bytes());
+        feed(value.as_bytes());
+    }
     feed(&u64::from(sem.disabled).to_le_bytes());
     feed(&u64::from(sem.sensitive).to_le_bytes());
     feed(&u64::from(sem.focused).to_le_bytes());
@@ -9172,6 +9803,15 @@ pub fn hash_semantics(role: Role, sem: &crate::widget::Semantics) -> u64 {
     for id in &sem.controls {
         feed(id.as_bytes());
     }
+    // active_descendant 会被 UIA/AT-SPI/ARIA 映射为当前活动项；切换活动项
+    // 必须推进 revision，否则平台树会继续指向旧节点。
+    match sem.active_descendant.as_deref() {
+        Some(id) => {
+            feed(&[1]);
+            feed(id.as_bytes());
+        }
+        None => feed(&[0]),
+    }
     feed(&sem.level.unwrap_or(u32::MAX).to_le_bytes());
     match sem.value_range {
         Some((min, max)) => {
@@ -9193,10 +9833,25 @@ pub fn hash_semantics(role: Role, sem: &crate::widget::Semantics) -> u64 {
         feed(id.as_bytes());
     }
     feed(sem.live.as_str().as_bytes());
+    // modal 只对 dialog/alertdialog 角色生效，但仍是独立无障碍语义。
+    feed(&[match sem.modal {
+        None => 0u8,
+        Some(false) => 1u8,
+        Some(true) => 2u8,
+    }]);
     for action in &sem.actions {
         feed(action.name.as_bytes());
         // InputKind 是 4 值枚举，u8 足够；不是截断
         feed(&[action.input as u8]);
+    }
+    // 文本选区会被映射成平台 TextRun；锚点/焦点变化也必须触发语义刷新。
+    match sem.text_selection {
+        Some(selection) => {
+            feed(&[1]);
+            feed(&(selection.anchor as u64).to_le_bytes());
+            feed(&(selection.focus as u64).to_le_bytes());
+        }
+        None => feed(&[0]),
     }
     h
 }
@@ -9912,6 +10567,32 @@ mod debug_query_tests {
             EventResult::Ignored
         }
 
+        fn ime_anchor(&self) -> Option<Pos> {
+            (self.id == "caret").then_some(Pos::new(11.0, 13.0))
+        }
+
+        fn ime_caret_rect(&self) -> Option<Rect> {
+            (self.id == "caret").then_some(Rect::new(11.0, 13.0, 2.0, 20.0))
+        }
+
+        fn ime_text_store_snapshot(
+            &self,
+            capabilities: TextStoreCapabilities,
+        ) -> Option<TextStoreSnapshot> {
+            (self.id == "caret").then(|| {
+                TextStoreSnapshot::capture(
+                    crate::text_store::TextStoreRevision::new(9),
+                    "ab",
+                    0..2,
+                    crate::text_edit::DocumentSelection::new(1, 1),
+                    true,
+                    false,
+                    capabilities,
+                )
+                .expect("valid test snapshot")
+            })
+        }
+
         fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
 
         fn semantics(&self) -> Semantics {
@@ -9938,6 +10619,52 @@ mod debug_query_tests {
         assert!(
             tree.set_focus(Some(id.to_string())).is_ok(),
             "set_focus({id}) failed"
+        );
+    }
+
+    #[test]
+    fn focused_ime_caret_rect_reads_only_the_focused_widget() {
+        let root = Node::new(
+            "root",
+            vec![
+                Box::new(Node::new("caret", Vec::new())),
+                Box::new(Node::new("plain", Vec::new())),
+            ],
+        );
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+
+        assert_eq!(tree.focused_ime_anchor(), None);
+        assert_eq!(tree.focused_ime_caret_rect(), None);
+        assert_eq!(
+            tree.focused_ime_text_store_snapshot(TextStoreCapabilities::READ_ONLY_SURROUNDING),
+            None
+        );
+
+        focus_id(&mut tree, "caret");
+        assert_eq!(tree.focused_ime_anchor(), Some(Pos::new(11.0, 13.0)));
+        assert_eq!(
+            tree.focused_ime_caret_rect(),
+            Some(Rect::new(11.0, 13.0, 2.0, 20.0))
+        );
+        let snapshot = tree
+            .focused_ime_text_store_snapshot(TextStoreCapabilities::READ_ONLY_SURROUNDING)
+            .expect("focused text widget snapshot");
+        assert_eq!(snapshot.revision().get(), 9);
+        assert_eq!(snapshot.text(), "ab");
+        assert_eq!(snapshot.selection().cursor(), 1);
+
+        focus_id(&mut tree, "plain");
+        assert_eq!(tree.focused_ime_anchor(), None);
+        assert_eq!(
+            tree.focused_ime_caret_rect(),
+            None,
+            "默认控件没有完整 caret 矩形时不得退化成点或伪造高度"
+        );
+        assert_eq!(
+            tree.focused_ime_text_store_snapshot(TextStoreCapabilities::READ_ONLY_SURROUNDING),
+            None,
+            "默认控件没有文本存储快照时不得伪造 surrounding text"
         );
     }
 
@@ -12213,6 +12940,14 @@ mod pointer_capture_tests {
         specs: &[ProbeSpec],
         prevent_default_on_capture: bool,
     ) -> (UiTree, Vec<ProbeHandle>) {
+        let (stage, handles) = build_probe_stage(specs, prevent_default_on_capture);
+        (UiTree::new(stage), handles)
+    }
+
+    fn build_probe_stage(
+        specs: &[ProbeSpec],
+        prevent_default_on_capture: bool,
+    ) -> (Box<dyn Widget>, Vec<ProbeHandle>) {
         let mut handles = Vec::new();
         let mut kids: Vec<Box<dyn Widget>> = Vec::new();
         let mut rects = Vec::new();
@@ -12224,7 +12959,7 @@ mod pointer_capture_tests {
         }
         let mut stage = CaptureStage::new(kids, rects);
         stage.prevent_default_on_capture = prevent_default_on_capture;
-        (UiTree::new(Box::new(stage)), handles)
+        (Box::new(stage), handles)
     }
 
     fn build_probe_tree(specs: &[ProbeSpec]) -> (UiTree, Vec<ProbeHandle>) {
@@ -12326,6 +13061,136 @@ mod pointer_capture_tests {
             "捕获期间越界的 Move/Up 必须交给捕获者"
         );
         assert_eq!(*nodes[1].log.borrow(), vec!["move"]);
+        assert_eq!(nodes[0].lost.get(), 0);
+    }
+
+    #[test]
+    fn wrong_button_up_keeps_capture_until_matching_release() {
+        let (mut tree, nodes) = build_tree(&[
+            ("grab", Rect::new(0.0, 0.0, 40.0, 40.0), true, false),
+            ("other", Rect::new(100.0, 0.0, 60.0, 40.0), false, false),
+        ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+
+        assert_eq!(
+            tree.dispatch(&mouse_down_at(Pos::new(10.0, 10.0))),
+            EventResult::Handled
+        );
+        assert_eq!(
+            tree.primary_capture().map(|cap| cap.target.as_str()),
+            Some("grab")
+        );
+        assert_eq!(
+            tree.primary_capture().and_then(|cap| cap.button),
+            Some(MouseButton::Left),
+            "左键起手必须把按钮写进捕获状态"
+        );
+        assert_eq!(tree.pointer_button, Some(MouseButton::Left));
+
+        let right_up = UiEvent::MouseUp {
+            pos: Pos::new(120.0, 10.0),
+            button: MouseButton::Right,
+            modifiers: Modifiers::default(),
+        };
+        assert_eq!(
+            tree.dispatch(&right_up),
+            EventResult::Handled,
+            "捕获期间的不匹配抬起应被吞掉，不能穿透背景"
+        );
+        assert_eq!(
+            tree.primary_capture().map(|cap| cap.target.as_str()),
+            Some("grab"),
+            "非左键抬起不得释放左键捕获"
+        );
+        assert_eq!(tree.pointer_button, Some(MouseButton::Left));
+
+        assert_eq!(
+            tree.dispatch(&UiEvent::MouseMove {
+                pos: Pos::new(120.0, 10.0)
+            }),
+            EventResult::Handled
+        );
+        assert_eq!(
+            tree.dispatch(&mouse_up_at(Pos::new(120.0, 10.0))),
+            EventResult::Handled
+        );
+        assert!(tree.primary_capture().is_none(), "匹配抬起才释放捕获");
+        assert!(tree.pointer_button.is_none());
+        assert_eq!(*nodes[0].log.borrow(), vec!["down", "move", "up"]);
+        assert!(
+            nodes[1].log.borrow().is_empty(),
+            "错误按钮抬起及其后的捕获移动都不得落到背景节点"
+        );
+        assert_eq!(nodes[0].lost.get(), 0);
+    }
+
+    #[test]
+    fn wrong_button_pointer_up_keeps_pointer_capture() {
+        let pointer = PointerId::new(7);
+        let (mut tree, nodes) = build_probe_tree(&[
+            ProbeSpec::new("grab", Rect::new(0.0, 0.0, 40.0, 40.0))
+                .pointer_aware()
+                .grab(),
+            ProbeSpec::new("other", Rect::new(100.0, 0.0, 60.0, 40.0)),
+        ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+
+        assert_eq!(
+            tree.dispatch(&pointer_down_at(
+                pointer,
+                PointerKind::Touch,
+                Pos::new(10.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert_eq!(tree.primary_capture().map(|cap| cap.pointer), Some(pointer));
+        assert_eq!(
+            tree.primary_capture().and_then(|cap| cap.button),
+            Some(MouseButton::Left)
+        );
+
+        let wrong_up = UiEvent::PointerUp {
+            pointer,
+            kind: PointerKind::Touch,
+            pos: Pos::new(120.0, 10.0),
+            button: MouseButton::Right,
+            modifiers: Modifiers::default(),
+        };
+        assert_eq!(tree.dispatch(&wrong_up), EventResult::Handled);
+        assert_eq!(
+            tree.primary_capture().map(|cap| cap.pointer),
+            Some(pointer),
+            "另一按钮的 PointerUp 不得释放 PointerDown 建立的捕获"
+        );
+        assert_eq!(
+            nodes[0]
+                .log
+                .borrow()
+                .iter()
+                .filter(|observed| matches!(observed.event, UiEvent::PointerUp { .. }))
+                .count(),
+            0
+        );
+        assert_eq!(nodes[1].lost.get(), 0);
+
+        assert_eq!(
+            tree.dispatch(&pointer_up_at(
+                pointer,
+                PointerKind::Touch,
+                Pos::new(120.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert!(tree.primary_capture().is_none());
+        assert_eq!(
+            nodes[0]
+                .log
+                .borrow()
+                .iter()
+                .filter(|observed| matches!(observed.event, UiEvent::PointerUp { .. }))
+                .count(),
+            1
+        );
         assert_eq!(nodes[0].lost.get(), 0);
     }
 
@@ -12802,6 +13667,120 @@ mod pointer_capture_tests {
         ]);
         tree.replace_root(disabled_root);
         assert!(tree.primary_capture().is_none());
+    }
+
+    struct RestorableCaptureNode {
+        id: &'static str,
+        rect: Rect,
+        disabled: bool,
+        dragging: bool,
+        lost: Rc<Cell<u32>>,
+    }
+
+    impl RestorableCaptureNode {
+        fn new(id: &'static str, disabled: bool, lost: Rc<Cell<u32>>) -> Self {
+            Self {
+                id,
+                rect: Rect::ZERO,
+                disabled,
+                dragging: false,
+                lost,
+            }
+        }
+    }
+
+    impl Widget for RestorableCaptureNode {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn is_disabled(&self) -> bool {
+            self.disabled
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(40.0, 40.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+            if matches!(event, UiEvent::MouseDown { .. }) && ctx.is_target() {
+                self.dragging = true;
+                ctx.set_pointer_capture(self.id.to_string());
+                EventResult::Handled
+            } else {
+                EventResult::Ignored
+            }
+        }
+
+        fn pointer_capture_lost(&mut self) {
+            self.dragging = false;
+            self.lost.set(self.lost.get() + 1);
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn save_state(&self) -> Option<Box<dyn std::any::Any>> {
+            Some(Box::new(self.dragging))
+        }
+
+        fn restore_state(&mut self, state: Box<dyn std::any::Any>) {
+            if let Ok(dragging) = state.downcast::<bool>() {
+                self.dragging = *dragging;
+            }
+        }
+    }
+
+    fn restorable_dragging(tree: &UiTree) -> Option<bool> {
+        tree.save_widget_states()
+            .get("field")
+            .and_then(|state| state.as_ref().downcast_ref::<bool>().copied())
+    }
+
+    #[test]
+    fn replace_root_with_states_clears_restored_capture_for_disabled_target() {
+        let old_lost = Rc::new(Cell::new(0));
+        let mut tree = UiTree::new(Box::new(RestorableCaptureNode::new(
+            "field",
+            false,
+            Rc::clone(&old_lost),
+        )));
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        assert_eq!(
+            tree.dispatch(&mouse_down_at(Pos::new(10.0, 10.0))),
+            EventResult::Handled
+        );
+        assert!(tree.primary_capture().is_some());
+        assert_eq!(restorable_dragging(&tree), Some(true));
+
+        let states = tree.save_widget_states();
+        let new_lost = Rc::new(Cell::new(0));
+        let new_root = RestorableCaptureNode::new("field", true, Rc::clone(&new_lost));
+        assert!(!tree.replace_root_with_widget_states(Box::new(new_root), states));
+        assert!(tree.primary_capture().is_none());
+        assert_eq!(old_lost.get(), 1, "旧实例必须收到捕获丢失");
+        assert_eq!(
+            restorable_dragging(&tree),
+            Some(false),
+            "禁用目标恢复快照后不得保留旧的拖拽态"
+        );
+        assert_eq!(
+            new_lost.get(),
+            1,
+            "新实例恢复快照后必须再收到一次捕获丢失通知"
+        );
     }
 
     #[test]
@@ -13353,6 +14332,90 @@ mod pointer_capture_tests {
     }
 
     #[test]
+    fn replace_root_preserves_focus_source_and_ring_visibility() {
+        let (mut tree, _) = build_probe_tree(&[
+            ProbeSpec::new("first", Rect::new(0.0, 0.0, 40.0, 40.0))
+                .pointer_aware()
+                .focusable()
+                .request_focus(),
+            ProbeSpec::new("second", Rect::new(60.0, 0.0, 40.0, 40.0))
+                .pointer_aware()
+                .focusable()
+                .request_focus(),
+        ]);
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        let pointer = PointerId::new(91);
+        assert_eq!(
+            tree.dispatch(&pointer_down_at(
+                pointer,
+                PointerKind::Mouse,
+                Pos::new(10.0, 10.0)
+            )),
+            EventResult::Handled
+        );
+        assert_eq!(tree.focus_source(), Some(FocusSource::Pointer));
+        assert!(!tree.focus_visible());
+
+        let (pointer_stage, pointer_nodes) = build_probe_stage(
+            &[
+                ProbeSpec::new("first", Rect::new(0.0, 0.0, 40.0, 40.0))
+                    .pointer_aware()
+                    .focusable()
+                    .request_focus(),
+                ProbeSpec::new("second", Rect::new(60.0, 0.0, 40.0, 40.0))
+                    .pointer_aware()
+                    .focusable()
+                    .request_focus(),
+            ],
+            false,
+        );
+        assert!(tree.replace_root(pointer_stage));
+        assert_eq!(tree.focus(), Some("first"));
+        assert_eq!(tree.focus_source(), Some(FocusSource::Pointer));
+        assert!(!tree.focus_visible());
+        assert_eq!(
+            last_focus_visibility(&pointer_nodes[0].log, true),
+            Some(false),
+            "指针焦点重建后不得意外显示焦点环"
+        );
+
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        assert_eq!(
+            tree.dispatch(&UiEvent::Key {
+                key: crate::event::Key::Tab,
+                modifiers: Modifiers::default(),
+            }),
+            EventResult::Redraw
+        );
+        assert_eq!(tree.focus(), Some("second"));
+        assert_eq!(tree.focus_source(), Some(FocusSource::Keyboard));
+        assert!(tree.focus_visible());
+
+        let (keyboard_stage, keyboard_nodes) = build_probe_stage(
+            &[
+                ProbeSpec::new("first", Rect::new(0.0, 0.0, 40.0, 40.0))
+                    .pointer_aware()
+                    .focusable()
+                    .request_focus(),
+                ProbeSpec::new("second", Rect::new(60.0, 0.0, 40.0, 40.0))
+                    .pointer_aware()
+                    .focusable()
+                    .request_focus(),
+            ],
+            false,
+        );
+        assert!(tree.replace_root(keyboard_stage));
+        assert_eq!(tree.focus(), Some("second"));
+        assert_eq!(tree.focus_source(), Some(FocusSource::Keyboard));
+        assert!(tree.focus_visible());
+        assert_eq!(
+            last_focus_visibility(&keyboard_nodes[1].log, true),
+            Some(true),
+            "键盘焦点重建后必须保持焦点环可见"
+        );
+    }
+
+    #[test]
     fn pointer_cancel_without_capture_routes_to_open_popup() {
         let (mut tree, main_nodes) =
             build_probe_tree(&[
@@ -13496,6 +14559,110 @@ mod pointer_capture_tests {
             "第一根指针的配对抬起必须被点外关闭守卫吞掉"
         );
         assert!(tree.dismiss_guards.is_empty());
+    }
+
+    #[test]
+    fn modal_popup_capture_routes_drag_and_release_while_background_capture_is_rejected() {
+        let background_log = Rc::new(RefCell::new(Vec::new()));
+        let background_lost = Rc::new(Cell::new(0));
+        let background = CaptureNode {
+            id: "background",
+            rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+            grab_on_down: true,
+            disabled: Rc::new(Cell::new(false)),
+            log: Rc::clone(&background_log),
+            lost: Rc::clone(&background_lost),
+        };
+        let root = CaptureStage::new(
+            vec![Box::new(background)],
+            vec![("background", Rect::new(0.0, 0.0, 40.0, 40.0))],
+        );
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(300.0, 200.0), &Mono);
+
+        let modal_rect = Rect::new(40.0, 20.0, 40.0, 40.0);
+        let modal_log = Rc::new(RefCell::new(Vec::new()));
+        let modal_lost = Rc::new(Cell::new(0));
+        let modal_grab = CaptureNode {
+            id: "modal-grab",
+            rect: modal_rect,
+            grab_on_down: true,
+            disabled: Rc::new(Cell::new(false)),
+            log: Rc::clone(&modal_log),
+            lost: Rc::clone(&modal_lost),
+        };
+        let mut modal_root =
+            CaptureStage::new(vec![Box::new(modal_grab)], vec![("modal-grab", modal_rect)]);
+        modal_root.id = "modal-stage";
+        assert!(tree.open_modal_popup(Box::new(modal_root), Rect::ZERO));
+        tree.layout(Size::new(300.0, 200.0), &Mono);
+        assert!(
+            tree.popup_rect("modal-stage")
+                .is_some_and(|rect| rect.contains(Pos::new(60.0, 40.0))),
+            "模态浮层必须覆盖其内部捕获目标"
+        );
+
+        let background_capture = tree
+            .resolve_capture(
+                "background",
+                PointerId::MOUSE,
+                PointerKind::Mouse,
+                Some(MouseButton::Left),
+            )
+            .expect("background capture descriptor");
+        assert!(
+            !tree.capture_is_valid(&background_capture),
+            "模态浮层打开后，主树捕获必须被拒绝"
+        );
+        let modal_capture = tree
+            .resolve_capture(
+                "modal-grab",
+                PointerId::MOUSE,
+                PointerKind::Mouse,
+                Some(MouseButton::Left),
+            )
+            .expect("modal capture descriptor");
+        assert!(
+            tree.capture_is_valid(&modal_capture),
+            "顶层模态浮层自身的捕获必须有效"
+        );
+
+        assert_eq!(
+            tree.dispatch(&mouse_down_at(Pos::new(60.0, 40.0))),
+            EventResult::Handled
+        );
+        assert_eq!(
+            tree.primary_capture()
+                .map(|capture| capture.target.as_str()),
+            Some("modal-grab"),
+            "模态内按下必须成功安装捕获"
+        );
+        assert!(background_log.borrow().is_empty());
+
+        assert_eq!(
+            tree.dispatch(&UiEvent::MouseMove {
+                pos: Pos::new(280.0, 180.0)
+            }),
+            EventResult::Handled
+        );
+        assert_eq!(
+            tree.primary_capture()
+                .map(|capture| capture.target.as_str()),
+            Some("modal-grab"),
+            "移出模态矩形后仍应由同一捕获接收 Move"
+        );
+        assert_eq!(*modal_log.borrow(), vec!["down", "move"]);
+        assert!(background_log.borrow().is_empty());
+
+        assert_eq!(
+            tree.dispatch(&mouse_up_at(Pos::new(280.0, 180.0))),
+            EventResult::Handled
+        );
+        assert_eq!(*modal_log.borrow(), vec!["down", "move", "up"]);
+        assert!(tree.primary_capture().is_none());
+        assert!(background_log.borrow().is_empty());
+        assert_eq!(background_lost.get(), 0);
+        assert_eq!(modal_lost.get(), 0);
     }
 }
 
@@ -14097,7 +15264,7 @@ mod drag_drop_tests {
         DragPayload, DropTarget, EventResult, Key, Modifiers, MouseButton, UiEvent,
     };
     use crate::layout::LayoutCache;
-    use crate::widget::{EventCtx, RenderCtx};
+    use crate::widget::{EventCtx, RenderCtx, Visibility};
     use crate::Constraints;
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
@@ -14214,6 +15381,7 @@ mod drag_drop_tests {
         rects: Vec<(&'static str, Rect)>,
         accepts: Option<&'static str>,
         accept_drop: bool,
+        visibility: Visibility,
         disabled: Rc<Cell<bool>>,
         log: Log,
     }
@@ -14227,6 +15395,7 @@ mod drag_drop_tests {
                 rects,
                 accepts: None,
                 accept_drop: true,
+                visibility: Visibility::Visible,
                 disabled: Rc::new(Cell::new(false)),
                 log: Rc::clone(log),
             }
@@ -14240,8 +15409,16 @@ mod drag_drop_tests {
                 rects: Vec::new(),
                 accepts: Some(accepts),
                 accept_drop: true,
+                visibility: Visibility::Visible,
                 disabled: Rc::new(Cell::new(false)),
                 log: Rc::clone(log),
+            }
+        }
+
+        fn hidden_target(id: &'static str, rect: Rect, accepts: &'static str, log: &Log) -> Self {
+            Self {
+                visibility: Visibility::Hidden,
+                ..Self::target(id, rect, accepts, log)
             }
         }
 
@@ -14260,6 +15437,7 @@ mod drag_drop_tests {
                 rects,
                 accepts,
                 accept_drop: true,
+                visibility: Visibility::Visible,
                 disabled: Rc::new(Cell::new(false)),
                 log: Rc::clone(log),
             }
@@ -14269,6 +15447,10 @@ mod drag_drop_tests {
     impl Widget for DropNode {
         fn id(&self) -> &str {
             self.id
+        }
+
+        fn visibility(&self) -> Visibility {
+            self.visibility
         }
 
         fn is_disabled(&self) -> bool {
@@ -14441,6 +15623,118 @@ mod drag_drop_tests {
                 "source:end:dropped",
             ]
         );
+    }
+
+    #[test]
+    fn replace_root_cancels_drag_when_source_disappears() {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let (source, _) = source(Rect::new(0.0, 0.0, 40.0, 40.0), &log);
+        let root = DropNode::root(
+            &log,
+            vec![
+                source,
+                Box::new(DropNode::target(
+                    "target",
+                    Rect::new(100.0, 0.0, 60.0, 40.0),
+                    "item",
+                    &log,
+                )),
+            ],
+            vec![
+                ("source", Rect::new(0.0, 0.0, 40.0, 40.0)),
+                ("target", Rect::new(100.0, 0.0, 60.0, 40.0)),
+            ],
+        );
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        tree.dispatch(&mouse_down(Pos::new(10.0, 10.0)));
+        tree.dispatch(&mouse_move(Pos::new(20.0, 20.0)));
+        tree.dispatch(&mouse_move(Pos::new(120.0, 10.0)));
+        assert!(tree.drag_active());
+        assert_eq!(
+            tree.drag.as_ref().and_then(|drag| drag.target.as_deref()),
+            Some("target")
+        );
+
+        let replacement = DropNode::root(
+            &log,
+            vec![Box::new(DropNode::target(
+                "target",
+                Rect::new(100.0, 0.0, 60.0, 40.0),
+                "item",
+                &log,
+            ))],
+            vec![("target", Rect::new(100.0, 0.0, 60.0, 40.0))],
+        );
+        log.borrow_mut().clear();
+        assert!(!tree.replace_root(Box::new(replacement)));
+        assert!(!tree.drag_active());
+        assert!(tree.primary_capture().is_none());
+        assert!(tree.pointer_button.is_none());
+        assert_eq!(
+            entries(&log),
+            vec!["target:leave", "source:end:cancelled", "source:lost"],
+            "源卸载时必须按 DragLeave → DragEnd → capture lost 收尾"
+        );
+
+        log.borrow_mut().clear();
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        tree.dispatch(&mouse_up(Pos::new(120.0, 10.0)));
+        assert!(entries(&log).is_empty(), "取消后的松手不得投递 Drop");
+    }
+
+    #[test]
+    fn replace_root_cancels_drag_when_target_disappears() {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let (initial_source, _) = source(Rect::new(0.0, 0.0, 40.0, 40.0), &log);
+        let root = DropNode::root(
+            &log,
+            vec![
+                initial_source,
+                Box::new(DropNode::target(
+                    "target",
+                    Rect::new(100.0, 0.0, 60.0, 40.0),
+                    "item",
+                    &log,
+                )),
+            ],
+            vec![
+                ("source", Rect::new(0.0, 0.0, 40.0, 40.0)),
+                ("target", Rect::new(100.0, 0.0, 60.0, 40.0)),
+            ],
+        );
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        tree.dispatch(&mouse_down(Pos::new(10.0, 10.0)));
+        tree.dispatch(&mouse_move(Pos::new(20.0, 20.0)));
+        tree.dispatch(&mouse_move(Pos::new(120.0, 10.0)));
+        assert!(tree.drag_active());
+
+        let (replacement_source, _) = source(Rect::new(0.0, 0.0, 40.0, 40.0), &log);
+        let replacement = DropNode::root(
+            &log,
+            vec![replacement_source],
+            vec![("source", Rect::new(0.0, 0.0, 40.0, 40.0))],
+        );
+        log.borrow_mut().clear();
+        assert!(!tree.replace_root(Box::new(replacement)));
+        assert!(!tree.drag_active());
+        assert_eq!(
+            tree.primary_capture().map(|cap| cap.target.as_str()),
+            Some("source"),
+            "源仍存在时指针捕获仍按稳定 id 迁移"
+        );
+        assert_eq!(
+            entries(&log),
+            vec!["target:leave", "source:end:cancelled"],
+            "目标卸载时必须向旧目标与旧源结束会话"
+        );
+
+        log.borrow_mut().clear();
+        tree.layout(Size::new(200.0, 120.0), &Mono);
+        tree.dispatch(&mouse_up(Pos::new(120.0, 10.0)));
+        assert_eq!(entries(&log), vec!["source:up"]);
+        assert!(tree.primary_capture().is_none());
     }
 
     #[test]
@@ -14685,6 +15979,1591 @@ mod drag_drop_tests {
         assert_eq!(
             tree.drag.as_ref().and_then(|drag| drag.target.as_deref()),
             Some("container")
+        );
+    }
+
+    #[test]
+    fn hidden_drop_target_receives_no_enter_over_or_drop() {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let (source, started) = source(Rect::new(0.0, 0.0, 40.0, 40.0), &log);
+        let hidden_rect = Rect::new(80.0, 0.0, 60.0, 40.0);
+        let visible_rect = Rect::new(160.0, 0.0, 40.0, 40.0);
+        let root = DropNode::root(
+            &log,
+            vec![
+                source,
+                Box::new(DropNode::hidden_target("hidden", hidden_rect, "item", &log)),
+                Box::new(DropNode::target("visible", visible_rect, "item", &log)),
+            ],
+            vec![
+                ("source", Rect::new(0.0, 0.0, 40.0, 40.0)),
+                ("hidden", hidden_rect),
+                ("visible", visible_rect),
+            ],
+        );
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(220.0, 120.0), &Mono);
+
+        tree.dispatch(&mouse_down(Pos::new(10.0, 10.0)));
+        tree.dispatch(&mouse_move(Pos::new(20.0, 20.0)));
+        tree.dispatch(&mouse_move(Pos::new(100.0, 10.0)));
+        assert!(
+            tree.drag
+                .as_ref()
+                .and_then(|drag| drag.target.as_deref())
+                .is_none(),
+            "隐藏目标不得参与 DragEnter，尽管其布局矩形覆盖该位置"
+        );
+
+        tree.dispatch(&mouse_up(Pos::new(100.0, 10.0)));
+        assert!(!tree.drag_active());
+        assert!(log
+            .borrow()
+            .iter()
+            .all(|entry| !entry.starts_with("hidden:")));
+
+        started.set(false);
+        tree.dispatch(&mouse_down(Pos::new(10.0, 10.0)));
+        tree.dispatch(&mouse_move(Pos::new(20.0, 20.0)));
+        tree.dispatch(&mouse_move(Pos::new(100.0, 10.0)));
+        tree.dispatch(&mouse_up(Pos::new(100.0, 10.0)));
+        assert!(
+            log.borrow()
+                .iter()
+                .all(|entry| !entry.starts_with("hidden:")),
+            "在隐藏目标上抬起不得投递 Drop"
+        );
+
+        started.set(false);
+        tree.dispatch(&mouse_down(Pos::new(10.0, 10.0)));
+        tree.dispatch(&mouse_move(Pos::new(20.0, 20.0)));
+        tree.dispatch(&mouse_move(Pos::new(180.0, 10.0)));
+        tree.dispatch(&mouse_up(Pos::new(180.0, 10.0)));
+        assert!(log.borrow().iter().any(|entry| entry == "visible:drop"));
+        assert!(log
+            .borrow()
+            .iter()
+            .all(|entry| !entry.starts_with("hidden:")));
+    }
+
+    #[test]
+    fn modal_popup_drop_target_is_reachable_only_inside_modal() {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let source_rect = Rect::new(210.0, 160.0, 30.0, 24.0);
+        let background_rect = Rect::new(60.0, 20.0, 60.0, 40.0);
+        let modal_target_rect = Rect::new(270.0, 170.0, 60.0, 40.0);
+        let (source, _started) = source(source_rect, &log);
+        let root = DropNode::root(
+            &log,
+            vec![Box::new(DropNode::target(
+                "background-target",
+                background_rect,
+                "item",
+                &log,
+            ))],
+            vec![("background-target", background_rect)],
+        );
+        let modal_root = DropNode::container(
+            "modal-root",
+            Rect::ZERO,
+            None,
+            vec![
+                source,
+                Box::new(DropNode::target(
+                    "modal-target",
+                    modal_target_rect,
+                    "item",
+                    &log,
+                )),
+            ],
+            vec![("source", source_rect), ("modal-target", modal_target_rect)],
+            &log,
+        );
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(400.0, 300.0), &Mono);
+        assert!(tree.open_modal_popup(Box::new(modal_root), Rect::new(200.0, 150.0, 0.0, 0.0)));
+        tree.layout(Size::new(400.0, 300.0), &Mono);
+        let popup_rect = tree
+            .popup_rect("modal-root")
+            .expect("modal popup rect after layout");
+        assert_eq!(popup_rect, Rect::new(200.0, 150.0, 200.0, 120.0));
+        assert!(popup_rect.contains(Pos::new(220.0, 170.0)));
+        assert!(popup_rect.contains(Pos::new(290.0, 180.0)));
+        assert!(!popup_rect.contains(Pos::new(80.0, 30.0)));
+
+        tree.dispatch(&mouse_down(Pos::new(220.0, 170.0)));
+        tree.dispatch(&mouse_move(Pos::new(225.0, 175.0)));
+        assert!(tree.drag_active());
+
+        tree.dispatch(&mouse_move(Pos::new(80.0, 30.0)));
+        assert!(
+            tree.drag.as_ref().is_some_and(|drag| drag.target.is_none()),
+            "模态矩形外的主树目标不得成为拖放命中"
+        );
+        assert!(
+            log.borrow()
+                .iter()
+                .all(|entry| !entry.starts_with("background-target:")),
+            "模态外的背景 DropTarget 不得收到任何拖放事件"
+        );
+
+        tree.dispatch(&mouse_move(Pos::new(290.0, 180.0)));
+        assert_eq!(
+            tree.drag.as_ref().and_then(|drag| drag.target.as_deref()),
+            Some("modal-target")
+        );
+        tree.dispatch(&mouse_up(Pos::new(290.0, 180.0)));
+        assert!(!tree.drag_active());
+        assert!(tree.primary_capture().is_none());
+
+        let log = entries(&log);
+        assert!(log.iter().any(|entry| entry == "modal-target:enter:item"));
+        assert!(log.iter().any(|entry| entry == "modal-target:over"));
+        assert!(log.iter().any(|entry| entry == "modal-target:drop"));
+        assert!(log.iter().any(|entry| entry == "source:end:dropped"));
+        assert!(
+            log.iter()
+                .all(|entry| !entry.starts_with("background-target:")),
+            "模态内的捕获源不得落到底层目标：{log:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::*;
+    use crate::event::{DropTarget, Modifiers, MouseButton, UiEvent};
+    use crate::json::Json;
+    use crate::layout::{Flex, LayoutCache};
+    use crate::query::Query;
+    use crate::widget::{EventCtx, FlexItem, RenderCtx, Semantics, Visibility, Widget};
+    use crate::{Align, Color, Constraints};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    struct ProbeCtx {
+        size: Size,
+    }
+
+    impl ProbeCtx {
+        fn new(w: f32, h: f32) -> Self {
+            Self {
+                size: Size::new(w, h),
+            }
+        }
+    }
+
+    impl TextMetrics for ProbeCtx {
+        fn measure_text(&self, text: &str, _style: &crate::TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &crate::TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    impl RenderCtx for ProbeCtx {
+        fn size(&self) -> Size {
+            self.size
+        }
+
+        fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+        fn draw_text(&mut self, origin: Pos, _text: &str, _style: &crate::TextStyle) -> f32 {
+            origin.x
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+    }
+
+    #[derive(Default)]
+    struct ProbeLogs {
+        renders: RefCell<Vec<&'static str>>,
+        events: RefCell<Vec<String>>,
+    }
+
+    struct ProbeHandle {
+        visibility: Rc<Cell<Visibility>>,
+    }
+
+    impl ProbeHandle {
+        fn set_visibility(&self, visibility: Visibility) {
+            self.visibility.set(visibility);
+        }
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct ProbeOptions {
+        focusable: bool,
+        wants_tick: bool,
+        capture_on_down: bool,
+        hide_on_action: Option<&'static str>,
+        drop_kind: Option<&'static str>,
+    }
+
+    struct VisibilityProbe {
+        id: &'static str,
+        size: Size,
+        rect: Rect,
+        kids: Vec<Box<dyn Widget>>,
+        visibility: Rc<Cell<Visibility>>,
+        focusable: bool,
+        wants_tick: bool,
+        capture_on_down: bool,
+        hide_on_action: Option<&'static str>,
+        drop_kind: Option<&'static str>,
+        logs: Rc<ProbeLogs>,
+    }
+
+    impl VisibilityProbe {
+        fn make(
+            id: &'static str,
+            size: Size,
+            visibility: Visibility,
+            kids: Vec<Box<dyn Widget>>,
+            options: ProbeOptions,
+            logs: &Rc<ProbeLogs>,
+        ) -> (Box<dyn Widget>, ProbeHandle) {
+            let visibility = Rc::new(Cell::new(visibility));
+            (
+                Box::new(Self {
+                    id,
+                    size,
+                    rect: Rect::ZERO,
+                    kids,
+                    visibility: Rc::clone(&visibility),
+                    focusable: options.focusable,
+                    wants_tick: options.wants_tick,
+                    capture_on_down: options.capture_on_down,
+                    hide_on_action: options.hide_on_action,
+                    drop_kind: options.drop_kind,
+                    logs: Rc::clone(logs),
+                }),
+                ProbeHandle { visibility },
+            )
+        }
+
+        fn record_event(&self, label: impl Into<String>) {
+            let label: String = label.into();
+            self.logs
+                .events
+                .borrow_mut()
+                .push(format!("{}:{}", self.id, label));
+        }
+    }
+
+    impl Widget for VisibilityProbe {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn visibility(&self) -> Visibility {
+            self.visibility.get()
+        }
+
+        fn flex(&self) -> FlexItem {
+            FlexItem::fixed(self.size.w, self.size.h)
+        }
+
+        fn focusable(&self) -> bool {
+            self.focusable
+        }
+
+        fn wants_tick(&self) -> bool {
+            self.wants_tick
+        }
+
+        fn drop_target(&self) -> Option<DropTarget> {
+            self.drop_kind.map(DropTarget::accepting)
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(self.size)
+        }
+
+        fn arrange(&mut self, rect: Rect, metrics: &dyn TextMetrics, cache: &mut LayoutCache) {
+            self.rect = rect;
+            for child in &mut self.kids {
+                child.arrange(rect, metrics, cache);
+            }
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn children(&self) -> &[Box<dyn Widget>] {
+            &self.kids
+        }
+
+        fn children_mut(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
+            Some(&mut self.kids)
+        }
+
+        fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+            Some(self)
+        }
+
+        fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+            match event {
+                UiEvent::Focus(true) => self.record_event("focus:true"),
+                UiEvent::Focus(false) => self.record_event("focus:false"),
+                UiEvent::Tick => self.record_event("tick"),
+                UiEvent::MouseDown { .. } => self.record_event("down"),
+                UiEvent::Action { name, .. } => self.record_event(format!("action:{name}")),
+                _ => self.record_event("other"),
+            }
+            match event {
+                UiEvent::MouseDown { .. } if self.capture_on_down => {
+                    ctx.set_pointer_capture(self.id.to_string());
+                    EventResult::Handled
+                }
+                UiEvent::Action { name, .. } if self.hide_on_action == Some(name.as_str()) => {
+                    self.visibility.set(Visibility::Hidden);
+                    EventResult::Relayout
+                }
+                UiEvent::Action { .. } => EventResult::Handled,
+                UiEvent::Tick if self.wants_tick => EventResult::Redraw,
+                UiEvent::DragEnter { .. }
+                | UiEvent::DragOver { .. }
+                | UiEvent::DragLeave { .. }
+                | UiEvent::Drop { .. }
+                    if self.drop_kind.is_some() =>
+                {
+                    EventResult::Handled
+                }
+                _ => EventResult::Ignored,
+            }
+        }
+
+        fn pointer_capture_lost(&mut self) {
+            self.record_event("capture_lost");
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {
+            self.logs.renders.borrow_mut().push(self.id);
+        }
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default().label(self.id).exposed(true)
+        }
+    }
+
+    fn render_once(tree: &mut UiTree) {
+        let mut ctx = ProbeCtx::new(200.0, 60.0);
+        tree.render(&mut ctx);
+    }
+
+    fn snapshot_has(info: &NodeInfo, id: &str) -> bool {
+        info.id == id || info.children.iter().any(|child| snapshot_has(child, id))
+    }
+
+    fn snapshot_json_has_id(value: &Json, id: &str) -> bool {
+        if value.get("id").and_then(Json::as_str) == Some(id) {
+            return true;
+        }
+        match value.get("children") {
+            Some(Json::Arr(children)) => {
+                children.iter().any(|child| snapshot_json_has_id(child, id))
+            }
+            _ => false,
+        }
+    }
+
+    fn action(name: &str) -> UiEvent {
+        UiEvent::Action {
+            name: name.to_string(),
+            args: Json::obj(),
+        }
+    }
+
+    #[test]
+    fn hidden_child_preserves_layout_slot_and_is_excluded_from_all_surfaces() {
+        let logs = Rc::new(ProbeLogs::default());
+        let opts = ProbeOptions {
+            focusable: true,
+            wants_tick: true,
+            ..ProbeOptions::default()
+        };
+        let (first, _) = VisibilityProbe::make(
+            "first",
+            Size::new(40.0, 20.0),
+            Visibility::Visible,
+            Vec::new(),
+            opts,
+            &logs,
+        );
+        let (hidden, hidden_handle) = VisibilityProbe::make(
+            "hidden",
+            Size::new(40.0, 20.0),
+            Visibility::Hidden,
+            Vec::new(),
+            opts,
+            &logs,
+        );
+        let (third, _) = VisibilityProbe::make(
+            "third",
+            Size::new(40.0, 20.0),
+            Visibility::Visible,
+            Vec::new(),
+            opts,
+            &logs,
+        );
+        let root = Flex::row("root")
+            .align(Align::Start)
+            .push(first)
+            .push(hidden)
+            .push(third);
+        let mut tree = UiTree::new(Box::new(root));
+        let metrics = ProbeCtx::new(200.0, 60.0);
+        tree.layout(Size::new(200.0, 60.0), &metrics);
+
+        let first_rect = tree.find("first").expect("first").rect();
+        let hidden_rect = tree.find("hidden").expect("hidden").rect();
+        let third_rect = tree.find("third").expect("third").rect();
+        assert_eq!(first_rect.x, 0.0);
+        assert_eq!(hidden_rect.x, 40.0);
+        assert_eq!(third_rect.x, 80.0);
+        assert_eq!(hidden_rect.w, 40.0);
+        assert_eq!(hidden_rect.h, 20.0);
+        assert!(
+            !hidden_rect.is_empty(),
+            "隐藏节点仍参与 Flex 测量与排布，必须保留布局占位"
+        );
+        assert!(
+            tree.rect_of("hidden").is_none(),
+            "隐藏节点不应进入绘制/命中矩形索引"
+        );
+
+        render_once(&mut tree);
+        let renders = logs.renders.borrow().clone();
+        assert_eq!(
+            renders.iter().filter(|id| **id == "hidden").count(),
+            0,
+            "隐藏节点不得绘制"
+        );
+        assert_eq!(renders.iter().filter(|id| **id == "first").count(), 1);
+        assert_eq!(renders.iter().filter(|id| **id == "third").count(), 1);
+        assert_ne!(
+            tree.hit_test(Pos::new(60.0, 10.0)).as_deref(),
+            Some("hidden")
+        );
+
+        assert_eq!(
+            tree.set_focus(Some("hidden".to_string())),
+            Err(FocusError::NotFocusable)
+        );
+        tree.set_focus(Some("first".to_string()))
+            .expect("first focus");
+        assert!(tree.focus_next(1));
+        assert_eq!(tree.focus(), Some("third"), "Tab 顺序必须跳过隐藏节点");
+
+        let snapshot = tree.snapshot();
+        assert!(!snapshot_has(&snapshot, "hidden"));
+        assert!(snapshot_has(&snapshot, "first"));
+        assert!(snapshot_has(&snapshot, "third"));
+        let snapshot_json = tree.snapshot_json();
+        assert!(!snapshot_json_has_id(&snapshot_json, "hidden"));
+        assert!(snapshot_json_has_id(&snapshot_json, "first"));
+        assert!(tree
+            .debug_query_nodes(&Query::parse("id=hidden").unwrap(), 16)
+            .is_empty());
+        assert!(tree
+            .debug_inspect_nodes(16)
+            .iter()
+            .all(|node| node.id != "hidden"));
+        assert!(tree.node_semantics("hidden").is_none());
+
+        logs.events.borrow_mut().clear();
+        assert_eq!(
+            tree.dispatch_to("hidden", &action("probe")),
+            EventResult::Ignored
+        );
+        assert!(
+            logs.events
+                .borrow()
+                .iter()
+                .all(|entry| !entry.starts_with("hidden:")),
+            "定向事件不得投给隐藏节点"
+        );
+
+        logs.events.borrow_mut().clear();
+        tree.dispatch(&UiEvent::Tick);
+        assert_eq!(tree.tick_subscribers(), 2, "隐藏节点不得计入 Tick 订阅者");
+        let events = logs.events.borrow();
+        assert_eq!(events.iter().filter(|e| *e == "first:tick").count(), 1);
+        assert_eq!(events.iter().filter(|e| *e == "third:tick").count(), 1);
+        assert!(events.iter().all(|entry| !entry.starts_with("hidden:")));
+        drop(events);
+
+        hidden_handle.set_visibility(Visibility::Visible);
+    }
+
+    #[test]
+    fn hidden_parent_recursively_hides_subtree_but_layout_still_arranges_descendants() {
+        let logs = Rc::new(ProbeLogs::default());
+        let child_opts = ProbeOptions {
+            focusable: true,
+            wants_tick: true,
+            ..ProbeOptions::default()
+        };
+        let (child, _) = VisibilityProbe::make(
+            "child",
+            Size::new(40.0, 20.0),
+            Visibility::Visible,
+            Vec::new(),
+            child_opts,
+            &logs,
+        );
+        let (parent, _) = VisibilityProbe::make(
+            "parent",
+            Size::new(120.0, 60.0),
+            Visibility::Hidden,
+            vec![child],
+            ProbeOptions::default(),
+            &logs,
+        );
+        let root = Flex::row("root").align(Align::Start).push(parent);
+        let mut tree = UiTree::new(Box::new(root));
+        let metrics = ProbeCtx::new(200.0, 60.0);
+        tree.layout(Size::new(200.0, 60.0), &metrics);
+
+        let child_rect = tree.find("child").expect("child").rect();
+        assert!(
+            !child_rect.is_empty(),
+            "祖先隐藏时其子树仍必须完成 layout，不能留下陈旧矩形"
+        );
+        assert!(tree.rect_of("parent").is_none());
+        assert!(tree.rect_of("child").is_none());
+        render_once(&mut tree);
+        assert!(logs.renders.borrow().is_empty());
+        assert!(tree.hit_test(Pos::new(20.0, 20.0)).as_deref() != Some("child"));
+        assert_eq!(
+            tree.set_focus(Some("child".to_string())),
+            Err(FocusError::NotFocusable)
+        );
+
+        let snapshot = tree.snapshot();
+        assert!(!snapshot_has(&snapshot, "parent"));
+        assert!(!snapshot_has(&snapshot, "child"));
+        let snapshot_json = tree.snapshot_json();
+        assert!(!snapshot_json_has_id(&snapshot_json, "parent"));
+        assert!(!snapshot_json_has_id(&snapshot_json, "child"));
+        assert!(tree
+            .debug_query_nodes(&Query::parse("").unwrap(), 16)
+            .iter()
+            .all(|node| node.id != "parent" && node.id != "child"));
+        assert!(tree
+            .debug_inspect_nodes(16)
+            .iter()
+            .all(|node| node.id != "parent" && node.id != "child"));
+        assert!(tree.node_semantics("parent").is_none());
+        assert!(tree.node_semantics("child").is_none());
+
+        assert_eq!(
+            tree.dispatch_to("parent", &action("probe")),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            tree.dispatch_to("child", &action("probe")),
+            EventResult::Ignored
+        );
+        assert!(logs.events.borrow().is_empty());
+        tree.dispatch(&UiEvent::Tick);
+        assert_eq!(tree.tick_subscribers(), 0);
+        assert!(logs.events.borrow().is_empty());
+        assert!(logs.renders.borrow().is_empty());
+    }
+
+    #[test]
+    fn visibility_flip_rebuilds_indices_and_dirties_old_and_new_areas() {
+        let logs = Rc::new(ProbeLogs::default());
+        let (flip, handle) = VisibilityProbe::make(
+            "flip",
+            Size::new(40.0, 20.0),
+            Visibility::Visible,
+            Vec::new(),
+            ProbeOptions::default(),
+            &logs,
+        );
+        let root = Flex::row("root").align(Align::Start).push(flip);
+        let mut tree = UiTree::new(Box::new(root));
+        let metrics = ProbeCtx::new(200.0, 60.0);
+        tree.layout(Size::new(200.0, 60.0), &metrics);
+        let old_rect = tree.find("flip").expect("flip").rect();
+        assert!(!old_rect.is_empty());
+        render_once(&mut tree);
+        assert!(tree.dirty().is_empty());
+        assert_eq!(
+            logs.renders
+                .borrow()
+                .iter()
+                .filter(|id| **id == "flip")
+                .count(),
+            1
+        );
+        assert!(tree.subscribe("flip", std::time::Duration::from_secs(1)));
+
+        handle.set_visibility(Visibility::Hidden);
+        tree.mark_layout_dirty("flip");
+        tree.request_layout();
+        tree.layout(Size::new(200.0, 60.0), &metrics);
+        assert!(
+            tree.rect_of("flip").is_none(),
+            "隐藏后布局必须重建索引并移除旧条目"
+        );
+        assert_eq!(
+            tree.find("flip").expect("still mounted").rect(),
+            old_rect,
+            "隐藏只是语义/绘制状态翻转，节点仍参与占位布局"
+        );
+        assert!(!tree.dirty().is_empty());
+        assert!(
+            tree.dirty().intersects(old_rect),
+            "隐藏后必须标脏旧矩形，避免残影"
+        );
+        render_once(&mut tree);
+        assert_eq!(
+            logs.renders
+                .borrow()
+                .iter()
+                .filter(|id| **id == "flip")
+                .count(),
+            1,
+            "隐藏后的重绘不得再次调用该节点的 render"
+        );
+        assert!(tree.dirty().is_empty());
+        let hidden_updates = tree.poll_subscriptions(Instant::now() + Duration::from_secs(2));
+        assert!(hidden_updates.is_empty(), "隐藏节点不应推送语义更新");
+        assert_eq!(
+            tree.subscription_count(),
+            1,
+            "订阅必须跟随挂载实例保留，以便重新显示后继续工作"
+        );
+
+        handle.set_visibility(Visibility::Visible);
+        tree.mark_layout_dirty("flip");
+        tree.request_layout();
+        tree.layout(Size::new(200.0, 60.0), &metrics);
+        assert_eq!(tree.rect_of("flip"), Some(old_rect));
+        assert!(
+            tree.dirty().intersects(old_rect),
+            "重新显示必须标脏新矩形，否则节点不会重新出现"
+        );
+        render_once(&mut tree);
+        assert_eq!(
+            logs.renders
+                .borrow()
+                .iter()
+                .filter(|id| **id == "flip")
+                .count(),
+            2
+        );
+        assert_eq!(tree.subscription_count(), 1, "重新显示不能丢失原有订阅");
+        assert!(tree
+            .debug_query_nodes(&Query::parse("id=flip").unwrap(), 4)
+            .iter()
+            .any(|node| node.id == "flip"));
+    }
+
+    #[test]
+    fn hidden_popup_is_inert_but_remains_open_until_explicitly_closed() {
+        let logs = Rc::new(ProbeLogs::default());
+        let (root, _) = VisibilityProbe::make(
+            "root",
+            Size::new(200.0, 100.0),
+            Visibility::Visible,
+            Vec::new(),
+            ProbeOptions::default(),
+            &logs,
+        );
+        let (popup_child, _) = VisibilityProbe::make(
+            "popup-child",
+            Size::new(40.0, 20.0),
+            Visibility::Visible,
+            Vec::new(),
+            ProbeOptions {
+                focusable: true,
+                wants_tick: true,
+                ..ProbeOptions::default()
+            },
+            &logs,
+        );
+        let (popup, _) = VisibilityProbe::make(
+            "popup",
+            Size::new(80.0, 40.0),
+            Visibility::Hidden,
+            vec![popup_child],
+            ProbeOptions::default(),
+            &logs,
+        );
+        let mut tree = UiTree::new(root);
+        assert!(tree.open_modal_popup(popup, Rect::new(20.0, 20.0, 80.0, 40.0)));
+        let metrics = ProbeCtx::new(200.0, 100.0);
+        tree.layout(Size::new(200.0, 100.0), &metrics);
+        render_once(&mut tree);
+
+        assert!(tree.has_popup(), "隐藏浮层仍处于打开/挂载状态");
+        assert_eq!(tree.popups().len(), 1);
+        assert!(tree.popup_rect("popup").is_some());
+        assert!(
+            tree.modal_popup().is_none(),
+            "隐藏的 modal popup 不得拦截底层"
+        );
+        assert!(tree.hit_test(Pos::new(40.0, 30.0)).as_deref() != Some("popup"));
+        assert!(tree.hit_test(Pos::new(40.0, 30.0)).as_deref() != Some("popup-child"));
+        assert_eq!(
+            tree.set_focus(Some("popup-child".to_string())),
+            Err(FocusError::NotFocusable)
+        );
+        assert_eq!(
+            tree.dispatch_to("popup", &action("probe")),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            tree.dispatch_to("popup-child", &action("probe")),
+            EventResult::Ignored
+        );
+        assert!(
+            tree.has_popup(),
+            "定向派发前的 sweep 不得把隐藏浮层当作已关闭浮层删除"
+        );
+
+        assert!(logs
+            .renders
+            .borrow()
+            .iter()
+            .all(|id| *id != "popup" && *id != "popup-child"));
+        let snapshot = tree.snapshot();
+        assert!(!snapshot_has(&snapshot, "popup"));
+        assert!(!snapshot_has(&snapshot, "popup-child"));
+        let snapshot_json = tree.snapshot_json();
+        assert!(!snapshot_json_has_id(&snapshot_json, "popup"));
+        match snapshot_json.get("popups") {
+            Some(Json::Arr(popups)) => assert!(popups.is_empty()),
+            _ => panic!("snapshot_json 必须包含 popups 数组"),
+        }
+        assert!(tree
+            .debug_query_nodes(&Query::parse("id=popup").unwrap(), 16)
+            .is_empty());
+        assert!(tree
+            .debug_inspect_nodes(16)
+            .iter()
+            .all(|node| node.id != "popup" && node.id != "popup-child"));
+        assert!(tree.node_semantics("popup-child").is_none());
+
+        logs.events.borrow_mut().clear();
+        tree.dispatch(&UiEvent::Tick);
+        assert_eq!(tree.tick_subscribers(), 0);
+        assert!(logs.events.borrow().is_empty());
+        assert!(logs
+            .renders
+            .borrow()
+            .iter()
+            .all(|id| *id != "popup" && *id != "popup-child"));
+
+        assert!(tree.close_popup("popup"));
+        assert!(!tree.has_popup());
+    }
+
+    #[test]
+    fn hiding_captured_focused_target_clears_focus_and_notifies_capture_loss() {
+        let logs = Rc::new(ProbeLogs::default());
+        let (target, _) = VisibilityProbe::make(
+            "target",
+            Size::new(100.0, 40.0),
+            Visibility::Visible,
+            Vec::new(),
+            ProbeOptions {
+                focusable: true,
+                capture_on_down: true,
+                hide_on_action: Some("hide"),
+                ..ProbeOptions::default()
+            },
+            &logs,
+        );
+        let root = Flex::row("root").align(Align::Start).push(target);
+        let mut tree = UiTree::new(Box::new(root));
+        let metrics = ProbeCtx::new(200.0, 60.0);
+        tree.layout(Size::new(200.0, 60.0), &metrics);
+        render_once(&mut tree);
+
+        tree.set_focus(Some("target".to_string()))
+            .expect("target focus");
+        tree.dispatch(&UiEvent::MouseDown {
+            pos: Pos::new(10.0, 10.0),
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        });
+        assert!(tree.primary_capture().is_some(), "前置：target 应持有捕获");
+
+        assert_eq!(
+            tree.dispatch_to("target", &action("hide")),
+            EventResult::Relayout
+        );
+        tree.layout(Size::new(200.0, 60.0), &metrics);
+
+        assert!(tree.focus().is_none(), "隐藏焦点目标后框架焦点必须清空");
+        assert!(tree.primary_capture().is_none(), "隐藏会使捕获失效并移除");
+        let events = logs.events.borrow().clone();
+        assert!(events.iter().any(|entry| entry == "target:focus:true"));
+        assert!(events.iter().any(|entry| entry == "target:capture_lost"));
+        assert!(events.iter().any(|entry| entry == "target:focus:false"));
+        assert!(tree.rect_of("target").is_none());
+
+        render_once(&mut tree);
+        assert_eq!(
+            logs.renders
+                .borrow()
+                .iter()
+                .filter(|id| **id == "target")
+                .count(),
+            1,
+            "隐藏后不再绘制目标"
+        );
+    }
+
+    #[test]
+    fn hidden_root_exposes_no_descendants_or_interaction() {
+        let logs = Rc::new(ProbeLogs::default());
+        let (child, _) = VisibilityProbe::make(
+            "child",
+            Size::new(40.0, 20.0),
+            Visibility::Visible,
+            Vec::new(),
+            ProbeOptions {
+                focusable: true,
+                wants_tick: true,
+                ..ProbeOptions::default()
+            },
+            &logs,
+        );
+        let (root, _) = VisibilityProbe::make(
+            "root",
+            Size::new(200.0, 100.0),
+            Visibility::Hidden,
+            vec![child],
+            ProbeOptions::default(),
+            &logs,
+        );
+        let mut tree = UiTree::new(root);
+        let metrics = ProbeCtx::new(200.0, 100.0);
+        tree.layout(Size::new(200.0, 100.0), &metrics);
+        render_once(&mut tree);
+
+        assert!(!tree.find("child").expect("child").rect().is_empty());
+        assert!(tree.hit_test(Pos::new(10.0, 10.0)).is_none());
+        assert_eq!(
+            tree.set_focus(Some("child".to_string())),
+            Err(FocusError::NotFocusable)
+        );
+        let snapshot = tree.snapshot();
+        assert_eq!(snapshot.id, "root");
+        assert!(
+            snapshot.children.is_empty(),
+            "隐藏根不能把仍可见的后代暴露给无障碍树"
+        );
+        let snapshot_json = tree.snapshot_json();
+        assert!(snapshot_json_has_id(&snapshot_json, "root"));
+        assert!(!snapshot_json_has_id(&snapshot_json, "child"));
+        assert!(tree
+            .debug_query_nodes(&Query::parse("").unwrap(), 16)
+            .is_empty());
+        assert!(tree.debug_inspect_nodes(16).is_empty());
+        assert!(tree.node_semantics("root").is_none());
+        assert_eq!(
+            tree.dispatch_to("root", &action("probe")),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            tree.dispatch_to("child", &action("probe")),
+            EventResult::Ignored
+        );
+        tree.dispatch(&UiEvent::Tick);
+        assert_eq!(tree.tick_subscribers(), 0);
+        assert!(logs.events.borrow().is_empty());
+        assert!(logs.renders.borrow().is_empty());
+        assert!(!tree.find("child").expect("child").rect().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod announcement_tests {
+    use super::*;
+    use crate::{Constraints, TextStyle};
+
+    struct Root;
+
+    impl Widget for Root {
+        fn id(&self) -> &str {
+            "root"
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut crate::layout::LayoutCache,
+        ) -> Size {
+            constraints.constrain(constraints.max)
+        }
+
+        fn arrange(
+            &mut self,
+            _rect: Rect,
+            _metrics: &dyn TextMetrics,
+            _cache: &mut crate::layout::LayoutCache,
+        ) {
+        }
+
+        fn rect(&self) -> Rect {
+            Rect::ZERO
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default().exposed(true)
+        }
+    }
+
+    struct Metrics;
+
+    impl TextMetrics for Metrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 7.0, 14.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            14.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    fn tree() -> UiTree {
+        let mut tree = UiTree::new(Box::new(Root));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+        tree
+    }
+
+    #[test]
+    fn announce_dedupes_and_exposes_stable_live_nodes() {
+        let mut tree = tree();
+        assert!(
+            tree.snapshot().find(ANNOUNCEMENT_POLITE_ID).is_none(),
+            "没有公告时不应凭空多出 live 节点"
+        );
+
+        assert_eq!(tree.announce("   ", AnnouncementPriority::Polite), 0);
+        assert!(tree.announcements().is_empty());
+
+        let sequence = tree.announce("  Saved  ", AnnouncementPriority::Polite);
+        assert_eq!(sequence, 1);
+        assert_eq!(
+            tree.latest_announcement(AnnouncementPriority::Polite)
+                .expect("polite announcement")
+                .text,
+            "Saved",
+            "公告文本必须去除首尾空白"
+        );
+        assert_eq!(tree.announcement_sequence(), 1);
+
+        let snapshot = tree.snapshot();
+        let polite = snapshot
+            .find(ANNOUNCEMENT_POLITE_ID)
+            .expect("polite live node");
+        assert_eq!(polite.role, Role::STATUS);
+        assert_eq!(polite.semantics.label, "Saved");
+        assert_eq!(polite.semantics.live, LiveRegion::Polite);
+        assert!(polite.semantics.exposed_to_ai);
+        assert_eq!(
+            polite
+                .semantics
+                .state
+                .get("sequence")
+                .and_then(crate::Json::as_f64),
+            Some(1.0)
+        );
+        let assertive = snapshot
+            .find(ANNOUNCEMENT_ASSERTIVE_ID)
+            .expect("assertive live node exists while announcements are active");
+        assert_eq!(assertive.role, Role::ALERT);
+        assert!(assertive.semantics.label.is_empty());
+        assert_eq!(assertive.semantics.live, LiveRegion::Assertive);
+
+        assert_eq!(
+            tree.announce("Saved", AnnouncementPriority::Polite),
+            sequence,
+            "连续重复的同优先级同文本必须去重"
+        );
+        assert_eq!(tree.announcements().len(), 1);
+
+        assert_eq!(
+            tree.announce("Disk full", AnnouncementPriority::Assertive),
+            2
+        );
+        let snapshot = tree.snapshot();
+        let assertive = snapshot
+            .find(ANNOUNCEMENT_ASSERTIVE_ID)
+            .expect("assertive live node");
+        assert_eq!(assertive.semantics.label, "Disk full");
+        assert_eq!(
+            snapshot
+                .find(ANNOUNCEMENT_POLITE_ID)
+                .expect("polite live node")
+                .semantics
+                .label,
+            "Saved",
+            "不同优先级不能互相覆盖"
+        );
+    }
+
+    #[test]
+    fn announce_dedupes_only_against_the_immediately_previous_announcement() {
+        let mut tree = tree();
+        assert_eq!(tree.announce("Saved", AnnouncementPriority::Polite), 1);
+        assert_eq!(
+            tree.announce("Disk full", AnnouncementPriority::Assertive),
+            2
+        );
+        assert_eq!(
+            tree.announce("Saved", AnnouncementPriority::Polite),
+            3,
+            "被另一优先级公告插队后，同文本 polite 公告必须重新分配序号"
+        );
+        assert_eq!(tree.announcements().len(), 3);
+        assert_eq!(tree.announcement_sequence(), 3);
+
+        let snapshot = tree.snapshot();
+        let polite = snapshot
+            .find(ANNOUNCEMENT_POLITE_ID)
+            .expect("polite live node");
+        assert_eq!(polite.semantics.label, "Saved");
+        assert_eq!(
+            polite
+                .semantics
+                .state
+                .get("sequence")
+                .and_then(crate::Json::as_f64),
+            Some(3.0),
+            "polite live 节点必须暴露最新公告序号"
+        );
+        let assertive = snapshot
+            .find(ANNOUNCEMENT_ASSERTIVE_ID)
+            .expect("assertive live node");
+        assert_eq!(assertive.semantics.label, "Disk full");
+        assert_eq!(
+            assertive
+                .semantics
+                .state
+                .get("sequence")
+                .and_then(crate::Json::as_f64),
+            Some(2.0),
+            "assertive live 节点必须保留自身最新序号"
+        );
+
+        assert_eq!(
+            tree.announce("Saved", AnnouncementPriority::Polite),
+            3,
+            "紧邻的重复同优先级同文本公告仍应去重"
+        );
+        assert_eq!(
+            tree.announce("Saved", AnnouncementPriority::Assertive),
+            4,
+            "相同文本的不同优先级不得去重"
+        );
+        assert_eq!(tree.announcements().len(), 4);
+    }
+
+    #[test]
+    fn clear_removes_live_nodes_without_rewinding_sequence() {
+        let mut tree = tree();
+        assert_eq!(tree.announce("one", AnnouncementPriority::Polite), 1);
+        assert!(tree.snapshot().find(ANNOUNCEMENT_POLITE_ID).is_some());
+
+        assert!(tree.clear_announcements());
+        assert!(!tree.clear_announcements(), "空历史清空返回 false");
+        let snapshot = tree.snapshot();
+        assert!(snapshot.find(ANNOUNCEMENT_POLITE_ID).is_none());
+        assert!(snapshot.find(ANNOUNCEMENT_ASSERTIVE_ID).is_none());
+        assert_eq!(tree.announcement_sequence(), 1, "清空不得回退序号");
+
+        assert_eq!(tree.announce("two", AnnouncementPriority::Polite), 2);
+    }
+
+    #[test]
+    fn announcement_history_is_bounded_but_latest_per_priority_survives() {
+        let mut tree = tree();
+        for index in 0..(MAX_ANNOUNCEMENTS + 8) {
+            tree.announce(format!("polite {index}"), AnnouncementPriority::Polite);
+        }
+        assert_eq!(tree.announcements().len(), MAX_ANNOUNCEMENTS);
+        let latest = tree
+            .latest_announcement(AnnouncementPriority::Polite)
+            .expect("latest polite");
+        assert_eq!(latest.text, format!("polite {}", MAX_ANNOUNCEMENTS + 7));
+
+        tree.announce("urgent", AnnouncementPriority::Assertive);
+        assert_eq!(tree.announcements().len(), MAX_ANNOUNCEMENTS);
+        assert!(
+            tree.latest_announcement(AnnouncementPriority::Polite)
+                .is_some(),
+            "加入另一优先级后，各优先级的最近公告仍应可查询"
+        );
+        assert_eq!(
+            tree.latest_announcement(AnnouncementPriority::Assertive)
+                .expect("latest assertive")
+                .text,
+            "urgent"
+        );
+    }
+}
+
+#[cfg(test)]
+mod semantic_hash_tests {
+    use super::*;
+    use crate::json::Json;
+    use crate::widget::{Axis, PopupKind, TextMetrics};
+    use crate::{Constraints, TextStyle};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    fn base_semantics() -> Semantics {
+        Semantics::default().exposed(true)
+    }
+
+    fn accessibility_variants() -> [(&'static str, Semantics); 4] {
+        let base = base_semantics();
+        [
+            ("props", base.clone().prop("multiline", "true")),
+            ("active_descendant", base.clone().active_descendant("row-2")),
+            ("modal", base.clone().modal(true)),
+            ("text_selection", base.clone().text_selection(0, 1)),
+        ]
+    }
+
+    #[test]
+    fn semantic_hash_covers_exported_accessibility_fields() {
+        let baseline = hash_semantics(Role("dialog"), &base_semantics());
+        for (field, variant) in accessibility_variants() {
+            assert_ne!(
+                baseline,
+                hash_semantics(Role("dialog"), &variant),
+                "{field} 变化必须改变语义哈希"
+            );
+        }
+
+        let selection_a = base_semantics().text_selection(0, 1);
+        let selection_b = base_semantics().text_selection(0, 2);
+        assert_ne!(
+            hash_semantics(Role::TEXT_INPUT, &selection_a),
+            hash_semantics(Role::TEXT_INPUT, &selection_b),
+            "文本选区的焦点偏移变化必须改变语义哈希"
+        );
+    }
+
+    #[test]
+    fn semantic_hash_preserves_prop_key_value_boundaries() {
+        let left = base_semantics().prop("ab", "c");
+        let right = base_semantics().prop("a", "bc");
+        assert_ne!(
+            hash_semantics(Role::PANEL, &left),
+            hash_semantics(Role::PANEL, &right),
+            "props 的 key/value 边界不能被拼接哈希吞掉"
+        );
+    }
+
+    struct SemanticsRoot {
+        id: &'static str,
+        role: Rc<Cell<Role>>,
+        semantics: Rc<RefCell<Semantics>>,
+    }
+
+    impl Widget for SemanticsRoot {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn role(&self) -> Role {
+            self.role.get()
+        }
+
+        fn focusable(&self) -> bool {
+            true
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut crate::layout::LayoutCache,
+        ) -> Size {
+            constraints.constrain(constraints.max)
+        }
+
+        fn arrange(
+            &mut self,
+            _rect: Rect,
+            _metrics: &dyn TextMetrics,
+            _cache: &mut crate::layout::LayoutCache,
+        ) {
+        }
+
+        fn rect(&self) -> Rect {
+            Rect::ZERO
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            self.semantics.borrow().clone()
+        }
+    }
+
+    struct Metrics;
+
+    impl TextMetrics for Metrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 7.0, 14.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            14.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    #[test]
+    fn refresh_semantics_bumps_revision_for_new_hashed_fields() {
+        for (field, next) in accessibility_variants() {
+            let shared = Rc::new(RefCell::new(base_semantics()));
+            let mut tree = UiTree::new(Box::new(SemanticsRoot {
+                id: "semantic-node",
+                role: Rc::new(Cell::new(Role("dialog"))),
+                semantics: Rc::clone(&shared),
+            }));
+            tree.layout(Size::new(100.0, 100.0), &Metrics);
+            let before = tree.effective_revision("semantic-node");
+
+            *shared.borrow_mut() = next;
+            tree.pending_semantic.insert("semantic-node".into());
+            tree.refresh_semantics();
+
+            assert_eq!(
+                tree.effective_revision("semantic-node"),
+                before + 1,
+                "{field} 变化必须使动态语义 revision 推进一次"
+            );
+        }
+    }
+
+    fn semantic_tree(initial: Semantics) -> (UiTree, Rc<RefCell<Semantics>>, Rc<Cell<Role>>) {
+        let shared = Rc::new(RefCell::new(initial));
+        let role = Rc::new(Cell::new(Role("dialog")));
+        let mut tree = UiTree::new(Box::new(SemanticsRoot {
+            id: "semantic-node",
+            role: Rc::clone(&role),
+            semantics: Rc::clone(&shared),
+        }));
+        tree.layout(Size::new(100.0, 100.0), &Metrics);
+        (tree, shared, role)
+    }
+
+    fn publish_semantics(tree: &mut UiTree, shared: &Rc<RefCell<Semantics>>, next: Semantics) {
+        *shared.borrow_mut() = next;
+        tree.pending_semantic.insert("semantic-node".into());
+        tree.refresh_semantics();
+    }
+
+    fn next_subscription_patch(tree: &mut UiTree) -> Json {
+        let events = tree.poll_subscriptions(Instant::now());
+        assert_eq!(events.len(), 1, "应当只产生一个 state_changed 事件");
+        let event = &events[0];
+        assert_eq!(
+            event.get("event").and_then(Json::as_str),
+            Some("state_changed")
+        );
+        assert_eq!(
+            event.get("id").and_then(Json::as_str),
+            Some("semantic-node")
+        );
+        assert!(event.get("rev").and_then(Json::as_f64).is_some());
+        event.get("patch").expect("缺少 patch").clone()
+    }
+
+    fn assert_single_patch(field: &str, initial: Semantics, next: Semantics, expected: Json) {
+        let (mut tree, shared, _) = semantic_tree(initial);
+        assert!(tree.subscribe("semantic-node", Duration::from_millis(0)));
+        publish_semantics(&mut tree, &shared, next);
+        assert_eq!(
+            next_subscription_patch(&mut tree),
+            expected,
+            "{field} 变化必须进入 state_changed patch"
+        );
+        assert!(
+            tree.poll_subscriptions(Instant::now()).is_empty(),
+            "语义未继续变化时不得重复推送"
+        );
+    }
+
+    #[test]
+    fn subscription_patch_covers_all_exported_fields() {
+        let base = base_semantics();
+        let cases = [
+            (
+                "label",
+                base.clone().label("Next"),
+                Json::obj().set("label", "Next"),
+            ),
+            (
+                "value",
+                base.clone().value("42"),
+                Json::obj().set("value", "42"),
+            ),
+            (
+                "description",
+                base.clone().description("Details"),
+                Json::obj().set("description", "Details"),
+            ),
+            (
+                "disabled",
+                base.clone().disabled(true),
+                Json::obj().set("disabled", true),
+            ),
+            (
+                "required",
+                base.clone().required(true),
+                Json::obj().set("required", true),
+            ),
+            (
+                "invalid",
+                base.clone().invalid(true),
+                Json::obj().set("invalid", true),
+            ),
+            (
+                "orientation",
+                base.clone().orientation(Axis::Vertical),
+                Json::obj().set("orientation", "vertical"),
+            ),
+            (
+                "props",
+                base.clone().prop("multiline", "true"),
+                Json::obj().set("props", Json::obj().set("multiline", "true")),
+            ),
+            (
+                "exposed_to_ai",
+                base.clone().exposed(false),
+                Json::obj().set("exposed_to_ai", false),
+            ),
+            (
+                "actions",
+                base.clone().action("activate"),
+                Json::obj().set(
+                    "actions",
+                    Json::Arr(vec![Json::obj()
+                        .set("name", "activate")
+                        .set("input", "none")]),
+                ),
+            ),
+            (
+                "expanded",
+                base.clone().expanded(false),
+                Json::obj().set("expanded", false),
+            ),
+            (
+                "has_popup",
+                base.clone().has_popup(PopupKind::Menu),
+                Json::obj().set("has_popup", "menu"),
+            ),
+            (
+                "controls",
+                base.clone().controls("row-1"),
+                Json::obj().set("controls", Json::Arr(vec![Json::Str("row-1".into())])),
+            ),
+            (
+                "active_descendant",
+                base.clone().active_descendant("row-2"),
+                Json::obj().set("active_descendant", "row-2"),
+            ),
+            (
+                "checked",
+                base.clone().checked(true),
+                Json::obj().set("checked", true),
+            ),
+            (
+                "selected",
+                base.clone().selected(true),
+                Json::obj().set("selected", true),
+            ),
+            ("level", base.clone().level(2), Json::obj().set("level", 2)),
+            (
+                "value_range",
+                base.clone().value_range(0.0, 100.0),
+                Json::obj().set(
+                    "value_range",
+                    Json::Arr(vec![Json::Num(0.0), Json::Num(100.0)]),
+                ),
+            ),
+            (
+                "value_step",
+                base.clone().value_step(5.0),
+                Json::obj().set("value_step", 5.0),
+            ),
+            (
+                "labelled_by",
+                base.clone().labelled_by("label-id"),
+                Json::obj().set("labelled_by", Json::Arr(vec![Json::Str("label-id".into())])),
+            ),
+            (
+                "described_by",
+                base.clone().described_by("desc-id"),
+                Json::obj().set("described_by", Json::Arr(vec![Json::Str("desc-id".into())])),
+            ),
+            (
+                "live",
+                base.clone().live(LiveRegion::Polite),
+                Json::obj().set("live", "polite"),
+            ),
+            (
+                "modal",
+                base.clone().modal(true),
+                Json::obj().set("modal", true),
+            ),
+            (
+                "text_selection",
+                base.clone().text_selection(2, 5),
+                Json::obj().set(
+                    "text_selection",
+                    Json::obj().set("anchor", 2).set("focus", 5),
+                ),
+            ),
+        ];
+
+        for (field, next, expected) in cases {
+            assert_single_patch(field, base.clone(), next, expected);
+        }
+    }
+
+    #[test]
+    fn subscription_patch_reports_focus_and_role_changes() {
+        let (mut tree, shared, role) = semantic_tree(base_semantics());
+        assert!(tree.subscribe("semantic-node", Duration::from_millis(0)));
+
+        assert!(tree.set_focus(Some("semantic-node".into())).is_ok());
+        assert_eq!(
+            next_subscription_patch(&mut tree),
+            Json::obj().set("focused", true)
+        );
+
+        role.set(Role("button"));
+        tree.pending_semantic.insert("semantic-node".into());
+        tree.refresh_semantics();
+        assert_eq!(
+            next_subscription_patch(&mut tree),
+            Json::obj().set("role", "button")
+        );
+
+        publish_semantics(&mut tree, &shared, base_semantics().value("updated"));
+        assert_eq!(
+            next_subscription_patch(&mut tree),
+            Json::obj().set("value", "updated")
+        );
+    }
+
+    #[test]
+    fn subscription_patch_reports_changed_and_removed_state_keys() {
+        let initial = base_semantics().state("alpha", 1).state("beta", 2);
+        let (mut tree, shared, _) = semantic_tree(initial);
+        assert!(tree.subscribe("semantic-node", Duration::from_millis(0)));
+
+        publish_semantics(&mut tree, &shared, base_semantics().state("beta", 3));
+        assert_eq!(
+            next_subscription_patch(&mut tree),
+            Json::obj().set("beta", 3).set("alpha", Json::Null)
+        );
+
+        publish_semantics(&mut tree, &shared, base_semantics());
+        assert_eq!(
+            next_subscription_patch(&mut tree),
+            Json::obj().set("beta", Json::Null)
+        );
+    }
+
+    #[test]
+    fn subscription_patch_redacts_sensitive_payload_and_restores_it() {
+        let initial = base_semantics()
+            .label("Password")
+            .value("old-secret")
+            .description("old-hint")
+            .prop("autocomplete", "current-password")
+            .state("secret", "old-token")
+            .text_selection(1, 2);
+        let (mut tree, shared, _) = semantic_tree(initial);
+        assert!(tree.subscribe("semantic-node", Duration::from_millis(0)));
+
+        let hidden = base_semantics()
+            .label("Password")
+            .sensitive(true)
+            .value("new-secret")
+            .description("new-hint")
+            .prop("token", "tok-123")
+            .state("secret", "new-token")
+            .text_selection(3, 4);
+        publish_semantics(&mut tree, &shared, hidden.clone());
+        let redacted = next_subscription_patch(&mut tree);
+        assert_eq!(
+            redacted,
+            Json::obj()
+                .set("value", "<redacted>")
+                .set("description", "<redacted>")
+                .set("state", Json::obj())
+                .set("props", Json::obj())
+                .set("sensitive", true)
+                .set("text_selection", Json::Null)
+        );
+        let dump = redacted.dump();
+        for secret in ["new-secret", "new-hint", "tok-123", "new-token"] {
+            assert!(
+                !dump.contains(secret),
+                "敏感补丁不得泄露明文 {secret:?}: {dump}"
+            );
+        }
+
+        let mut visible = hidden;
+        visible.sensitive = false;
+        publish_semantics(&mut tree, &shared, visible);
+        assert_eq!(
+            next_subscription_patch(&mut tree),
+            Json::obj()
+                .set("secret", "new-token")
+                .set("value", "new-secret")
+                .set("description", "new-hint")
+                .set("props", Json::obj().set("token", "tok-123"))
+                .set("sensitive", false)
+                .set(
+                    "text_selection",
+                    Json::obj().set("anchor", 3).set("focus", 4),
+                )
         );
     }
 }

@@ -11,9 +11,11 @@
 //! - **键盘**：Up/Down 在可见行间移动；Right 展开当前项或进入首个子项；Left 折叠当前项
 //!   或回到父项。到头/到尾不循环（树里循环会让人失去方向感）。
 
+use y901_ui::theme::ThemeTokens;
 use y901_ui::{
-    Constraints, EventCtx, EventResult, Key, Modifiers, Pos, Rect, RenderCtx, Role, Semantics,
-    Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    Constraints, EventCtx, EventPhase, EventResult, FontGeneration, Key, Modifiers, Pos, Rect,
+    RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, TypographyStyle, UiEvent,
+    Widget,
 };
 
 /// 每层缩进。
@@ -30,6 +32,24 @@ pub const INDENT: f32 = 16.0;
 pub const ROW_H: f32 = 24.0;
 /// 展开图标所占宽度。
 const CHEVRON: f32 = 16.0;
+/// 滚动条宽度（逻辑像素）。
+const BAR_W: f32 = 6.0;
+
+fn normalize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+fn token_metric(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
 
 /// 树节点。
 #[derive(Clone, Debug)]
@@ -67,6 +87,12 @@ pub struct TreeView {
     id: String,
     /// 无障碍名称（读屏器念它）。空 = 不提供名称（**不再拿 id 顶替**）。
     label: String,
+    /// 禁用后拒绝交互并退出 Tab 顺序与可执行无障碍动作。
+    disabled: bool,
+    /// 是否持有键盘焦点（由 `UiEvent::Focus` 镜像）。
+    focused: bool,
+    /// 焦点环是否可见：键盘/程序化聚焦为 true，指针聚焦为 false。
+    focus_visible: bool,
     roots: Vec<TreeItem>,
     /// 选中路径
     selected: Option<Vec<usize>>,
@@ -82,11 +108,23 @@ pub struct TreeView {
     indent: f32,
     /// **展开箭头尺寸**（运行时值 = `CHEVRON × scale`）。
     chevron: f32,
+    /// 归一化后的布局缩放。
+    scale: f32,
+    /// 最近一次布局使用的设计令牌，供 `&self` 查询读取。
+    tokens: ThemeTokens,
+    /// 最近一次布局消费的字体 generation；render-only 换字体时据此重建行几何。
+    layout_generation: Option<FontGeneration>,
+    /// 是否正在拖动滚动条滑块。
+    bar_dragging: bool,
+    /// 拖动开始时指针相对滑块顶部的距离。
+    bar_grab: f32,
     rect: Rect,
     /// 扁平化结果：`(路径, 深度)`
     visible: Vec<(Vec<usize>, usize)>,
     /// 在 Flex 中的尺寸约束
     item: y901_ui::FlexItem,
+    /// 可选的完整 Typography 样式；`None` 保持旧的 `TextStyle` 路径。
+    typography: Option<TypographyStyle>,
 }
 
 impl TreeView {
@@ -104,6 +142,16 @@ impl TreeView {
         self
     }
 
+    /// 设置完整 Typography 样式（family / weight / style / fallback / language / 行高）。
+    ///
+    /// 行标签文字走 styled 度量/绘制 hook；行高取 `ROW_H * scale` 与 styled 行高
+    /// 加 4px 余量的较大值，文字颜色仍来自控件主题状态。与 `TextLabel::typography`
+    /// 采用同一 opt-in 契约。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
+        self
+    }
+
     /// 设置用户交互改变选中路径后的命令：`args = {"path": [usize...]}`。
     ///
     /// 鼠标点击、键盘导航与无障碍选择都会触发；同值不重复发。
@@ -118,6 +166,9 @@ impl TreeView {
         let mut t = Self {
             id: id.into(),
             label: String::new(),
+            disabled: false,
+            focused: false,
+            focus_visible: false,
             roots,
             selected: None,
             hovered: None,
@@ -127,12 +178,52 @@ impl TreeView {
             row_h: ROW_H,
             indent: INDENT,
             chevron: CHEVRON,
+            scale: 1.0,
+            tokens: ThemeTokens::DEFAULT,
+            layout_generation: None,
+            bar_dragging: false,
+            bar_grab: 0.0,
             rect: Rect::ZERO,
             visible: Vec::new(),
             item: y901_ui::FlexItem::default(),
+            typography: None,
         };
         t.rebuild();
         t
+    }
+
+    /// 禁用树（构建器版）。
+    ///
+    /// 禁用后保留树结构、选中路径与滚动位置用于展示，但拒绝指针、键盘、滚轮
+    /// 与无障碍动作，不再进入 Tab 顺序，并以主题 `disabled_opacity` 统一弱化绘制。
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.apply_disabled(disabled);
+        self
+    }
+
+    /// 运行时切换禁用状态；返回状态是否真的变化。
+    pub fn set_disabled(&mut self, disabled: bool) -> bool {
+        if self.disabled == disabled {
+            return false;
+        }
+        self.apply_disabled(disabled);
+        true
+    }
+
+    /// 当前是否被禁用。
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    fn apply_disabled(&mut self, disabled: bool) {
+        self.disabled = disabled;
+        if disabled {
+            self.focused = false;
+            self.focus_visible = false;
+            self.hovered = None;
+            self.bar_dragging = false;
+            self.bar_grab = 0.0;
+        }
     }
 
     /// 可见行数。
@@ -197,13 +288,137 @@ impl TreeView {
     /// 为什么单独抽出来：`rebuild()`（展开/折叠/增删）与 `arrange()`（窗口变高）
     /// 都会改变"内容高/视口高"，两处都必须夹，否则表现不一致。
     fn clamp_scroll(&mut self) {
-        let total = self.visible.len() as f32 * self.row_h;
-        let max = (total - self.rect.h).max(0.0);
-        if self.scroll_offset > max {
-            self.scroll_offset = max;
-        }
+        let max = self.max_offset();
         if !self.scroll_offset.is_finite() || self.scroll_offset < 0.0 {
             self.scroll_offset = 0.0;
+        } else if self.scroll_offset > max {
+            self.scroll_offset = max;
+        }
+    }
+
+    fn content_height(&self) -> f32 {
+        if self.row_h.is_finite() && self.row_h > 0.0 {
+            self.visible.len() as f32 * self.row_h
+        } else {
+            0.0
+        }
+    }
+
+    fn max_offset(&self) -> f32 {
+        (self.content_height() - self.rect.h.max(0.0)).max(0.0)
+    }
+
+    /// 滚动条轨道；内容没有超出视口时不显示。
+    fn scrollbar_rect(&self) -> Option<Rect> {
+        let content = self.content_height();
+        if content <= self.rect.h
+            || self.rect.w <= 0.0
+            || self.rect.h <= 0.0
+            || !self.rect.w.is_finite()
+        {
+            return None;
+        }
+        let scale = normalize_scale(self.scale);
+        let width = (BAR_W * scale).min(self.rect.w);
+        (width > 0.0).then(|| Rect::new(self.rect.right() - width, self.rect.y, width, self.rect.h))
+    }
+
+    fn scrollbar_thumb(&self) -> Option<Rect> {
+        let bar = self.scrollbar_rect()?;
+        let content = self.content_height();
+        if content <= 0.0 || bar.h <= 0.0 {
+            return None;
+        }
+        let ratio = (bar.h / content).clamp(0.05, 1.0);
+        let scale = normalize_scale(self.scale);
+        let min_h = (token_metric(self.tokens.spacing.xl) * scale).min(bar.h);
+        let h = (bar.h * ratio).clamp(min_h, bar.h);
+        let travel = (bar.h - h).max(0.0);
+        let max = self.max_offset();
+        let start = if max > 0.0 {
+            (self.scroll_offset / max).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let inset = (2.0 * scale).min(bar.w * 0.5);
+        Some(Rect::new(
+            bar.x + inset,
+            bar.y + travel * start,
+            (bar.w - inset * 2.0).max(0.0),
+            h,
+        ))
+    }
+
+    fn scrollbar_offset_for_y(&self, y: f32, grab: f32) -> f32 {
+        let Some(bar) = self.scrollbar_rect() else {
+            return self.scroll_offset;
+        };
+        let Some(thumb) = self.scrollbar_thumb() else {
+            return self.scroll_offset;
+        };
+        let travel = (bar.h - thumb.h).max(0.0);
+        if travel <= 0.0 {
+            return 0.0;
+        }
+        let top = (y - grab).clamp(bar.y, bar.y + travel);
+        let ratio = (top - bar.y) / travel;
+        ratio * self.max_offset()
+    }
+
+    fn set_scroll_offset(&mut self, offset: f32) -> bool {
+        let next = if offset.is_finite() {
+            offset.clamp(0.0, self.max_offset())
+        } else {
+            0.0
+        };
+        if (next - self.scroll_offset).abs() > 0.01 {
+            self.scroll_offset = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn apply_scale(&mut self, scale: f32, tokens: ThemeTokens) {
+        let scale = normalize_scale(scale);
+        self.scale = scale;
+        self.tokens = tokens;
+        self.row_h = ROW_H * scale;
+        self.indent = token_metric(tokens.spacing.lg) * scale;
+        self.chevron = token_metric(tokens.control.icon_size) * scale;
+    }
+
+    /// opt-in Typography 下行高至少容纳 styled 行高（外加 4px 上下余量）。
+    fn apply_typography_row_height(&mut self, m: &dyn TextMetrics) {
+        let Some(typography) = &self.typography else {
+            return;
+        };
+        let line_h = m.line_height_styled(typography);
+        let line_h = if line_h.is_finite() {
+            line_h.max(0.0)
+        } else {
+            0.0
+        };
+        self.row_h = self.row_h.max(line_h + 4.0 * self.scale);
+    }
+
+    /// 让行高/缩进/箭头几何始终与当前度量身份一致。
+    ///
+    /// `measure` / `arrange` 之后可能只发生 DPI、主题令牌或字体 generation 变化，
+    /// 而下一帧直接进入 `render`；若继续使用旧 `row_h` 与 `indent`，行矩形、
+    /// 命中几何与文字会混用两套尺度。
+    fn sync_layout_metrics(&mut self, metrics: &dyn TextMetrics) {
+        let scale = normalize_scale(metrics.scale());
+        let tokens = metrics.theme_tokens();
+        let generation = metrics.font_generation();
+        if self.scale != scale
+            || self.tokens != tokens
+            || self.layout_generation != Some(generation)
+        {
+            self.apply_scale(scale, tokens);
+            self.apply_typography_row_height(metrics);
+            self.layout_generation = Some(generation);
+            self.clamp_scroll();
         }
     }
 
@@ -221,7 +436,7 @@ impl TreeView {
         }
         let top = i as f32 * self.row_h;
         let bottom = top + self.row_h;
-        let max = (self.visible.len() as f32 * self.row_h - self.rect.h).max(0.0);
+        let max = self.max_offset();
         if top < self.scroll_offset {
             self.scroll_offset = top.max(0.0);
         } else if bottom > self.scroll_offset + self.rect.h {
@@ -231,14 +446,24 @@ impl TreeView {
 
     /// 视口内应绘制的行范围（虚拟化的核心）。
     pub fn visible_range(&self) -> std::ops::Range<usize> {
-        if self.row_h <= 0.0 || self.visible.is_empty() {
+        if self.row_h <= 0.0 || self.visible.is_empty() || self.rect.h <= 0.0 {
             return 0..0;
         }
-        let h = self.rect.h.max(0.0);
-        let first = (self.scroll_offset / self.row_h).floor().max(0.0) as usize;
-        let count = (h / self.row_h).ceil() as usize;
-        let last = (first + count + 1).min(self.visible.len());
-        first.min(self.visible.len())..last
+        let n = self.visible.len();
+        let first = (self.scroll_offset / self.row_h)
+            .floor()
+            .max(0.0)
+            .min(n as f32) as usize;
+        let bottom = self.scroll_offset + self.rect.h;
+        let last = (bottom / self.row_h).ceil().max(0.0).min(n as f32) as usize;
+        first.min(last)..last
+    }
+
+    fn row_intersects_viewport(&self, i: usize) -> bool {
+        let Some(row) = self.row_rect(i) else {
+            return false;
+        };
+        row.w > 0.0 && row.h > 0.0 && row.bottom() > self.rect.y && row.y < self.rect.bottom()
     }
 
     /// 深度 `depth` 的行的文字起始 x（相对自身矩形）。
@@ -247,8 +472,8 @@ impl TreeView {
     /// 而不应去重算 `depth * INDENT + CHEVRON` 这个公式。
     pub fn text_x(&self, depth: usize) -> f32 {
         // 读**实例字段**（已按 DPI 写入），不读常量。
-        // `2.0` 是**箭头与文字之间的固定间隙**（视觉细节，不随 scale）。
-        self.rect.x + depth as f32 * self.indent + self.chevron + 2.0
+        // 箭头与文字之间的逻辑间隙随 DPI 缩放。
+        self.rect.x + depth as f32 * self.indent + self.chevron + 2.0 * self.scale
     }
 
     /// 第 `i` 行（扁平索引）的矩形。
@@ -358,8 +583,53 @@ impl TreeView {
     }
 
     fn handle_event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        if let UiEvent::Focus(focused) = event {
+            if self.disabled {
+                if self.focused || self.focus_visible {
+                    self.focused = false;
+                    self.focus_visible = false;
+                    return EventResult::Redraw;
+                }
+                return EventResult::Ignored;
+            }
+            let visible = *focused && ctx.is_focus_visible();
+            if self.focused == *focused && self.focus_visible == visible {
+                return EventResult::Ignored;
+            }
+            self.focused = *focused;
+            self.focus_visible = visible;
+            return EventResult::Redraw;
+        }
+        if self.disabled {
+            return EventResult::Ignored;
+        }
+        if ctx.phase == EventPhase::Capture {
+            return EventResult::Ignored;
+        }
         match event {
-            UiEvent::MouseDown { pos, .. } => {
+            UiEvent::MouseDown { pos, button, .. }
+                if *button == y901_ui::MouseButton::Left
+                    && self.scrollbar_rect().is_some_and(|bar| bar.contains(*pos)) =>
+            {
+                let Some(thumb) = self.scrollbar_thumb() else {
+                    return EventResult::Ignored;
+                };
+                let grab = if thumb.contains(*pos) {
+                    pos.y - thumb.y
+                } else {
+                    thumb.h * 0.5
+                };
+                self.bar_grab = grab;
+                self.bar_dragging = true;
+                ctx.set_pointer_capture(self.id.clone());
+                let next = self.scrollbar_offset_for_y(pos.y, grab);
+                if self.set_scroll_offset(next) {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Handled
+                }
+            }
+            UiEvent::MouseDown { pos, button, .. } if *button == y901_ui::MouseButton::Left => {
                 let Some(i) = self.row_at(*pos) else {
                     return EventResult::Ignored;
                 };
@@ -373,11 +643,33 @@ impl TreeView {
                 self.selected = Some(path);
                 EventResult::Redraw
             }
+            UiEvent::MouseMove { pos } if self.bar_dragging => {
+                let next = self.scrollbar_offset_for_y(pos.y, self.bar_grab);
+                if self.set_scroll_offset(next) {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Handled
+                }
+            }
+            UiEvent::MouseUp {
+                button: y901_ui::MouseButton::Left,
+                ..
+            } if self.bar_dragging => {
+                self.bar_dragging = false;
+                self.bar_grab = 0.0;
+                ctx.release_pointer_capture();
+                EventResult::Redraw
+            }
+            UiEvent::MouseLeave if self.bar_dragging => EventResult::Handled,
             UiEvent::MouseMove { pos } => {
-                let next = self
-                    .row_at(*pos)
-                    .and_then(|i| self.visible.get(i))
-                    .map(|(path, _)| path.clone());
+                let over_bar = self.scrollbar_rect().is_some_and(|bar| bar.contains(*pos));
+                let next = if over_bar {
+                    None
+                } else {
+                    self.row_at(*pos)
+                        .and_then(|i| self.visible.get(i))
+                        .map(|(path, _)| path.clone())
+                };
                 if self.hovered == next {
                     EventResult::Ignored
                 } else {
@@ -391,10 +683,6 @@ impl TreeView {
                 } else {
                     EventResult::Ignored
                 }
-            }
-            UiEvent::Focus(focused) => {
-                let _ = focused;
-                EventResult::Redraw
             }
             UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
                 if *modifiers != Modifiers::default() {
@@ -482,11 +770,9 @@ impl TreeView {
                 }
             }
             UiEvent::Wheel { delta, .. } => {
-                let total = self.visible.len() as f32 * self.row_h;
-                let max = (total - self.rect.h).max(0.0);
-                let next = (self.scroll_offset - delta * self.row_h).clamp(0.0, max.max(0.0));
-                if (next - self.scroll_offset).abs() > 0.01 {
-                    self.scroll_offset = next;
+                let step = *delta / 120.0 * self.row_h * 3.0;
+                let next = self.scroll_offset - step;
+                if self.set_scroll_offset(next) {
                     return EventResult::Redraw;
                 }
                 EventResult::Ignored
@@ -546,7 +832,11 @@ impl Widget for TreeView {
     }
 
     fn focusable(&self) -> bool {
-        true
+        !self.disabled && !self.visible.is_empty()
+    }
+
+    fn is_disabled(&self) -> bool {
+        self.disabled
     }
 
     fn measure(
@@ -561,10 +851,7 @@ impl Widget for TreeView {
         // `text_x` / `row_rect` / `row_at` / `visible_range` 是 **`pub` 且 `&self`**，
         // 调用方（应用层、测试）拿不到 `ctx`/`metrics`，
         // 加参数就是**破坏公开 API**。`row_h` 本来就是字段，把同类信息放在一起最一致。
-        let scale = m.scale();
-        self.row_h = ROW_H * scale;
-        self.indent = INDENT * scale;
-        self.chevron = CHEVRON * scale;
+        self.sync_layout_metrics(m);
 
         let h = (self.visible.len() as f32 * self.row_h).min(c.max.h);
         c.constrain(Size::new(c.max.w, h))
@@ -573,9 +860,10 @@ impl Widget for TreeView {
     fn arrange(
         &mut self,
         rect: Rect,
-        _m: &dyn TextMetrics,
+        m: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
+        self.sync_layout_metrics(m);
         self.rect = rect;
         // 视口变高 → 可滚动距离变小：不夹的话滚到底后窗口拉高，内容会整体偏上留白。
         self.clamp_scroll();
@@ -587,6 +875,31 @@ impl Widget for TreeView {
 
     fn rect(&self) -> Rect {
         self.rect
+    }
+
+    /// opt-in Typography 下的墨迹溢出（脏区外扩用）；未设置时保持默认 `None`。
+    fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        let typography = self.typography.as_ref()?;
+        Some(crate::style::typography_ink_overflow(metrics, typography))
+    }
+
+    fn cursor_at(&self, pos: Pos) -> y901_ui::Cursor {
+        if self.disabled {
+            y901_ui::Cursor::Default
+        } else if self.bar_dragging {
+            y901_ui::Cursor::Grab
+        } else if self.scrollbar_rect().is_some_and(|bar| bar.contains(pos))
+            || self.row_at(pos).is_some()
+        {
+            y901_ui::Cursor::Pointer
+        } else {
+            y901_ui::Cursor::Default
+        }
+    }
+
+    fn pointer_capture_lost(&mut self) {
+        self.bar_dragging = false;
+        self.bar_grab = 0.0;
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
@@ -609,6 +922,9 @@ impl Widget for TreeView {
         }
         let mut out = Vec::new();
         for i in self.visible_range() {
+            if !self.row_intersects_viewport(i) {
+                continue;
+            }
             let Some((path, depth)) = self.visible.get(i) else {
                 continue;
             };
@@ -621,14 +937,18 @@ impl Widget for TreeView {
             let mut sem = Semantics::default()
                 .exposed(true)
                 .label(item.label.clone())
-                .prop("level", depth.to_string());
-            if !item.children.is_empty() {
+                .level(*depth as u32 + 1)
+                .prop("level", depth.to_string())
+                .disabled(self.disabled);
+            if !self.disabled && !item.children.is_empty() {
                 sem = sem
                     .prop("expandable", "true")
                     .expanded(item.expanded)
                     .action(if item.expanded { "collapse" } else { "expand" });
             }
-            sem = sem.action("click");
+            if !self.disabled {
+                sem = sem.action("click");
+            }
             if self.selected.as_deref() == Some(path.as_slice()) {
                 // `state` 是框架的通用 JSON 状态；`selected` 才是 ARIA 的
                 // `aria-selected` 来源。两者都保留：前者兼容既有 RPC 消费者，
@@ -649,11 +969,18 @@ impl Widget for TreeView {
     }
 
     fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
-        self.virtual_index(target).map(|_| self.id.clone())
+        let index = self.virtual_index(target)?;
+        self.row_intersects_viewport(index).then(|| self.id.clone())
     }
 
     fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
+        if self.disabled {
+            return None;
+        }
         let index = self.virtual_index(target)?;
+        if !self.row_intersects_viewport(index) {
+            return None;
+        }
         match event {
             UiEvent::Action { name, .. } if name == "click" => Some(UiEvent::Action {
                 name: "select_index".to_string(),
@@ -672,10 +999,34 @@ impl Widget for TreeView {
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
-        let normal = ctx.theme().style(Role::LIST, State::Normal);
-        let selected = ctx.theme().style(Role::LIST, State::Selected);
-        let hovered = ctx.theme().style(Role::LIST, State::Hovered);
-        let style = TextStyle::fg(normal.fg);
+        // arrange 之后窗口可能只缩放/换字体而不重新分配 rect；先按当前度量重建
+        // 行几何，再让裁剪、可见范围、命中与绘制共享同一组 row_h/indent/scale。
+        {
+            let metrics: &dyn TextMetrics = &*ctx;
+            self.sync_layout_metrics(metrics);
+        }
+        if self.disabled {
+            ctx.push_opacity(ctx.theme().tokens().disabled_alpha());
+        }
+        let normal = ctx.theme().style(
+            Role::TREE,
+            if self.disabled {
+                State::Disabled
+            } else {
+                State::Normal
+            },
+        );
+        let selected = ctx.theme().style(Role::TREE, State::Selected);
+        let hovered = ctx.theme().style(Role::TREE, State::Hovered);
+        let typography = self.typography.clone();
+        let style = match typography.as_ref() {
+            Some(typography) => crate::style::typography_text_style(typography, normal.fg),
+            None => TextStyle::fg(normal.fg),
+        };
+        let line_h = match typography.as_ref() {
+            Some(typography) => ctx.line_height_styled(typography),
+            None => ctx.line_height(&style),
+        };
 
         // 只画可见范围内的行（虚拟化）。
         ctx.push_clip(self.rect);
@@ -683,14 +1034,14 @@ impl Widget for TreeView {
             let Some(r) = self.row_rect(i) else {
                 continue;
             };
-            if r.bottom() < self.rect.y || r.y > self.rect.bottom() {
+            if !self.row_intersects_viewport(i) {
                 continue;
             }
             let (path, depth) = self.visible[i].clone();
             let is_sel = self.selected.as_ref() == Some(&path);
             if is_sel {
                 ctx.fill_rect(r, selected.bg);
-            } else if self.hovered.as_ref() == Some(&path) {
+            } else if !self.disabled && self.hovered.as_ref() == Some(&path) {
                 ctx.fill_rect(r, hovered.bg);
             }
 
@@ -708,7 +1059,7 @@ impl Widget for TreeView {
                 let cy = r.y + r.h * 0.5;
                 let cx = x0 + self.chevron * 0.5;
                 let color = normal.fg;
-                let unit = self.chevron / CHEVRON;
+                let unit = normalize_scale(self.scale);
                 let thickness = unit.max(1.0);
                 for k in 0..5 {
                     let w = (6.0 - k as f32) * unit;
@@ -734,11 +1085,48 @@ impl Widget for TreeView {
                 .map(|it| it.label.clone())
                 .unwrap_or_default();
             let tx = self.text_x(depth);
-            let ty = r.y + (r.h - ctx.line_height(&style)) * 0.5;
+            let ty = r.y + (r.h - line_h) * 0.5;
             let direction = y901_ui::bidi_paragraph_direction(&label);
-            ctx.draw_text_directional(Pos::new(tx, ty), &label, &style, direction);
+            match typography.as_ref() {
+                Some(typography) => {
+                    ctx.draw_text_directional_styled(
+                        Pos::new(tx, ty),
+                        &label,
+                        &style,
+                        typography,
+                        direction,
+                    );
+                }
+                None => {
+                    ctx.draw_text_directional(Pos::new(tx, ty), &label, &style, direction);
+                }
+            }
+        }
+        if let (Some(bar), Some(thumb)) = (self.scrollbar_rect(), self.scrollbar_thumb()) {
+            let (track, thumb_color) = {
+                let theme = ctx.theme();
+                let state = if self.disabled {
+                    State::Disabled
+                } else if self.bar_dragging {
+                    State::Pressed
+                } else {
+                    State::Normal
+                };
+                (
+                    theme.style(Role::SCROLLBAR, State::Disabled).bg,
+                    theme.style(Role::SCROLLBAR, state).bg,
+                )
+            };
+            ctx.fill_rect(bar, track);
+            ctx.fill_rect(thumb, thumb_color);
         }
         ctx.pop_clip();
+        if self.focused && self.focus_visible && !self.disabled {
+            crate::style::paint_focus_ring(ctx, self.rect, 0.0);
+        }
+        if self.disabled {
+            ctx.pop_opacity();
+        }
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -760,10 +1148,14 @@ impl Widget for TreeView {
                     })
                     .unwrap_or_default(),
             )
-            .prop("visible_rows", self.visible.len().to_string());
+            .prop("visible_rows", self.visible.len().to_string())
+            .disabled(self.disabled);
         // 活动后代 = 选中项（与 `a11y_virtual_children` 合成的树项 id 同构）。
         // 无选中时不要生成悬空引用。
-        if let Some(i) = self.selected_index() {
+        if let Some(i) = self
+            .selected_index()
+            .filter(|&index| self.row_intersects_viewport(index))
+        {
             sem = sem.active_descendant(format!("{}#i{}", self.id, i));
         }
         sem
@@ -775,7 +1167,9 @@ mod tests {
     use super::*;
     use y901_render::soft::SoftBackend;
     use y901_render::MyFontEngine;
-    use y901_ui::UiTree;
+    use y901_ui::layout::LayoutCache;
+    use y901_ui::theme::{FocusRing, ThemeTokens};
+    use y901_ui::{Color, TextDirection, Theme, UiTree};
 
     const W: u32 = 240;
     const H: u32 = 200;
@@ -793,6 +1187,148 @@ mod tests {
             "父节点",
             vec![TreeItem::leaf("子项A"), TreeItem::leaf("子项B")],
         )]
+    }
+
+    fn many_rows(children: usize) -> TreeView {
+        let rows = (0..children)
+            .map(|index| TreeItem::leaf(format!("item-{index}")))
+            .collect();
+        TreeView::new("t", vec![TreeItem::branch("root", rows)])
+    }
+
+    struct RecordedFill {
+        rect: Rect,
+        color: Color,
+        opacity: f32,
+    }
+
+    struct RecordedStroke {
+        rect: Rect,
+        color: Color,
+        width: f32,
+        opacity: f32,
+    }
+
+    struct PaintRecorder {
+        theme: Theme,
+        fills: Vec<RecordedFill>,
+        strokes: Vec<RecordedStroke>,
+        texts: Vec<(String, f32)>,
+        opacity_stack: Vec<f32>,
+        opacity_pushes: Vec<f32>,
+        opacity_mismatch: bool,
+        clip_depth: i32,
+        clip_mismatch: bool,
+    }
+
+    impl PaintRecorder {
+        fn new(theme: Theme) -> Self {
+            Self {
+                theme,
+                fills: Vec::new(),
+                strokes: Vec::new(),
+                texts: Vec::new(),
+                opacity_stack: Vec::new(),
+                opacity_pushes: Vec::new(),
+                opacity_mismatch: false,
+                clip_depth: 0,
+                clip_mismatch: false,
+            }
+        }
+
+        fn current_opacity(&self) -> f32 {
+            self.opacity_stack.iter().copied().product()
+        }
+    }
+
+    impl TextMetrics for PaintRecorder {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            20.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+
+        fn theme_tokens(&self) -> ThemeTokens {
+            *self.theme.tokens()
+        }
+    }
+
+    impl RenderCtx for PaintRecorder {
+        fn size(&self) -> Size {
+            Size::new(400.0, 400.0)
+        }
+
+        fn fill_rect(&mut self, rect: Rect, color: Color) {
+            self.fills.push(RecordedFill {
+                rect,
+                color,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn fill_round_rect(&mut self, rect: Rect, color: Color, _radius: f32) {
+            self.fill_rect(rect, color);
+        }
+
+        fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
+            self.strokes.push(RecordedStroke {
+                rect,
+                color,
+                width,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn stroke_round_rect(&mut self, rect: Rect, color: Color, width: f32, _radius: f32) {
+            self.stroke_rect(rect, color, width);
+        }
+
+        fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+            self.texts.push((text.to_string(), self.current_opacity()));
+            text.chars().count() as f32 * 8.0
+        }
+
+        fn draw_text_directional(
+            &mut self,
+            _origin: Pos,
+            text: &str,
+            _style: &TextStyle,
+            _direction: TextDirection,
+        ) -> f32 {
+            self.draw_text(Pos::new(0.0, 0.0), text, _style)
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {
+            self.clip_depth += 1;
+        }
+
+        fn pop_clip(&mut self) {
+            self.clip_depth -= 1;
+            if self.clip_depth < 0 {
+                self.clip_mismatch = true;
+            }
+        }
+
+        fn push_opacity(&mut self, opacity: f32) {
+            self.opacity_stack.push(opacity);
+            self.opacity_pushes.push(opacity);
+        }
+
+        fn pop_opacity(&mut self) {
+            if self.opacity_stack.pop().is_none() {
+                self.opacity_mismatch = true;
+            }
+        }
+
+        fn theme(&self) -> &Theme {
+            &self.theme
+        }
     }
 
     #[test]
@@ -856,8 +1392,6 @@ mod tests {
 
     #[test]
     fn dpi_measure_scales_row_indent_and_chevron_together() {
-        use y901_ui::layout::LayoutCache;
-
         struct Scaled(f32);
         impl TextMetrics for Scaled {
             fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
@@ -879,10 +1413,22 @@ mod tests {
             Constraints::loose(Size::new(400.0, 300.0)),
             &mut cache,
         );
-        t.arrange(Rect::from_size(size), &metrics, &mut cache);
+        assert_eq!(size, Size::new(400.0, 3.0 * ROW_H * 2.0));
+        t.arrange(Rect::new(10.0, 20.0, 400.0, 300.0), &metrics, &mut cache);
+        assert_eq!(t.scale, 2.0);
         assert_eq!(t.row_h, ROW_H * 2.0);
         assert_eq!(t.indent, INDENT * 2.0);
         assert_eq!(t.chevron, CHEVRON * 2.0);
+        assert_eq!(t.text_x(0), 10.0 + CHEVRON * 2.0 + 4.0);
+        assert_eq!(t.text_x(1), 10.0 + INDENT * 2.0 + CHEVRON * 2.0 + 4.0);
+        assert_eq!(t.text_x(1) - t.text_x(0), INDENT * 2.0);
+
+        let row0 = t.row_rect(0).expect("row 0");
+        let row1 = t.row_rect(1).expect("row 1");
+        assert_eq!(row0, Rect::new(10.0, 20.0, 400.0, ROW_H * 2.0));
+        assert_eq!(row1.y, 20.0 + ROW_H * 2.0);
+        assert_eq!(t.row_at(Pos::new(100.0, row1.y + 1.0)), Some(1));
+        assert_eq!(t.row_at(Pos::new(500.0, row1.y + 1.0)), None);
     }
 
     #[test]
@@ -930,7 +1476,7 @@ mod tests {
     }
 
     #[test]
-    fn clicking_a_row_selects_it() {
+    fn programmatic_select_path_only_accepts_visible_paths() {
         let mut t = TreeView::new("t", two_level());
         t.rect = Rect::new(0.0, 0.0, 200.0, 100.0);
         assert!(t.select_path(&[0, 1]), "子项应可选中");
@@ -1221,5 +1767,956 @@ mod tests {
             }
         }
         n
+    }
+
+    #[test]
+    fn disabled_tree_rejects_input_and_preserves_selection_scroll_and_reports_disabled() {
+        let mut tree = many_rows(20)
+            .label("文件树")
+            .select_command(y901_ui::Command::app("tree:selected", y901_ui::Json::Null));
+        tree.rect = Rect::new(0.0, 0.0, 200.0, 96.0);
+        assert!(tree.select_path(&[0, 2]));
+        tree.scroll_offset = ROW_H * 2.0;
+        tree.clamp_scroll();
+        let selected = tree.selected().cloned();
+        let visible_len = tree.visible_len();
+        let scroll = tree.scroll_offset;
+
+        assert!(tree.set_disabled(true));
+        assert!(!tree.set_disabled(true));
+        assert!(tree.is_disabled());
+        assert!(!tree.focusable());
+        assert!(tree.semantics().disabled);
+        assert_eq!(tree.semantics().label, "文件树");
+        assert_eq!(tree.selected(), selected.as_ref());
+        assert_eq!(tree.visible_len(), visible_len);
+        assert_eq!(tree.scroll_offset, scroll);
+
+        let row = tree
+            .row_rect(tree.visible_range().start)
+            .expect("visible row");
+        let pos = Pos::new(row.x + 60.0, row.y + row.h * 0.5);
+        assert_eq!(tree.cursor_at(pos), y901_ui::Cursor::Default);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 96.0));
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::MouseDown {
+                    pos,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::Key {
+                    key: Key::Down,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::Wheel {
+                    delta: -1.0,
+                    pos,
+                    mods: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(tree.selected(), selected.as_ref());
+        assert_eq!(tree.scroll_offset, scroll);
+        assert!(ctx.commands.is_empty());
+
+        let nodes = tree.a11y_virtual_children();
+        assert!(!nodes.is_empty());
+        assert!(nodes.iter().all(|node| node.semantics.disabled));
+        assert!(nodes.iter().all(|node| node.semantics.actions.is_empty()));
+        let first_id = nodes[0].id.clone();
+        assert!(tree
+            .a11y_virtual_event(
+                &first_id,
+                &UiEvent::Action {
+                    name: "click".to_string(),
+                    args: y901_ui::Json::obj(),
+                }
+            )
+            .is_none());
+
+        assert!(tree.set_disabled(false));
+        assert!(!tree.is_disabled());
+        assert!(tree.focusable());
+        assert_eq!(tree.cursor_at(pos), y901_ui::Cursor::Pointer);
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::Key {
+                    key: Key::Down,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_ne!(tree.selected(), selected.as_ref());
+        assert_eq!(ctx.commands.len(), 1);
+    }
+
+    #[test]
+    fn disabled_tree_render_applies_opacity_and_suppresses_hover() {
+        let mut tokens = ThemeTokens::DEFAULT;
+        tokens.disabled_opacity = 0.6;
+        let theme = Theme::DARK.with_tokens(tokens);
+        let mut tree = TreeView::new("t", two_level());
+        tree.rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+        assert!(tree.select_path(&[0, 1]));
+        assert!(tree.set_disabled(true));
+        // Even a stale hover path must not paint while disabled.
+        tree.hovered = Some(vec![0]);
+
+        let mut recorder = PaintRecorder::new(theme);
+        tree.render(&mut recorder);
+        assert_eq!(recorder.opacity_pushes, vec![0.6]);
+        assert!(recorder.opacity_stack.is_empty());
+        assert!(!recorder.opacity_mismatch);
+        assert_eq!(recorder.clip_depth, 0);
+        assert!(!recorder.clip_mismatch);
+        assert!(!recorder.texts.is_empty());
+        assert!(recorder
+            .texts
+            .iter()
+            .all(|(_, opacity)| (*opacity - 0.6).abs() < 0.001));
+
+        let selected_bg = theme.style(Role::TREE, State::Selected).bg;
+        let hover_bg = theme.style(Role::TREE, State::Hovered).bg;
+        assert_ne!(selected_bg, hover_bg);
+        assert!(recorder
+            .fills
+            .iter()
+            .any(|fill| fill.color == selected_bg && (fill.opacity - 0.6).abs() < 0.001));
+        assert!(
+            recorder.fills.iter().all(|fill| fill.color != hover_bg),
+            "禁用态不得绘制悬停底色"
+        );
+    }
+
+    #[test]
+    fn tree_focus_ring_follows_focus_source_and_suppresses_pointer_focus() {
+        let ring_color = Color::rgba(1.0, 0.25, 0.1, 1.0);
+        let mut tokens = ThemeTokens::DEFAULT;
+        tokens.focus_ring = FocusRing {
+            width: 4.0,
+            offset: 3.0,
+            color: ring_color,
+        };
+        let theme = Theme::DARK.with_tokens(tokens);
+        let mut tree = TreeView::new("t", two_level());
+        tree.rect = Rect::new(10.0, 20.0, 200.0, 100.0);
+
+        let mut pointer_ctx = EventCtx::new(None, Size::new(400.0, 400.0));
+        pointer_ctx.focus_visible = false;
+        assert_eq!(
+            tree.event(&mut pointer_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert!(tree.focused);
+        assert!(!tree.focus_visible);
+        let mut pointer_recorder = PaintRecorder::new(theme);
+        tree.render(&mut pointer_recorder);
+        assert!(pointer_recorder.strokes.is_empty());
+
+        let mut keyboard_ctx = EventCtx::new(None, Size::new(400.0, 400.0));
+        keyboard_ctx.focus_visible = true;
+        assert_eq!(
+            tree.event(&mut keyboard_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw,
+            "同一控件仅焦点可见性变化时必须重绘"
+        );
+        assert!(tree.focused);
+        assert!(tree.focus_visible);
+        let mut keyboard_recorder = PaintRecorder::new(theme);
+        tree.render(&mut keyboard_recorder);
+        assert_eq!(keyboard_recorder.strokes.len(), 1);
+        let stroke = &keyboard_recorder.strokes[0];
+        assert_eq!(stroke.rect, Rect::new(13.0, 23.0, 194.0, 94.0));
+        assert_eq!(stroke.color, ring_color);
+        assert_eq!(stroke.width, 4.0);
+        assert_eq!(stroke.opacity, 1.0);
+
+        let mut blur_ctx = EventCtx::new(None, Size::new(400.0, 400.0));
+        assert_eq!(
+            tree.event(&mut blur_ctx, &UiEvent::Focus(false)),
+            EventResult::Redraw
+        );
+        assert!(!tree.focused);
+        assert!(!tree.focus_visible);
+        let mut blur_recorder = PaintRecorder::new(theme);
+        tree.render(&mut blur_recorder);
+        assert!(blur_recorder.strokes.is_empty());
+    }
+
+    #[test]
+    fn non_finite_or_nonpositive_metric_scale_falls_back_to_one() {
+        struct Scaled(f32);
+        impl TextMetrics for Scaled {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 8.0 * self.0, 16.0 * self.0)
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0 * self.0
+            }
+
+            fn scale(&self) -> f32 {
+                self.0
+            }
+        }
+
+        for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut tree = two_level_tree();
+            let mut cache = LayoutCache::new();
+            let metrics = Scaled(invalid);
+            let size = tree.measure(
+                &metrics,
+                Constraints::loose(Size::new(400.0, 300.0)),
+                &mut cache,
+            );
+            tree.arrange(Rect::from_size(size), &metrics, &mut cache);
+            assert_eq!(tree.scale, 1.0, "非法 scale={invalid} 必须回退到 1.0");
+            assert_eq!(tree.row_h, ROW_H);
+            assert_eq!(tree.indent, INDENT);
+            assert_eq!(tree.chevron, CHEVRON);
+            assert_eq!(tree.text_x(1) - tree.text_x(0), INDENT);
+            assert_eq!(tree.row_at(Pos::new(10.0, ROW_H + 1.0)), Some(1));
+        }
+    }
+
+    #[test]
+    fn tree_geometry_and_render_consume_theme_tokens() {
+        let mut tokens = ThemeTokens::DEFAULT;
+        tokens.spacing.lg = 20.0;
+        tokens.control.icon_size = 12.0;
+        tokens.spacing.xl = 40.0;
+        let theme = Theme::DARK.with_tokens(tokens);
+        let metrics = PaintRecorder::new(theme);
+        let mut tree = many_rows(20);
+        let mut cache = LayoutCache::new();
+        let measured = tree.measure(
+            &metrics,
+            Constraints::loose(Size::new(200.0, 80.0)),
+            &mut cache,
+        );
+        assert_eq!(measured, Size::new(200.0, 80.0));
+        tree.arrange(Rect::new(0.0, 0.0, 200.0, 80.0), &metrics, &mut cache);
+
+        assert_eq!(tree.indent, tokens.spacing.lg);
+        assert_eq!(tree.chevron, tokens.control.icon_size);
+        assert_eq!(tree.text_x(1) - tree.text_x(0), tokens.spacing.lg);
+        let thumb = tree.scrollbar_thumb().expect("overflowing tree thumb");
+        assert_eq!(thumb.h, tokens.spacing.xl);
+
+        let mut recorder = PaintRecorder::new(theme);
+        tree.render(&mut recorder);
+        assert!(
+            recorder
+                .fills
+                .iter()
+                .any(|fill| fill.rect == Rect::new(3.0, 9.0, 6.0, 1.0)),
+            "chevron 图元必须按真实 scale 绘制，不能除以默认常量"
+        );
+    }
+
+    fn two_level_tree() -> TreeView {
+        TreeView::new("t", two_level())
+    }
+
+    #[test]
+    fn right_and_middle_mouse_down_do_not_select_or_toggle_tree() {
+        let mut tree = two_level_tree();
+        tree.rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        for button in [y901_ui::MouseButton::Right, y901_ui::MouseButton::Middle] {
+            assert_eq!(
+                tree.event(
+                    &mut ctx,
+                    &UiEvent::MouseDown {
+                        pos: Pos::new(80.0, 2.0 * ROW_H + 4.0),
+                        button,
+                        modifiers: Modifiers::default(),
+                    }
+                ),
+                EventResult::Ignored
+            );
+            assert!(tree.selected().is_none());
+            assert_eq!(tree.visible_len(), 3);
+            assert!(ctx.commands.is_empty());
+        }
+    }
+
+    #[test]
+    fn mouse_down_on_chevron_relayouts_once_without_select_command() {
+        let mut tree = two_level_tree()
+            .select_command(y901_ui::Command::app("tree:selected", y901_ui::Json::Null));
+        tree.rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(4.0, ROW_H * 0.5),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Relayout
+        );
+        assert_eq!(tree.visible_len(), 1);
+        assert!(tree.selected().is_none());
+        assert!(ctx.commands.is_empty());
+        assert_eq!(ctx.focus_request.as_deref(), Some("t"));
+
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(4.0, ROW_H * 0.5),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Relayout
+        );
+        assert_eq!(tree.visible_len(), 3);
+        assert!(tree.selected().is_none());
+        assert!(ctx.commands.is_empty());
+
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(CHEVRON + 4.0, ROW_H * 0.5),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(tree.selected(), Some(&vec![0]));
+        assert_path_command(&ctx, &[0]);
+    }
+
+    #[test]
+    fn ui_tree_mouse_leave_clears_tree_hover_and_redraws() {
+        let mut soft = soft();
+        let mut tree = UiTree::new(Box::new(TreeView::new("t", two_level())));
+        tree.layout(Size::new(W as f32, H as f32), &soft);
+        let (node_rect, pos) = {
+            let node = tree.node_as_mut::<TreeView>("t").expect("tree view");
+            let row = node.row_rect(0).expect("row 0");
+            (node.rect(), Pos::new(row.x + 40.0, row.y + row.h * 0.5))
+        };
+        tree.render(&mut soft);
+        assert!(tree.dirty().is_empty(), "首帧渲染后应清空脏区");
+
+        let first = tree.dispatch(&UiEvent::MouseMove { pos });
+        assert!(first.is_handled());
+        assert_eq!(
+            tree.node_as_mut::<TreeView>("t")
+                .expect("tree view")
+                .hovered
+                .as_deref(),
+            Some(&[0usize][..])
+        );
+        tree.render(&mut soft);
+        assert!(tree.dirty().is_empty());
+
+        // 指针移出命中区域时，UiTree 会沿 hover 路径向树派发 MouseLeave；
+        // 树清除悬停并返回 Redraw，树级脏区必须重新覆盖原悬停控件。
+        let exit = tree.dispatch(&UiEvent::MouseMove {
+            pos: Pos::new(W as f32 + 32.0, H as f32 + 32.0),
+        });
+        assert_eq!(exit, EventResult::Ignored);
+        assert!(
+            tree.dirty().intersects(node_rect),
+            "MouseLeave 清除悬停后必须把树标脏以触发重绘"
+        );
+        assert!(tree
+            .node_as_mut::<TreeView>("t")
+            .expect("tree view")
+            .hovered
+            .is_none());
+        tree.render(&mut soft);
+        assert!(tree.dirty().is_empty());
+        assert_eq!(
+            tree.dispatch(&UiEvent::MouseMove {
+                pos: Pos::new(W as f32 + 32.0, H as f32 + 32.0),
+            }),
+            EventResult::Ignored
+        );
+        assert!(tree.dirty().is_empty(), "无悬停状态时重复移出不得重复标脏");
+    }
+
+    #[test]
+    fn a11y_virtual_children_and_active_descendant_only_include_intersecting_rows() {
+        let mut tree = many_rows(20);
+        tree.rect = Rect::new(0.0, 0.0, 200.0, 3.0 * ROW_H);
+        tree.scroll_offset = 2.0 * ROW_H;
+        assert!(tree.select_path(&[0, 3]));
+        assert_eq!(tree.visible_range(), 2..5);
+
+        let children = tree.a11y_virtual_children();
+        let ids: Vec<_> = children.iter().map(|node| node.id.as_str()).collect();
+        assert_eq!(ids, vec!["t#i2", "t#i3", "t#i4"]);
+        assert_eq!(tree.semantics().active_descendant.as_deref(), Some("t#i4"));
+        assert_eq!(tree.a11y_virtual_parent("t#i4").as_deref(), Some("t"));
+        assert!(tree.a11y_virtual_parent("t#i1").is_none());
+        let action = tree
+            .a11y_virtual_event(
+                "t#i4",
+                &UiEvent::Action {
+                    name: "click".to_string(),
+                    args: y901_ui::Json::obj(),
+                },
+            )
+            .expect("visible virtual item action");
+        let UiEvent::Action { name, args } = action else {
+            panic!("预期 select_index 动作");
+        };
+        assert_eq!(name, "select_index");
+        assert_eq!(
+            args.get("index").and_then(|value| value.as_f64()),
+            Some(4.0)
+        );
+
+        tree.scroll_offset = 10.0 * ROW_H;
+        assert_eq!(tree.visible_range(), 10..13);
+        let children = tree.a11y_virtual_children();
+        let ids: Vec<_> = children.iter().map(|node| node.id.as_str()).collect();
+        assert_eq!(ids, vec!["t#i10", "t#i11", "t#i12"]);
+        assert!(
+            tree.semantics().active_descendant.is_none(),
+            "选中行滚出视口后不得暴露悬空 active_descendant"
+        );
+        assert!(tree.a11y_virtual_parent("t#i4").is_none());
+        assert!(tree
+            .a11y_virtual_event(
+                "t#i4",
+                &UiEvent::Action {
+                    name: "click".to_string(),
+                    args: y901_ui::Json::obj(),
+                },
+            )
+            .is_none());
+        assert!(tree
+            .a11y_virtual_event(
+                "t#i10",
+                &UiEvent::Action {
+                    name: "click".to_string(),
+                    args: y901_ui::Json::obj(),
+                },
+            )
+            .is_some());
+    }
+
+    #[test]
+    fn tree_scrollbar_renders_drags_with_capture_and_cancels_on_capture_loss() {
+        let mut tree = many_rows(20);
+        tree.rect = Rect::new(0.0, 0.0, 200.0, 96.0);
+        tree.clamp_scroll();
+        let bar = tree
+            .scrollbar_rect()
+            .expect("overflowing tree has scrollbar");
+        assert_eq!(bar, Rect::new(194.0, 0.0, 6.0, 96.0));
+        let thumb = tree.scrollbar_thumb().expect("scrollbar thumb");
+        assert_eq!(thumb, Rect::new(196.0, 0.0, 2.0, 24.0));
+
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 96.0));
+        let bar_x = bar.x + bar.w * 0.5;
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(bar_x, bar.bottom() - 1.0),
+                    button: y901_ui::MouseButton::Right,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(!tree.bar_dragging);
+        assert!(ctx.pointer_capture.is_none());
+        assert_eq!(tree.scroll_offset, 0.0);
+
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(bar_x, bar.bottom() - 1.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(tree.bar_dragging);
+        assert_eq!(
+            ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture("t".to_string()))
+        );
+        assert!((tree.scroll_offset - tree.max_offset()).abs() < 0.01);
+        let thumb_end = tree.scrollbar_thumb().expect("thumb at bottom");
+        assert!((thumb_end.bottom() - bar.bottom()).abs() < 0.01);
+
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(bar_x, bar.y + bar.h * 0.5),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!((tree.scroll_offset - tree.max_offset() * 0.5).abs() < 0.01);
+        assert_eq!(
+            tree.event(&mut ctx, &UiEvent::MouseLeave),
+            EventResult::Handled,
+            "拖拽捕获期间离开控件不能中断拖动"
+        );
+        assert!(tree.bar_dragging);
+
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(bar_x, 20.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(!tree.bar_dragging);
+        assert_eq!(ctx.pointer_capture, Some(y901_ui::PointerCapture::Release));
+
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(bar_x, bar.y + 10.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(tree.bar_dragging);
+        tree.pointer_capture_lost();
+        assert!(!tree.bar_dragging);
+        assert_eq!(tree.bar_grab, 0.0);
+
+        tree.scroll_offset = 0.0;
+        let theme = Theme::DARK;
+        let mut recorder = PaintRecorder::new(theme);
+        tree.render(&mut recorder);
+        let track_color = theme.style(Role::SCROLLBAR, State::Disabled).bg;
+        let thumb_color = theme.style(Role::SCROLLBAR, State::Normal).bg;
+        let track = recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect == bar)
+            .expect("rendered scrollbar track");
+        assert_eq!(track.color, track_color);
+        let thumb_rect = tree.scrollbar_thumb().expect("thumb");
+        let thumb_fill = recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect == thumb_rect)
+            .expect("rendered scrollbar thumb");
+        assert_eq!(thumb_fill.color, thumb_color);
+        assert_eq!(recorder.clip_depth, 0);
+        assert!(!recorder.clip_mismatch);
+    }
+
+    #[test]
+    fn tree_scrollbar_non_left_release_does_not_end_drag() {
+        let mut tree = many_rows(20);
+        tree.rect = Rect::new(0.0, 0.0, 200.0, 96.0);
+        tree.clamp_scroll();
+        let bar = tree
+            .scrollbar_rect()
+            .expect("overflowing tree has scrollbar");
+        let bar_x = bar.x + bar.w * 0.5;
+
+        let mut down_ctx = EventCtx::new(None, Size::new(200.0, 96.0));
+        assert_eq!(
+            tree.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(bar_x, bar.bottom() - 1.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(tree.bar_dragging);
+        assert_eq!(
+            down_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture("t".to_string()))
+        );
+
+        let mut right_ctx = EventCtx::new(None, Size::new(200.0, 96.0));
+        assert_eq!(
+            tree.event(
+                &mut right_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(bar_x, 20.0),
+                    button: y901_ui::MouseButton::Right,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(tree.bar_dragging, "非左键抬起不得结束滚动条拖拽");
+        assert!(right_ctx.pointer_capture.is_none());
+
+        let mut up_ctx = EventCtx::new(None, Size::new(200.0, 96.0));
+        assert_eq!(
+            tree.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(bar_x, 20.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(!tree.bar_dragging);
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+    }
+
+    #[test]
+    fn tree_scrollbar_geometry_clamps_short_track_and_hover_does_not_bleed() {
+        let mut tree = many_rows(20);
+        tree.rect = Rect::new(0.0, 0.0, 200.0, 20.0);
+        tree.apply_scale(2.0, ThemeTokens::DEFAULT);
+        let bar = tree.scrollbar_rect().expect("short overflow track");
+        assert_eq!(bar, Rect::new(188.0, 0.0, 12.0, 20.0));
+        let thumb = tree.scrollbar_thumb().expect("clamped thumb");
+        assert!(
+            thumb.y >= bar.y - 0.01 && thumb.bottom() <= bar.bottom() + 0.01,
+            "短轨道上的滑块不得越界：{thumb:?} / {bar:?}"
+        );
+
+        let mut tree = two_level_tree();
+        tree.rect = Rect::new(0.0, 0.0, 200.0, 200.0);
+        assert!(tree.scrollbar_rect().is_none(), "内容未溢出时不显示滚动条");
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 200.0));
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(40.0, ROW_H * 0.5),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(tree.hovered.is_some());
+
+        let mut tree = many_rows(20);
+        tree.rect = Rect::new(0.0, 0.0, 200.0, 96.0);
+        let bar = tree.scrollbar_rect().expect("bar");
+        let row_pos = Pos::new(40.0, ROW_H * 0.5);
+        let bar_pos = Pos::new(bar.x + bar.w * 0.5, ROW_H * 0.5);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 96.0));
+        assert_eq!(
+            tree.event(&mut ctx, &UiEvent::MouseMove { pos: row_pos }),
+            EventResult::Redraw
+        );
+        assert!(tree.hovered.is_some());
+        assert_eq!(
+            tree.event(&mut ctx, &UiEvent::MouseMove { pos: bar_pos }),
+            EventResult::Redraw
+        );
+        assert!(
+            tree.hovered.is_none(),
+            "指针移到滚动条上时不得高亮其下方的行"
+        );
+        assert_eq!(tree.cursor_at(bar_pos), y901_ui::Cursor::Pointer);
+        assert_eq!(
+            tree.cursor_at(Pos::new(250.0, 4.0)),
+            y901_ui::Cursor::Default
+        );
+    }
+
+    #[test]
+    fn wheel_scrolls_within_bounds_and_releases_at_edges() {
+        let mut tree = many_rows(20);
+        tree.rect = Rect::new(0.0, 0.0, 200.0, 96.0);
+        let pos = Pos::new(20.0, 20.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 96.0));
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::Wheel {
+                    delta: -120.0,
+                    pos,
+                    mods: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            tree.scroll_offset,
+            ROW_H * 3.0,
+            "一格 120 单位滚轮应滚动 3 行"
+        );
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::Wheel {
+                    delta: 120.0,
+                    pos,
+                    mods: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(tree.scroll_offset, 0.0);
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::Wheel {
+                    delta: 120.0,
+                    pos,
+                    mods: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::Wheel {
+                    delta: -1000.0,
+                    pos,
+                    mods: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(tree.scroll_offset, tree.max_offset());
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::Wheel {
+                    delta: -120.0,
+                    pos,
+                    mods: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+    }
+
+    #[test]
+    fn wheel_supports_fractional_deltas_without_overscrolling() {
+        let mut tree = many_rows(20);
+        tree.rect = Rect::new(0.0, 0.0, 200.0, 96.0);
+        let pos = Pos::new(20.0, 20.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 96.0));
+
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::Wheel {
+                    delta: -30.0,
+                    pos,
+                    mods: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(tree.scroll_offset, 18.0);
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::Wheel {
+                    delta: -40.0,
+                    pos,
+                    mods: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(tree.scroll_offset, 42.0);
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::Wheel {
+                    delta: 120.0,
+                    pos,
+                    mods: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(tree.scroll_offset, 0.0);
+    }
+
+    #[test]
+    fn typography_tree_view_uses_styled_measure_and_render_hooks() {
+        use crate::typography_test_support::{probe_typography, StyledProbe, STYLED_HEIGHT};
+
+        let typography = probe_typography();
+        let mut tree = TreeView::new("styled.tree", two_level()).typography(typography.clone());
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = tree.measure(
+            &probe,
+            Constraints::loose(Size::new(W as f32, H as f32)),
+            &mut cache,
+        );
+        assert_eq!(
+            tree.row_h, ROW_H,
+            "styled 行高 20 + 4px 余量不超过既有 24px 行高"
+        );
+        assert_eq!(size.h, 3.0 * ROW_H);
+        assert_eq!(tree.ink_overflow(&probe), Some(6.0));
+        tree.arrange(Rect::new(0.0, 0.0, W as f32, size.h), &probe, &mut cache);
+
+        let mut render_probe = StyledProbe::default();
+        tree.render(&mut render_probe);
+        assert_eq!(render_probe.legacy_draws.get(), 0);
+        let calls = render_probe.styled_calls.borrow();
+        let texts: Vec<&str> = calls.iter().map(|call| call.text.as_str()).collect();
+        assert_eq!(texts, vec!["父节点", "子项A", "子项B"]);
+        let expected_y = |row: usize| row as f32 * ROW_H + (ROW_H - STYLED_HEIGHT) * 0.5;
+        let expected_x = [tree.text_x(0), tree.text_x(1), tree.text_x(1)];
+        for (row, call) in calls.iter().enumerate() {
+            assert_eq!(call.typography, typography);
+            assert_eq!(call.style.size, Some(18.0));
+            assert!(call.style.italic);
+            assert!(!call.style.bold);
+            assert!(
+                (call.origin.x - expected_x[row]).abs() < 1e-4,
+                "row {row} x"
+            );
+            assert!(
+                (call.origin.y - expected_y(row)).abs() < 1e-4,
+                "row {row} y"
+            );
+        }
+    }
+
+    #[test]
+    fn render_only_metrics_changes_reflow_tree_rows_without_rearrange() {
+        use crate::typography_test_support::{probe_typography, ReflowProbe};
+        use y901_ui::theme::SpacingTokens;
+        use y901_ui::FontGeneration;
+
+        let tokens = ThemeTokens {
+            spacing: SpacingTokens {
+                lg: 24.0,
+                ..SpacingTokens::DEFAULT
+            },
+            ..ThemeTokens::DEFAULT
+        };
+        let mut tree = TreeView::new("reflow.tree", two_level()).typography(probe_typography());
+        let base = ReflowProbe::new(1.0, FontGeneration::legacy(1), 20.0);
+        let mut cache = LayoutCache::new();
+        let size = tree.measure(
+            &base,
+            Constraints::loose(Size::new(280.0, 180.0)),
+            &mut cache,
+        );
+        assert_eq!(tree.row_h, ROW_H);
+        assert_eq!(size.h, 3.0 * ROW_H);
+        tree.arrange(Rect::new(10.0, 20.0, 280.0, 180.0), &base, &mut cache);
+
+        let generation = FontGeneration::legacy(2);
+        let mut scaled = ReflowProbe::new(2.0, generation, 50.0).with_tokens(tokens);
+        tree.render(&mut scaled);
+
+        assert_eq!(tree.scale, 2.0);
+        assert_eq!(tree.layout_generation, Some(generation));
+        assert_eq!(tree.tokens, tokens);
+        assert_eq!(tree.indent, 48.0);
+        assert_eq!(tree.chevron, 32.0);
+        assert_eq!(tree.row_h, 58.0);
+        assert_eq!(tree.row_rect(1), Some(Rect::new(10.0, 78.0, 280.0, 58.0)));
+        assert_eq!(tree.row_rect(2), Some(Rect::new(10.0, 136.0, 280.0, 58.0)));
+        assert_eq!(tree.visible_range(), 0..3);
+        assert!(scaled.clips_balanced());
+        let texts: Vec<_> = scaled
+            .draws
+            .iter()
+            .map(|call| (call.text.as_str(), call.origin))
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                ("父节点", Pos::new(46.0, 24.0)),
+                ("子项A", Pos::new(94.0, 82.0)),
+                ("子项B", Pos::new(94.0, 140.0)),
+            ]
+        );
+        assert!(scaled.draws.iter().all(|call| call.typography.is_some()));
+
+        let generation = FontGeneration::legacy(3);
+        let mut taller = ReflowProbe::new(2.0, generation, 64.0).with_tokens(tokens);
+        tree.render(&mut taller);
+
+        assert_eq!(tree.layout_generation, Some(generation));
+        assert_eq!(tree.scale, 2.0);
+        assert_eq!(tree.row_h, 72.0);
+        assert_eq!(tree.row_rect(1), Some(Rect::new(10.0, 92.0, 280.0, 72.0)));
+        assert_eq!(tree.row_rect(2), Some(Rect::new(10.0, 164.0, 280.0, 72.0)));
+        let texts: Vec<_> = taller
+            .draws
+            .iter()
+            .map(|call| (call.text.as_str(), call.origin))
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                ("父节点", Pos::new(46.0, 24.0)),
+                ("子项A", Pos::new(94.0, 96.0)),
+                ("子项B", Pos::new(94.0, 168.0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_tree_view_without_typography_never_uses_styled_hooks() {
+        use crate::typography_test_support::StyledProbe;
+
+        let mut tree = TreeView::new("legacy.tree", two_level());
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = tree.measure(
+            &probe,
+            Constraints::loose(Size::new(W as f32, H as f32)),
+            &mut cache,
+        );
+        assert_eq!(tree.row_h, ROW_H);
+        assert_eq!(tree.ink_overflow(&probe), None);
+        assert_eq!(probe.measure_styled_calls.get(), 0);
+        assert_eq!(probe.line_height_styled_calls.get(), 0);
+        tree.arrange(Rect::new(0.0, 0.0, W as f32, size.h), &probe, &mut cache);
+        let mut render_probe = StyledProbe::default();
+        tree.render(&mut render_probe);
+        assert!(render_probe.styled_calls.borrow().is_empty());
+        assert_eq!(render_probe.legacy_draws.get(), 3);
     }
 }

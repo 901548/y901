@@ -15,12 +15,16 @@ use y901_ui::image::{ImageStyle, TextureId};
 use y901_ui::theme::Theme;
 use y901_ui::{
     Color, FontGeneration, FontMetrics, Pos, Rect, RenderCtx, ShapedLineLayout, ShapedLineMetrics,
-    Size, TextDirection, TextMetrics, TextRun, TextStyle,
+    Size, TextDirection, TextLayoutReportLookup, TextMetrics, TextRun, TextStyle, TypographyStyle,
 };
 
+#[cfg(feature = "shaping")]
+use crate::backend_font::FontSelectionRequest;
 use crate::font::{glyph_top, strike_through_y, DirtyRect, FontEngine};
 use crate::render_state::RenderState;
-use crate::soft::SoftBackend;
+#[cfg(feature = "shaping")]
+use crate::soft::typography_font_request;
+use crate::soft::{styled_legacy_render_style, SoftBackend};
 
 /// WebGL2 / GLES3 共用的实例化场景顶点着色器。
 ///
@@ -42,6 +46,8 @@ out vec4 v_gradient;
 out vec4 v_params;
 out vec2 v_local;
 out vec2 v_size;
+out vec2 v_shape_local;
+out vec2 v_shape_size;
 out float v_solid;
 
 const vec2 kCorners[6] = vec2[6](
@@ -67,7 +73,17 @@ void main() {
     v_params = a_params;
     v_local = corner;
     v_size = a_pos_size.zw;
-    v_solid = (a_uv.x == a_uv.z && a_uv.y == a_uv.w) ? 1.0 : 0.0;
+    // 圆角图元把原始形状相对裁剪四边形的偏移与完整尺寸放在 a_uv。
+    // SDF 必须使用完整形状坐标，不能把裁剪后的四边形重新当作形状本体，
+    // 否则沿裁剪边会出现本不存在的圆角。
+    bool shadow = a_gradient.z > 1.5 && a_gradient.z < 2.5;
+    bool inner_shadow = a_gradient.z > 4.5 && a_gradient.z < 5.5;
+    bool rounded = a_params.x > 0.0 || a_params.z > 0.0 || shadow || inner_shadow;
+    v_shape_local = rounded
+        ? corner * a_pos_size.zw + a_uv.xy
+        : corner * a_pos_size.zw;
+    v_shape_size = rounded ? a_uv.zw : a_pos_size.zw;
+    v_solid = (rounded || (a_uv.x == a_uv.z && a_uv.y == a_uv.w)) ? 1.0 : 0.0;
     gl_Position = vec4(ndc, 0.0, 1.0);
 }
 "#;
@@ -90,15 +106,25 @@ in vec4 v_gradient;
 in vec4 v_params;
 in vec2 v_local;
 in vec2 v_size;
+in vec2 v_shape_local;
+in vec2 v_shape_size;
 in float v_solid;
 
 out vec4 out_color;
 
 void main() {
+    // mode 2 = composite a premultiplied offscreen layer. The source already
+    // carries premultiplied RGB, so group opacity scales all four channels once.
+    if (u_image_mode == 2) {
+        out_color = texture(u_image, v_uv) * v_params.w;
+        return;
+    }
     float sdf_cov = 1.0;
-    if (v_params.x > 0.0 || v_params.z > 0.0) {
-        vec2 half_size = v_size * 0.5;
-        vec2 p = v_local * v_size - half_size;
+    if (v_params.x > 0.0 || v_params.z > 0.0 ||
+        (v_gradient.z > 1.5 && v_gradient.z < 2.5) ||
+        (v_gradient.z > 4.5 && v_gradient.z < 5.5)) {
+        vec2 half_size = v_shape_size * 0.5;
+        vec2 p = v_shape_local - half_size;
         float r = clamp(v_params.x, 0.0, min(half_size.x, half_size.y));
         vec2 q = abs(p) - half_size + r;
         float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
@@ -106,6 +132,12 @@ void main() {
         if (v_params.z > 0.0) {
             float w = v_params.z;
             sdf_cov = clamp(0.5 - (abs(d) - w * 0.5) / soft, 0.0, 1.0);
+        } else if (v_gradient.z > 4.5 && v_gradient.z < 5.5) {
+            float inside_cov = clamp(0.5 - d, 0.0, 1.0);
+            vec2 ps = v_shape_local - v_gradient.xy - half_size;
+            vec2 qs = abs(ps) - half_size + r;
+            float sd = min(max(qs.x, qs.y), 0.0) + length(max(qs, 0.0)) - r;
+            sdf_cov = inside_cov * clamp(0.5 + sd / soft, 0.0, 1.0);
         } else {
             sdf_cov = clamp(0.5 - d / soft, 0.0, 1.0);
         }
@@ -120,9 +152,28 @@ void main() {
         out_color = vec4(v_color.rgb * tex.rgb * a, a) * v_params.w;
         return;
     }
-    if (v_gradient.z > 0.5) {
+    if (v_gradient.z > 0.5 && v_gradient.z < 1.5) {
         vec2 px = v_local * v_size;
         float t = clamp(dot(px, v_gradient.xy) + v_gradient.w, 0.0, 1.0);
+        vec4 c = mix(v_color, v_color_end, t);
+        out_color = vec4(c.rgb * c.a, c.a) * sdf_cov * v_params.w;
+        return;
+    }
+    if (v_gradient.z > 2.5 && v_gradient.z < 3.5) {
+        vec2 px = v_local * v_size;
+        float radius = max(v_gradient.w, 0.000001);
+        float t = clamp(length(px - v_gradient.xy) / radius, 0.0, 1.0);
+        vec4 c = mix(v_color, v_color_end, t);
+        out_color = vec4(c.rgb * c.a, c.a) * sdf_cov * v_params.w;
+        return;
+    }
+    if (v_gradient.z > 3.5 && v_gradient.z < 4.5) {
+        vec2 px = v_local * v_size;
+        vec2 d = px - v_gradient.xy;
+        float t = 0.0;
+        if (dot(d, d) > 1e-12) {
+            t = fract((atan(d.y, d.x) - v_gradient.w) / 6.283185307179586);
+        }
         vec4 c = mix(v_color, v_color_end, t);
         out_color = vec4(c.rgb * c.a, c.a) * sdf_cov * v_params.w;
         return;
@@ -150,14 +201,24 @@ pub struct GpuInstance {
     /// 像素尺寸。
     pub size: [f32; 2],
     /// 图集 UV 矩形 `[u0, v0, u1, v1]`；`xy == zw` 表示纯色/渐变。
+    ///
+    /// 对圆角/阴影图元，本字段私有约定为
+    /// `[quad_left - shape_left, quad_top - shape_top, shape_width, shape_height]`，
+    /// 使裁剪只缩小绘制四边形，不改变 SDF 所描述的原形状。
     pub uv_rect: [f32; 4],
     /// 主色（渐变起点、字形颜色）。
     pub color: [f32; 4],
     /// 渐变终点色。
     pub color_end: [f32; 4],
-    /// `(dir.x, dir.y, mode, offset)`；mode=1 表示线性渐变。
+    /// `(a, b, mode, c)`：mode=0 纯色/字形；mode=1 线性渐变
+    /// `(gx, gy, 1, bias)`；mode=2 线性衰减外阴影；mode=3 径向渐变
+    /// `(center_x_local, center_y_local, 3, radius)`；mode=4 锥形渐变
+    /// `(center_x_local, center_y_local, 4, start_angle)`；mode=5 线性衰减内阴影
+    /// `(offset_x, offset_y, 5, 0)`，偏移以原形状局部设备像素为单位。局部坐标
+    /// 以可见裁剪四边形左上角为原点，使裁剪不改变原有渐变相位或 SDF 基准。
     pub gradient: [f32; 4],
-    /// `(radius, softness, stroke_width, opacity)`。
+    /// `(radius, softness, stroke_width, opacity)`；外/内阴影使用
+    /// `stroke_width=0` 且 `softness=max(2*blur, 1)`。
     pub params: [f32; 4],
 }
 
@@ -196,8 +257,22 @@ impl GpuInstance {
 
     /// 圆角矩形实例。
     pub fn round_rect(pos: [f32; 2], size: [f32; 2], color: [f32; 4], radius: f32) -> Self {
-        let r = radius.clamp(0.0, size[0].min(size[1]) * 0.5);
-        let mut inst = Self::solid(pos, size, [0.0; 4], color);
+        Self::round_rect_with_bounds(pos, size, pos, size, color, radius)
+    }
+
+    /// 圆角填充：`pos/size` 是裁剪后的可见四边形，`shape_pos/shape_size`
+    /// 是 SDF 的原始形状边界。
+    fn round_rect_with_bounds(
+        pos: [f32; 2],
+        size: [f32; 2],
+        shape_pos: [f32; 2],
+        shape_size: [f32; 2],
+        color: [f32; 4],
+        radius: f32,
+    ) -> Self {
+        let r = radius.clamp(0.0, shape_size[0].min(shape_size[1]) * 0.5);
+        let uv = shape_metadata(pos, shape_pos, shape_size, r > 0.0);
+        let mut inst = Self::solid(pos, size, uv, color);
         inst.params = [r, 1.0, 0.0, 1.0];
         inst
     }
@@ -211,8 +286,25 @@ impl GpuInstance {
         dir: [f32; 2],
         radius: f32,
     ) -> Self {
-        let mut inst = Self::gradient_rect(pos, size, from, to, dir);
-        let r = radius.clamp(0.0, size[0].min(size[1]) * 0.5);
+        Self::gradient_round_rect_with_bounds(pos, size, pos, size, from, to, dir, radius)
+    }
+
+    /// 圆角渐变：绘制四边形与 SDF/渐变基准形状分开，便于裁剪。
+    #[allow(clippy::too_many_arguments)]
+    fn gradient_round_rect_with_bounds(
+        pos: [f32; 2],
+        size: [f32; 2],
+        shape_pos: [f32; 2],
+        shape_size: [f32; 2],
+        from: [f32; 4],
+        to: [f32; 4],
+        dir: [f32; 2],
+        radius: f32,
+    ) -> Self {
+        let mut inst =
+            Self::gradient_rect_with_basis(pos, size, shape_pos, shape_size, from, to, dir);
+        let r = radius.clamp(0.0, shape_size[0].min(shape_size[1]) * 0.5);
+        inst.uv_rect = shape_metadata(pos, shape_pos, shape_size, r > 0.0);
         inst.params = [r, 1.0, 0.0, 1.0];
         inst
     }
@@ -225,10 +317,75 @@ impl GpuInstance {
         width: f32,
         radius: f32,
     ) -> Self {
-        let r = radius.clamp(0.0, size[0].min(size[1]) * 0.5);
-        let mut inst = Self::solid(pos, size, [0.0; 4], color);
-        inst.params = [r, 1.0, width.max(0.0), 1.0];
+        Self::round_stroke_with_bounds(pos, size, pos, size, color, width, radius)
+    }
+
+    fn round_stroke_with_bounds(
+        pos: [f32; 2],
+        size: [f32; 2],
+        shape_pos: [f32; 2],
+        shape_size: [f32; 2],
+        color: [f32; 4],
+        width: f32,
+        radius: f32,
+    ) -> Self {
+        let width = width.max(0.0);
+        let r = radius.clamp(0.0, shape_size[0].min(shape_size[1]) * 0.5);
+        let uv = shape_metadata(pos, shape_pos, shape_size, r > 0.0 || width > 0.0);
+        let mut inst = Self::solid(pos, size, uv, color);
+        inst.params = [r, 1.0, width, 1.0];
         inst
+    }
+
+    /// 线性衰减外阴影实例：`pos/size` 是裁剪后的可见四边形，
+    /// `shape_pos/shape_size` 是平移后的原始圆角矩形 SDF 形状。
+    fn shadow_with_bounds(
+        pos: [f32; 2],
+        size: [f32; 2],
+        shape_pos: [f32; 2],
+        shape_size: [f32; 2],
+        color: [f32; 4],
+        radius: f32,
+        softness: f32,
+    ) -> Self {
+        let r = radius.clamp(0.0, shape_size[0].min(shape_size[1]) * 0.5);
+        let uv = shape_metadata(pos, shape_pos, shape_size, true);
+        Self {
+            pos,
+            size,
+            uv_rect: uv,
+            color,
+            color_end: color,
+            gradient: [0.0, 0.0, 2.0, 0.0],
+            params: [r, softness.max(0.001), 0.0, 1.0],
+        }
+    }
+
+    /// 线性衰减内阴影实例：`pos/size` 是裁剪后的可见四边形，
+    /// `shape_pos/shape_size` 是原圆角矩形 SDF 形状；`offset` 是投射形状相对
+    /// 原形状的局部设备像素平移，编码在 `gradient.xy` 中。
+    #[allow(clippy::too_many_arguments)]
+    fn inner_shadow_with_bounds(
+        pos: [f32; 2],
+        size: [f32; 2],
+        shape_pos: [f32; 2],
+        shape_size: [f32; 2],
+        color: [f32; 4],
+        radius: f32,
+        offset: [f32; 2],
+        softness: f32,
+    ) -> Self {
+        let r = radius.clamp(0.0, shape_size[0].min(shape_size[1]) * 0.5);
+        let uv = shape_metadata(pos, shape_pos, shape_size, true);
+        Self {
+            pos,
+            size,
+            uv_rect: uv,
+            color,
+            color_end: color,
+            gradient: [offset[0], offset[1], 5.0, 0.0],
+            params: [r, softness.max(0.001), 0.0, 1.0],
+        }
     }
 
     /// 线性渐变实例。
@@ -290,6 +447,103 @@ impl GpuInstance {
             params: [0.0, 1.0, 0.0, 0.0],
         }
     }
+
+    /// 径向渐变实例：`center` 是设备空间的原始圆心，编码时转换为相对可见
+    /// 裁剪四边形左上角的局部坐标，保证裁剪后相位不变。
+    fn radial_gradient(
+        pos: [f32; 2],
+        size: [f32; 2],
+        from: [f32; 4],
+        to: [f32; 4],
+        center: [f32; 2],
+        radius: f32,
+    ) -> Self {
+        let local = [center[0] - pos[0], center[1] - pos[1]];
+        if size[0] <= 0.0
+            || size[1] <= 0.0
+            || !pos.iter().all(|value| value.is_finite())
+            || !size.iter().all(|value| value.is_finite())
+            || !center.iter().all(|value| value.is_finite())
+            || !local.iter().all(|value| value.is_finite())
+            || !radius.is_finite()
+            || radius <= 0.0
+        {
+            return Self::solid(pos, size, [0.0; 4], from);
+        }
+        Self {
+            pos,
+            size,
+            uv_rect: [0.0; 4],
+            color: from,
+            color_end: to,
+            gradient: [local[0], local[1], 3.0, radius],
+            params: [0.0, 1.0, 0.0, 0.0],
+        }
+    }
+
+    /// 锥形渐变实例：`center` 是设备空间的原始圆心，`start_angle` 为弧度并
+    /// 规范化到 `[0, 2π)`；圆心同样相对可见裁剪四边形编码。
+    fn conical_gradient(
+        pos: [f32; 2],
+        size: [f32; 2],
+        from: [f32; 4],
+        to: [f32; 4],
+        center: [f32; 2],
+        start_angle: f32,
+    ) -> Self {
+        let local = [center[0] - pos[0], center[1] - pos[1]];
+        if size[0] <= 0.0
+            || size[1] <= 0.0
+            || !pos.iter().all(|value| value.is_finite())
+            || !size.iter().all(|value| value.is_finite())
+            || !center.iter().all(|value| value.is_finite())
+            || !local.iter().all(|value| value.is_finite())
+            || !start_angle.is_finite()
+        {
+            return Self::solid(pos, size, [0.0; 4], from);
+        }
+        Self {
+            pos,
+            size,
+            uv_rect: [0.0; 4],
+            color: from,
+            color_end: to,
+            gradient: [
+                local[0],
+                local[1],
+                4.0,
+                start_angle.rem_euclid(std::f32::consts::TAU),
+            ],
+            params: [0.0, 1.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// 圆角 SDF 的私有形状元数据，占用非纹理图元的 `uv_rect` 槽。
+fn shape_metadata(
+    quad_pos: [f32; 2],
+    shape_pos: [f32; 2],
+    shape_size: [f32; 2],
+    enabled: bool,
+) -> [f32; 4] {
+    if enabled {
+        [
+            quad_pos[0] - shape_pos[0],
+            quad_pos[1] - shape_pos[1],
+            shape_size[0],
+            shape_size[1],
+        ]
+    } else {
+        [0.0; 4]
+    }
+}
+
+fn finite_gradient_rect(rect: Rect) -> bool {
+    crate::render_state::finite_rect(rect).is_some_and(|rect| rect.w > 0.0 && rect.h > 0.0)
+}
+
+fn finite_gradient_color(color: Color) -> bool {
+    color.r.is_finite() && color.g.is_finite() && color.b.is_finite() && color.a.is_finite()
 }
 
 /// 图集脏矩形（像素坐标）。
@@ -438,11 +692,212 @@ pub struct GpuBatch {
     pub image: Option<u64>,
 }
 
+/// 一个有效离屏图层在实例流中的区间与合成参数。
+///
+/// `bounds` 已在录制时与视口和当前裁剪链求交，单位是设备像素，不随
+/// `push_transform` 缩放。`opacity` 已规整到 `[0, 1]`，只在图层合成到父层时
+/// 作用一次；`depth` 从 0 开始表示嵌套深度。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuLayer {
+    /// 图层实例区间起点（含）。
+    pub start: u32,
+    /// 图层实例区间终点（不含）。
+    pub end: u32,
+    /// 与视口和当前 clip 求交后的有效设备像素边界。
+    pub bounds: Rect,
+    /// 组透明度。
+    pub opacity: f32,
+    /// 从零开始的嵌套深度。
+    pub depth: u16,
+}
+
+/// GPU 后端执行图层隔离所需的顺序绘制指令。
+///
+/// 指令流保证 `BeginLayer`/`EndLayer` 严格嵌套；`Draw` 批次的区间不会跨越
+/// 图层边界。没有图层时，`Draw` 与既有 `batches_iter()` 的批次一一对应。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GpuRenderOp {
+    /// 绑定该层离屏目标，按透明清屏并开始录制。
+    BeginLayer(GpuLayer),
+    /// 将给定实例批次画到当前目标。
+    Draw(GpuBatch),
+    /// 将栈顶图层按组透明度合成回父目标。
+    EndLayer(GpuLayer),
+}
+
+/// 把实例批次与嵌套图层区间整理成可顺序执行的绘制指令。
+///
+/// `layers` 必须来自合法录制：区间不交叉、按 LIFO 嵌套，且 `start < end`。
+/// 函数仍会收敛越界区间并填充批次空洞，以便后端与测试安全处理边界输入。
+pub fn plan_gpu_render_ops(
+    instance_count: usize,
+    batches: &[GpuBatch],
+    layers: &[GpuLayer],
+) -> Vec<GpuRenderOp> {
+    if instance_count == 0 {
+        return Vec::new();
+    }
+    let instance_count_u32 = instance_count.min(u32::MAX as usize) as u32;
+
+    // 归一化基础批次，保证 0..instance_count 的每个实例都恰好属于一个区间。
+    let mut base_batches = Vec::new();
+    if batches.is_empty() {
+        base_batches.push(GpuBatch {
+            start: 0,
+            count: instance_count_u32,
+            image: None,
+        });
+    } else {
+        let mut cursor = 0usize;
+        for batch in batches {
+            let start = (batch.start as usize).min(instance_count);
+            let end = start
+                .saturating_add(batch.count as usize)
+                .min(instance_count);
+            if start > cursor {
+                base_batches.push(GpuBatch {
+                    start: cursor as u32,
+                    count: (start - cursor) as u32,
+                    image: None,
+                });
+            }
+            if end > start {
+                base_batches.push(GpuBatch {
+                    start: start as u32,
+                    count: (end - start) as u32,
+                    image: batch.image,
+                });
+            }
+            cursor = cursor.max(end);
+        }
+        if cursor < instance_count {
+            base_batches.push(GpuBatch {
+                start: cursor as u32,
+                count: (instance_count - cursor) as u32,
+                image: None,
+            });
+        }
+    }
+
+    let spans: Vec<GpuLayer> = layers
+        .iter()
+        .filter_map(|layer| {
+            let start = (layer.start as usize).min(instance_count);
+            let end = (layer.end as usize).min(instance_count);
+            (start < end).then_some(GpuLayer {
+                start: start as u32,
+                end: end as u32,
+                bounds: layer.bounds,
+                opacity: layer.opacity,
+                depth: layer.depth,
+            })
+        })
+        .collect();
+    if spans.is_empty() {
+        return base_batches.into_iter().map(GpuRenderOp::Draw).collect();
+    }
+
+    // 同一位置开始：外层（depth 小）先开始；同一位置结束：内层（depth 大）先结束。
+    let mut starts: Vec<usize> = (0..spans.len()).collect();
+    starts.sort_by_key(|&index| (spans[index].start, spans[index].depth, index));
+    let mut ends = starts.clone();
+    ends.sort_by_key(|&index| {
+        (
+            spans[index].end,
+            std::cmp::Reverse(spans[index].depth),
+            std::cmp::Reverse(index),
+        )
+    });
+
+    let mut ops = Vec::with_capacity(base_batches.len() + spans.len() * 2);
+    let mut batch_index = 0usize;
+    let mut start_index = 0usize;
+    let mut end_index = 0usize;
+    let mut cursor = 0usize;
+
+    while cursor < instance_count {
+        while end_index < ends.len() && spans[ends[end_index]].end as usize == cursor {
+            ops.push(GpuRenderOp::EndLayer(spans[ends[end_index]]));
+            end_index += 1;
+        }
+        while start_index < starts.len() && spans[starts[start_index]].start as usize == cursor {
+            ops.push(GpuRenderOp::BeginLayer(spans[starts[start_index]]));
+            start_index += 1;
+        }
+        while batch_index < base_batches.len() {
+            let batch = base_batches[batch_index];
+            let end = batch.start as usize + batch.count as usize;
+            if end > cursor {
+                break;
+            }
+            batch_index += 1;
+        }
+        let batch = base_batches.get(batch_index).copied();
+        let batch_end = batch
+            .map(|batch| (batch.start as usize + batch.count as usize).min(instance_count))
+            .unwrap_or(instance_count);
+        let next_start = starts
+            .get(start_index)
+            .map(|&index| spans[index].start as usize)
+            .unwrap_or(instance_count);
+        let next_end = ends
+            .get(end_index)
+            .map(|&index| spans[index].end as usize)
+            .unwrap_or(instance_count);
+        let next = [batch_end, next_start, next_end]
+            .into_iter()
+            .filter(|&position| position > cursor)
+            .min()
+            .unwrap_or(instance_count);
+        let count = (next - cursor).min(u32::MAX as usize) as u32;
+        if count > 0 {
+            let image = batch.and_then(|batch| batch.image);
+            let draw = GpuBatch {
+                start: cursor as u32,
+                count,
+                image,
+            };
+            if let Some(GpuRenderOp::Draw(previous)) = ops.last_mut() {
+                if previous.image == image
+                    && previous.start.saturating_add(previous.count) == draw.start
+                {
+                    previous.count = previous.count.saturating_add(draw.count);
+                } else {
+                    ops.push(GpuRenderOp::Draw(draw));
+                }
+            } else {
+                ops.push(GpuRenderOp::Draw(draw));
+            }
+        }
+        cursor = next;
+    }
+
+    while end_index < ends.len() {
+        ops.push(GpuRenderOp::EndLayer(spans[ends[end_index]]));
+        end_index += 1;
+    }
+    ops
+}
+
 struct ImageTexture {
     width: u32,
     height: u32,
     rgba: Arc<[u8]>,
     refs: u32,
+}
+
+const MAX_LAYER_DEPTH: usize = 8;
+
+#[derive(Clone, Copy)]
+struct PendingLayer {
+    start: usize,
+    clip_depth: usize,
+    transform_depth: usize,
+    opacity_depth: usize,
+    bounds: Rect,
+    opacity: f32,
+    depth: u16,
+    valid: bool,
 }
 
 /// GPU 场景状态：实例流、图集脏区、图片纹理与裁剪/变换/透明度栈。
@@ -456,6 +911,9 @@ pub struct GpuScene {
     pending_releases: Vec<u64>,
     force_reupload: bool,
     state: RenderState,
+    layers: Vec<GpuLayer>,
+    layer_stack: Vec<PendingLayer>,
+    suppressed_layers: usize,
     clear_color: Color,
     frame: u64,
 }
@@ -473,6 +931,9 @@ impl GpuScene {
             pending_releases: Vec::new(),
             force_reupload: false,
             state: RenderState::new(theme.unwrap_or(Theme::DARK)),
+            layers: Vec::new(),
+            layer_stack: Vec::new(),
+            suppressed_layers: 0,
             clear_color: Color::rgba(0.02, 0.02, 0.03, 1.0),
             frame: 0,
         }
@@ -506,6 +967,24 @@ impl GpuScene {
     /// 本帧实例。
     pub fn instances(&self) -> &[GpuInstance] {
         &self.instances
+    }
+
+    /// 本帧已完成录制的有效图层区间。
+    pub fn layers(&self) -> &[GpuLayer] {
+        &self.layers
+    }
+
+    /// 本帧是否录入了任何有效图层。
+    pub fn has_layers(&self) -> bool {
+        !self.layers.is_empty()
+    }
+
+    /// 把本帧实例与图层整理为顺序绘制指令。
+    ///
+    /// 没有图层时可直接使用 `batches_iter()` 的无分配快路径；需要执行图层
+    /// 隔离的后端应使用本方法产出的指令流。
+    pub fn render_ops(&self) -> Vec<GpuRenderOp> {
+        plan_gpu_render_ops(self.instances.len(), &self.batches(), &self.layers)
     }
 
     /// 按图片纹理切分的绘制批次；调用方必须按顺序提交，不能重排。
@@ -594,17 +1073,26 @@ impl GpuScene {
         self.frame = self.frame.wrapping_add(1);
         self.instances.clear();
         self.image_marks.clear();
+        self.layers.clear();
+        self.layer_stack.clear();
+        self.suppressed_layers = 0;
         self.state.clear_frame_stacks();
         self.state
             .push_clip(Rect::new(0.0, 0.0, self.viewport.w, self.viewport.h));
     }
 
     fn push_instance(&mut self, mut inst: GpuInstance) {
+        if self.suppressed_layers > 0 {
+            return;
+        }
         inst.params[3] = self.state.current_opacity();
         self.instances.push(inst);
     }
 
     fn push_image_instance(&mut self, inst: GpuInstance, image: u64) {
+        if self.suppressed_layers > 0 {
+            return;
+        }
         let start = self.instances.len();
         self.push_instance(inst);
         if let Some(last) = self.image_marks.last_mut() {
@@ -614,6 +1102,136 @@ impl GpuScene {
             }
         }
         self.image_marks.push((start, 1, image));
+    }
+
+    /// 计算设备空间的有效图层边界；与 `SoftBackend` 同口径 fail closed。
+    fn layer_device_bounds(&self, bounds: Rect) -> Option<Rect> {
+        let bounds = crate::render_state::finite_rect(bounds)?;
+        if bounds.is_empty() {
+            return None;
+        }
+        let viewport = Rect::new(0.0, 0.0, self.viewport.w, self.viewport.h);
+        let mut effective = bounds.intersect(viewport);
+        if let Some(clip) = self.state.current_clip() {
+            effective = effective.intersect(clip);
+        }
+        let effective = crate::render_state::finite_rect(effective)?;
+        (!effective.is_empty()).then_some(effective)
+    }
+
+    /// 把裁剪/变换/透明度栈恢复到压入图层前捕获的深度。
+    fn restore_layer_state(
+        &mut self,
+        clip_depth: usize,
+        transform_depth: usize,
+        opacity_depth: usize,
+    ) {
+        debug_assert!(self.state.clips().len() >= clip_depth);
+        debug_assert!(self.state.transforms().len() >= transform_depth);
+        debug_assert!(self.state.opacity_depth() >= opacity_depth);
+        while self.state.clips().len() > clip_depth {
+            self.state.pop_clip();
+        }
+        while self.state.transforms().len() > transform_depth {
+            self.state.pop_transform();
+        }
+        while self.state.opacity_depth() > opacity_depth {
+            self.state.pop_opacity();
+        }
+    }
+
+    /// 压入离屏图层；invalid/过深时仍压入占位栈并丢弃后续实例。
+    fn push_layer(&mut self, bounds: Rect, opacity: f32) -> bool {
+        let clip_depth = self.state.clips().len();
+        let transform_depth = self.state.transforms().len();
+        let opacity_depth = self.state.opacity_depth();
+        let depth = self.layer_stack.len().min(u16::MAX as usize) as u16;
+
+        let effective = (self.layer_stack.len() < MAX_LAYER_DEPTH)
+            .then(|| self.layer_device_bounds(bounds))
+            .flatten();
+        let Some(effective) = effective else {
+            self.state.push_clip(Rect::ZERO);
+            self.layer_stack.push(PendingLayer {
+                start: self.instances.len(),
+                clip_depth,
+                transform_depth,
+                opacity_depth,
+                bounds: Rect::ZERO,
+                opacity: 0.0,
+                depth,
+                valid: false,
+            });
+            self.suppressed_layers = self.suppressed_layers.saturating_add(1);
+            return false;
+        };
+
+        let opacity = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.state.push_clip(effective);
+        self.layer_stack.push(PendingLayer {
+            start: self.instances.len(),
+            clip_depth,
+            transform_depth,
+            opacity_depth,
+            bounds: effective,
+            opacity,
+            depth,
+            valid: true,
+        });
+        true
+    }
+
+    /// 弹出顶层图层并记录有效区间；状态栈恢复到压栈前深度。
+    fn pop_layer(&mut self) {
+        let Some(frame) = self.layer_stack.pop() else {
+            return;
+        };
+        let end = self.instances.len();
+        if !frame.valid {
+            self.suppressed_layers = self.suppressed_layers.saturating_sub(1);
+        }
+        self.restore_layer_state(frame.clip_depth, frame.transform_depth, frame.opacity_depth);
+        if frame.valid && end > frame.start {
+            self.layers.push(GpuLayer {
+                start: frame.start as u32,
+                end: end as u32,
+                bounds: frame.bounds,
+                opacity: frame.opacity,
+                depth: frame.depth,
+            });
+        }
+    }
+
+    /// 丢弃帧末仍未配对的图层内容，避免根层错误提交半成品。
+    fn discard_unfinished_layers(&mut self) {
+        if self.layer_stack.is_empty() {
+            return;
+        }
+        let cutoff = self
+            .layer_stack
+            .iter()
+            .map(|frame| frame.start)
+            .min()
+            .unwrap_or(self.instances.len());
+        self.instances.truncate(cutoff);
+        self.image_marks.retain_mut(|(start, count, _)| {
+            if *start >= cutoff {
+                return false;
+            }
+            *count = (*count).min(cutoff - *start);
+            *count > 0
+        });
+        self.layers.retain(|layer| (layer.end as usize) <= cutoff);
+        while let Some(frame) = self.layer_stack.pop() {
+            if !frame.valid {
+                self.suppressed_layers = self.suppressed_layers.saturating_sub(1);
+            }
+            self.restore_layer_state(frame.clip_depth, frame.transform_depth, frame.opacity_depth);
+        }
     }
 
     fn upload_texture(&mut self, width: u32, height: u32, rgba: &[u8]) -> TextureId {
@@ -667,6 +1285,7 @@ impl GpuScene {
     ///
     /// `font` 必须是本帧 [`GpuCanvas`] 使用的同一个 `FontEngine`。
     pub fn finish(&mut self, font: &mut dyn FontEngine) -> GpuFrameMeta {
+        self.discard_unfinished_layers();
         let atlas = AtlasDelta::commit(font);
 
         if self.force_reupload {
@@ -754,6 +1373,9 @@ impl<'a> GpuCanvas<'a> {
     }
 
     fn clip_rect(&self, rect: Rect) -> Rect {
+        let Some(rect) = crate::render_state::finite_rect(rect) else {
+            return Rect::ZERO;
+        };
         let viewport = Rect::new(0.0, 0.0, self.scene.viewport.w, self.scene.viewport.h);
         let mut out = rect.intersect(viewport);
         if let Some(clip) = self.scene.state.current_clip() {
@@ -821,25 +1443,7 @@ impl<'a> GpuCanvas<'a> {
         let Some(clip) = self.scene.state.current_clip() else {
             return;
         };
-        let Some(quad) = clip_quad(pos, size, uv, clip) else {
-            return;
-        };
-        self.scene.push_instance(GpuInstance {
-            pos: [quad.pos.x, quad.pos.y],
-            size: quad.size,
-            uv_rect: quad.uv,
-            color: rgba,
-            ..Default::default()
-        });
-        if style.bold {
-            self.scene.push_instance(GpuInstance {
-                pos: [quad.pos.x + 1.0, quad.pos.y],
-                size: quad.size,
-                uv_rect: quad.uv,
-                color: rgba,
-                ..Default::default()
-            });
-        }
+        self.push_clipped_glyph_instances(pos, size, uv, rgba, style.bold, clip);
     }
 
     fn push_glyph(&mut self, x: f32, y: f32, span: f32, ch: char, color: Color, bold: bool) {
@@ -894,24 +1498,38 @@ impl<'a> GpuCanvas<'a> {
         let Some(clip) = self.scene.state.current_clip() else {
             return;
         };
-        let Some(quad) = clip_quad(pos, size, uv, clip) else {
-            return;
-        };
-        self.scene.push_instance(GpuInstance {
-            pos: [quad.pos.x, quad.pos.y],
-            size: quad.size,
-            uv_rect: quad.uv,
-            color: rgba,
-            ..Default::default()
-        });
-        if bold {
+        self.push_clipped_glyph_instances(pos, size, uv, rgba, bold, clip);
+    }
+
+    fn push_clipped_glyph_instances(
+        &mut self,
+        pos: Pos,
+        size: [f32; 2],
+        uv: [f32; 4],
+        color: [f32; 4],
+        bold: bool,
+        clip: Rect,
+    ) {
+        if let Some(quad) = clip_quad(pos, size, uv, clip) {
             self.scene.push_instance(GpuInstance {
-                pos: [quad.pos.x + 1.0, quad.pos.y],
+                pos: [quad.pos.x, quad.pos.y],
                 size: quad.size,
                 uv_rect: quad.uv,
-                color: rgba,
+                color,
                 ..Default::default()
             });
+        }
+        if bold {
+            let shifted = Pos::new(pos.x + 1.0, pos.y);
+            if let Some(quad) = clip_quad(shifted, size, uv, clip) {
+                self.scene.push_instance(GpuInstance {
+                    pos: [quad.pos.x, quad.pos.y],
+                    size: quad.size,
+                    uv_rect: quad.uv,
+                    color,
+                    ..Default::default()
+                });
+            }
         }
     }
 
@@ -999,6 +1617,66 @@ impl<'a> GpuCanvas<'a> {
         self.soft.shaped_layout_for_gpu_with_runs(text, px, runs)
     }
 
+    /// styled shaped 绘制入口。
+    ///
+    /// `None` 表示当前引擎没有请求级选面能力，调用方应转交 legacy 绘制；
+    /// 请求级选面生效后，布局/face 失败必须 fail closed 为 `Some(0.0)`。
+    #[cfg(feature = "shaping")]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_shaped_text_styled(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        typography: &TypographyStyle,
+        direction: TextDirection,
+        runs: Option<&[TextRun]>,
+        baseline_offset: Option<f32>,
+    ) -> Option<f32> {
+        if !self.soft.styled_selection_supported() {
+            return None;
+        }
+        if text.is_empty() {
+            return Some(0.0);
+        }
+        let request = typography_font_request(typography);
+        let px_final = crate::font::physical_text_px(
+            typography.size(),
+            self.soft.text_size_px(),
+            self.soft.dpi_scale(),
+            self.current_scale(),
+        );
+        let layout = match runs {
+            Some(runs) => {
+                let Some(layout) = self
+                    .soft
+                    .shaped_layout_for_gpu_with_runs_styled(text, px_final, runs, &request)
+                else {
+                    return Some(0.0);
+                };
+                layout
+            }
+            None => {
+                let Some(layout) = self
+                    .soft
+                    .shaped_layout_for_gpu_directional_styled(text, px_final, direction, &request)
+                else {
+                    return Some(0.0);
+                };
+                layout
+            }
+        };
+        Some(self.paint_shaped_layout_with(
+            origin,
+            text,
+            style,
+            px_final,
+            &layout,
+            Some(&request),
+            baseline_offset,
+        ))
+    }
+
     #[cfg(feature = "shaping")]
     fn draw_text_shaped(
         &mut self,
@@ -1026,7 +1704,11 @@ impl<'a> GpuCanvas<'a> {
             self.soft.dpi_scale(),
             scale,
         );
-        let layout = self.build_shaped_layout_directional(text, px_final, direction)?;
+        let layout = match self.build_shaped_layout_directional(text, px_final, direction) {
+            Some(layout) => layout,
+            None if self.soft.shaping_fail_closed() => return Some(0.0),
+            None => return None,
+        };
         Some(self.paint_shaped_layout(origin, text, style, px_final, &layout))
     }
 
@@ -1038,6 +1720,13 @@ impl<'a> GpuCanvas<'a> {
         style: &TextStyle,
         runs: &[TextRun],
     ) -> Option<f32> {
+        let strict = self.soft.shaping_fail_closed();
+        if text.is_empty() || runs.is_empty() {
+            return strict.then_some(0.0);
+        }
+        if runs.iter().any(|run| text.get(run.range.clone()).is_none()) {
+            return strict.then_some(0.0);
+        }
         let scale = self.current_scale();
         let px_final = crate::font::physical_text_px(
             style.size,
@@ -1045,8 +1734,13 @@ impl<'a> GpuCanvas<'a> {
             self.soft.dpi_scale(),
             scale,
         );
-        let layout = self.build_shaped_layout_with_runs(text, px_final, runs)?;
-        Some(self.paint_shaped_layout(origin, text, style, px_final, &layout))
+        if let Some(layout) = self.build_shaped_layout_with_runs(text, px_final, runs) {
+            return Some(self.paint_shaped_layout(origin, text, style, px_final, &layout));
+        }
+        if strict && runs_cover_text_exactly(text, runs) {
+            return Some(0.0);
+        }
+        None
     }
 
     #[cfg(feature = "shaping")]
@@ -1058,13 +1752,41 @@ impl<'a> GpuCanvas<'a> {
         px_final: f32,
         layout: &crate::text::ShapedLayout,
     ) -> f32 {
+        self.paint_shaped_layout_with(origin, text, style, px_final, layout, None, None)
+    }
+
+    #[cfg(feature = "shaping")]
+    #[allow(clippy::too_many_arguments)]
+    fn paint_shaped_layout_with(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        px_final: f32,
+        layout: &crate::text::ShapedLayout,
+        request: Option<&FontSelectionRequest>,
+        baseline_offset: Option<f32>,
+    ) -> f32 {
         let origin = self.map_point(origin);
         let (cell_w, cell_h) = crate::font::cell_metrics_for(px_final);
-        let ascent = crate::font::ascent_at_size(
-            self.soft.text_ascent(),
-            self.soft.text_size_px(),
-            px_final,
-        );
+        let ascent = baseline_offset
+            .filter(|offset| offset.is_finite())
+            .map(|offset| (offset * self.current_scale()).max(0.0))
+            .or_else(|| {
+                request.and_then(|request| {
+                    self.soft
+                        .font_engine()
+                        .primary_font_metrics_styled(request, px_final)
+                        .map(|metrics| metrics.ascent())
+                })
+            })
+            .unwrap_or_else(|| {
+                crate::font::ascent_at_size(
+                    self.soft.text_ascent(),
+                    self.soft.text_size_px(),
+                    px_final,
+                )
+            });
         let width = layout.width;
         let box_w = width.max(cell_w);
         if style.bg.a > 0.0 {
@@ -1098,20 +1820,24 @@ impl<'a> GpuCanvas<'a> {
             return width;
         }
         for g in &layout.glyphs {
-            let picked = self
-                .soft
-                .font_engine_mut()
-                .glyph_keyed_at(crate::text::GlyphKey::new(g.face, g.glyph), 0, px_final)
-                .and_then(|gi| {
-                    (gi.width > 0 && gi.height > 0).then_some((
-                        gi.width,
-                        gi.height,
-                        gi.bearing_x,
-                        gi.bearing_y,
-                        gi.atlas_x,
-                        gi.atlas_y,
-                    ))
-                });
+            let key = crate::text::GlyphKey::new(g.face, g.glyph);
+            let glyph = match request {
+                Some(request) => self
+                    .soft
+                    .font_engine_mut()
+                    .glyph_keyed_at_styled(request, key, 0, px_final),
+                None => self.soft.font_engine_mut().glyph_keyed_at(key, 0, px_final),
+            };
+            let picked = glyph.and_then(|gi| {
+                (gi.width > 0 && gi.height > 0).then_some((
+                    gi.width,
+                    gi.height,
+                    gi.bearing_x,
+                    gi.bearing_y,
+                    gi.atlas_x,
+                    gi.atlas_y,
+                ))
+            });
             let Some((gw, gh, gbx, gby, gax, gay)) = picked else {
                 continue;
             };
@@ -1129,25 +1855,14 @@ impl<'a> GpuCanvas<'a> {
             let Some(clip) = self.scene.state.current_clip() else {
                 continue;
             };
-            let Some(quad) = clip_quad(pos, size, uv, clip) else {
-                continue;
-            };
-            self.scene.push_instance(GpuInstance {
-                pos: [quad.pos.x, quad.pos.y],
-                size: quad.size,
-                uv_rect: quad.uv,
-                color: [style.fg.r, style.fg.g, style.fg.b, style.fg.a],
-                ..Default::default()
-            });
-            if style.bold {
-                self.scene.push_instance(GpuInstance {
-                    pos: [quad.pos.x + 1.0, quad.pos.y],
-                    size: quad.size,
-                    uv_rect: quad.uv,
-                    color: [style.fg.r, style.fg.g, style.fg.b, style.fg.a],
-                    ..Default::default()
-                });
-            }
+            self.push_clipped_glyph_instances(
+                pos,
+                size,
+                uv,
+                [style.fg.r, style.fg.g, style.fg.b, style.fg.a],
+                style.bold,
+                clip,
+            );
         }
         width
     }
@@ -1185,6 +1900,16 @@ impl TextMetrics for GpuCanvas<'_> {
             .shaped_line_full_directional(text, style, direction)
     }
 
+    fn shaped_layout_report_directional(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        direction: TextDirection,
+    ) -> TextLayoutReportLookup {
+        self.soft
+            .shaped_layout_report_directional(text, style, direction)
+    }
+
     fn shaped_line_full_with_runs(
         &self,
         text: &str,
@@ -1214,6 +1939,10 @@ impl TextMetrics for GpuCanvas<'_> {
         self.soft.ink_bounds(style)
     }
 
+    fn theme_tokens(&self) -> y901_ui::theme::ThemeTokens {
+        *self.scene.theme().tokens()
+    }
+
     fn scale(&self) -> f32 {
         self.soft.scale()
     }
@@ -1226,12 +1955,131 @@ impl TextMetrics for GpuCanvas<'_> {
         self.soft.font_generation()
     }
 
+    fn shaping_fail_closed(&self) -> bool {
+        self.soft.shaping_fail_closed()
+    }
+
     fn font_metrics(&self, style: &TextStyle) -> FontMetrics {
         self.soft.font_metrics(style)
     }
 
     fn line_font_metrics(&self, text: &str, style: &TextStyle) -> FontMetrics {
         self.soft.line_font_metrics(text, style)
+    }
+
+    fn line_font_metrics_directional(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        direction: TextDirection,
+    ) -> FontMetrics {
+        self.soft
+            .line_font_metrics_directional(text, style, direction)
+    }
+
+    fn line_font_metrics_with_runs(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        runs: &[TextRun],
+    ) -> FontMetrics {
+        self.soft.line_font_metrics_with_runs(text, style, runs)
+    }
+
+    fn styled_metrics_supported(&self) -> bool {
+        self.soft.styled_metrics_supported()
+    }
+
+    fn measure_text_styled(&self, text: &str, style: &TypographyStyle) -> Size {
+        self.soft.measure_text_styled(text, style)
+    }
+
+    fn shaped_line_styled(&self, text: &str, style: &TypographyStyle) -> Option<ShapedLineMetrics> {
+        self.soft.shaped_line_styled(text, style)
+    }
+
+    fn shaped_line_directional_styled(
+        &self,
+        text: &str,
+        style: &TypographyStyle,
+        direction: TextDirection,
+    ) -> Option<ShapedLineMetrics> {
+        self.soft
+            .shaped_line_directional_styled(text, style, direction)
+    }
+
+    fn shaped_line_full_directional_styled(
+        &self,
+        text: &str,
+        style: &TypographyStyle,
+        direction: TextDirection,
+    ) -> Option<ShapedLineLayout> {
+        self.soft
+            .shaped_line_full_directional_styled(text, style, direction)
+    }
+
+    fn shaped_line_full_with_runs_styled(
+        &self,
+        text: &str,
+        style: &TypographyStyle,
+        runs: &[TextRun],
+    ) -> Option<(ShapedLineLayout, Vec<y901_ui::VisualCaretStop>)> {
+        self.soft
+            .shaped_line_full_with_runs_styled(text, style, runs)
+    }
+
+    fn shaped_layout_report_directional_styled(
+        &self,
+        text: &str,
+        style: &TypographyStyle,
+        direction: TextDirection,
+    ) -> TextLayoutReportLookup {
+        self.soft
+            .shaped_layout_report_directional_styled(text, style, direction)
+    }
+
+    fn caret_x_styled(&self, text: &str, offset: usize, style: &TypographyStyle) -> f32 {
+        self.soft.caret_x_styled(text, offset, style)
+    }
+
+    fn caret_offset_styled(&self, text: &str, x: f32, style: &TypographyStyle) -> usize {
+        self.soft.caret_offset_styled(text, x, style)
+    }
+
+    fn line_height_styled(&self, style: &TypographyStyle) -> f32 {
+        self.soft.line_height_styled(style)
+    }
+
+    fn baseline_offset_styled(&self, style: &TypographyStyle) -> f32 {
+        self.soft.baseline_offset_styled(style)
+    }
+
+    fn ink_bounds_styled(&self, style: &TypographyStyle) -> (f32, f32) {
+        self.soft.ink_bounds_styled(style)
+    }
+
+    fn font_metrics_styled(&self, style: &TypographyStyle) -> FontMetrics {
+        self.soft.font_metrics_styled(style)
+    }
+
+    fn line_font_metrics_directional_styled(
+        &self,
+        text: &str,
+        style: &TypographyStyle,
+        direction: TextDirection,
+    ) -> FontMetrics {
+        self.soft
+            .line_font_metrics_directional_styled(text, style, direction)
+    }
+
+    fn line_font_metrics_with_runs_styled(
+        &self,
+        text: &str,
+        style: &TypographyStyle,
+        runs: &[TextRun],
+    ) -> FontMetrics {
+        self.soft
+            .line_font_metrics_with_runs_styled(text, style, runs)
     }
 }
 
@@ -1317,11 +2165,22 @@ impl RenderCtx for GpuCanvas<'_> {
         };
         let rect = self.map_rect(rect);
         let (dst, src) = style.layout(rect, tw, th);
-        if dst.w <= 0.0 || dst.h <= 0.0 || src.w <= 0.0 || src.h <= 0.0 {
+        if crate::render_state::finite_rect(dst).is_none()
+            || crate::render_state::finite_rect(src).is_none()
+            || dst.w <= 0.0
+            || dst.h <= 0.0
+            || src.w <= 0.0
+            || src.h <= 0.0
+        {
             return;
         }
         let area = match style.clip {
-            Some(clip) => dst.intersect(clip),
+            Some(clip) => {
+                let Some(clip) = crate::render_state::finite_rect(clip) else {
+                    return;
+                };
+                dst.intersect(clip)
+            }
             None => dst,
         };
         let area = self.clip_rect(area);
@@ -1470,6 +2329,76 @@ impl RenderCtx for GpuCanvas<'_> {
         self.draw_text(origin, text, style)
     }
 
+    fn draw_text_styled(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        typography: &TypographyStyle,
+    ) -> f32 {
+        #[cfg(feature = "shaping")]
+        if let Some(width) = self.draw_shaped_text_styled(
+            origin,
+            text,
+            style,
+            typography,
+            TextDirection::Auto,
+            None,
+            None,
+        ) {
+            return width;
+        }
+        let legacy = styled_legacy_render_style(style, typography);
+        self.draw_text(origin, text, &legacy)
+    }
+
+    fn draw_text_directional_styled(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        typography: &TypographyStyle,
+        direction: TextDirection,
+    ) -> f32 {
+        #[cfg(feature = "shaping")]
+        if let Some(width) =
+            self.draw_shaped_text_styled(origin, text, style, typography, direction, None, None)
+        {
+            return width;
+        }
+        let legacy = styled_legacy_render_style(style, typography);
+        self.draw_text_directional(origin, text, &legacy, direction)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_line_styled(
+        &mut self,
+        origin: Pos,
+        baseline_offset: f32,
+        text: &str,
+        style: &TextStyle,
+        typography: &TypographyStyle,
+        runs: &[TextRun],
+        direction: TextDirection,
+    ) -> f32 {
+        #[cfg(not(feature = "shaping"))]
+        let _ = baseline_offset;
+        #[cfg(feature = "shaping")]
+        if let Some(width) = self.draw_shaped_text_styled(
+            origin,
+            text,
+            style,
+            typography,
+            direction,
+            (!runs.is_empty()).then_some(runs),
+            Some(baseline_offset),
+        ) {
+            return width;
+        }
+        let legacy = styled_legacy_render_style(style, typography);
+        self.draw_text_line(origin, text, &legacy, runs, direction)
+    }
+
     fn fill_round_rect(&mut self, rect: Rect, color: Color, radius: f32) {
         let rect = self.map_rect(rect);
         let radius = if self.scene.state.transforms_empty() {
@@ -1487,12 +2416,15 @@ impl RenderCtx for GpuCanvas<'_> {
             self.fill_rect_device(r, color);
             return;
         }
-        self.scene.push_instance(GpuInstance::round_rect(
-            [r.x, r.y],
-            [r.w, r.h],
-            [color.r, color.g, color.b, color.a],
-            radius,
-        ));
+        self.scene
+            .push_instance(GpuInstance::round_rect_with_bounds(
+                [r.x, r.y],
+                [r.w, r.h],
+                [rect.x, rect.y],
+                [rect.w, rect.h],
+                [color.r, color.g, color.b, color.a],
+                radius,
+            ));
     }
 
     fn fill_gradient_round_rect(
@@ -1526,7 +2458,7 @@ impl RenderCtx for GpuCanvas<'_> {
                 ));
             return;
         }
-        let mut inst = GpuInstance::gradient_rect_with_basis(
+        let inst = GpuInstance::gradient_round_rect_with_bounds(
             [r.x, r.y],
             [r.w, r.h],
             [rect.x, rect.y],
@@ -1534,9 +2466,130 @@ impl RenderCtx for GpuCanvas<'_> {
             [from.r, from.g, from.b, from.a],
             [to.r, to.g, to.b, to.a],
             [dir.0, dir.1],
+            radius,
         );
-        inst.params = [radius.clamp(0.0, r.w.min(r.h) * 0.5), 1.0, 0.0, 1.0];
         self.scene.push_instance(inst);
+    }
+
+    fn fill_shadow(
+        &mut self,
+        rect: Rect,
+        color: Color,
+        radius: f32,
+        offset: (f32, f32),
+        blur: f32,
+    ) {
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.w.is_finite()
+            || !rect.h.is_finite()
+            || rect.w <= 0.0
+            || rect.h <= 0.0
+            || !color.r.is_finite()
+            || !color.g.is_finite()
+            || !color.b.is_finite()
+            || !color.a.is_finite()
+            || color.a <= 0.0
+            || !radius.is_finite()
+            || !offset.0.is_finite()
+            || !offset.1.is_finite()
+            || !blur.is_finite()
+            || blur < 0.0
+        {
+            return;
+        }
+
+        let rect = self.map_rect(rect);
+        let scale = self.current_scale();
+        let shape_pos = [rect.x + offset.0 * scale, rect.y + offset.1 * scale];
+        let shape_size = [rect.w, rect.h];
+        let radius = radius.max(0.0) * scale;
+        let blur = blur * scale;
+        let expansion = blur + 1.0;
+        let visible = Rect::new(
+            shape_pos[0] - expansion,
+            shape_pos[1] - expansion,
+            shape_size[0] + 2.0 * expansion,
+            shape_size[1] + 2.0 * expansion,
+        );
+        if !visible.x.is_finite()
+            || !visible.y.is_finite()
+            || !visible.w.is_finite()
+            || !visible.h.is_finite()
+            || !radius.is_finite()
+            || !blur.is_finite()
+        {
+            return;
+        }
+        let r = self.clip_rect(visible);
+        if r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
+        let instance = GpuInstance::shadow_with_bounds(
+            [r.x, r.y],
+            [r.w, r.h],
+            shape_pos,
+            shape_size,
+            [color.r, color.g, color.b, color.a],
+            radius,
+            crate::sdf::shadow_softness(blur),
+        );
+        self.scene.push_instance(instance);
+    }
+
+    fn fill_inner_shadow(
+        &mut self,
+        rect: Rect,
+        color: Color,
+        radius: f32,
+        offset: (f32, f32),
+        blur: f32,
+    ) {
+        if !finite_gradient_rect(rect)
+            || !finite_gradient_color(color)
+            || color.a <= 0.0
+            || !radius.is_finite()
+            || !offset.0.is_finite()
+            || !offset.1.is_finite()
+            || !blur.is_finite()
+            || blur < 0.0
+        {
+            return;
+        }
+
+        let rect = self.map_rect(rect);
+        let scale = self.current_scale();
+        let radius = radius.max(0.0) * scale;
+        let blur = blur * scale;
+        let offset = [offset.0 * scale, offset.1 * scale];
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.w.is_finite()
+            || !rect.h.is_finite()
+            || rect.w <= 0.0
+            || rect.h <= 0.0
+            || !radius.is_finite()
+            || !blur.is_finite()
+            || !offset[0].is_finite()
+            || !offset[1].is_finite()
+        {
+            return;
+        }
+        let r = self.clip_rect(rect);
+        if r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
+        let instance = GpuInstance::inner_shadow_with_bounds(
+            [r.x, r.y],
+            [r.w, r.h],
+            [rect.x, rect.y],
+            [rect.w, rect.h],
+            [color.r, color.g, color.b, color.a],
+            radius,
+            offset,
+            crate::sdf::shadow_softness(blur),
+        );
+        self.scene.push_instance(instance);
     }
 
     fn stroke_round_rect(&mut self, rect: Rect, color: Color, width: f32, radius: f32) {
@@ -1554,13 +2607,16 @@ impl RenderCtx for GpuCanvas<'_> {
         if r.w <= 0.0 || r.h <= 0.0 {
             return;
         }
-        self.scene.push_instance(GpuInstance::round_stroke(
-            [r.x, r.y],
-            [r.w, r.h],
-            [color.r, color.g, color.b, color.a],
-            width,
-            radius,
-        ));
+        self.scene
+            .push_instance(GpuInstance::round_stroke_with_bounds(
+                [r.x, r.y],
+                [r.w, r.h],
+                [rect.x, rect.y],
+                [rect.w, rect.h],
+                [color.r, color.g, color.b, color.a],
+                width,
+                radius,
+            ));
     }
 
     fn fill_gradient_rect_dir(&mut self, rect: Rect, from: Color, to: Color, dir: (f32, f32)) {
@@ -1581,6 +2637,85 @@ impl RenderCtx for GpuCanvas<'_> {
             ));
     }
 
+    fn fill_radial_gradient(
+        &mut self,
+        rect: Rect,
+        from: Color,
+        to: Color,
+        center: (f32, f32),
+        radius: f32,
+    ) {
+        if !finite_gradient_rect(rect)
+            || !finite_gradient_color(from)
+            || !finite_gradient_color(to)
+            || !center.0.is_finite()
+            || !center.1.is_finite()
+            || !radius.is_finite()
+            || radius <= 0.0
+        {
+            return;
+        }
+        let rect = self.map_rect(rect);
+        let center = self.map_point(Pos::new(center.0, center.1));
+        let radius = radius * self.current_scale();
+        if !finite_gradient_rect(rect)
+            || !center.x.is_finite()
+            || !center.y.is_finite()
+            || !radius.is_finite()
+            || radius <= 0.0
+        {
+            return;
+        }
+        let r = self.clip_rect(rect);
+        if r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
+        self.scene.push_instance(GpuInstance::radial_gradient(
+            [r.x, r.y],
+            [r.w, r.h],
+            [from.r, from.g, from.b, from.a],
+            [to.r, to.g, to.b, to.a],
+            [center.x, center.y],
+            radius,
+        ));
+    }
+
+    fn fill_conical_gradient(
+        &mut self,
+        rect: Rect,
+        from: Color,
+        to: Color,
+        center: (f32, f32),
+        start_angle: f32,
+    ) {
+        if !finite_gradient_rect(rect)
+            || !finite_gradient_color(from)
+            || !finite_gradient_color(to)
+            || !center.0.is_finite()
+            || !center.1.is_finite()
+            || !start_angle.is_finite()
+        {
+            return;
+        }
+        let rect = self.map_rect(rect);
+        let center = self.map_point(Pos::new(center.0, center.1));
+        if !finite_gradient_rect(rect) || !center.x.is_finite() || !center.y.is_finite() {
+            return;
+        }
+        let r = self.clip_rect(rect);
+        if r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
+        self.scene.push_instance(GpuInstance::conical_gradient(
+            [r.x, r.y],
+            [r.w, r.h],
+            [from.r, from.g, from.b, from.a],
+            [to.r, to.g, to.b, to.a],
+            [center.x, center.y],
+            start_angle,
+        ));
+    }
+
     fn push_opacity(&mut self, opacity: f32) {
         self.scene.state.push_opacity(opacity);
     }
@@ -1590,6 +2725,7 @@ impl RenderCtx for GpuCanvas<'_> {
     }
 
     fn push_clip(&mut self, rect: Rect) {
+        let rect = crate::render_state::finite_rect(rect).unwrap_or(Rect::ZERO);
         let clipped = match self.scene.state.current_clip() {
             Some(outer) => rect.intersect(outer),
             None => rect,
@@ -1600,6 +2736,14 @@ impl RenderCtx for GpuCanvas<'_> {
     fn pop_clip(&mut self) {
         self.scene.state.pop_clip();
     }
+
+    fn push_layer(&mut self, bounds: Rect, opacity: f32) -> bool {
+        self.scene.push_layer(bounds, opacity)
+    }
+
+    fn pop_layer(&mut self) {
+        self.scene.pop_layer();
+    }
 }
 
 #[derive(Debug)]
@@ -1609,8 +2753,39 @@ struct ClippedQuad {
     uv: [f32; 4],
 }
 
+#[cfg(feature = "shaping")]
+fn runs_cover_text_exactly(text: &str, runs: &[TextRun]) -> bool {
+    if text.is_empty() || runs.is_empty() {
+        return true;
+    }
+    let mut ranges: Vec<std::ops::Range<usize>> =
+        runs.iter().map(|run| run.range.clone()).collect();
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut cursor = 0usize;
+    for range in ranges {
+        if range.start != cursor
+            || range.end < range.start
+            || range.end > text.len()
+            || !text.is_char_boundary(range.start)
+            || !text.is_char_boundary(range.end)
+        {
+            return false;
+        }
+        cursor = range.end;
+    }
+    cursor == text.len()
+}
+
 fn clip_quad(pos: Pos, size: [f32; 2], uv: [f32; 4], clip: Rect) -> Option<ClippedQuad> {
-    if size[0] <= 0.0 || size[1] <= 0.0 {
+    if !pos.x.is_finite()
+        || !pos.y.is_finite()
+        || !size[0].is_finite()
+        || !size[1].is_finite()
+        || uv.iter().any(|value| !value.is_finite())
+        || crate::render_state::finite_rect(clip).is_none()
+        || size[0] <= 0.0
+        || size[1] <= 0.0
+    {
         return None;
     }
     let quad = Rect::new(pos.x, pos.y, size[0], size[1]);
@@ -1719,6 +2894,13 @@ mod tests {
         fn glyph(&mut self, _ch: char) -> Option<&crate::GlyphInfo> {
             Some(&self.glyph)
         }
+        fn glyph_keyed(
+            &mut self,
+            _key: crate::text::GlyphKey,
+            _phase: u8,
+        ) -> Option<&crate::GlyphInfo> {
+            Some(&self.glyph)
+        }
         fn cell_span(&self, _ch: char) -> u32 {
             1
         }
@@ -1754,6 +2936,148 @@ mod tests {
             SoftBackend::new_headless(320, 200, Box::new(GlyphFont::new()), Size::new(8.0, 16.0))
                 .expect("soft");
         (soft, GpuScene::new(None))
+    }
+
+    #[cfg(feature = "shaping")]
+    fn failing_shaping_canvas() -> (SoftBackend, GpuScene) {
+        let cell = Size::new(8.0, 16.0);
+        let engine =
+            crate::MyFontEngine::new(crate::test_fonts::latin(), 16.0, cell).expect("engine");
+        let soft = SoftBackend::new_headless(
+            240,
+            48,
+            Box::new(crate::test_fonts::FailingShapingEngine::new(engine)),
+            cell,
+        )
+        .expect("soft");
+        let mut scene = GpuScene::new(None);
+        scene.set_viewport(240, 48);
+        (soft, scene)
+    }
+
+    #[cfg(feature = "shaping")]
+    fn locale_canvas() -> (SoftBackend, GpuScene) {
+        use crate::backend_font::{
+            FaceSlot, FontCatalog, FontContext, FontSelectionRequest, VariationKey,
+        };
+        use y901_ui::{FontFamily, FontStyle, FontWeight};
+
+        let (cw, ch) = crate::cell_metrics_for(16.0);
+        let cell = Size::new(cw, ch);
+        let context = FontContext::new().expect("locale font context");
+        let slot = Arc::new(
+            FaceSlot::from_bytes(
+                context.identity(),
+                crate::test_fonts::locale(),
+                0,
+                VariationKey::empty(),
+            )
+            .expect("locale face slot"),
+        );
+        let mut builder = FontCatalog::builder(context.identity());
+        builder
+            .add_face(
+                FontFamily::new("Y901 Locale Test"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                slot,
+            )
+            .expect("locale catalog entry");
+        context
+            .replace_catalog(builder.build())
+            .expect("publish locale catalog");
+        let request = FontSelectionRequest::new(
+            FontFamily::new("Y901 Locale Test"),
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+        );
+        let engine =
+            crate::MyFontEngine::from_font_context_with_request(&context, &request, 16.0, cell)
+                .expect("locale engine");
+        let soft =
+            SoftBackend::new_with_font_context(240, 40, Box::new(engine), cell, None, context)
+                .expect("locale soft backend");
+        let mut scene = GpuScene::new(None);
+        scene.set_viewport(240, 40);
+        (soft, scene)
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn gpu_canvas_preserves_styled_language_glyph_identity_and_paints() {
+        use y901_ui::FontLanguage;
+
+        let (mut soft, mut scene) = locale_canvas();
+        let neutral = TypographyStyle::new("Y901 Locale Test").with_size(16.0);
+        let turkish = neutral
+            .clone()
+            .with_language(FontLanguage::parse("tr").expect("Turkish language tag"));
+        let runs = [TextRun {
+            range: 0..1,
+            direction: TextDirection::Ltr,
+        }];
+        let fg = Color::rgba(0.25, 0.5, 0.75, 1.0);
+        let text_style = TextStyle::fg(fg);
+
+        {
+            let mut canvas = GpuCanvas::new(&mut soft, &mut scene);
+            assert!(TextMetrics::styled_metrics_supported(&canvas));
+
+            let neutral_layout = TextMetrics::shaped_line_full_directional_styled(
+                &canvas,
+                "a",
+                &neutral,
+                TextDirection::Auto,
+            )
+            .expect("neutral GPU styled layout");
+            let turkish_layout = TextMetrics::shaped_line_full_directional_styled(
+                &canvas,
+                "a",
+                &turkish,
+                TextDirection::Auto,
+            )
+            .expect("Turkish GPU styled layout");
+            assert_eq!(neutral_layout.glyphs.len(), 1);
+            assert_eq!(turkish_layout.glyphs.len(), 1);
+            assert_eq!(neutral_layout.glyphs[0].glyph, 1);
+            assert_eq!(turkish_layout.glyphs[0].glyph, 2);
+
+            let (turkish_runs, _) =
+                TextMetrics::shaped_line_full_with_runs_styled(&canvas, "a", &turkish, &runs)
+                    .expect("Turkish runs layout");
+            assert_eq!(turkish_runs.glyphs.len(), 1);
+            assert_eq!(turkish_runs.glyphs[0].face, 0);
+            assert_eq!(turkish_runs.glyphs[0].glyph, 2);
+
+            canvas.begin_frame();
+            let width = canvas.draw_text_line_styled(
+                Pos::new(8.0, 4.0),
+                12.0,
+                "a",
+                &text_style,
+                &turkish,
+                &runs,
+                TextDirection::Ltr,
+            );
+            assert!(width > 0.0, "styled draw must report a positive advance");
+        }
+
+        let instances = scene.instances();
+        assert!(
+            !instances.is_empty(),
+            "styled text must submit at least one glyph instance"
+        );
+        for instance in instances {
+            assert_eq!(instance.color, [0.25, 0.5, 0.75, 1.0]);
+            assert!(instance.pos.iter().all(|value| value.is_finite()));
+            assert!(instance.size.iter().all(|value| value.is_finite()));
+            assert!(instance.size[0] > 0.0 && instance.size[1] > 0.0);
+            assert!(
+                instance.uv_rect[2] > instance.uv_rect[0]
+                    && instance.uv_rect[3] > instance.uv_rect[1],
+                "glyph instances must sample a non-empty atlas region"
+            );
+        }
     }
 
     #[test]
@@ -1812,6 +3136,489 @@ mod tests {
         assert_eq!(scene.instances().len(), 2);
         assert_eq!(scene.instances()[0].params[3], 0.5);
         assert_eq!(scene.instances()[1].params[3], 0.25);
+    }
+
+    #[test]
+    fn nested_clips_intersect_and_non_finite_inputs_fail_closed() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.push_clip(Rect::new(0.0, 0.0, 50.0, 50.0));
+            c.push_clip(Rect::new(25.0, 10.0, 50.0, 100.0));
+            c.fill_rect(Rect::new(0.0, 0.0, 100.0, 100.0), Color::WHITE);
+            c.pop_clip();
+            c.fill_rect(Rect::new(0.0, 0.0, 100.0, 100.0), Color::WHITE);
+
+            c.push_clip(Rect::new(f32::NAN, 0.0, 10.0, 10.0));
+            c.fill_rect(Rect::new(0.0, 0.0, 100.0, 100.0), Color::WHITE);
+            c.pop_clip();
+            c.fill_rect(Rect::new(f32::NAN, 0.0, 100.0, 100.0), Color::WHITE);
+            c.fill_rect(Rect::new(0.0, 0.0, f32::INFINITY, 100.0), Color::WHITE);
+
+            c.push_opacity(f32::NAN);
+            c.fill_rect(Rect::new(1.0, 2.0, 3.0, 4.0), Color::WHITE);
+        }
+        let instances = scene.instances();
+        assert_eq!(
+            instances.len(),
+            3,
+            "只允许嵌套裁剪、外层裁剪与 NaN 透明度实例；NaN 裁剪/矩形必须丢弃"
+        );
+        assert_eq!(instances[0].pos, [25.0, 10.0]);
+        assert_eq!(instances[0].size, [25.0, 40.0]);
+        assert_eq!(instances[1].pos, [0.0, 0.0]);
+        assert_eq!(instances[1].size, [50.0, 50.0]);
+        assert_eq!(instances[2].pos, [1.0, 2.0]);
+        assert_eq!(instances[2].size, [3.0, 4.0]);
+        assert_eq!(
+            instances[2].params[3], 0.0,
+            "NaN 透明度必须 fail closed 为 0"
+        );
+        assert!(
+            instances[2].params.iter().all(|value| value.is_finite()),
+            "发出的实例参数不得包含 NaN/无穷"
+        );
+    }
+
+    #[test]
+    fn gpu_canvas_layers_record_group_interval_and_restore_unbalanced_state() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.push_clip(Rect::new(0.0, 0.0, 320.0, 200.0));
+            c.push_transform(Pos::new(0.0, 0.0), 2.0);
+            c.fill_rect(Rect::new(0.0, 0.0, 10.0, 10.0), Color::WHITE);
+
+            assert!(c.push_layer(Rect::new(5.0, 6.0, 200.0, 100.0), 0.5));
+            c.push_opacity(0.25);
+            c.push_clip(Rect::new(0.0, 0.0, 50.0, 50.0));
+            c.fill_rect(Rect::new(0.0, 0.0, 10.0, 10.0), Color::rgb(1.0, 0.0, 0.0));
+
+            c.pop_layer();
+            assert_eq!(c.scene.state.clips().len(), 2);
+            assert_eq!(c.scene.state.transforms().len(), 1);
+            assert_eq!(c.scene.state.opacity_depth(), 0);
+            c.fill_rect(Rect::new(0.0, 0.0, 10.0, 10.0), Color::WHITE);
+            c.pop_transform();
+            c.pop_clip();
+        }
+
+        assert_eq!(scene.instances().len(), 3);
+        assert_eq!(scene.instances()[0].params[3], 1.0);
+        assert_eq!(
+            scene.instances()[1].params[3],
+            0.25,
+            "layer opacity 只能在合成阶段乘一次，不能烘焙进实例"
+        );
+        assert_eq!(
+            scene.instances()[2].params[3],
+            1.0,
+            "pop_layer 必须恢复图层内部遗留的透明度/裁剪/变换"
+        );
+        assert_eq!(
+            scene.layers(),
+            &[GpuLayer {
+                start: 1,
+                end: 2,
+                bounds: Rect::new(5.0, 6.0, 200.0, 100.0),
+                opacity: 0.5,
+                depth: 0,
+            }],
+            "图层边界按设备像素计算，不随 transform 缩放"
+        );
+        assert_eq!(
+            scene.render_ops(),
+            vec![
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 0,
+                    count: 1,
+                    image: None,
+                }),
+                GpuRenderOp::BeginLayer(GpuLayer {
+                    start: 1,
+                    end: 2,
+                    bounds: Rect::new(5.0, 6.0, 200.0, 100.0),
+                    opacity: 0.5,
+                    depth: 0,
+                }),
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 1,
+                    count: 1,
+                    image: None,
+                }),
+                GpuRenderOp::EndLayer(GpuLayer {
+                    start: 1,
+                    end: 2,
+                    bounds: Rect::new(5.0, 6.0, 200.0, 100.0),
+                    opacity: 0.5,
+                    depth: 0,
+                }),
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 2,
+                    count: 1,
+                    image: None,
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_gpu_layers_intersect_bounds_and_preserve_lifo_depth() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.fill_rect(Rect::new(0.0, 0.0, 5.0, 5.0), Color::WHITE);
+            assert!(c.push_layer(Rect::new(10.0, 10.0, 100.0, 100.0), 0.8));
+            c.fill_rect(Rect::new(10.0, 10.0, 5.0, 5.0), Color::WHITE);
+            assert!(c.push_layer(Rect::new(50.0, 50.0, 100.0, 100.0), 0.5));
+            c.fill_rect(Rect::new(50.0, 50.0, 5.0, 5.0), Color::WHITE);
+            c.pop_layer();
+            c.fill_rect(Rect::new(10.0, 10.0, 5.0, 5.0), Color::WHITE);
+            c.pop_layer();
+        }
+
+        let outer = GpuLayer {
+            start: 1,
+            end: 4,
+            bounds: Rect::new(10.0, 10.0, 100.0, 100.0),
+            opacity: 0.8,
+            depth: 0,
+        };
+        let inner = GpuLayer {
+            start: 2,
+            end: 3,
+            bounds: Rect::new(50.0, 50.0, 60.0, 60.0),
+            opacity: 0.5,
+            depth: 1,
+        };
+        assert_eq!(scene.instances().len(), 4);
+        assert_eq!(scene.instances()[1].params[3], 1.0);
+        assert_eq!(scene.instances()[2].params[3], 1.0);
+        assert_eq!(scene.instances()[3].params[3], 1.0);
+        assert!(scene.layers().contains(&outer));
+        assert!(scene.layers().contains(&inner));
+        assert_eq!(
+            scene.render_ops(),
+            vec![
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 0,
+                    count: 1,
+                    image: None,
+                }),
+                GpuRenderOp::BeginLayer(outer),
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 1,
+                    count: 1,
+                    image: None,
+                }),
+                GpuRenderOp::BeginLayer(inner),
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 2,
+                    count: 1,
+                    image: None,
+                }),
+                GpuRenderOp::EndLayer(inner),
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 3,
+                    count: 1,
+                    image: None,
+                }),
+                GpuRenderOp::EndLayer(outer),
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_and_too_deep_gpu_layers_fail_closed_but_stay_paired() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            let base_clips = c.scene.state.clips().to_vec();
+
+            assert!(!c.push_layer(Rect::new(f32::NAN, 0.0, 10.0, 10.0), 0.5));
+            c.fill_rect(Rect::new(0.0, 0.0, 10.0, 10.0), Color::WHITE);
+            assert_eq!(c.scene.state.clips().len(), base_clips.len() + 1);
+            c.pop_layer();
+            assert_eq!(c.scene.state.clips(), base_clips.as_slice());
+
+            assert!(!c.push_layer(Rect::ZERO, 0.5));
+            c.fill_rect(Rect::new(0.0, 0.0, 10.0, 10.0), Color::WHITE);
+            c.pop_layer();
+
+            assert!(!c.push_layer(Rect::new(400.0, 400.0, 10.0, 10.0), 0.5));
+            c.fill_rect(Rect::new(0.0, 0.0, 10.0, 10.0), Color::WHITE);
+            c.pop_layer();
+
+            assert!(c.scene.instances().is_empty());
+            assert!(!c.scene.has_layers());
+
+            for depth in 0..MAX_LAYER_DEPTH {
+                assert!(c.push_layer(Rect::new(0.0, 0.0, 320.0, 200.0), 1.0));
+                c.fill_rect(Rect::new(depth as f32, 0.0, 1.0, 1.0), Color::WHITE);
+            }
+            assert!(
+                !c.push_layer(Rect::new(0.0, 0.0, 320.0, 200.0), 1.0),
+                "超过上限的图层必须返回 false"
+            );
+            c.fill_rect(Rect::new(8.0, 0.0, 1.0, 1.0), Color::WHITE);
+            c.pop_layer();
+            assert_eq!(c.scene.instances().len(), MAX_LAYER_DEPTH);
+            c.fill_rect(Rect::new(9.0, 0.0, 1.0, 1.0), Color::WHITE);
+            for _ in 0..MAX_LAYER_DEPTH {
+                c.pop_layer();
+            }
+            assert_eq!(c.scene.instances().len(), MAX_LAYER_DEPTH + 1);
+            assert_eq!(c.scene.layers().len(), MAX_LAYER_DEPTH);
+            assert_eq!(c.scene.state.clips(), base_clips.as_slice());
+        }
+        assert_eq!(scene.instances().len(), MAX_LAYER_DEPTH + 1);
+        assert!(!scene.instances().is_empty());
+    }
+
+    #[test]
+    fn gpu_layer_opacity_is_clamped_and_non_finite_fails_closed() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            for opacity in [1.5, -0.25, f32::NAN, f32::INFINITY] {
+                assert!(c.push_layer(Rect::new(0.0, 0.0, 10.0, 10.0), opacity));
+                c.fill_rect(Rect::new(0.0, 0.0, 5.0, 5.0), Color::WHITE);
+                c.pop_layer();
+            }
+        }
+        let opacities: Vec<f32> = scene.layers().iter().map(|layer| layer.opacity).collect();
+        assert_eq!(opacities, vec![1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(scene.instances().len(), 4);
+    }
+
+    #[test]
+    fn finish_discards_instances_and_completed_children_of_unclosed_layers() {
+        let mut scene = GpuScene::new(None);
+        scene.set_viewport(320, 200);
+        scene.begin_frame();
+        scene.push_instance(GpuInstance::solid(
+            [0.0, 0.0],
+            [5.0, 5.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+        ));
+        assert!(scene.push_layer(Rect::new(0.0, 0.0, 100.0, 100.0), 0.5));
+        scene.push_instance(GpuInstance::solid(
+            [10.0, 10.0],
+            [5.0, 5.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+        ));
+        assert!(scene.push_layer(Rect::new(0.0, 0.0, 50.0, 50.0), 0.5));
+        scene.push_instance(GpuInstance::solid(
+            [20.0, 20.0],
+            [5.0, 5.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+        ));
+        scene.pop_layer();
+        assert_eq!(scene.layers().len(), 1);
+
+        let mut font = EmptyFont;
+        let meta = scene.finish(&mut font);
+        assert_eq!(meta.instance_count, 1);
+        assert_eq!(scene.instances().len(), 1);
+        assert_eq!(scene.instances()[0].pos, [0.0, 0.0]);
+        assert!(scene.layers().is_empty());
+        assert_eq!(scene.state.clips().len(), 1);
+        assert_eq!(scene.state.transforms().len(), 0);
+        assert_eq!(scene.state.opacity_depth(), 0);
+    }
+
+    #[test]
+    fn render_op_planner_splits_image_batches_at_nested_layer_boundaries() {
+        let batches = [
+            GpuBatch {
+                start: 0,
+                count: 3,
+                image: None,
+            },
+            GpuBatch {
+                start: 3,
+                count: 1,
+                image: Some(9),
+            },
+            GpuBatch {
+                start: 4,
+                count: 1,
+                image: None,
+            },
+        ];
+        let outer = GpuLayer {
+            start: 1,
+            end: 4,
+            bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
+            opacity: 0.75,
+            depth: 0,
+        };
+        let inner = GpuLayer {
+            start: 2,
+            end: 3,
+            bounds: Rect::new(0.0, 0.0, 50.0, 50.0),
+            opacity: 0.5,
+            depth: 1,
+        };
+        assert_eq!(
+            plan_gpu_render_ops(5, &batches, &[inner, outer]),
+            vec![
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 0,
+                    count: 1,
+                    image: None,
+                }),
+                GpuRenderOp::BeginLayer(outer),
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 1,
+                    count: 1,
+                    image: None,
+                }),
+                GpuRenderOp::BeginLayer(inner),
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 2,
+                    count: 1,
+                    image: None,
+                }),
+                GpuRenderOp::EndLayer(inner),
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 3,
+                    count: 1,
+                    image: Some(9),
+                }),
+                GpuRenderOp::EndLayer(outer),
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 4,
+                    count: 1,
+                    image: None,
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn render_op_planner_orders_shared_layer_endpoints_and_keeps_fast_path_batches() {
+        let batches = [
+            GpuBatch {
+                start: 0,
+                count: 1,
+                image: None,
+            },
+            GpuBatch {
+                start: 1,
+                count: 1,
+                image: Some(7),
+            },
+        ];
+        assert_eq!(
+            plan_gpu_render_ops(2, &batches, &[]),
+            batches
+                .iter()
+                .copied()
+                .map(GpuRenderOp::Draw)
+                .collect::<Vec<_>>(),
+            "无图层时指令流必须保持既有批次边界与顺序"
+        );
+
+        let outer = GpuLayer {
+            start: 0,
+            end: 2,
+            bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
+            opacity: 1.0,
+            depth: 0,
+        };
+        let inner = GpuLayer {
+            start: 0,
+            end: 2,
+            bounds: Rect::new(0.0, 0.0, 50.0, 50.0),
+            opacity: 0.5,
+            depth: 1,
+        };
+        assert_eq!(
+            plan_gpu_render_ops(2, &batches, &[inner, outer]),
+            vec![
+                GpuRenderOp::BeginLayer(outer),
+                GpuRenderOp::BeginLayer(inner),
+                GpuRenderOp::Draw(batches[0]),
+                GpuRenderOp::Draw(batches[1]),
+                GpuRenderOp::EndLayer(inner),
+                GpuRenderOp::EndLayer(outer),
+            ]
+        );
+        assert_eq!(
+            plan_gpu_render_ops(
+                2,
+                &batches,
+                &[GpuLayer {
+                    start: 2,
+                    end: 2,
+                    ..outer
+                }]
+            ),
+            batches
+                .iter()
+                .copied()
+                .map(GpuRenderOp::Draw)
+                .collect::<Vec<_>>(),
+            "空区间图层必须被忽略"
+        );
+    }
+
+    #[test]
+    fn render_op_planner_reuses_depth_for_sibling_layers_in_end_before_start_order() {
+        let batches = [GpuBatch {
+            start: 0,
+            count: 3,
+            image: None,
+        }];
+        let first = GpuLayer {
+            start: 1,
+            end: 2,
+            bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
+            opacity: 0.75,
+            depth: 0,
+        };
+        let second = GpuLayer {
+            start: 2,
+            end: 3,
+            bounds: Rect::new(10.0, 20.0, 50.0, 40.0),
+            opacity: 0.25,
+            depth: 0,
+        };
+
+        assert_eq!(
+            plan_gpu_render_ops(3, &batches, &[second, first]),
+            vec![
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 0,
+                    count: 1,
+                    image: None,
+                }),
+                GpuRenderOp::BeginLayer(first),
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 1,
+                    count: 1,
+                    image: None,
+                }),
+                GpuRenderOp::EndLayer(first),
+                GpuRenderOp::BeginLayer(second),
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 2,
+                    count: 1,
+                    image: None,
+                }),
+                GpuRenderOp::EndLayer(second),
+            ],
+            "相邻兄弟层必须共用 depth=0，并在开始下一层前结束上一层"
+        );
     }
 
     #[test]
@@ -1893,6 +3700,163 @@ mod tests {
         assert!((far_t - 0.625).abs() < 1e-6);
     }
 
+    fn shader_radial_t(instance: &GpuInstance, x: f32, y: f32) -> f32 {
+        let px = [x - instance.pos[0], y - instance.pos[1]];
+        ((px[0] - instance.gradient[0]).hypot(px[1] - instance.gradient[1])
+            / instance.gradient[3].max(0.000001))
+        .clamp(0.0, 1.0)
+    }
+
+    fn shader_conical_t(instance: &GpuInstance, x: f32, y: f32) -> f32 {
+        let px = [x - instance.pos[0], y - instance.pos[1]];
+        let d = [px[0] - instance.gradient[0], px[1] - instance.gradient[1]];
+        if d[0] * d[0] + d[1] * d[1] <= 1e-12 {
+            return 0.0;
+        }
+        let tau = std::f32::consts::TAU;
+        (d[1].atan2(d[0]) - instance.gradient[3]).rem_euclid(tau) / tau
+    }
+
+    #[test]
+    fn clipped_radial_and_conical_gradients_preserve_original_center() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.push_clip(Rect::new(8.0, 4.0, 8.0, 16.0));
+            c.fill_radial_gradient(
+                Rect::new(4.0, 4.0, 16.0, 16.0),
+                Color::rgb(1.0, 0.0, 0.0),
+                Color::rgb(0.0, 0.0, 1.0),
+                (12.5, 12.5),
+                8.0,
+            );
+        }
+        assert_eq!(scene.instances().len(), 1);
+        let radial = scene.instances()[0];
+        assert_eq!(radial.pos, [8.0, 4.0]);
+        assert_eq!(radial.size, [8.0, 16.0]);
+        assert_eq!(radial.uv_rect, [0.0; 4]);
+        assert_eq!(radial.gradient, [4.5, 8.5, 3.0, 8.0]);
+        assert_eq!(radial.params, [0.0, 1.0, 0.0, 1.0]);
+        assert!((shader_radial_t(&radial, 8.5, 12.5) - 0.5).abs() < 1e-6);
+        assert_eq!(shader_radial_t(&radial, 12.5, 12.5), 0.0);
+
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.push_clip(Rect::new(12.0, 4.0, 8.0, 16.0));
+            c.fill_conical_gradient(
+                Rect::new(4.0, 4.0, 16.0, 16.0),
+                Color::rgb(1.0, 0.0, 0.0),
+                Color::rgb(0.0, 0.0, 1.0),
+                (12.5, 12.5),
+                -std::f32::consts::FRAC_PI_2,
+            );
+        }
+        assert_eq!(scene.instances().len(), 1);
+        let conical = scene.instances()[0];
+        assert_eq!(conical.pos, [12.0, 4.0]);
+        assert_eq!(conical.size, [8.0, 16.0]);
+        assert_eq!(conical.uv_rect, [0.0; 4]);
+        assert_eq!(conical.gradient[0], 0.5);
+        assert_eq!(conical.gradient[1], 8.5);
+        assert_eq!(conical.gradient[2], 4.0);
+        assert!((conical.gradient[3] - 3.0 * std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        assert_eq!(shader_conical_t(&conical, 12.5, 12.5), 0.0);
+        assert!((shader_conical_t(&conical, 16.5, 12.5) - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn radial_and_conical_gradients_scale_with_transform_and_bake_opacity() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.push_transform(Pos::new(10.0, 10.0), 2.0);
+            c.push_opacity(0.5);
+            c.fill_radial_gradient(
+                Rect::new(5.0, 5.0, 10.0, 10.0),
+                Color::WHITE,
+                Color::BLACK,
+                (10.0, 15.0),
+                6.0,
+            );
+            c.fill_conical_gradient(
+                Rect::new(5.0, 5.0, 10.0, 10.0),
+                Color::WHITE,
+                Color::BLACK,
+                (10.0, 15.0),
+                std::f32::consts::FRAC_PI_2,
+            );
+        }
+        assert_eq!(scene.instances().len(), 2);
+        let radial = scene.instances()[0];
+        assert_eq!(radial.pos, [0.0, 0.0]);
+        assert_eq!(radial.size, [20.0, 20.0]);
+        assert_eq!(radial.gradient, [10.0, 20.0, 3.0, 12.0]);
+        assert_eq!(radial.params[3], 0.5);
+        let conical = scene.instances()[1];
+        assert_eq!(conical.pos, [0.0, 0.0]);
+        assert_eq!(conical.size, [20.0, 20.0]);
+        assert_eq!(
+            conical.gradient,
+            [10.0, 20.0, 4.0, std::f32::consts::FRAC_PI_2]
+        );
+        assert_eq!(conical.params[3], 0.5);
+    }
+
+    #[test]
+    fn radial_and_conical_gradients_reject_invalid_inputs() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            let red = Color::rgb(1.0, 0.0, 0.0);
+            let blue = Color::rgb(0.0, 0.0, 1.0);
+            c.fill_radial_gradient(Rect::new(0.0, 0.0, 8.0, 8.0), red, blue, (4.0, 4.0), 0.0);
+            c.fill_radial_gradient(Rect::new(0.0, 0.0, 8.0, 8.0), red, blue, (4.0, 4.0), -1.0);
+            c.fill_radial_gradient(
+                Rect::new(0.0, 0.0, 8.0, 8.0),
+                red,
+                blue,
+                (f32::NAN, 4.0),
+                4.0,
+            );
+            c.fill_radial_gradient(
+                Rect::new(f32::NAN, 0.0, 8.0, 8.0),
+                red,
+                blue,
+                (4.0, 4.0),
+                4.0,
+            );
+            c.fill_radial_gradient(
+                Rect::new(0.0, 0.0, 8.0, 8.0),
+                Color::rgba(0.0, 0.0, f32::INFINITY, 1.0),
+                blue,
+                (4.0, 4.0),
+                4.0,
+            );
+            c.fill_conical_gradient(
+                Rect::new(0.0, 0.0, 8.0, 8.0),
+                red,
+                blue,
+                (4.0, 4.0),
+                f32::NAN,
+            );
+            c.fill_conical_gradient(Rect::new(0.0, 0.0, 0.0, 8.0), red, blue, (4.0, 4.0), 0.0);
+            c.fill_conical_gradient(
+                Rect::new(0.0, 0.0, 8.0, 8.0),
+                red,
+                blue,
+                (4.0, f32::INFINITY),
+                0.0,
+            );
+        }
+        assert!(scene.instances().is_empty());
+    }
+
     #[test]
     fn clipped_gradient_round_rect_keeps_basis_and_radius() {
         let (mut soft, mut scene) = canvas();
@@ -1914,6 +3878,365 @@ mod tests {
         assert!((inst.gradient[0] - 0.01).abs() < 1e-6);
         assert!((inst.gradient[3] - 0.5).abs() < 1e-6);
         assert_eq!(inst.params[0], 12.0);
+        assert_eq!(inst.uv_rect, [50.0, 0.0, 100.0, 100.0]);
+    }
+
+    fn shader_shadow_coverage(instance: &GpuInstance, x: f32, y: f32) -> f32 {
+        let half = [instance.uv_rect[2] * 0.5, instance.uv_rect[3] * 0.5];
+        let p = [
+            x - instance.pos[0] + instance.uv_rect[0] - half[0],
+            y - instance.pos[1] + instance.uv_rect[1] - half[1],
+        ];
+        let radius = instance.params[0].clamp(0.0, half[0].min(half[1]));
+        let q = [p[0].abs() - half[0] + radius, p[1].abs() - half[1] + radius];
+        let distance = q[0].max(q[1]).min(0.0) + q[0].max(0.0).hypot(q[1].max(0.0)) - radius;
+        (0.5 - distance / instance.params[1].max(0.001)).clamp(0.0, 1.0)
+    }
+
+    #[test]
+    fn shadow_instance_encodes_clipped_sdf_shape_and_linear_falloff() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.push_clip(Rect::new(30.0, 10.0, 40.0, 60.0));
+            c.fill_shadow(
+                Rect::new(10.0, 10.0, 100.0, 60.0),
+                Color::rgba(0.0, 0.0, 0.0, 0.5),
+                20.0,
+                (4.0, 6.0),
+                8.0,
+            );
+        }
+        assert_eq!(scene.instances().len(), 1);
+        let inst = scene.instances()[0];
+        assert_eq!(inst.pos, [30.0, 10.0]);
+        assert_eq!(inst.size, [40.0, 60.0]);
+        assert_eq!(inst.uv_rect, [16.0, -6.0, 100.0, 60.0]);
+        assert_eq!(inst.color, [0.0, 0.0, 0.0, 0.5]);
+        assert_eq!(inst.gradient, [0.0, 0.0, 2.0, 0.0]);
+        assert_eq!(inst.params, [20.0, 16.0, 0.0, 1.0]);
+
+        // 裁剪只缩小可见四边形：SDF 仍以平移后的原形状 [14,16,100,60] 为准。
+        let clipped_inside = shader_shadow_coverage(&inst, 30.0, 46.0);
+        assert!(
+            (clipped_inside - 1.0).abs() < 1e-6,
+            "可见裁剪边内侧应仍由完整形状覆盖，实际 {clipped_inside}"
+        );
+        let clipped_top_outside = shader_shadow_coverage(&inst, 64.0, 10.0);
+        assert!(
+            (clipped_top_outside - 0.125).abs() < 1e-6,
+            "形状上边界外 6px 应得到线性衰减 0.125，实际 {clipped_top_outside}"
+        );
+        let shape_boundary = shader_shadow_coverage(&inst, 14.0, 46.0);
+        assert!((shape_boundary - 0.5).abs() < 1e-6);
+        let outward_quarter = shader_shadow_coverage(&inst, 10.0, 46.0);
+        assert!((outward_quarter - 0.25).abs() < 1e-6);
+        assert_eq!(shader_shadow_coverage(&inst, 6.0, 46.0), 0.0);
+        assert_eq!(shader_shadow_coverage(&inst, 64.0, 46.0), 1.0);
+    }
+
+    #[test]
+    fn shadow_scales_offset_radius_blur_and_opacity() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.push_transform(Pos::new(10.0, 10.0), 2.0);
+            c.push_opacity(0.5);
+            c.fill_shadow(
+                Rect::new(15.0, 15.0, 10.0, 10.0),
+                Color::WHITE,
+                5.0,
+                (3.0, 4.0),
+                4.0,
+            );
+        }
+        assert_eq!(scene.instances().len(), 1);
+        let inst = scene.instances()[0];
+        // rect→[20,20,20,20]；offset*2→(6,8)；radius→10；blur→8；
+        // visible = shape [26,28,20,20] 向外扩 9。
+        assert_eq!(inst.pos, [17.0, 19.0]);
+        assert_eq!(inst.size, [38.0, 38.0]);
+        assert_eq!(inst.uv_rect, [-9.0, -9.0, 20.0, 20.0]);
+        assert_eq!(inst.params, [10.0, 16.0, 0.0, 0.5]);
+        assert_eq!(inst.gradient, [0.0, 0.0, 2.0, 0.0]);
+    }
+
+    #[test]
+    fn shadow_rejects_invalid_or_invisible_inputs() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.fill_shadow(
+                Rect::new(f32::NAN, 0.0, 10.0, 10.0),
+                Color::WHITE,
+                2.0,
+                (0.0, 0.0),
+                4.0,
+            );
+            c.fill_shadow(
+                Rect::new(0.0, 0.0, 0.0, 10.0),
+                Color::WHITE,
+                2.0,
+                (0.0, 0.0),
+                4.0,
+            );
+            c.fill_shadow(
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                Color::rgba(0.0, 0.0, 0.0, 0.0),
+                2.0,
+                (0.0, 0.0),
+                4.0,
+            );
+            c.fill_shadow(
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                Color::WHITE,
+                f32::NAN,
+                (0.0, 0.0),
+                4.0,
+            );
+            c.fill_shadow(
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                Color::WHITE,
+                2.0,
+                (f32::INFINITY, 0.0),
+                4.0,
+            );
+            c.fill_shadow(
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                Color::WHITE,
+                2.0,
+                (0.0, 0.0),
+                -1.0,
+            );
+            c.fill_shadow(
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                Color::WHITE,
+                2.0,
+                (0.0, 0.0),
+                f32::NAN,
+            );
+        }
+        assert!(scene.instances().is_empty());
+    }
+
+    fn shader_inner_shadow_coverage(instance: &GpuInstance, x: f32, y: f32) -> f32 {
+        let half = [instance.uv_rect[2] * 0.5, instance.uv_rect[3] * 0.5];
+        let local = [
+            x - instance.pos[0] + instance.uv_rect[0],
+            y - instance.pos[1] + instance.uv_rect[1],
+        ];
+        let radius = instance.params[0].clamp(0.0, half[0].min(half[1]));
+        let sdf = |px: f32, py: f32| {
+            let qx = px.abs() - half[0] + radius;
+            let qy = py.abs() - half[1] + radius;
+            qx.max(qy).min(0.0) + qx.max(0.0).hypot(qy.max(0.0)) - radius
+        };
+        let inside = (0.5 - sdf(local[0] - half[0], local[1] - half[1])).clamp(0.0, 1.0);
+        let shifted = sdf(
+            local[0] - instance.gradient[0] - half[0],
+            local[1] - instance.gradient[1] - half[1],
+        );
+        inside * (0.5 + shifted / instance.params[1].max(0.001)).clamp(0.0, 1.0)
+    }
+
+    #[test]
+    fn inner_shadow_instance_encodes_clipped_shape_shift_and_inner_falloff() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.push_clip(Rect::new(30.0, 10.0, 40.0, 60.0));
+            c.fill_inner_shadow(
+                Rect::new(10.0, 10.0, 100.0, 60.0),
+                Color::rgba(0.0, 0.0, 0.0, 0.5),
+                20.0,
+                (8.0, 0.0),
+                8.0,
+            );
+        }
+        assert_eq!(scene.instances().len(), 1);
+        let inst = scene.instances()[0];
+        assert_eq!(inst.pos, [30.0, 10.0]);
+        assert_eq!(inst.size, [40.0, 60.0]);
+        assert_eq!(inst.uv_rect, [20.0, 0.0, 100.0, 60.0]);
+        assert_eq!(inst.color, [0.0, 0.0, 0.0, 0.5]);
+        assert_eq!(inst.gradient, [8.0, 0.0, 5.0, 0.0]);
+        assert_eq!(inst.params, [20.0, 16.0, 0.0, 1.0]);
+
+        // 裁剪(30,10)处位于原形状内部、但距原形状边界约 20px：正确路径覆盖率为 0。
+        // 若错误地把 SDF 重定基到 40×60 裁剪矩形，该点会被当成新边界并产生覆盖。
+        let clipped_interior = shader_inner_shadow_coverage(&inst, 30.5, 40.0);
+        assert_eq!(clipped_interior, 0.0);
+
+        // 可见裁剪左上角在平移形状的左圆角外，d1≈0.8926：覆盖率
+        // = clamp(0.5 - d0) * clamp(0.5 + d1 / 16) ≈ 0.5558。
+        let shifted_corner = shader_inner_shadow_coverage(&inst, 30.5, 10.5);
+        assert!(
+            (shifted_corner - 0.555_786).abs() < 1e-5,
+            "平移形状圆角外应按线性内衰减得到 0.555786，实际 {shifted_corner}"
+        );
+
+        // 顶边直边处 d0 = d1 = -0.5：0.5 + (-0.5 / 16) = 0.46875。
+        let edge_inside = shader_inner_shadow_coverage(&inst, 64.0, 10.5);
+        assert!(
+            (edge_inside - 0.46875).abs() < 1e-6,
+            "平移不改变平行直边的内衰减，实际 {edge_inside}"
+        );
+    }
+
+    #[test]
+    fn inner_shadow_scales_offset_radius_blur_and_opacity() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.push_transform(Pos::new(10.0, 10.0), 2.0);
+            c.push_opacity(0.5);
+            c.fill_inner_shadow(
+                Rect::new(15.0, 15.0, 10.0, 10.0),
+                Color::WHITE,
+                5.0,
+                (3.0, 4.0),
+                4.0,
+            );
+        }
+        assert_eq!(scene.instances().len(), 1);
+        let inst = scene.instances()[0];
+        // rect→[20,20,20,20]；offset*2→(6,8)；radius→10；blur→8（softness 16）。
+        // 内阴影只绘制在原形状内部，因此可见四边形不向外扩张。
+        assert_eq!(inst.pos, [20.0, 20.0]);
+        assert_eq!(inst.size, [20.0, 20.0]);
+        assert_eq!(inst.uv_rect, [0.0, 0.0, 20.0, 20.0]);
+        assert_eq!(inst.gradient, [6.0, 8.0, 5.0, 0.0]);
+        assert_eq!(inst.params, [10.0, 16.0, 0.0, 0.5]);
+    }
+
+    #[test]
+    fn inner_shadow_rejects_invalid_or_invisible_inputs() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.fill_inner_shadow(
+                Rect::new(f32::NAN, 0.0, 10.0, 10.0),
+                Color::WHITE,
+                2.0,
+                (0.0, 0.0),
+                4.0,
+            );
+            c.fill_inner_shadow(
+                Rect::new(0.0, 0.0, 0.0, 10.0),
+                Color::WHITE,
+                2.0,
+                (0.0, 0.0),
+                4.0,
+            );
+            c.fill_inner_shadow(
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                Color::rgba(0.0, 0.0, 0.0, 0.0),
+                2.0,
+                (0.0, 0.0),
+                4.0,
+            );
+            c.fill_inner_shadow(
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                Color::WHITE,
+                f32::NAN,
+                (0.0, 0.0),
+                4.0,
+            );
+            c.fill_inner_shadow(
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                Color::WHITE,
+                2.0,
+                (f32::INFINITY, 0.0),
+                4.0,
+            );
+            c.fill_inner_shadow(
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                Color::WHITE,
+                2.0,
+                (0.0, 0.0),
+                -1.0,
+            );
+            c.fill_inner_shadow(
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                Color::WHITE,
+                2.0,
+                (0.0, 0.0),
+                f32::NAN,
+            );
+        }
+        assert!(scene.instances().is_empty());
+    }
+
+    fn shader_round_coverage(instance: &GpuInstance, x: f32, y: f32) -> f32 {
+        let rounded = instance.params[0] > 0.0 || instance.params[2] > 0.0;
+        if !rounded {
+            return 1.0;
+        }
+        let half = [instance.uv_rect[2] * 0.5, instance.uv_rect[3] * 0.5];
+        let p = [
+            x - instance.pos[0] + instance.uv_rect[0] - half[0],
+            y - instance.pos[1] + instance.uv_rect[1] - half[1],
+        ];
+        let radius = instance.params[0].clamp(0.0, half[0].min(half[1]));
+        let q = [p[0].abs() - half[0] + radius, p[1].abs() - half[1] + radius];
+        let distance = q[0].max(q[1]).min(0.0) + q[0].max(0.0).hypot(q[1].max(0.0)) - radius;
+        if instance.params[2] > 0.0 {
+            let width = instance.params[2];
+            (0.5 - (distance.abs() - width * 0.5) / instance.params[1].max(0.001)).clamp(0.0, 1.0)
+        } else {
+            (0.5 - distance / instance.params[1].max(0.001)).clamp(0.0, 1.0)
+        }
+    }
+
+    #[test]
+    fn clipped_round_fill_preserves_original_sdf_geometry() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.push_clip(Rect::new(30.0, 10.0, 40.0, 60.0));
+            c.fill_round_rect(Rect::new(10.0, 10.0, 100.0, 60.0), Color::WHITE, 20.0);
+        }
+        let inst = scene.instances()[0];
+        assert_eq!(inst.pos, [30.0, 10.0]);
+        assert_eq!(inst.size, [40.0, 60.0]);
+        assert_eq!(inst.uv_rect, [20.0, 0.0, 100.0, 60.0]);
+        assert_eq!(inst.params[0], 20.0);
+
+        let visible_top_left = shader_round_coverage(&inst, 34.1, 14.1);
+        assert!(
+            visible_top_left > 0.99,
+            "完整形状内部的裁剪点必须被填充，实际覆盖率 {visible_top_left}"
+        );
+        let wrongly_rebased =
+            GpuInstance::round_rect([30.0, 10.0], [40.0, 60.0], [1.0, 1.0, 1.0, 1.0], 20.0);
+        assert!(
+            shader_round_coverage(&wrongly_rebased, 34.1, 14.1) < 0.01,
+            "回归用例必须能区分“按裁剪矩形重算圆角”的错误实现"
+        );
+    }
+
+    #[test]
+    fn clipped_round_stroke_preserves_original_sdf_geometry() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.push_clip(Rect::new(50.0, 20.0, 50.0, 40.0));
+            c.stroke_round_rect(Rect::new(0.0, 0.0, 100.0, 80.0), Color::WHITE, 4.0, 16.0);
+        }
+        let inst = scene.instances()[0];
+        assert_eq!(inst.pos, [50.0, 20.0]);
+        assert_eq!(inst.size, [50.0, 40.0]);
+        assert_eq!(inst.uv_rect, [50.0, 20.0, 100.0, 80.0]);
+        assert_eq!(inst.params[0], 16.0);
+        assert_eq!(inst.params[2], 4.0);
     }
 
     #[test]
@@ -1929,6 +4252,85 @@ mod tests {
         let mut font = EmptyFont;
         let meta = scene.finish(&mut font);
         assert_eq!(meta.released_images, vec![id.0]);
+    }
+
+    #[test]
+    fn upload_then_release_within_frame_cancels_upload_and_is_idempotent() {
+        let mut scene = GpuScene::new(None);
+        let id = scene.upload_texture(2, 1, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        scene.release_texture(id);
+        scene.release_texture(id);
+
+        let mut font = EmptyFont;
+        let meta = scene.finish(&mut font);
+        assert!(
+            meta.image_uploads.is_empty(),
+            "同帧上传后又释放的图片不得出现在上传列表"
+        );
+        assert_eq!(
+            meta.released_images,
+            vec![id.0],
+            "重复释放同一个 id 只能报告一次事件"
+        );
+
+        let next = scene.finish(&mut font);
+        assert!(next.image_uploads.is_empty());
+        assert!(
+            next.released_images.is_empty(),
+            "finish 必须消费释放事件，不能跨帧重复交付"
+        );
+    }
+
+    #[test]
+    fn request_image_reupload_all_emits_exact_sorted_live_set_once() {
+        let mut scene = GpuScene::new(None);
+        let first = scene.upload_texture(2, 1, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let removed = scene.upload_texture(1, 2, &[9, 10, 11, 12, 13, 14, 15, 16]);
+        let third = scene.upload_texture(1, 1, &[17, 18, 19, 20]);
+        assert_eq!((first.0, removed.0, third.0), (1, 2, 3));
+        scene.release_texture(removed);
+
+        scene.request_image_reupload_all();
+        scene.request_image_reupload_all();
+        let mut font = EmptyFont;
+        let meta = scene.finish(&mut font);
+        assert_eq!(
+            meta.image_uploads
+                .iter()
+                .map(|upload| upload.id)
+                .collect::<Vec<_>>(),
+            vec![first.0, third.0],
+            "全量重传必须只包含当前存活 id，按升序去重，且不含已释放 id"
+        );
+        assert_eq!(
+            (
+                meta.image_uploads[0].width,
+                meta.image_uploads[0].height,
+                meta.image_uploads[0].rgba.as_ref(),
+            ),
+            (2, 1, &[1, 2, 3, 4, 5, 6, 7, 8][..])
+        );
+        assert_eq!(
+            (
+                meta.image_uploads[1].width,
+                meta.image_uploads[1].height,
+                meta.image_uploads[1].rgba.as_ref(),
+            ),
+            (1, 1, &[17, 18, 19, 20][..])
+        );
+        assert_eq!(meta.released_images, vec![removed.0]);
+
+        let next = scene.finish(&mut font);
+        assert!(
+            next.image_uploads.is_empty() && next.released_images.is_empty(),
+            "连续 finish 不得重复产出上传或释放事件"
+        );
+
+        let fourth = scene.upload_texture(1, 1, &[21, 22, 23, 24]);
+        assert_eq!(
+            fourth.0, 4,
+            "上下文重建前后 TextureId 必须继续单调递增，不能复位造成别名"
+        );
     }
 
     #[test]
@@ -2012,6 +4414,114 @@ mod tests {
         );
     }
 
+    fn assert_bold_shifted_pass_is_reclipped(instances: &[GpuInstance]) {
+        assert_eq!(
+            instances.len(),
+            2,
+            "裁剪后的粗体字形必须保留正文与右移 1px 的第二遍"
+        );
+        let first = instances[0];
+        let bold = instances[1];
+        assert_eq!(first.pos, [10.0, 24.0]);
+        assert_eq!(first.size, [4.0, 8.0]);
+        assert_eq!(bold.pos, [11.0, 24.0]);
+        assert_eq!(
+            bold.size,
+            [3.0, 8.0],
+            "第二遍必须从右移后的原始 quad 重新裁剪到右边界"
+        );
+        let close = |a: f32, b: f32| (a - b).abs() <= 1e-6;
+        let expected_first_uv = [0.0, 0.0, 0.0625, 0.125];
+        let expected_bold_uv = [0.0, 0.0, 0.046875, 0.125];
+        assert!(
+            first
+                .uv_rect
+                .iter()
+                .zip(expected_first_uv)
+                .all(|(actual, expected)| close(*actual, expected)),
+            "正文裁剪后的 UV 不正确: {:?}",
+            first.uv_rect
+        );
+        assert!(
+            bold.uv_rect
+                .iter()
+                .zip(expected_bold_uv)
+                .all(|(actual, expected)| close(*actual, expected)),
+            "右移第二遍的 UV 必须按原始字形局部坐标重新映射: {:?}",
+            bold.uv_rect
+        );
+    }
+
+    #[test]
+    fn bold_legacy_and_sized_glyphs_reclip_the_shifted_pass() {
+        let clip = Rect::new(0.0, 0.0, 14.0, 100.0);
+        for (label, style) in [
+            ("legacy", TextStyle::default().bold()),
+            ("sized", TextStyle::default().size(16.0).bold()),
+        ] {
+            let (mut soft, mut scene) = glyph_canvas();
+            {
+                let mut canvas = GpuCanvas::new(&mut soft, &mut scene);
+                canvas.begin_frame();
+                canvas.push_clip(clip);
+                canvas.draw_text(Pos::new(10.0, 20.0), "M", &style);
+                canvas.pop_clip();
+            }
+            assert!(
+                scene
+                    .instances()
+                    .iter()
+                    .all(|instance| instance.pos[0] + instance.size[0] <= clip.right() + 1e-6),
+                "{label} 粗体第二遍越过裁剪右边界: {:?}",
+                scene.instances()
+            );
+            assert_bold_shifted_pass_is_reclipped(scene.instances());
+        }
+
+        let (mut soft, mut scene) = glyph_canvas();
+        {
+            let mut canvas = GpuCanvas::new(&mut soft, &mut scene);
+            canvas.begin_frame();
+            canvas.push_clip(Rect::new(100.0, 100.0, 20.0, 20.0));
+            canvas.draw_text(
+                Pos::new(10.0, 20.0),
+                "M",
+                &TextStyle::default().size(16.0).bold(),
+            );
+            canvas.pop_clip();
+        }
+        assert!(
+            scene.instances().is_empty(),
+            "正文与右移第二遍都完全越界时必须跳过"
+        );
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn shaped_bold_glyph_reclips_the_shifted_pass() {
+        let style = TextStyle::default().bold();
+        let layout = crate::text::ShapedLayout {
+            glyphs: vec![crate::text::LaidGlyph {
+                face: 0,
+                glyph: 1,
+                x: 0.0,
+                y: 0.0,
+                cluster: 0,
+            }],
+            width: 8.0,
+            carets: Vec::new(),
+        };
+        let (mut soft, mut scene) = glyph_canvas();
+        {
+            let mut canvas = GpuCanvas::new(&mut soft, &mut scene);
+            canvas.begin_frame();
+            canvas.push_clip(Rect::new(0.0, 0.0, 14.0, 100.0));
+            canvas.paint_shaped_layout(Pos::new(10.0, 20.0), "M", &style, 16.0, &layout);
+            canvas.pop_clip();
+        }
+        assert_bold_shifted_pass_is_reclipped(scene.instances());
+    }
+
     #[cfg(feature = "shaping")]
     #[test]
     fn shaped_draw_width_matches_soft_measure() {
@@ -2058,6 +4568,77 @@ mod tests {
             std::sync::Arc::ptr_eq(&first, &second),
             "GPU shaped 文本必须复用 Soft 的布局缓存，而不是每帧重新 shaping"
         );
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn gpu_canvas_forwards_structured_shaped_layout_reports() {
+        let (cw, ch) = crate::cell_metrics_for(16.0);
+        let cell = Size::new(cw, ch);
+        let font = crate::test_fonts::latin();
+        let engine = crate::MyFontEngine::new(font, 16.0, cell).expect("engine");
+        let mut soft = SoftBackend::new_headless(800, 80, Box::new(engine), cell).expect("soft");
+        let mut scene = GpuScene::new(None);
+        let canvas = GpuCanvas::new(&mut soft, &mut scene);
+        let style = TextStyle::default().size(16.0);
+        let text = "e\u{301}x";
+
+        let first = TextMetrics::shaped_layout_report_directional(
+            &canvas,
+            text,
+            &style,
+            TextDirection::Auto,
+        );
+        let TextLayoutReportLookup::Available(first_report) = first else {
+            panic!("GpuCanvas must forward the soft backend's shaping report");
+        };
+        assert_eq!(first_report.text_len, text.len());
+        assert_eq!(
+            first_report
+                .graphemes
+                .iter()
+                .map(|grapheme| (grapheme.ordinal, grapheme.source_range.clone()))
+                .collect::<Vec<_>>(),
+            vec![(0, 0..3), (1, 3..4)]
+        );
+        assert_eq!(first_report.fragments.len(), 1);
+        assert!(!first_report.associations.is_empty());
+
+        let second = TextMetrics::shaped_layout_report_directional(
+            &canvas,
+            text,
+            &style,
+            TextDirection::Auto,
+        );
+        let TextLayoutReportLookup::Available(second_report) = second else {
+            panic!("GpuCanvas report must remain available on cache hit");
+        };
+        assert!(
+            Arc::ptr_eq(&first_report, &second_report),
+            "cache hits must share the same immutable report allocation"
+        );
+
+        let ltr = TextMetrics::shaped_layout_report_directional(
+            &canvas,
+            "()",
+            &style,
+            TextDirection::Ltr,
+        );
+        let TextLayoutReportLookup::Available(ltr_report) = ltr else {
+            panic!("explicit LTR report must be forwarded");
+        };
+        let rtl = TextMetrics::shaped_layout_report_directional(
+            &canvas,
+            "()",
+            &style,
+            TextDirection::Rtl,
+        );
+        let TextLayoutReportLookup::Available(rtl_report) = rtl else {
+            panic!("explicit RTL report must be forwarded");
+        };
+        assert!(!Arc::ptr_eq(&ltr_report, &rtl_report));
+        assert!(ltr_report.fragments.iter().all(|fragment| !fragment.rtl));
+        assert!(rtl_report.fragments.iter().all(|fragment| fragment.rtl));
     }
 
     #[cfg(feature = "shaping")]
@@ -2121,6 +4702,75 @@ mod tests {
         assert!(
             !std::sync::Arc::ptr_eq(&first, &second),
             "SoftBackend::set_font 后 GPU shaped 路径不能再命中旧布局"
+        );
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn strict_shaping_failure_does_not_emit_gpu_instances() {
+        let mut style = TextStyle::default().size(16.0);
+        style.fg = Color::rgb(1.0, 1.0, 1.0);
+        let origin = Pos::new(4.0, 4.0);
+        let text = "e\u{301}x";
+
+        let (mut soft, mut scene) = failing_shaping_canvas();
+        assert!(TextMetrics::shaping_fail_closed(&soft));
+        {
+            let canvas = GpuCanvas::new(&mut soft, &mut scene);
+            assert_eq!(TextMetrics::measure_text(&canvas, text, &style).w, 0.0);
+            assert_eq!(TextMetrics::caret_x(&canvas, text, text.len(), &style), 0.0);
+            assert_eq!(TextMetrics::caret_offset(&canvas, text, 20.0, &style), 0);
+            assert!(canvas.build_shaped_layout(text, 16.0).is_none());
+            assert!(canvas
+                .build_shaped_layout_directional(text, 16.0, TextDirection::Ltr)
+                .is_none());
+            let runs = [TextRun {
+                range: 0..text.len(),
+                direction: TextDirection::Ltr,
+            }];
+            assert!(canvas
+                .build_shaped_layout_with_runs(text, 16.0, &runs)
+                .is_none());
+        }
+
+        let (mut soft, mut scene) = failing_shaping_canvas();
+        let drawn = {
+            let mut canvas = GpuCanvas::new(&mut soft, &mut scene);
+            canvas.begin_frame();
+            canvas.draw_text(origin, text, &style)
+        };
+        assert_eq!(drawn, 0.0);
+        assert!(
+            scene.instances().is_empty(),
+            "Auto shaping 失败不得回退并发出 GPU 字形实例"
+        );
+
+        let (mut soft, mut scene) = failing_shaping_canvas();
+        let drawn = {
+            let mut canvas = GpuCanvas::new(&mut soft, &mut scene);
+            canvas.begin_frame();
+            canvas.draw_text_directional(origin, "abc", &style, TextDirection::Ltr)
+        };
+        assert_eq!(drawn, 0.0);
+        assert!(
+            scene.instances().is_empty(),
+            "显式方向 shaping 失败不得回退并发出 GPU 字形实例"
+        );
+
+        let (mut soft, mut scene) = failing_shaping_canvas();
+        let runs = [TextRun {
+            range: 0..text.len(),
+            direction: TextDirection::Ltr,
+        }];
+        let drawn = {
+            let mut canvas = GpuCanvas::new(&mut soft, &mut scene);
+            canvas.begin_frame();
+            canvas.draw_text_runs(origin, text, &style, &runs)
+        };
+        assert_eq!(drawn, 0.0);
+        assert!(
+            scene.instances().is_empty(),
+            "完整 runs shaping 失败不得逐 run 回退并发出 GPU 字形实例"
         );
     }
 
@@ -2388,6 +5038,28 @@ mod tests {
                 "完全在裁剪框外的字形必须被丢弃：{pos:?}"
             );
         }
+    }
+
+    #[test]
+    fn clip_quad_rejects_non_finite_inputs() {
+        let clip = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let uv = [0.0, 0.0, 1.0, 1.0];
+        assert!(clip_quad(Pos::new(f32::NAN, 0.0), [8.0, 8.0], uv, clip).is_none());
+        assert!(clip_quad(Pos::new(0.0, 0.0), [f32::INFINITY, 8.0], uv, clip).is_none());
+        assert!(clip_quad(
+            Pos::new(0.0, 0.0),
+            [8.0, 8.0],
+            uv,
+            Rect::new(f32::NAN, 0.0, 100.0, 100.0)
+        )
+        .is_none());
+        assert!(clip_quad(
+            Pos::new(0.0, 0.0),
+            [8.0, 8.0],
+            [0.0, f32::NAN, 1.0, 1.0],
+            clip
+        )
+        .is_none());
     }
 
     #[test]

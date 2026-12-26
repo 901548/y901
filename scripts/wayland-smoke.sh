@@ -196,6 +196,12 @@ run_with_weston() {
 run_with_weston headless \
   wayland_smoke_presents_first_frame_and_acknowledges_callback \
   --backend=headless-backend.so
+run_with_weston popup \
+  wayland_smoke_maps_native_xdg_popup_and_acknowledges_configure \
+  --backend=headless-backend.so
+run_with_weston popup-stack \
+  wayland_smoke_keeps_lower_native_xdg_popup_when_top_closes \
+  --backend=headless-backend.so
 
 if [ -n "${DISPLAY:-}" ]; then
   run_with_weston seat \

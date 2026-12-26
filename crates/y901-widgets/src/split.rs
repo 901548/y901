@@ -33,6 +33,10 @@ pub struct SplitView {
     item: FlexItem,
     dragging: bool,
     hover_divider: bool,
+    focused: bool,
+    focus_visible: bool,
+    /// 整个分隔条是否禁用。禁用时不可聚焦、不可拖拽、不可键盘调整。
+    disabled: bool,
     /// 最近一次布局的 DPI 缩放；命中热区与最小尺寸按同一口径缩放。
     scale: f32,
 }
@@ -61,6 +65,9 @@ impl SplitView {
             item: FlexItem::default(),
             dragging: false,
             hover_divider: false,
+            focused: false,
+            focus_visible: false,
+            disabled: false,
             scale: 1.0,
         }
     }
@@ -118,6 +125,36 @@ impl SplitView {
     pub fn flex_item(mut self, item: FlexItem) -> Self {
         self.item = item;
         self
+    }
+
+    /// 禁用分隔条。
+    ///
+    /// 禁用后：不进入 Tab 顺序、不响应指针拖拽/键盘调整/无障碍动作，
+    /// 语义 `disabled=true`，渲染降低不透明度。
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        if disabled {
+            self.dragging = false;
+            self.hover_divider = false;
+            self.focused = false;
+            self.focus_visible = false;
+        }
+        self
+    }
+
+    /// 运行时切换禁用状态；返回 `true` 表示状态发生变化。
+    pub fn set_disabled(&mut self, disabled: bool) -> bool {
+        if self.disabled == disabled {
+            return false;
+        }
+        self.disabled = disabled;
+        if disabled {
+            self.dragging = false;
+            self.hover_divider = false;
+            self.focused = false;
+            self.focus_visible = false;
+        }
+        true
     }
 
     /// 当前实际占比（拖拽后的真实值，可能因最小尺寸约束而与 `ratio()` 不同）。
@@ -230,7 +267,11 @@ impl Widget for SplitView {
 
     /// **可聚焦**：分隔条是交互控件（键盘要能调比例）。
     fn focusable(&self) -> bool {
-        true
+        !self.disabled
+    }
+
+    fn is_disabled(&self) -> bool {
+        self.disabled
     }
 
     fn role(&self) -> Role {
@@ -311,6 +352,9 @@ impl Widget for SplitView {
     }
 
     fn cursor(&self) -> Cursor {
+        if self.disabled {
+            return Cursor::Default;
+        }
         if self.hover_divider || self.dragging {
             match self.axis {
                 Axis::Horizontal => Cursor::ResizeHorizontal,
@@ -322,6 +366,9 @@ impl Widget for SplitView {
     }
 
     fn cursor_at(&self, pos: y901_ui::Pos) -> Cursor {
+        if self.disabled {
+            return Cursor::Default;
+        }
         if self.dragging || self.on_divider(pos) {
             match self.axis {
                 Axis::Horizontal => Cursor::ResizeHorizontal,
@@ -334,11 +381,29 @@ impl Widget for SplitView {
 
     fn pointer_capture_lost(&mut self) {
         self.dragging = false;
+        self.hover_divider = false;
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        if let UiEvent::Focus(focused) = event {
+            let visible = *focused && ctx.is_focus_visible();
+            if self.focused == *focused && self.focus_visible == visible {
+                return EventResult::Ignored;
+            }
+            self.focused = *focused;
+            self.focus_visible = visible;
+            return EventResult::Redraw;
+        }
+        if self.disabled {
+            return EventResult::Ignored;
+        }
         match event {
-            UiEvent::MouseDown { pos, .. } if self.on_divider(*pos) || self.dragging => {
+            UiEvent::MouseDown {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } if self.on_divider(*pos) || self.dragging => {
+                ctx.request_focus(self.id.clone());
                 ctx.set_pointer_capture(self.id.clone());
                 self.dragging = true;
                 self.update_ratio(*pos);
@@ -360,8 +425,9 @@ impl Widget for SplitView {
                 }
             }
             UiEvent::MouseLeave => {
-                if self.hover_divider {
-                    self.hover_divider = false;
+                let changed = self.hover_divider;
+                self.hover_divider = false;
+                if changed {
                     EventResult::Redraw
                 } else {
                     EventResult::Ignored
@@ -434,8 +500,17 @@ impl Widget for SplitView {
                     EventResult::Relayout
                 }
             }
-            UiEvent::MouseUp { .. } if self.dragging => {
+            UiEvent::MouseUp {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } if self.dragging => {
                 self.dragging = false;
+                let hover = self.on_divider(*pos);
+                if self.hover_divider != hover {
+                    self.hover_divider = hover;
+                    ctx.request_redraw();
+                }
                 ctx.release_pointer_capture();
                 EventResult::Handled
             }
@@ -444,36 +519,70 @@ impl Widget for SplitView {
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
-        let theme = ctx.theme();
-        let state = if self.dragging {
-            State::Pressed
-        } else if self.hover_divider {
-            State::Hovered
-        } else {
-            State::Normal
+        let (color, tokens) = {
+            let theme = ctx.theme();
+            (
+                theme
+                    .style(
+                        Role("split_view"),
+                        if self.disabled {
+                            State::Disabled
+                        } else if self.dragging {
+                            State::Pressed
+                        } else if self.hover_divider {
+                            State::Hovered
+                        } else if self.focused && self.focus_visible {
+                            State::Focused
+                        } else {
+                            State::Normal
+                        },
+                    )
+                    .bg,
+                *theme.tokens(),
+            )
         };
-        let color = theme.style(Role("split_view"), state).bg;
         let bar = match self.axis {
             Axis::Horizontal => Rect::new(self.divider_pos(), self.rect.y, DIVIDER, self.rect.h),
             Axis::Vertical => Rect::new(self.rect.x, self.divider_pos(), self.rect.w, DIVIDER),
         };
+        if self.disabled {
+            ctx.push_opacity(tokens.disabled_alpha());
+        }
         ctx.fill_rect(bar, color);
+        if self.focused && self.focus_visible && !self.disabled {
+            let scale = ctx.scale().max(0.0);
+            let hit = HIT_SLOP * scale;
+            let focus = match self.axis {
+                Axis::Horizontal => Rect::new(bar.x - hit, bar.y, bar.w + hit * 2.0, bar.h),
+                Axis::Vertical => Rect::new(bar.x, bar.y - hit, bar.w, bar.h + hit * 2.0),
+            };
+            let radius = tokens.radius.sm.max(0.0) * scale;
+            crate::style::paint_focus_ring(ctx, focus, radius);
+        }
+        if self.disabled {
+            ctx.pop_opacity();
+        }
     }
 
     fn semantics(&self) -> Semantics {
-        Semantics::default()
+        let mut sem = Semantics::default()
             .exposed(true)
             // 名字不再硬编码英文 “split”：没设就留空（与其它组件同规矩）。
             .label(self.label.clone())
+            .disabled(self.disabled)
             .value(format!("{:.2}", self.ratio))
             .value_range(0.0, 1.0)
             .value_step(RATIO_STEP)
             .orientation(self.divider_orientation())
-            .action("click")
-            .action_spec_named("step", y901_ui::InputKind::Number, "delta")
-            .action_spec_named("set_ratio", y901_ui::InputKind::Number, "ratio")
             .state("ratio", self.ratio)
-            .state("dragging", self.dragging)
+            .state("dragging", self.dragging);
+        if !self.disabled {
+            sem = sem
+                .action("click")
+                .action_spec_named("step", y901_ui::InputKind::Number, "delta")
+                .action_spec_named("set_ratio", y901_ui::InputKind::Number, "ratio");
+        }
+        sem
     }
 
     fn padding(&self) -> Edges {
@@ -739,8 +848,9 @@ mod tests {
         let mut down_ctx = EventCtx::new(None, Size::new(1000.0, 400.0));
         view.event(&mut down_ctx, &mouse_down(pos(center, 50.0)));
         assert!(view.dragging);
+        assert!(view.hover_divider);
         view.pointer_capture_lost();
-        assert!(!view.dragging);
+        assert!(!view.dragging && !view.hover_divider);
         let before = view.current_ratio();
         let mut move_ctx = EventCtx::new(None, Size::new(1000.0, 400.0));
         assert_eq!(
@@ -750,7 +860,8 @@ mod tests {
                     pos: pos(center + 100.0, 50.0),
                 },
             ),
-            EventResult::Redraw
+            EventResult::Ignored,
+            "捕获丢失已立即清除悬停，移出分隔条不再产生额外重绘"
         );
         assert!((view.current_ratio() - before).abs() < 1e-6);
     }
@@ -873,5 +984,242 @@ mod tests {
                 .style(y901_ui::Role("split_view"), State::Normal)
                 .bg
         );
+    }
+
+    #[test]
+    fn keyboard_focus_visibility_paints_divider_ring() {
+        struct FocusRec {
+            theme: y901_ui::Theme,
+            strokes: Vec<(Rect, Color, f32, f32)>,
+        }
+        impl TextMetrics for FocusRec {
+            fn measure_text(&self, _: &str, _: &y901_ui::TextStyle) -> Size {
+                Size::ZERO
+            }
+            fn line_height(&self, _: &y901_ui::TextStyle) -> f32 {
+                0.0
+            }
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+        impl RenderCtx for FocusRec {
+            fn size(&self) -> Size {
+                Size::new(1000.0, 300.0)
+            }
+            fn fill_rect(&mut self, _: Rect, _: Color) {}
+            fn stroke_rect(&mut self, _: Rect, _: Color, _: f32) {}
+            fn stroke_round_rect(&mut self, rect: Rect, color: Color, width: f32, radius: f32) {
+                self.strokes.push((rect, color, width, radius));
+            }
+            fn draw_text(&mut self, _: Pos, _: &str, _: &y901_ui::TextStyle) -> f32 {
+                0.0
+            }
+            fn push_clip(&mut self, _: Rect) {}
+            fn pop_clip(&mut self) {}
+            fn theme(&self) -> &y901_ui::Theme {
+                &self.theme
+            }
+        }
+
+        let mut view = split(Axis::Horizontal);
+        arrange(&mut view, Rect::new(0.0, 0.0, 1000.0, 300.0), 1.0);
+        let theme = y901_ui::Theme::DARK;
+        let ring = theme.tokens().focus_ring;
+
+        let mut pointer_ctx = EventCtx::new(None, Size::new(1000.0, 300.0));
+        pointer_ctx.focus_visible = false;
+        assert_eq!(
+            view.event(&mut pointer_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert!(view.focused && !view.focus_visible);
+        let mut rec = FocusRec {
+            theme,
+            strokes: Vec::new(),
+        };
+        view.render(&mut rec);
+        assert!(rec.strokes.is_empty(), "指针聚焦不得显示焦点环");
+
+        let mut keyboard_ctx = EventCtx::new(None, Size::new(1000.0, 300.0));
+        keyboard_ctx.focus_visible = true;
+        assert_eq!(
+            view.event(&mut keyboard_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert!(view.focused && view.focus_visible);
+        let mut rec = FocusRec {
+            theme,
+            strokes: Vec::new(),
+        };
+        view.render(&mut rec);
+        assert_eq!(
+            rec.strokes,
+            vec![(
+                Rect::new(278.0, 2.0, 5.0, 296.0),
+                ring.color,
+                ring.width,
+                (theme.tokens().radius.sm - ring.offset).max(0.0),
+            )],
+            "键盘焦点环必须围绕扩宽后的分隔条命中区"
+        );
+
+        let mut blur_ctx = EventCtx::new(None, Size::new(1000.0, 300.0));
+        assert_eq!(
+            view.event(&mut blur_ctx, &UiEvent::Focus(false)),
+            EventResult::Redraw
+        );
+        assert!(!view.focused && !view.focus_visible);
+    }
+
+    #[test]
+    fn right_press_is_ignored_and_leave_preserves_captured_drag() {
+        let mut view = split(Axis::Horizontal);
+        arrange(&mut view, Rect::new(0.0, 0.0, 1000.0, 300.0), 1.0);
+        let on_divider = pos(view.divider_pos() + 0.5, 100.0);
+        let mut hover_ctx = EventCtx::new(None, Size::new(1000.0, 300.0));
+        assert_eq!(
+            view.event(&mut hover_ctx, &UiEvent::MouseMove { pos: on_divider }),
+            EventResult::Redraw
+        );
+        assert!(view.hover_divider);
+
+        let mut right_ctx = EventCtx::new(None, Size::new(1000.0, 300.0));
+        assert_eq!(
+            view.event(
+                &mut right_ctx,
+                &UiEvent::MouseDown {
+                    pos: on_divider,
+                    button: y901_ui::MouseButton::Right,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(!view.dragging);
+        assert!(right_ctx.pointer_capture.is_none());
+        assert!(right_ctx.focus_request.is_none());
+
+        let mut down_ctx = EventCtx::new(None, Size::new(1000.0, 300.0));
+        assert_eq!(
+            view.event(&mut down_ctx, &mouse_down(on_divider)),
+            EventResult::Relayout
+        );
+        assert_eq!(down_ctx.focus_request.as_deref(), Some("split"));
+        assert_eq!(
+            down_ctx.pointer_capture,
+            Some(PointerCapture::Capture("split".to_string()))
+        );
+
+        let mut leave_ctx = EventCtx::new(None, Size::new(1000.0, 300.0));
+        assert_eq!(
+            view.event(&mut leave_ctx, &UiEvent::MouseLeave),
+            EventResult::Redraw
+        );
+        assert!(!view.hover_divider);
+        assert!(view.dragging, "指针离开不得取消已经捕获的拖拽");
+        assert!(leave_ctx.pointer_capture.is_none());
+
+        let mut up_ctx = EventCtx::new(None, Size::new(1000.0, 300.0));
+        assert_eq!(
+            view.event(&mut up_ctx, &mouse_up(pos(700.0, 100.0))),
+            EventResult::Handled
+        );
+        assert!(!view.dragging);
+        assert!(!view.hover_divider);
+        assert_eq!(up_ctx.pointer_capture, Some(PointerCapture::Release));
+    }
+
+    #[test]
+    fn non_left_release_does_not_end_active_drag() {
+        let mut view = split(Axis::Horizontal);
+        arrange(&mut view, Rect::new(0.0, 0.0, 1000.0, 300.0), 1.0);
+        let on_divider = pos(view.divider_pos() + 0.5, 100.0);
+
+        let mut down_ctx = EventCtx::new(None, Size::new(1000.0, 300.0));
+        assert_eq!(
+            view.event(&mut down_ctx, &mouse_down(on_divider)),
+            EventResult::Relayout
+        );
+        assert!(view.dragging);
+        assert_eq!(
+            down_ctx.pointer_capture,
+            Some(PointerCapture::Capture("split".to_string()))
+        );
+
+        let mut right_ctx = EventCtx::new(None, Size::new(1000.0, 300.0));
+        assert_eq!(
+            view.event(
+                &mut right_ctx,
+                &UiEvent::MouseUp {
+                    pos: pos(700.0, 100.0),
+                    button: y901_ui::MouseButton::Right,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(view.dragging, "非左键抬起不得结束分隔条拖拽");
+        assert!(right_ctx.pointer_capture.is_none());
+
+        let mut up_ctx = EventCtx::new(None, Size::new(1000.0, 300.0));
+        assert_eq!(
+            view.event(&mut up_ctx, &mouse_up(pos(700.0, 100.0))),
+            EventResult::Handled
+        );
+        assert!(!view.dragging);
+        assert_eq!(up_ctx.pointer_capture, Some(PointerCapture::Release));
+    }
+
+    #[test]
+    fn disabled_split_rejects_focus_pointer_keyboard_and_actions() {
+        let mut view = split(Axis::Horizontal).disabled(true);
+        arrange(&mut view, Rect::new(0.0, 0.0, 1000.0, 300.0), 1.0);
+        assert!(view.is_disabled());
+        assert!(!view.focusable());
+        let center = view.divider_pos();
+        assert_eq!(
+            view.cursor_at(pos(center, 50.0)),
+            Cursor::Default,
+            "禁用分隔条不得显示缩放光标"
+        );
+
+        let semantics = view.semantics();
+        assert!(semantics.disabled);
+        assert!(semantics.actions.is_empty(), "禁用分隔条不得暴露动作");
+
+        let before = view.current_ratio();
+        let mut ctx = EventCtx::new(None, Size::new(1000.0, 300.0));
+        assert_eq!(
+            view.event(&mut ctx, &mouse_down(pos(center, 50.0))),
+            EventResult::Ignored
+        );
+        assert!(ctx.pointer_capture.is_none());
+        assert!(!view.dragging);
+        assert_eq!(
+            view.event(
+                &mut ctx,
+                &UiEvent::Key {
+                    key: y901_ui::Key::Right,
+                    modifiers: Modifiers::default(),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            view.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "set_ratio".to_string(),
+                    args: y901_ui::Json::obj().set("ratio", 0.5),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert!((view.current_ratio() - before).abs() < 1e-6);
+
+        assert!(view.set_disabled(false));
+        assert!(view.focusable());
+        assert!(!view.semantics().actions.is_empty());
     }
 }

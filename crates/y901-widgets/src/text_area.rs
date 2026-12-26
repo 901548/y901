@@ -23,18 +23,24 @@ use std::time::Duration;
 use web_time::Instant;
 
 use y901_ui::text::TextBuffer;
+use y901_ui::text_bidi::{shape_line_runs_outcome, ShapingFailure};
+use y901_ui::theme::ThemeTokens;
+use y901_ui::typography::TypographyMetrics;
 use y901_ui::{
-    cluster_boundaries, rectangular_selection_rects, shape_line_runs,
-    shape_line_runs_with_visual_stops, BidiParagraph, Color, Command, Constraints, Dimension,
-    Edges, EventCtx, EventResult, FlexItem, FontGeneration, Json, Key, LaidOutText, LineBox,
-    Modifiers, Pos, Rect, RectangularSelection, RenderCtx, Role, Semantics, ShapedLineLayout, Size,
-    State, TextCaret, TextDirection, TextGlyph, TextMetrics, TextRun, TextStyle, UiEvent,
-    VisualCaretStop, Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
+    cluster_boundaries, rectangular_selection_rects, BidiParagraph, Color, Command, Composition,
+    Constraints, Dimension, DocumentSelection, Edges, EventCtx, EventResult, FlexItem,
+    FontGeneration, Json, Key, LaidOutText, LineBox, Modifiers, Pos, Rect, RectangularSelection,
+    RenderCtx, Role, Semantics, ShapedLineLayout, Size, State, TextCaret, TextDirection, TextEdit,
+    TextGlyph, TextMetrics, TextRun, TextStoreCapabilities, TextStoreRevision, TextStoreSnapshot,
+    TextStyle, TypographyStyle, UiEvent, VisualCaretStop, Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
 };
 
 use crate::text_input::{
-    preedit_after_x, preedit_origin_x, selection_spans_with_metrics, shape_visual_text,
-    visual_line_approx, Clipboard, NullClipboard, VisualLineShape,
+    ime_surrounding_window, merge_visual_spans, paint_preedit_composition, preedit_after_x,
+    preedit_cursor_x_in_shape, preedit_origin_x, selection_spans_from_carets,
+    selection_spans_from_shaped_layout, selection_spans_with_metrics, shape_visual_text,
+    visual_line_approx, visual_line_approx_in_bidi, Clipboard, NullClipboard, PreeditMetricsCache,
+    VisualLineShape,
 };
 
 /// 光标闪烁周期（与 `TextInput` 一致）。
@@ -78,6 +84,41 @@ struct LineShape {
     direction: TextDirection,
     /// 段落级 Bidi 解析后、相对本可视行起点的视觉 run。
     runs: Vec<TextRun>,
+    /// 含字面 `\t` 的行按制表符拆分后的真实 shaped 分段。
+    ///
+    /// 这些分段按逻辑列从左到右依次落在各自制表位上；每个分段内部仍使用
+    /// 完整的段落级 Bidi 解析与 shaping，因此 Tab 不再把整行降级为逐字符
+    /// cell 路径。
+    segments: Vec<LineSegmentShape>,
+    /// 本行内每个字面制表符占据的视觉间隙。
+    tabs: Vec<LineTabStop>,
+}
+
+/// 制表符分隔的一段 shaped 文本。
+#[derive(Clone, Debug)]
+struct LineSegmentShape {
+    /// 相对可视行起点的字节区间。
+    range: Range<usize>,
+    /// 分段左缘相对可视行起点的 X。
+    x: f32,
+    /// 分段 shaped 推进宽度。
+    width: f32,
+    /// 分段的 shaped 光标与字形；偏移/坐标均相对本分段。
+    layout: ShapedLineLayout,
+    /// 分段的视觉停靠点；偏移/坐标均相对本分段。
+    visual_carets: Vec<VisualCaretStop>,
+    direction: TextDirection,
+    /// 分段内视觉 run；区间相对本分段。
+    runs: Vec<TextRun>,
+}
+
+/// 一个制表符的视觉跨度；`x0` 为跳转前，`x1` 为跳转后。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LineTabStop {
+    /// 制表符在可视行内的字节偏移。
+    offset: usize,
+    x0: f32,
+    x1: f32,
 }
 
 impl LineShape {
@@ -99,6 +140,8 @@ impl LineShape {
             glyphs: Vec::new(),
             direction: TextDirection::Auto,
             runs: Vec::new(),
+            segments: Vec::new(),
+            tabs: Vec::new(),
         }
     }
 
@@ -120,6 +163,8 @@ impl LineShape {
             glyphs: shape.glyphs,
             direction,
             runs,
+            segments: Vec::new(),
+            tabs: Vec::new(),
         }
     }
 
@@ -133,6 +178,8 @@ impl LineShape {
             glyphs: Vec::new(),
             direction: shape.direction,
             runs: shape.runs,
+            segments: Vec::new(),
+            tabs: Vec::new(),
         }
     }
 
@@ -192,6 +239,349 @@ impl LineShape {
         }
         best.map_or(0, |stop| stop.caret.offset)
     }
+}
+
+fn finite_extent(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// 将 `text[line]` 按字面制表符拆成连续分段；即使相邻制表符也会产生空段。
+fn split_tab_ranges(text: &str, line: &Range<usize>) -> Vec<Range<usize>> {
+    let mut start = line.start.min(text.len());
+    let mut end = line.end.min(text.len()).max(start);
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    while end > start && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut ranges = Vec::new();
+    let mut segment_start = start;
+    for (relative, ch) in text[start..end].char_indices() {
+        if ch == '\t' {
+            let tab = start + relative;
+            ranges.push(segment_start..tab);
+            segment_start = tab + 1;
+        }
+    }
+    ranges.push(segment_start..end);
+    ranges
+}
+
+fn next_tab_stop(pen: f32, cell_w: f32, tab_width: usize) -> f32 {
+    let stop = (tab_width.max(1) as f32 * cell_w).max(1.0);
+    let pen = finite_extent(pen);
+    (pen / stop).floor() * stop + stop
+}
+
+fn segment_run_span(segment: &LineSegmentShape) -> usize {
+    let visual_runs = segment
+        .visual_carets
+        .iter()
+        .map(|stop| stop.run_index.saturating_add(1))
+        .max()
+        .unwrap_or(0);
+    segment.runs.len().max(visual_runs).max(1)
+}
+
+/// 把按 tab 拆分的逻辑分段装配成一条完整可视行。
+///
+/// 每个非空分段内部保持 shaped/Bidi 视觉顺序；分段之间由制表符按当前
+/// 像素位置推进到下一个 `tab_width × cell_w` 整数倍。`carets` 按逻辑
+/// 偏移去重，`visual_carets` 则保留 run/制表符边界上的双重落点。
+fn assemble_tabbed_line(
+    line_len: usize,
+    direction: TextDirection,
+    parts: Vec<LineSegmentShape>,
+    cell_w: f32,
+    tab_width: usize,
+) -> LineShape {
+    let part_count = parts.len();
+    if part_count == 0 {
+        return LineShape {
+            carets: vec![TextCaret { offset: 0, x: 0.0 }],
+            visual_carets: vec![VisualCaretStop {
+                caret: TextCaret { offset: 0, x: 0.0 },
+                run_index: 0,
+            }],
+            direction,
+            ..LineShape::default()
+        };
+    }
+
+    let mut pen = 0.0f32;
+    let mut run_cursor = 0usize;
+    let mut carets = Vec::new();
+    let mut visual_carets = Vec::new();
+    let mut glyphs = Vec::new();
+    let mut runs = Vec::new();
+    let mut segments = Vec::new();
+    let mut tabs = Vec::new();
+
+    for (index, mut part) in parts.into_iter().enumerate() {
+        let segment_start = part.range.start;
+        let segment_end = part.range.end;
+        part.x = pen;
+
+        if !part.range.is_empty() {
+            part.width = finite_extent(part.width);
+            let segment_x = pen;
+            for caret in &part.layout.carets {
+                carets.push(TextCaret {
+                    offset: segment_start.saturating_add(caret.offset),
+                    x: segment_x + finite_extent(caret.x),
+                });
+            }
+            let run_span = segment_run_span(&part);
+            for stop in &part.visual_carets {
+                visual_carets.push(VisualCaretStop {
+                    caret: TextCaret {
+                        offset: segment_start.saturating_add(stop.caret.offset),
+                        x: segment_x + finite_extent(stop.caret.x),
+                    },
+                    run_index: run_cursor.saturating_add(stop.run_index),
+                });
+            }
+            for glyph in &part.layout.glyphs {
+                glyphs.push(TextGlyph {
+                    offset: segment_start.saturating_add(glyph.offset),
+                    x: segment_x + finite_extent(glyph.x),
+                    ..*glyph
+                });
+            }
+            for run in &part.runs {
+                runs.push(TextRun {
+                    range: segment_start.saturating_add(run.range.start)
+                        ..segment_start.saturating_add(run.range.end),
+                    direction: run.direction,
+                });
+            }
+            run_cursor = run_cursor.saturating_add(run_span);
+            pen += part.width;
+            segments.push(part);
+        } else {
+            carets.push(TextCaret {
+                offset: segment_end,
+                x: pen,
+            });
+        }
+
+        if index + 1 < part_count {
+            let tab_offset = segment_end;
+            let x0 = pen;
+            let x1 = next_tab_stop(pen, cell_w, tab_width);
+            let tab_run = run_cursor;
+            run_cursor = run_cursor.saturating_add(1);
+            tabs.push(LineTabStop {
+                offset: tab_offset,
+                x0,
+                x1,
+            });
+            visual_carets.push(VisualCaretStop {
+                caret: TextCaret {
+                    offset: tab_offset,
+                    x: x0,
+                },
+                run_index: tab_run,
+            });
+            visual_carets.push(VisualCaretStop {
+                caret: TextCaret {
+                    offset: tab_offset.saturating_add(1),
+                    x: x1,
+                },
+                run_index: tab_run,
+            });
+            pen = x1;
+            carets.push(TextCaret {
+                offset: tab_offset.saturating_add(1),
+                x: pen,
+            });
+        }
+    }
+
+    if carets.is_empty() {
+        carets.push(TextCaret {
+            offset: line_len,
+            x: pen,
+        });
+    }
+    carets.sort_by(|left, right| {
+        left.offset
+            .cmp(&right.offset)
+            .then_with(|| left.x.total_cmp(&right.x))
+    });
+    carets.dedup_by_key(|caret| caret.offset);
+    sort_visual_carets(&mut visual_carets);
+    if visual_carets.is_empty() {
+        for caret in &carets {
+            visual_carets.push(VisualCaretStop {
+                caret: *caret,
+                run_index: 0,
+            });
+        }
+        sort_visual_carets(&mut visual_carets);
+    }
+
+    LineShape {
+        width: finite_extent(pen),
+        carets,
+        visual_carets,
+        glyphs,
+        direction,
+        runs,
+        segments,
+        tabs,
+    }
+}
+
+/// 对含字面制表符的逻辑行执行真实 shaping。
+///
+/// 返回 `Ok(None)` 表示当前度量后端不支持 shaped 契约，调用方应保留既有
+/// 逐字符 cell 制表位路径；`Err` 表示已经启用的 shaping 发生结构失败，必须
+/// fail closed，禁止静默降级。
+fn shape_tabbed_line<M: TextMetrics + ?Sized>(
+    metrics: &M,
+    paragraph: &str,
+    bidi: &BidiParagraph<'_>,
+    line: Range<usize>,
+    style: &TextStyle,
+    cell_w: f32,
+    tab_width: usize,
+) -> Result<Option<LineShape>, ShapingFailure> {
+    let pieces = split_tab_ranges(paragraph, &line);
+    let direction = bidi.direction();
+    let mut parts = Vec::with_capacity(pieces.len());
+
+    for absolute in &pieces {
+        let relative =
+            absolute.start.saturating_sub(line.start)..absolute.end.saturating_sub(line.start);
+        if absolute.is_empty() {
+            parts.push(LineSegmentShape {
+                range: relative,
+                x: 0.0,
+                width: 0.0,
+                layout: ShapedLineLayout::default(),
+                visual_carets: Vec::new(),
+                direction,
+                runs: Vec::new(),
+            });
+            continue;
+        }
+
+        let text = &paragraph[absolute.clone()];
+        let runs = bidi.runs_for_line(absolute.clone());
+        let (layout, visual_carets) = match shape_line_runs_outcome(metrics, text, style, &runs) {
+            Ok(Some(shape)) => shape,
+            Err(failure) => return Err(failure),
+            Ok(None) => {
+                let Some(layout) = metrics
+                    .shaped_line_full_directional(text, style, direction)
+                    .or_else(|| metrics.shaped_line_full(text, style))
+                    .or_else(|| {
+                        metrics
+                            .shaped_line(text, style)
+                            .map(|shape| ShapedLineLayout {
+                                width: shape.width,
+                                carets: shape.carets,
+                                glyphs: Vec::new(),
+                            })
+                    })
+                else {
+                    return Ok(None);
+                };
+                if layout.carets.is_empty() {
+                    return Ok(None);
+                }
+                let visual_carets = layout
+                    .carets
+                    .iter()
+                    .copied()
+                    .map(|caret| VisualCaretStop {
+                        caret,
+                        run_index: 0,
+                    })
+                    .collect();
+                (layout, visual_carets)
+            }
+        };
+        if layout.carets.is_empty() {
+            return Ok(None);
+        }
+        parts.push(LineSegmentShape {
+            range: relative,
+            x: 0.0,
+            width: finite_extent(layout.width),
+            layout,
+            visual_carets,
+            direction,
+            runs,
+        });
+    }
+
+    Ok(Some(assemble_tabbed_line(
+        line.end.saturating_sub(line.start),
+        direction,
+        parts,
+        cell_w,
+        tab_width,
+    )))
+}
+
+/// 事件阶段的制表符行近似：与真实 shaped 路径使用同一组 tab 分段和
+/// 制表位装配规则，只把分段内部字宽替换为缓存字宽。
+fn approximate_tabbed_line(
+    paragraph: &str,
+    bidi: &BidiParagraph<'_>,
+    line: Range<usize>,
+    cell_w: f32,
+    tab_width: usize,
+    mut width_of: impl FnMut(char) -> f32,
+) -> LineShape {
+    let pieces = split_tab_ranges(paragraph, &line);
+    let base_direction = bidi.direction();
+    let mut parts = Vec::with_capacity(pieces.len());
+    for absolute in &pieces {
+        let relative =
+            absolute.start.saturating_sub(line.start)..absolute.end.saturating_sub(line.start);
+        if absolute.is_empty() {
+            parts.push(LineSegmentShape {
+                range: relative,
+                x: 0.0,
+                width: 0.0,
+                layout: ShapedLineLayout::default(),
+                visual_carets: Vec::new(),
+                direction: base_direction,
+                runs: Vec::new(),
+            });
+            continue;
+        }
+        let visual = visual_line_approx_in_bidi(bidi, paragraph, absolute.clone(), &mut width_of);
+        let layout = ShapedLineLayout {
+            width: visual.width,
+            carets: visual.carets,
+            glyphs: Vec::new(),
+        };
+        parts.push(LineSegmentShape {
+            range: relative,
+            x: 0.0,
+            width: finite_extent(layout.width),
+            layout,
+            visual_carets: visual.visual_carets,
+            direction: visual.direction,
+            runs: visual.runs,
+        });
+    }
+    assemble_tabbed_line(
+        line.end.saturating_sub(line.start),
+        base_direction,
+        parts,
+        cell_w,
+        tab_width,
+    )
 }
 
 /// 当前行是否出现“视觉 X 与逻辑字节顺序不一致”。
@@ -366,9 +756,20 @@ pub struct TextArea {
     key: u64,
     buffer: TextBuffer,
     style: TextStyle,
-    selection_color: Color,
-    caret_color: Color,
+    /// `true` = 应用显式调用过 `.style(..)`；正文前景/背景与装饰不再从主题派生。
+    style_explicit: bool,
+    /// 最近一次 `render` 读取的主题正文色；事件/IME 近似路径复用它保持缓存一致。
+    theme_fg: Option<Color>,
+    /// 可选的完整 Typography 样式（font family / weight / style / fallback /
+    /// language / 行高）。未设置时继续走旧 `TextStyle` 路径。
+    typography: Option<TypographyStyle>,
     padding: Edges,
+    /// `true` = 应用显式调用过 `.padding(..)`，令牌默认内距不得覆盖。
+    padding_explicit: bool,
+    /// 最近一次 measure/arrange/render 使用的主题令牌。
+    ///
+    /// 事件路径拿不到主题，但点击命中、光标与 IME 几何必须和绘制内框同源。
+    theme_tokens: ThemeTokens,
     /// 最近一次布局用到的 DPI 缩放（事件/渲染阶段拿不到 metrics）。
     ui_scale: f32,
     item: FlexItem,
@@ -415,9 +816,13 @@ pub struct TextArea {
     disabled: bool,
     caret_visible: bool,
     last_blink: Instant,
-    preedit: String,
+    preedit: Composition,
+    /// 最近一次真实渲染的 preedit 度量；不回写正文布局表。
+    preedit_metrics: Option<PreeditMetricsCache>,
     clipboard: Box<dyn Clipboard>,
     version: u64,
+    /// IME surrounding-text 快照修订号；正文、选区或组合生命周期变化时递增。
+    text_store_revision: TextStoreRevision,
     dragging: bool,
     /// 本控件是否发起并仍持有指针捕获（与 `TextInput` 同口径）。
     capture_owned: bool,
@@ -504,9 +909,12 @@ impl TextArea {
             key,
             buffer: TextBuffer::new(),
             style: TextStyle::fg(Color::WHITE).with_bg(Color::rgba(0.10, 0.11, 0.14, 1.0)),
-            selection_color: Color::rgba(0.24, 0.45, 0.75, 0.55),
-            caret_color: Color::rgba(0.85, 0.90, 1.0, 1.0),
-            padding: Edges::symmetric(8.0, 4.0),
+            style_explicit: false,
+            theme_fg: None,
+            typography: None,
+            padding: Edges::ZERO,
+            padding_explicit: false,
+            theme_tokens: ThemeTokens::DEFAULT,
             ui_scale: 1.0,
             item: FlexItem::default(),
             rect: Rect::ZERO,
@@ -533,9 +941,11 @@ impl TextArea {
             disabled: false,
             caret_visible: true,
             last_blink: Instant::now(),
-            preedit: String::new(),
+            preedit: Composition::empty(),
+            preedit_metrics: None,
             clipboard: Box::new(NullClipboard),
             version: 0,
+            text_store_revision: TextStoreRevision::new(0),
             dragging: false,
             capture_owned: false,
             gutter_anchor: None,
@@ -748,7 +1158,9 @@ impl TextArea {
         if self.wrap {
             return 0.0;
         }
-        (self.max_line_w - self.viewport_text_w()).max(0.0)
+        // 行末 caret 自身占 CARET_W；只按文本右缘做上限会把 caret 整个或
+        // 一半裁到正文裁剪框外（与 `TextInput::ensure_caret_visible` 同口径）。
+        (self.max_line_w + CARET_W - self.viewport_text_w()).max(0.0)
     }
 
     /// 光标所在的**显示列**（按当前行、逐字符计宽；宽字算 2、零宽记号算 0）。
@@ -935,18 +1347,37 @@ impl TextArea {
     pub fn with_text(mut self, text: impl Into<String>) -> Self {
         self.buffer = TextBuffer::from_text(text);
         self.version += 1;
+        self.bump_text_store_revision();
         self
     }
 
     /// 覆盖文本样式（前景/字号等）。
     pub fn style(mut self, style: TextStyle) -> Self {
         self.style = style;
+        self.style_explicit = true;
         self
     }
 
-    /// 内边距（**单位是 DIP**，实际值乘 `metrics.scale()`，与 `TextInput`/`Flex` 同口径）。
+    /// 设置完整 Typography 样式（font family / weight / style / fallback /
+    /// language / 行高）。
+    ///
+    /// 未设置时保持旧的 [`TextStyle`] 路径。设置后，度量、shaping、光标/选区、
+    /// IME 预编辑与绘制都绑定到该样式的字体轴；前景色、背景色与装饰仍来自
+    /// [`TextArea::style`]。与 [`TextLabel::typography`](crate::TextLabel::typography)
+    /// 采用同一 opt-in 契约。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
+        self.needs_relayout = true;
+        self.cached_relayout = false;
+        self
+    }
+
+    /// 显式设置内边距，优先于主题控件令牌。
+    ///
+    /// **单位是 DIP**，实际值乘 `metrics.scale()`，与 `TextInput`/`Flex` 同口径。
     pub fn padding(mut self, padding: Edges) -> Self {
         self.padding = padding;
+        self.padding_explicit = true;
         self
     }
 
@@ -1088,6 +1519,38 @@ impl TextArea {
         self.buffer.selection()
     }
 
+    /// 当前只读文本存储修订号。
+    ///
+    /// 正文、可线性表达的正文选区或 IME 组合生命周期变化时递增；纯滚动、
+    /// DPI 与光标闪烁不推进。矩形选区存在时快照会 fail closed。
+    pub fn text_store_revision(&self) -> TextStoreRevision {
+        self.text_store_revision
+    }
+
+    /// 截取一个经校验的只读 IME surrounding-text 快照。
+    ///
+    /// `window` 是完整正文中的 UTF-8 字节半开区间，两端必须落在字素簇边界；
+    /// 正文选区必须完整落在窗口内。密码模式、活动 IME 组合态、矩形选区、
+    /// 禁用状态及非法窗口一律 fail closed 返回 `None`。
+    pub fn text_store_snapshot(
+        &self,
+        window: Range<usize>,
+        capabilities: TextStoreCapabilities,
+    ) -> Option<TextStoreSnapshot> {
+        if self.password || self.disabled || self.rect_selection.is_some() {
+            return None;
+        }
+        TextStoreSnapshot::capture(
+            self.text_store_revision,
+            self.buffer.text(),
+            window,
+            DocumentSelection::new(self.buffer.anchor(), self.buffer.cursor()),
+            true,
+            self.preedit.is_active(),
+            capabilities,
+        )
+    }
+
     /// 是否聚焦。
     pub fn is_focused(&self) -> bool {
         self.focused
@@ -1110,17 +1573,33 @@ impl TextArea {
 
     /// 当前 IME 预编辑串（不进缓冲区）。
     pub fn preedit(&self) -> &str {
-        &self.preedit
+        self.preedit.text()
     }
 
     /// 每次编辑 +1（供增量语义推送感知变化）。
     fn touch(&mut self) {
         self.version = self.version.wrapping_add(1);
+        self.bump_text_store_revision();
         self.caret_visible = true;
         self.last_blink = Instant::now();
         self.goal_x = None;
         self.visual_caret_hint = None;
         self.needs_relayout = true;
+    }
+
+    fn bump_text_store_revision(&mut self) {
+        self.text_store_revision = self.text_store_revision.next();
+    }
+
+    /// 事件处理期间会被正文、线性选区、组合生命周期或矩形选区改变的最小状态。
+    fn text_store_signature(&self) -> (u64, usize, usize, bool, bool) {
+        (
+            self.text_epoch,
+            self.buffer.anchor(),
+            self.buffer.cursor(),
+            self.preedit.is_active(),
+            self.rect_selection.is_some(),
+        )
     }
 
     /// 文本真的被编辑时调用：常规脏标记 + 变更计数。
@@ -1163,13 +1642,64 @@ impl TextArea {
         }
     }
 
+    /// 当前内边距（DIP）：显式配置优先，否则读取 `ControlMetrics` 令牌。
+    fn padding_dip(&self) -> Edges {
+        if self.padding_explicit {
+            self.padding
+        } else {
+            Edges::symmetric(
+                self.theme_tokens.control.padding_x,
+                self.theme_tokens.control.padding_y,
+            )
+        }
+    }
+
     /// 实际内边距（DIP → 物理像素）。
     fn padding_scaled(&self, scale: f32) -> Edges {
+        let padding = self.padding_dip();
         Edges {
-            left: self.padding.left * scale,
-            top: self.padding.top * scale,
-            right: self.padding.right * scale,
-            bottom: self.padding.bottom * scale,
+            left: padding.left * scale,
+            top: padding.top * scale,
+            right: padding.right * scale,
+            bottom: padding.bottom * scale,
+        }
+    }
+
+    /// 解析正文文字样式：未显式调用 `.style(..)` 时前景色跟随当前主题状态；
+    /// 显式样式（含颜色/背景/装饰）始终优先。
+    fn resolved_text_style(&self) -> TextStyle {
+        let mut style = self.style;
+        if !self.style_explicit {
+            if let Some(fg) = self.theme_fg {
+                style.fg = fg;
+            }
+        }
+        style
+    }
+
+    /// 把旧 [`TextStyle`] 的字体轴投影到完整 [`TypographyStyle`]。
+    ///
+    /// 未显式覆盖时颜色来自主题，显式 `.style(..)` 时颜色、背景与装饰
+    /// 保持调用方设置；字号、字重与斜体由 typography 决定。
+    fn styled_text_style(&self, typography: &TypographyStyle) -> TextStyle {
+        let mut style = self.resolved_text_style();
+        style.size = typography.size();
+        style.bold = typography.weight().get() >= 600;
+        style.italic = matches!(
+            typography.style(),
+            y901_ui::FontStyle::Italic | y901_ui::FontStyle::Oblique
+        );
+        style
+    }
+
+    /// 当前文本样式的行高（物理像素）：未设置 typography 时走旧路径，
+    /// 设置后按 `TypographyStyle` 的 line-height 策略应用于 styled 行高。
+    fn line_height_with(&self, metrics: &dyn TextMetrics) -> f32 {
+        match &self.typography {
+            Some(typography) => typography
+                .line_height()
+                .resolve(metrics.line_height_styled(typography)),
+            None => metrics.line_height(&self.style),
         }
     }
 
@@ -1185,11 +1715,24 @@ impl TextArea {
         self.ui_scale = metrics.scale();
         self.layout_scale = metrics.scale();
         self.layout_generation = Some(metrics.font_generation());
-        self.line_h = metrics.line_height(&self.style).max(1.0);
-        self.cell_w = metrics.measure_text("M", &self.style).w.max(1.0);
-        self.wide_w = metrics.measure_text("中", &self.style).w.max(self.cell_w);
-        self.mask_w = metrics.measure_text("*", &self.style).w.max(1.0);
-        self.relayout_metrics(metrics);
+        self.line_h = self.line_height_with(metrics).max(1.0);
+        let typography = self.typography.clone();
+        let styled;
+        let metrics: &dyn TextMetrics = match &typography {
+            Some(typography) => {
+                styled = TypographyMetrics::new(metrics, typography);
+                &styled
+            }
+            None => metrics,
+        };
+        let style = match &typography {
+            Some(typography) => self.styled_text_style(typography),
+            None => self.resolved_text_style(),
+        };
+        self.cell_w = metrics.measure_text("M", &style).w.max(1.0);
+        self.wide_w = metrics.measure_text("中", &style).w.max(self.cell_w);
+        self.mask_w = metrics.measure_text("*", &style).w.max(1.0);
+        self.relayout_metrics(metrics, style);
         self.needs_relayout = false;
         self.cached_relayout = false;
     }
@@ -1220,7 +1763,7 @@ impl TextArea {
 
     /// 真实度量路径：复杂文本优先消费 `TextMetrics::shaped_line`，其余行
     /// 继续走逐字符 cell 快路径。
-    fn relayout_metrics(&mut self, metrics: &dyn TextMetrics) {
+    fn relayout_metrics(&mut self, metrics: &dyn TextMetrics, style: TextStyle) {
         let password = self.password;
         let mask_w = self.mask_w;
         let wrap = self.wrap && self.wrap_mode != y901_ui::WrapMode::NoWrap;
@@ -1242,8 +1785,9 @@ impl TextArea {
             self.cell_w,
             self.tab_width,
         );
-        let style = self.style;
         let mut width_of = |ch| TextBuffer::char_width(ch, metrics, &style);
+        let cell_w = self.cell_w;
+        let tab_width = self.tab_width;
 
         for (logical_index, logical_range) in
             y901_ui::paragraph_ranges(text).into_iter().enumerate()
@@ -1251,14 +1795,20 @@ impl TextArea {
             let logical_number = logical_index + 1;
             let logical_start = logical_range.start;
             let logical = &text[logical_range];
-            // 含字面制表符的逻辑行不走 shaped 测量：制表位宽度取决于行内像素
-            // 位置，shaped 宽度无法表达“跳到下一个制表位”。这类行走下方
-            // 制表位感知的 cell 折行，绘制时也按同一组制表位分段画。
+            // 含字面制表符的行按 tab 拆成 shaped 分段，再在分段之间执行
+            // 像素空间制表位推进；旧 shaping 后端不支持时仍回退到 cell 路径。
             if !password && !logical.contains('\t') {
                 let bidi = BidiParagraph::new(logical, TextDirection::Auto);
                 let direction = bidi.direction();
                 let full_runs = bidi.runs_for_line(0..logical.len());
-                let full = shape_line_runs(metrics, logical, &style, &full_runs);
+                let full = match shape_line_runs_outcome(metrics, logical, &style, &full_runs) {
+                    Ok(Some((layout, _))) => Some(layout),
+                    Ok(None) => None,
+                    Err(ShapingFailure) => {
+                        self.finish_shaping_failure(lines, shapes, gutter_w);
+                        return;
+                    }
+                };
                 let legacy = if full.is_none() {
                     metrics.shaped_line(logical, &style)
                 } else {
@@ -1275,29 +1825,40 @@ impl TextArea {
                 if let Some(probe) = probe {
                     let prefix_measure = ShapedPrefixMeasure::new(&probe);
                     let hyphen_w = metrics.measure_text("-", &style).w.max(0.0);
+                    let shaping_failure = std::cell::Cell::new(false);
                     let measure_candidate = |start: usize, end: usize| {
                         let candidate = &logical[start..end];
-                        let measured = prefix_measure
-                            .prefix_width(start, end)
-                            .or_else(|| {
-                                let runs = bidi.runs_for_line(start..end);
-                                shape_line_runs(metrics, candidate, &style, &runs)
-                                    .map(|line| line.width)
-                                    .filter(|width| width.is_finite())
-                            })
-                            .or_else(|| {
-                                metrics
+                        let measured = if let Some(width) = prefix_measure.prefix_width(start, end)
+                        {
+                            Some(width)
+                        } else {
+                            let runs = bidi.runs_for_line(start..end);
+                            match shape_line_runs_outcome(metrics, candidate, &style, &runs) {
+                                Ok(Some((line, _))) => {
+                                    Some(line.width).filter(|width| width.is_finite())
+                                }
+                                Err(ShapingFailure) => {
+                                    shaping_failure.set(true);
+                                    None
+                                }
+                                Ok(None) => match metrics
                                     .shaped_line_full_directional(candidate, &style, direction)
-                                    .map(|line| line.width)
-                                    .filter(|width| width.is_finite())
-                            })
-                            .or_else(|| {
-                                metrics
-                                    .shaped_line(candidate, &style)
-                                    .map(|line| line.width)
-                                    .filter(|width| width.is_finite())
-                            })
-                            .unwrap_or_else(|| metrics.measure_text(candidate, &style).w);
+                                {
+                                    Some(line) => {
+                                        Some(line.width).filter(|width| width.is_finite())
+                                    }
+                                    None if metrics.shaping_fail_closed() => {
+                                        shaping_failure.set(true);
+                                        None
+                                    }
+                                    None => metrics
+                                        .shaped_line(candidate, &style)
+                                        .map(|line| line.width)
+                                        .filter(|width| width.is_finite()),
+                                },
+                            }
+                        }
+                        .unwrap_or_else(|| metrics.measure_text(candidate, &style).w);
                         let extra = if password {
                             0.0
                         } else {
@@ -1311,6 +1872,10 @@ impl TextArea {
                     };
                     let ranges =
                         shaped_wrap_ranges(logical, width, wrap, word_wrap, measure_candidate);
+                    if shaping_failure.get() {
+                        self.finish_shaping_failure(lines, shapes, gutter_w);
+                        return;
+                    }
                     let mut first_segment = true;
                     for range in ranges {
                         let segment = &logical[range.clone()];
@@ -1321,24 +1886,32 @@ impl TextArea {
                             } else {
                                 LineShape::from_metrics(probe.clone())
                             }
-                        } else if let Some(shape) = shape_line_runs(metrics, segment, &style, &runs)
-                        {
-                            LineShape::from_full(shape, direction, runs)
                         } else {
-                            metrics
-                                .shaped_line(segment, &style)
-                                .map(LineShape::from_metrics)
-                                .unwrap_or_default()
+                            match shape_line_runs_outcome(metrics, segment, &style, &runs) {
+                                Ok(Some((layout, _))) => {
+                                    LineShape::from_full(layout, direction, runs)
+                                }
+                                Ok(None) => metrics
+                                    .shaped_line(segment, &style)
+                                    .map(LineShape::from_metrics)
+                                    .unwrap_or_default(),
+                                Err(ShapingFailure) => {
+                                    self.finish_shaping_failure(lines, shapes, gutter_w);
+                                    return;
+                                }
+                            }
                         };
                         if has_visual_caret_order(&shape) && !shape.runs.is_empty() {
-                            if let Some((_, stops)) = shape_line_runs_with_visual_stops(
-                                metrics,
-                                segment,
-                                &style,
-                                &shape.runs,
-                            ) {
-                                shape.visual_carets = stops;
-                                sort_visual_carets(&mut shape.visual_carets);
+                            match shape_line_runs_outcome(metrics, segment, &style, &shape.runs) {
+                                Ok(Some((_, stops))) => {
+                                    shape.visual_carets = stops;
+                                    sort_visual_carets(&mut shape.visual_carets);
+                                }
+                                Ok(None) => {}
+                                Err(ShapingFailure) => {
+                                    self.finish_shaping_failure(lines, shapes, gutter_w);
+                                    return;
+                                }
                             }
                         }
                         let segment_w = if shape.carets.is_empty() {
@@ -1358,6 +1931,122 @@ impl TextArea {
                             number: first_segment.then_some(logical_number),
                         });
                         shapes.push((!shape.carets.is_empty()).then_some(shape));
+                        first_segment = false;
+                    }
+                    continue;
+                }
+            } else if !password {
+                let bidi = BidiParagraph::new(logical, TextDirection::Auto);
+                let full = match shape_tabbed_line(
+                    metrics,
+                    logical,
+                    &bidi,
+                    0..logical.len(),
+                    &style,
+                    cell_w,
+                    tab_width,
+                ) {
+                    Ok(Some(shape)) => Some(shape),
+                    Ok(None) => None,
+                    Err(ShapingFailure) => {
+                        self.finish_shaping_failure(lines, shapes, gutter_w);
+                        return;
+                    }
+                };
+                if let Some(full) = full {
+                    let hyphen_w = metrics.measure_text("-", &style).w.max(0.0);
+                    let shaping_failure = std::cell::Cell::new(false);
+                    let measure_candidate = |start: usize, end: usize| {
+                        if shaping_failure.get() {
+                            return 0.0;
+                        }
+                        let measured = match shape_tabbed_line(
+                            metrics,
+                            logical,
+                            &bidi,
+                            start..end,
+                            &style,
+                            cell_w,
+                            tab_width,
+                        ) {
+                            Ok(Some(shape)) => shape.width,
+                            Ok(None) => {
+                                let mut width_of = |ch| TextBuffer::char_width(ch, metrics, &style);
+                                approximate_tabbed_line(
+                                    logical,
+                                    &bidi,
+                                    start..end,
+                                    cell_w,
+                                    tab_width,
+                                    &mut width_of,
+                                )
+                                .width
+                            }
+                            Err(ShapingFailure) => {
+                                shaping_failure.set(true);
+                                0.0
+                            }
+                        };
+                        let extra = soft_hyphen_extra_width(logical, start, end, hyphen_w);
+                        if measured.is_finite() {
+                            measured.max(0.0) + extra
+                        } else {
+                            extra
+                        }
+                    };
+                    let ranges =
+                        shaped_wrap_ranges(logical, width, wrap, word_wrap, measure_candidate);
+                    if shaping_failure.get() {
+                        self.finish_shaping_failure(lines, shapes, gutter_w);
+                        return;
+                    }
+                    let mut first_segment = true;
+                    for range in ranges {
+                        let shape = if range.start == 0 && range.end == logical.len() {
+                            Some(full.clone())
+                        } else {
+                            match shape_tabbed_line(
+                                metrics,
+                                logical,
+                                &bidi,
+                                range.clone(),
+                                &style,
+                                cell_w,
+                                tab_width,
+                            ) {
+                                Ok(Some(shape)) => Some(shape),
+                                Ok(None) => {
+                                    let mut width_of =
+                                        |ch| TextBuffer::char_width(ch, metrics, &style);
+                                    Some(approximate_tabbed_line(
+                                        logical,
+                                        &bidi,
+                                        range.clone(),
+                                        cell_w,
+                                        tab_width,
+                                        &mut width_of,
+                                    ))
+                                }
+                                Err(ShapingFailure) => {
+                                    self.finish_shaping_failure(lines, shapes, gutter_w);
+                                    return;
+                                }
+                            }
+                        };
+                        let segment = &logical[range.clone()];
+                        let segment_w = shape
+                            .as_ref()
+                            .map(|shape| shape.width)
+                            .unwrap_or_else(|| metrics.measure_text(segment, &style).w);
+                        let extra =
+                            soft_hyphen_extra_width(logical, range.start, range.end, hyphen_w);
+                        max_line_w = max_line_w.max(segment_w + extra);
+                        lines.push(VisLine {
+                            start: logical_start + range.start,
+                            end: logical_start + range.end,
+                            number: first_segment.then_some(logical_number),
+                        });
+                        shapes.push(shape.filter(|shape| !shape.carets.is_empty()));
                         first_segment = false;
                     }
                     continue;
@@ -1415,6 +2104,7 @@ impl TextArea {
             let logical_number = logical_index + 1;
             let logical_start = logical_range.start;
             let logical = &text[logical_range];
+            let bidi = (!password).then(|| BidiParagraph::new(logical, TextDirection::Auto));
             // 事件阶段也走同一 cell 折行器：ASCII 快路径 + 非 ASCII cluster。
             let logical_w = cell_wrap_ranges(logical, &mut cell_wrap, &mut width_of);
             let mut first_segment = true;
@@ -1428,19 +2118,53 @@ impl TextArea {
                 // 字宽替换成缓存字宽，不能退回“逻辑偏移越大、x 越大”。
                 shapes.push(if password {
                     None
-                } else if logical.contains('\t') {
-                    // 制表位推进取决于行内列；近似 shaped 表无法表达，
-                    // 直接留空让命中/选区走列感知的 `x_in_line`。
-                    None
                 } else {
-                    let shape = visual_line_approx(logical, range.clone(), &mut width_of);
-                    (!shape.carets.is_empty()).then(|| LineShape::from_visual(shape))
+                    let bidi = bidi.as_ref().expect("非密码路径必须已解析段落");
+                    let shape = if logical.contains('\t') {
+                        approximate_tabbed_line(
+                            logical,
+                            bidi,
+                            range.clone(),
+                            self.cell_w,
+                            self.tab_width,
+                            &mut width_of,
+                        )
+                    } else {
+                        LineShape::from_visual(visual_line_approx_in_bidi(
+                            bidi,
+                            logical,
+                            range.clone(),
+                            &mut width_of,
+                        ))
+                    };
+                    (!shape.carets.is_empty()).then_some(shape)
                 });
                 first_segment = false;
             }
             max_line_w = max_line_w.max(logical_w);
         }
         self.finish_relayout(lines, shapes, gutter_w, max_line_w);
+    }
+
+    /// 真实 Typography shaping 结构失败时的 fail-closed 布局。
+    ///
+    /// 保留一条空可视行供光标/滚动状态安全查询，但不保留任何文字范围、
+    /// shaped caret 或近似几何，确保后续绘制不会把失败文本退回 cell 路径。
+    fn finish_shaping_failure(
+        &mut self,
+        mut lines: Vec<VisLine>,
+        mut shapes: Vec<Option<LineShape>>,
+        gutter_w: f32,
+    ) {
+        lines.clear();
+        shapes.clear();
+        lines.push(VisLine {
+            start: 0,
+            end: 0,
+            number: Some(1),
+        });
+        shapes.push(None);
+        self.finish_relayout(lines, shapes, gutter_w, 0.0);
     }
 
     fn finish_relayout(
@@ -2050,15 +2774,85 @@ impl TextArea {
         }
         if !self.password {
             if let Some(shape) = self.line_shapes.get(line_index).and_then(Option::as_ref) {
-                if !shape.runs.is_empty() {
-                    if let Some(spans) = selection_spans_with_metrics(
-                        metrics,
-                        &self.buffer.text()[range.clone()],
-                        &self.style,
-                        &shape.runs,
-                        selected_start - range.start,
-                        selected_end - range.start,
-                    ) {
+                if !shape.segments.is_empty() || !shape.tabs.is_empty() {
+                    let line_text = &self.buffer.text()[range.clone()];
+                    let local_start = selected_start - range.start;
+                    let local_end = selected_end - range.start;
+                    if local_end <= line_text.len() {
+                        let mut spans = Vec::new();
+                        let mut geometry_valid = true;
+                        for segment in &shape.segments {
+                            if segment.range.end > line_text.len() {
+                                geometry_valid = false;
+                                break;
+                            }
+                            let segment_start = local_start.max(segment.range.start);
+                            let segment_end = local_end.min(segment.range.end);
+                            if segment_start >= segment_end {
+                                continue;
+                            }
+                            let local_segment_start = segment_start - segment.range.start;
+                            let local_segment_end = segment_end - segment.range.start;
+                            let segment_spans = selection_spans_from_shaped_layout(
+                                segment.range.len(),
+                                &segment.runs,
+                                &segment.layout,
+                                &segment.visual_carets,
+                                local_segment_start,
+                                local_segment_end,
+                            )
+                            .unwrap_or_else(|| {
+                                selection_spans_from_carets(
+                                    &segment.layout.carets,
+                                    local_segment_start,
+                                    local_segment_end,
+                                )
+                            });
+                            spans.extend(
+                                segment_spans
+                                    .into_iter()
+                                    .map(|(x0, x1)| (segment.x + x0, segment.x + x1)),
+                            );
+                        }
+                        for tab in &shape.tabs {
+                            if local_start <= tab.offset
+                                && local_end >= tab.offset.saturating_add(1)
+                            {
+                                spans.push((tab.x0.min(tab.x1), tab.x0.max(tab.x1)));
+                            }
+                        }
+                        if geometry_valid {
+                            return merge_visual_spans(spans);
+                        }
+                    }
+                } else if !shape.runs.is_empty() {
+                    let text = self.buffer.text();
+                    let style = match &self.typography {
+                        Some(typography) => self.styled_text_style(typography),
+                        None => self.resolved_text_style(),
+                    };
+                    let spans = match &self.typography {
+                        Some(typography) => {
+                            let styled = TypographyMetrics::new(metrics, typography);
+                            selection_spans_with_metrics(
+                                &styled,
+                                &text[range.clone()],
+                                &style,
+                                &shape.runs,
+                                selected_start - range.start,
+                                selected_end - range.start,
+                            )
+                        }
+                        None => selection_spans_with_metrics(
+                            metrics,
+                            &text[range.clone()],
+                            &style,
+                            &shape.runs,
+                            selected_start - range.start,
+                            selected_end - range.start,
+                        ),
+                    };
+                    if let Some(spans) = spans {
                         return spans;
                     }
                 }
@@ -2071,9 +2865,27 @@ impl TextArea {
 
     fn preedit_display_text(&self) -> String {
         if self.password {
-            "*".repeat(self.preedit.chars().count())
+            "*".repeat(self.preedit.text().chars().count())
         } else {
-            self.preedit.clone()
+            self.preedit.text().to_owned()
+        }
+    }
+
+    fn preedit_paint_style(&self) -> TextStyle {
+        let mut style = match &self.typography {
+            Some(typography) => self.styled_text_style(typography),
+            None => self.resolved_text_style(),
+        };
+        style.bg = Color::TRANSPARENT;
+        style.underline = false;
+        style
+    }
+
+    fn preedit_base_direction(&self) -> TextDirection {
+        if self.password {
+            TextDirection::Ltr
+        } else {
+            TextDirection::Auto
         }
     }
 
@@ -2087,8 +2899,27 @@ impl TextArea {
     }
 
     fn preedit_after_in_line(&self, base_x: f32) -> f32 {
+        if !self.preedit.is_active() {
+            return base_x;
+        }
+        let display = self.preedit_display_text();
         let shape = self.approximate_preedit_shape();
-        preedit_after_x(base_x, shape.direction, shape.width)
+        let preedit_style = self.preedit_paint_style();
+        if let Some(cache) = self.preedit_metrics.as_ref().filter(|cache| {
+            cache.matches(
+                &display,
+                &preedit_style,
+                self.typography.as_ref(),
+                self.layout_scale,
+                self.layout_generation,
+                self.password,
+            )
+        }) {
+            return cache.after_x(&self.preedit, &display, base_x, &shape);
+        }
+        let origin = preedit_origin_x(base_x, shape.direction, shape.width);
+        preedit_cursor_x_in_shape(&shape, &self.preedit, &display, self.password, origin)
+            .unwrap_or_else(|| preedit_after_x(base_x, shape.direction, shape.width))
     }
 
     /// 某条可视行的**视觉**左/右端字节偏移。
@@ -2350,14 +3181,44 @@ impl TextArea {
         if self.wrap {
             self.scroll_x = 0.0;
         } else {
-            let caret_x = self.cursor_x_in_line(index, self.buffer.cursor());
-            let view_w = self.viewport_text_w();
-            if caret_x < self.scroll_x {
-                self.scroll_x = caret_x;
-            } else if view_w > 0.0 && caret_x + CARET_W > self.scroll_x + view_w {
-                self.scroll_x = caret_x + CARET_W - view_w;
+            let base_x = self.cursor_x_in_line(index, self.buffer.cursor());
+            let mut left = base_x;
+            let mut right = base_x;
+            let mut content_right = self.max_line_w;
+            if self.preedit.is_active() {
+                let display = self.preedit_display_text();
+                let shape = self.approximate_preedit_shape();
+                let origin = preedit_origin_x(base_x, shape.direction, shape.width);
+                let end = origin + shape.width;
+                let cursor_x = preedit_cursor_x_in_shape(
+                    &shape,
+                    &self.preedit,
+                    &display,
+                    self.password,
+                    origin,
+                )
+                .unwrap_or_else(|| preedit_after_x(base_x, shape.direction, shape.width));
+                if shape.direction == TextDirection::Rtl {
+                    left = cursor_x.min(origin);
+                    right = cursor_x;
+                } else {
+                    left = cursor_x;
+                    right = cursor_x.max(end);
+                }
+                content_right = content_right.max(end).max(right);
             }
-            self.scroll_x = self.scroll_x.clamp(0.0, self.max_scroll_x());
+            let view_w = self.viewport_text_w();
+            let max_scroll = if view_w > 0.0 {
+                (content_right + CARET_W - view_w).max(0.0)
+            } else {
+                0.0
+            };
+            if view_w > 0.0 && right + CARET_W > self.scroll_x + view_w {
+                self.scroll_x = right + CARET_W - view_w;
+            } else if left < self.scroll_x {
+                self.scroll_x = left;
+            }
+            self.scroll_x = self.scroll_x.clamp(0.0, max_scroll);
         }
     }
 
@@ -2453,7 +3314,7 @@ impl TextArea {
         }
         // **组字中不碰正文或选区**：预编辑串非空时，导航、删除、剪贴板、
         // 撤销、缩进与提交都归输入法管；只有 Escape 显式取消组字。
-        if !self.preedit.is_empty() {
+        if self.preedit.is_active() {
             if key == Key::Escape {
                 self.preedit.clear();
                 ctx.clear_ime_candidate();
@@ -2578,29 +3439,42 @@ impl TextArea {
                     return EventResult::Redraw;
                 }
                 Key::Char('c') | Key::Char('C') => {
-                    if let Some(text) = self.buffer.selected_text() {
-                        let owned = text.to_string();
-                        self.clipboard.set(&owned);
-                    }
+                    let Self {
+                        buffer,
+                        preedit,
+                        clipboard,
+                        ..
+                    } = self;
+                    TextEdit::new(buffer, preedit).copy(clipboard.as_mut());
                     return EventResult::Handled;
                 }
                 Key::Char('x') | Key::Char('X') => {
-                    if let Some(text) = self.buffer.selected_text() {
-                        let owned = text.to_string();
-                        self.clipboard.set(&owned);
-                        self.buffer.delete_selection();
+                    let outcome = {
+                        let Self {
+                            buffer,
+                            preedit,
+                            clipboard,
+                            ..
+                        } = self;
+                        TextEdit::new(buffer, preedit).cut(clipboard.as_mut())
+                    };
+                    if outcome.text_changed() {
                         self.touch_text();
                         return EventResult::Redraw;
                     }
                     return EventResult::Handled;
                 }
                 Key::Char('v') | Key::Char('V') => {
-                    if let Some(text) = self.clipboard.get() {
-                        // 粘贴是独立撤销步骤：事务会把整段粘贴合成一步，
-                        // 并打断与紧邻连续打字的合并。
-                        self.buffer.begin_transaction();
-                        self.buffer.insert_str(&text);
-                        self.buffer.commit_transaction();
+                    let outcome = {
+                        let Self {
+                            buffer,
+                            preedit,
+                            clipboard,
+                            ..
+                        } = self;
+                        TextEdit::new(buffer, preedit).paste(clipboard.as_mut())
+                    };
+                    if outcome.text_changed() {
                         self.touch_text();
                         return EventResult::Redraw;
                     }
@@ -2608,10 +3482,10 @@ impl TextArea {
                 }
                 // Ctrl+Z 撤销；Ctrl+Shift+Z / Ctrl+Y 重做。
                 Key::Char('z') | Key::Char('Z') => {
-                    let changed = if mods.shift {
-                        self.buffer.redo()
-                    } else {
-                        self.buffer.undo()
+                    let changed = {
+                        let mut edit = TextEdit::new(&mut self.buffer, &mut self.preedit);
+                        let outcome = if mods.shift { edit.redo() } else { edit.undo() };
+                        outcome.text_changed()
                     };
                     if changed {
                         self.touch_text();
@@ -2620,7 +3494,10 @@ impl TextArea {
                     return EventResult::Handled;
                 }
                 Key::Char('y') | Key::Char('Y') => {
-                    if self.buffer.redo() {
+                    let changed = TextEdit::new(&mut self.buffer, &mut self.preedit)
+                        .redo()
+                        .text_changed();
+                    if changed {
                         self.touch_text();
                         return EventResult::Redraw;
                     }
@@ -2628,14 +3505,20 @@ impl TextArea {
                 }
                 // Ctrl+Backspace/Delete：按词删除；边界与 Ctrl+←/→ 共用。
                 Key::Backspace => {
-                    if self.buffer.delete_word_left() {
+                    let changed = TextEdit::new(&mut self.buffer, &mut self.preedit)
+                        .delete_word_left()
+                        .text_changed();
+                    if changed {
                         self.touch_text();
                         return EventResult::Redraw;
                     }
                     return EventResult::Handled;
                 }
                 Key::Delete => {
-                    if self.buffer.delete_word_right() {
+                    let changed = TextEdit::new(&mut self.buffer, &mut self.preedit)
+                        .delete_word_right()
+                        .text_changed();
+                    if changed {
                         self.touch_text();
                         return EventResult::Redraw;
                     }
@@ -2680,7 +3563,10 @@ impl TextArea {
 
         match key {
             Key::Backspace => {
-                if self.buffer.backspace() {
+                let changed = TextEdit::new(&mut self.buffer, &mut self.preedit)
+                    .backspace()
+                    .text_changed();
+                if changed {
                     self.touch_text();
                     EventResult::Redraw
                 } else {
@@ -2688,7 +3574,10 @@ impl TextArea {
                 }
             }
             Key::Delete => {
-                if self.buffer.delete_forward() {
+                let changed = TextEdit::new(&mut self.buffer, &mut self.preedit)
+                    .delete_forward()
+                    .text_changed();
+                if changed {
                     self.touch_text();
                     EventResult::Redraw
                 } else {
@@ -2779,26 +3668,34 @@ impl TextArea {
             }
             // **回车真的换行**（与单行输入框的关键区别）。
             Key::Enter => {
-                if self.auto_indent {
+                let changed = if self.auto_indent {
                     let indent = self.current_line_indent();
                     if indent.is_empty() {
-                        self.buffer.insert_char('\n');
+                        self.buffer.insert_str("\n")
                     } else {
                         let mut inserted = String::with_capacity(1 + indent.len());
                         inserted.push('\n');
                         inserted.push_str(&indent);
-                        self.buffer.insert_str(&inserted);
+                        self.buffer.insert_str(&inserted)
                     }
                 } else {
-                    self.buffer.insert_char('\n');
+                    self.buffer.insert_str("\n")
+                };
+                if changed {
+                    self.touch_text();
+                    EventResult::Redraw
+                } else {
+                    EventResult::Handled
                 }
-                self.touch_text();
-                EventResult::Redraw
             }
             Key::Char(c) if !c.is_control() => {
-                self.buffer.insert_char(c);
-                self.touch_text();
-                EventResult::Redraw
+                let mut buf = [0u8; 4];
+                if self.buffer.insert_str(c.encode_utf8(&mut buf)) {
+                    self.touch_text();
+                    EventResult::Redraw
+                } else {
+                    EventResult::Handled
+                }
             }
             _ => EventResult::Ignored,
         }
@@ -2822,13 +3719,16 @@ impl TextArea {
 ///
 /// `buffer` 是完整克隆：文本、光标/选区与撤销历史一起迁移，而不是只保存文本。
 /// `password` 用于拒绝跨密码模式的迁移，避免明文状态泄漏到普通编辑器。
-/// 进行中的 IME `preedit` 刻意不在快照里：整树重建会取消组合态，这是 v1 限制。
+/// `preedit` 也随快照迁移；候选窗位置由新控件在下一帧按自己的几何重新计算。
 struct TextAreaState {
     buffer: TextBuffer,
     scroll_x: f32,
     scroll_y: f32,
     password: bool,
     rect_selection: Option<RectangularSelection>,
+    preedit: Composition,
+    dragging: bool,
+    capture_owned: bool,
 }
 
 impl Widget for TextArea {
@@ -2851,6 +3751,21 @@ impl Widget for TextArea {
     }
 
     fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        if let Some(typography) = &self.typography {
+            let (_, ink_depth) = metrics.ink_bounds_styled(typography);
+            let line_h = metrics.line_height_styled(typography);
+            let ink_depth = if ink_depth.is_finite() {
+                ink_depth.max(0.0)
+            } else {
+                0.0
+            };
+            let line_h = if line_h.is_finite() {
+                line_h.max(0.0)
+            } else {
+                0.0
+            };
+            return Some((ink_depth - line_h).max(2.0).min(line_h));
+        }
         Some(y901_ui::ink_margin_for(metrics, &self.style))
     }
 
@@ -2886,10 +3801,7 @@ impl Widget for TextArea {
         self.version
     }
 
-    /// 保存完整文本缓冲（含选区与撤销历史）、滚动位置和密码模式。
-    ///
-    /// 不保存 IME 组合串：应用层整树重建会取消 `preedit`，本方法不伪造
-    /// 无法恢复的平台输入法状态。
+    /// 保存完整文本缓冲（含选区与撤销历史）、滚动位置、密码模式和 IME 组合串。
     fn save_state(&self) -> Option<Box<dyn std::any::Any>> {
         Some(Box::new(TextAreaState {
             buffer: self.buffer.clone(),
@@ -2897,6 +3809,9 @@ impl Widget for TextArea {
             scroll_y: self.scroll_y,
             password: self.password,
             rect_selection: self.rect_selection,
+            preedit: self.preedit.clone(),
+            dragging: self.dragging,
+            capture_owned: self.capture_owned,
         }))
     }
 
@@ -2907,8 +3822,8 @@ impl Widget for TextArea {
     /// 文本相同时才恢复完整 [`TextBuffer`]（含选区与撤销历史）和双向滚动，
     /// 并使真实软换行、行形状与 caret hint 缓存失效。
     ///
-    /// 进行中的 IME `preedit` 不会恢复：应用层整树重建会取消 IME 组合态，
-    /// 这是 v1 的已知限制；重建后的输入需要重新开始组合。
+    /// IME `preedit` 随同一份快照恢复；候选窗锚点仍由恢复后的控件按当前
+    /// 度量重新计算，不依赖旧控件的几何。
     fn restore_state(&mut self, state: Box<dyn std::any::Any>) {
         let Ok(state) = state.downcast::<TextAreaState>() else {
             return;
@@ -2919,15 +3834,18 @@ impl Widget for TextArea {
             scroll_y,
             password,
             rect_selection,
+            preedit,
+            dragging,
+            capture_owned,
         } = *state;
         if password != self.password || self.buffer.text() != buffer.text() {
             return;
         }
         self.buffer = buffer;
         self.rect_selection = rect_selection;
-        self.preedit.clear();
-        self.dragging = false;
-        self.capture_owned = false;
+        self.preedit = preedit;
+        self.dragging = dragging;
+        self.capture_owned = capture_owned;
         self.gutter_anchor = None;
         self.goal_x = None;
         self.last_click = None;
@@ -2942,6 +3860,7 @@ impl Widget for TextArea {
             0.0
         };
         self.version = self.version.wrapping_add(1);
+        self.bump_text_store_revision();
         self.caret_visible = true;
         self.last_blink = Instant::now();
         self.visual_caret_hint = None;
@@ -2963,7 +3882,7 @@ impl Widget for TextArea {
     }
 
     fn padding(&self) -> Edges {
-        self.padding
+        self.padding_dip()
     }
 
     fn measure(
@@ -2972,11 +3891,12 @@ impl Widget for TextArea {
         constraints: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
+        self.theme_tokens = metrics.theme_tokens();
         self.ui_scale = metrics.scale();
         let pad = self.padding_scaled(metrics.scale());
         let padding_h = pad.horizontal();
         let padding_v = pad.vertical();
-        self.line_h = metrics.line_height(&self.style).max(1.0);
+        self.line_h = self.line_height_with(metrics).max(1.0);
 
         // 宽度口径与 `TextInput` 完全一致：**不跟着内容走**。
         // 内容变长只影响软换行与滚动，不触发布局（否则每敲一个字整屏重排）。
@@ -3013,6 +3933,7 @@ impl Widget for TextArea {
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
+        self.theme_tokens = metrics.theme_tokens();
         self.ui_scale = metrics.scale();
         let pad = self.padding_scaled(metrics.scale());
         self.inner_w = (rect.w - pad.horizontal()).max(0.0);
@@ -3034,18 +3955,19 @@ impl Widget for TextArea {
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         self.sync_double_click_window(ctx);
         let epoch = self.text_epoch;
+        let store_revision = self.text_store_revision;
+        let store_signature = self.text_store_signature();
         // 事件主体放在一次性闭包里：这样 `return` 仍只结束本次处理，
         // 而文本真的变化后可以在外层统一回调 / 发命令。
         let result: EventResult = (|| {
             if matches!(event, UiEvent::Focus(false)) {
                 let was_focused = self.focused;
                 let was_visible = self.focus_visible;
-                let had_preedit = !self.preedit.is_empty();
+                let had_preedit = self.preedit.clear();
                 self.focused = false;
                 self.focus_visible = false;
                 self.caret_visible = false;
                 self.last_blink = Instant::now();
-                self.preedit.clear();
                 ctx.clear_ime_candidate();
                 self.last_click = None;
                 return if was_focused || was_visible || had_preedit {
@@ -3090,7 +4012,7 @@ impl Widget for TextArea {
                         return EventResult::Ignored;
                     }
                     // 组字中点击正文不得改光标/选区；让输入法先完成或取消组字。
-                    if !self.preedit.is_empty() {
+                    if self.preedit.is_active() {
                         return EventResult::Handled;
                     }
                     self.rect_selection = None;
@@ -3167,7 +4089,10 @@ impl Widget for TextArea {
                     EventResult::Redraw
                 }
 
-                UiEvent::MouseUp { .. } => {
+                UiEvent::MouseUp {
+                    button: y901_ui::MouseButton::Left,
+                    ..
+                } => {
                     if !ctx.is_target() {
                         return EventResult::Ignored;
                     }
@@ -3186,8 +4111,8 @@ impl Widget for TextArea {
                         return EventResult::Ignored;
                     }
                     if text.is_empty() {
-                        let had_preedit = !self.preedit.is_empty();
-                        self.preedit.clear();
+                        let had_preedit =
+                            TextEdit::new(&mut self.buffer, &mut self.preedit).cancel_composition();
                         ctx.clear_ime_candidate();
                         return if had_preedit {
                             EventResult::Redraw
@@ -3195,17 +4120,40 @@ impl Widget for TextArea {
                             EventResult::Ignored
                         };
                     }
-                    // 提交即消费预编辑串（否则候选串会叠在正文上重复显示）。
-                    self.preedit.clear();
-                    ctx.clear_ime_candidate();
-                    if let Some(changed) = self.replace_rectangular_selection(text) {
+                    // 矩形选区是多区间扩展，`TextEdit` 只能表达单个连续选区；
+                    // 这一支保留原实现，但仍先通过会话结束预编辑态。
+                    if self.rect_selection.is_some() {
+                        let _ =
+                            TextEdit::new(&mut self.buffer, &mut self.preedit).cancel_composition();
+                        ctx.clear_ime_candidate();
+                        let changed = self.replace_rectangular_selection(text).unwrap_or(false);
                         if changed {
                             self.touch_text();
                         }
                         return EventResult::Redraw;
                     }
-                    self.buffer.insert_str(text);
-                    self.touch_text();
+                    // `Text` 在已有预编辑时代表 IME 提交：整次提交必须是一个
+                    // 独立撤销步骤，并消费预编辑态。没有预编辑时则是普通键入，
+                    // 继续使用 `TextBuffer` 的连续打字合并规则。
+                    let had_preedit = self.preedit.is_active();
+                    let changed = {
+                        let mut edit = TextEdit::new(&mut self.buffer, &mut self.preedit);
+                        let outcome = if had_preedit {
+                            if edit.composition().text() == text.as_str() {
+                                edit.commit_composition()
+                            } else {
+                                edit.set_composition(text.clone(), None, None);
+                                edit.commit_composition()
+                            }
+                        } else {
+                            edit.insert(text)
+                        };
+                        outcome.text_changed()
+                    };
+                    ctx.clear_ime_candidate();
+                    if changed {
+                        self.touch_text();
+                    }
                     EventResult::Redraw
                 }
 
@@ -3225,9 +4173,60 @@ impl Widget for TextArea {
                         let cursor = self.buffer.cursor();
                         self.buffer.set_cursor(cursor);
                     }
-                    self.preedit = text.clone();
+                    let had_preedit = {
+                        let mut edit = TextEdit::new(&mut self.buffer, &mut self.preedit);
+                        let had_preedit = edit.composition().is_active();
+                        edit.set_composition(text.clone(), None, None);
+                        had_preedit
+                    };
+                    if !self.preedit.is_active() {
+                        ctx.clear_ime_candidate();
+                        return if had_preedit {
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Ignored
+                        };
+                    }
+                    self.ensure_caret_visible();
                     // 把 IME 候选窗钉在完整 preedit 的视觉后端
                     // （多行必须用光标所在行的 y）。
+                    let index = self.line_index_of_byte(self.buffer.cursor());
+                    let text_left =
+                        self.rect.x + self.padding_scaled(self.ui_scale).left + self.gutter_w;
+                    let base_x = self.cursor_x_in_line(index, self.buffer.cursor());
+                    let x = text_left + self.preedit_after_in_line(base_x) - self.scroll_x;
+                    let y =
+                        self.rect.y + self.padding_scaled(self.ui_scale).top + self.line_top(index);
+                    ctx.set_ime_candidate(Pos::new(x, y + self.line_h));
+                    EventResult::Redraw
+                }
+
+                UiEvent::ComposeSnapshot(preedit) => {
+                    if !self.focused {
+                        return EventResult::Ignored;
+                    }
+                    if self.rect_selection.take().is_some() {
+                        let cursor = self.buffer.cursor();
+                        self.buffer.set_cursor(cursor);
+                    }
+                    let had_preedit = self.preedit.is_active();
+                    TextEdit::new(&mut self.buffer, &mut self.preedit)
+                        .set_composition_with_metadata(
+                            preedit.text().to_owned(),
+                            preedit.selection(),
+                            preedit.cursor(),
+                            preedit.attributes().iter().copied(),
+                            preedit.clauses().iter().copied(),
+                        );
+                    if !self.preedit.is_active() {
+                        ctx.clear_ime_candidate();
+                        return if had_preedit {
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Ignored
+                        };
+                    }
+                    self.ensure_caret_visible();
                     let index = self.line_index_of_byte(self.buffer.cursor());
                     let text_left =
                         self.rect.x + self.padding_scaled(self.ui_scale).left + self.gutter_w;
@@ -3295,9 +4294,8 @@ impl Widget for TextArea {
                     let anchor = (*anchor).min(len);
                     let focus = (*focus).min(len);
                     let before = (self.buffer.anchor(), self.buffer.cursor());
-                    let had_preedit = !self.preedit.is_empty();
+                    let had_preedit = self.preedit.clear();
                     let had_rect_selection = self.rect_selection.is_some();
-                    self.preedit.clear();
                     if had_preedit {
                         ctx.clear_ime_candidate();
                     }
@@ -3332,7 +4330,7 @@ impl Widget for TextArea {
                     }
                     "select_all" => {
                         self.rect_selection = None;
-                        self.buffer.select_all();
+                        let _ = TextEdit::new(&mut self.buffer, &mut self.preedit).select_all();
                         EventResult::Redraw
                     }
                     "insert_text" => {
@@ -3341,15 +4339,30 @@ impl Widget for TextArea {
                             .and_then(|v| v.as_str())
                             .unwrap_or_default()
                             .to_string();
+                        // 插入是一次新的文本提交：旧组合串与候选窗锚点都不能留下。
+                        ctx.clear_ime_candidate();
                         if let Some(changed) = self.replace_rectangular_selection(&text) {
+                            let _ = TextEdit::new(&mut self.buffer, &mut self.preedit)
+                                .cancel_composition();
                             if changed {
                                 self.touch_text();
                             }
                             return EventResult::Redraw;
                         }
-                        self.buffer.insert_str(&text);
-                        self.touch_text();
-                        EventResult::Redraw
+                        let (had_preedit, changed) = {
+                            let mut edit = TextEdit::new(&mut self.buffer, &mut self.preedit);
+                            let had_preedit = edit.cancel_composition();
+                            let changed = edit.insert(&text).text_changed();
+                            (had_preedit, changed)
+                        };
+                        if changed {
+                            self.touch_text();
+                        }
+                        if changed || had_preedit {
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Handled
+                        }
                     }
                     // Web 多行代理（Phase B2）会用同一个整体快照动作写回；
                     // 这里先固定控件语义，避免将来在 DOM 层再做一次文本拼接。
@@ -3362,18 +4375,22 @@ impl Widget for TextArea {
                         let fallback = text.len();
                         let anchor = crate::action_arg_usize(args, "anchor", fallback);
                         let cursor = crate::action_arg_usize(args, "cursor", anchor);
-                        let selection_before = (self.buffer.anchor(), self.buffer.cursor());
-                        let had_preedit = !self.preedit.is_empty();
-                        self.preedit.clear();
+                        let (had_preedit, text_changed, selection_changed) = {
+                            let mut edit = TextEdit::new(&mut self.buffer, &mut self.preedit);
+                            let had_preedit = edit.cancel_composition();
+                            let outcome = edit.replace_text(text, anchor, cursor);
+                            (
+                                had_preedit,
+                                outcome.text_changed(),
+                                outcome.selection_changed(),
+                            )
+                        };
                         ctx.clear_ime_candidate();
-                        self.rect_selection = None;
-                        let text_changed = self.buffer.replace_text(text, anchor, cursor);
-                        let selection_changed =
-                            selection_before != (self.buffer.anchor(), self.buffer.cursor());
+                        let had_rect_selection = self.rect_selection.take().is_some();
                         if text_changed {
                             self.touch_text();
                             EventResult::Redraw
-                        } else if selection_changed || had_preedit {
+                        } else if selection_changed || had_preedit || had_rect_selection {
                             self.caret_visible = true;
                             self.last_blink = Instant::now();
                             EventResult::Redraw
@@ -3387,6 +4404,11 @@ impl Widget for TextArea {
                 _ => EventResult::Ignored,
             }
         })();
+        if self.text_store_revision == store_revision
+            && self.text_store_signature() != store_signature
+        {
+            self.bump_text_store_revision();
+        }
         if self.text_epoch != epoch {
             self.notify_text_change(ctx);
         }
@@ -3401,6 +4423,8 @@ impl Widget for TextArea {
         if scale.is_finite() && scale > 0.0 {
             self.ui_scale = scale;
         }
+        let tokens = *ctx.theme().tokens();
+        self.theme_tokens = tokens;
         let pad = self.padding_scaled(self.ui_scale);
         let inner = Rect::new(
             rect.x + pad.left,
@@ -3437,9 +4461,16 @@ impl Widget for TextArea {
             State::Normal
         };
         let themed = ctx.theme().style(Role::TEXT_INPUT, state);
-        ctx.fill_rect(rect, themed.bg);
-        if self.focused && self.focus_visible {
-            crate::style::paint_focus_ring(ctx, rect, 0.0);
+        self.theme_fg = Some(themed.fg);
+        let radius = tokens.radius.md.max(0.0) * self.ui_scale;
+        let border_width = tokens.border.width.max(0.0) * self.ui_scale;
+        if self.disabled {
+            ctx.push_opacity(tokens.disabled_alpha());
+        }
+        ctx.fill_round_rect(rect, themed.bg, radius);
+        ctx.stroke_round_rect(rect, themed.border, border_width, radius);
+        if self.focused && self.focus_visible && !self.disabled {
+            crate::style::paint_focus_ring(ctx, rect, radius);
         }
 
         // 2) 光标跟随滚动（放在渲染期：编辑只返回 Redraw，不会再 arrange）
@@ -3453,20 +4484,37 @@ impl Widget for TextArea {
         let content_left = inner.x + self.gutter_w;
         let text_x = content_left - self.scroll_x;
         let text_w = (inner.w - self.gutter_w).max(0.0);
+        let typography = self.typography.clone();
+        let styled_line_style = typography
+            .as_ref()
+            .map(|typography| self.styled_text_style(typography));
+        let styled_baseline = typography
+            .as_ref()
+            .map(|typography| ctx.baseline_offset_styled(typography))
+            .unwrap_or(0.0);
 
         // 3) 行号槽（画在正文裁剪区之外，避免文字压住数字）
         if self.line_numbers && self.gutter_w > 0.0 {
-            let gutter_bg = Color::rgba(0.065, 0.075, 0.095, 1.0);
-            let gutter_fg = Color::rgba(0.44, 0.48, 0.56, 1.0);
+            let (gutter_bg, gutter_fg, gutter_separator) = {
+                let theme = ctx.theme();
+                (
+                    theme.style(Role::PANEL, State::Normal).bg,
+                    theme.muted_text_color(),
+                    theme.divider_color(),
+                )
+            };
             ctx.fill_rect(
                 Rect::new(inner.x, inner.y, self.gutter_w, inner.h),
                 gutter_bg,
             );
             ctx.fill_rect(
                 Rect::new(inner.x + self.gutter_w - 1.0, inner.y, 1.0, inner.h),
-                Color::rgba(0.18, 0.20, 0.25, 1.0),
+                gutter_separator,
             );
-            let mut gutter_style = self.style;
+            let mut gutter_style = match styled_line_style {
+                Some(style) => style,
+                None => self.resolved_text_style(),
+            };
             gutter_style.fg = gutter_fg;
             gutter_style.bg = Color::TRANSPARENT;
             gutter_style.underline = false;
@@ -3479,10 +4527,18 @@ impl Widget for TextArea {
                     continue;
                 }
                 let label = number.to_string();
-                let w = ctx.measure_text(&label, &gutter_style).w;
+                let w = match typography.as_ref() {
+                    Some(typography) => ctx.measure_text_styled(&label, typography).w,
+                    None => ctx.measure_text(&label, &gutter_style).w,
+                };
                 let x = inner.x + self.gutter_w - GUTTER_RIGHT_PAD * self.ui_scale - w;
                 if x >= inner.x {
-                    ctx.draw_text(Pos::new(x, y), &label, &gutter_style);
+                    match typography.as_ref() {
+                        Some(typography) => {
+                            ctx.draw_text_styled(Pos::new(x, y), &label, &gutter_style, typography)
+                        }
+                        None => ctx.draw_text(Pos::new(x, y), &label, &gutter_style),
+                    };
                 }
             }
         }
@@ -3502,7 +4558,10 @@ impl Widget for TextArea {
                 continue;
             }
             if line.end > line.start {
-                let mut style = self.style;
+                let mut style = match styled_line_style {
+                    Some(style) => style,
+                    None => self.resolved_text_style(),
+                };
                 style.bg = Color::TRANSPARENT;
                 style.underline = false;
                 let segment = &text[line.start..line.end];
@@ -3514,13 +4573,61 @@ impl Widget for TextArea {
                     segment
                 };
                 if let Some(shape) = self.line_shapes.get(i).and_then(Option::as_ref) {
-                    ctx.draw_text_line(
-                        Pos::new(text_x, y),
-                        display,
-                        &style,
-                        &shape.runs,
-                        shape.direction,
-                    );
+                    if !shape.segments.is_empty() {
+                        for segment_shape in &shape.segments {
+                            let Some(piece) = display.get(segment_shape.range.clone()) else {
+                                continue;
+                            };
+                            if piece.is_empty() {
+                                continue;
+                            }
+                            match typography.as_ref() {
+                                Some(typography) => {
+                                    ctx.draw_text_line_styled(
+                                        Pos::new(text_x + segment_shape.x, y),
+                                        styled_baseline,
+                                        piece,
+                                        &style,
+                                        typography,
+                                        &segment_shape.runs,
+                                        segment_shape.direction,
+                                    );
+                                }
+                                None => {
+                                    ctx.draw_text_line(
+                                        Pos::new(text_x + segment_shape.x, y),
+                                        piece,
+                                        &style,
+                                        &segment_shape.runs,
+                                        segment_shape.direction,
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        match typography.as_ref() {
+                            Some(typography) => {
+                                ctx.draw_text_line_styled(
+                                    Pos::new(text_x, y),
+                                    styled_baseline,
+                                    display,
+                                    &style,
+                                    typography,
+                                    &shape.runs,
+                                    shape.direction,
+                                );
+                            }
+                            None => {
+                                ctx.draw_text_line(
+                                    Pos::new(text_x, y),
+                                    display,
+                                    &style,
+                                    &shape.runs,
+                                    shape.direction,
+                                );
+                            }
+                        }
+                    }
                 } else if !self.password && display.contains('\t') {
                     // **字面制表符**：后端不知道制表位，直接把 `\t` 交给
                     // `draw_text` 会按字体自带的（通常为零）推进画，后续文字
@@ -3534,24 +4641,44 @@ impl Widget for TextArea {
                         if offset > piece_start {
                             let piece = &display[piece_start..offset];
                             let x = text_x + self.x_in_line(i, line.start + piece_start);
-                            ctx.draw_text(Pos::new(x, y), piece, &style);
+                            match typography.as_ref() {
+                                Some(typography) => {
+                                    ctx.draw_text_styled(Pos::new(x, y), piece, &style, typography)
+                                }
+                                None => ctx.draw_text(Pos::new(x, y), piece, &style),
+                            };
                         }
                         piece_start = offset + ch.len_utf8();
                     }
                     if piece_start < display.len() {
                         let piece = &display[piece_start..];
                         let x = text_x + self.x_in_line(i, line.start + piece_start);
-                        ctx.draw_text(Pos::new(x, y), piece, &style);
+                        match typography.as_ref() {
+                            Some(typography) => {
+                                ctx.draw_text_styled(Pos::new(x, y), piece, &style, typography)
+                            }
+                            None => ctx.draw_text(Pos::new(x, y), piece, &style),
+                        };
                     }
                 } else {
-                    ctx.draw_text(Pos::new(text_x, y), display, &style);
+                    match typography.as_ref() {
+                        Some(typography) => {
+                            ctx.draw_text_styled(Pos::new(text_x, y), display, &style, typography)
+                        }
+                        None => ctx.draw_text(Pos::new(text_x, y), display, &style),
+                    };
                 }
                 // **Soft hyphen 只在真实断行点可见**：源文本、光标偏移与选区
                 // 都仍使用 U+00AD 的原始字节位置，这里只在行尾补画一个 `-`。
                 // U+00AD 本身零推进，所以这个位置就是连字符应占的起点。
                 if !self.password && soft_hyphen_break_at(text, line.end) {
                     let hyphen_x = text_x + self.x_in_line(i, line.end).max(0.0);
-                    ctx.draw_char(Pos::new(hyphen_x, y), '-', &style);
+                    match typography.as_ref() {
+                        Some(typography) => {
+                            ctx.draw_text_styled(Pos::new(hyphen_x, y), "-", &style, typography)
+                        }
+                        None => ctx.draw_char(Pos::new(hyphen_x, y), '-', &style),
+                    };
                 }
             }
         }
@@ -3575,9 +4702,11 @@ impl Widget for TextArea {
             }
             // 几何并集：同一区域只混合一次，避免重叠矩形把半透明选区画深。
             for rect in y901_ui::text_layout::union_paint_rects(paint) {
-                ctx.fill_rect(rect, self.selection_color);
+                ctx.fill_rect(rect, themed.selection);
             }
         } else if let Some((sel_start, sel_end)) = self.buffer.selection() {
+            let viewport = Rect::new(content_left, inner.y, text_w, inner.h);
+            let mut paint = Vec::new();
             for i in first..(first + visible).min(self.lines.len()) {
                 let line = self.lines[i];
                 let s = sel_start.max(line.start);
@@ -3590,16 +4719,9 @@ impl Widget for TextArea {
                     for (x0, x1) in self.selection_spans_for_line(&*ctx, i, s, e) {
                         let left = text_x + x0;
                         let right = text_x + x1;
-                        if right <= content_left || left >= inner.right() {
-                            continue;
-                        }
-                        let left = left.max(content_left);
-                        let right = right.min(inner.right());
-                        if right > left {
-                            ctx.fill_rect(
-                                Rect::new(left, y, (right - left).max(1.0), line_h),
-                                self.selection_color,
-                            );
+                        let clipped = Rect::new(left, y, right - left, line_h).intersect(viewport);
+                        if clipped.w > 0.0 && clipped.h > 0.0 {
+                            paint.push(clipped);
                         }
                     }
                 }
@@ -3607,12 +4729,17 @@ impl Widget for TextArea {
                 if sel_end > line.end && sel_start <= line.end {
                     let x0 = text_x + self.x_in_line(i, line.end);
                     if x0 < inner.right() {
-                        ctx.fill_rect(
-                            Rect::new(x0, y, inner.right() - x0, line_h),
-                            self.selection_color,
-                        );
+                        let clipped =
+                            Rect::new(x0, y, inner.right() - x0, line_h).intersect(viewport);
+                        if clipped.w > 0.0 && clipped.h > 0.0 {
+                            paint.push(clipped);
+                        }
                     }
                 }
+            }
+            // 几何并集：同一位置只混合一次，避免重叠 span / 换行高亮把半透明选区画深。
+            for rect in y901_ui::text_layout::union_paint_rects(paint) {
+                ctx.fill_rect(rect, themed.selection);
             }
         }
 
@@ -3620,40 +4747,63 @@ impl Widget for TextArea {
         let caret_index = self.line_index_of_byte(self.buffer.cursor());
         let caret_y = inner.y + self.line_top(caret_index);
         let mut caret_x = text_x + self.cursor_x_in_line(caret_index, self.buffer.cursor());
-        if !self.preedit.is_empty() {
+        if self.preedit.is_active() {
             let display = self.preedit_display_text();
-            let mut preedit_style = self.style;
-            preedit_style.bg = Color::TRANSPARENT;
-            preedit_style.underline = false;
-            let base_direction = if self.password {
-                TextDirection::Ltr
-            } else {
-                TextDirection::Auto
+            let preedit_style = self.preedit_paint_style();
+            let base_direction = self.preedit_base_direction();
+            let shape = match typography.as_ref() {
+                Some(typography) => {
+                    let view = TypographyMetrics::new(&*ctx, typography);
+                    shape_visual_text(&view, &display, &preedit_style, base_direction)
+                }
+                None => shape_visual_text(&*ctx, &display, &preedit_style, base_direction),
             };
-            let shape = shape_visual_text(&*ctx, &display, &preedit_style, base_direction);
+            let scale = ctx.scale();
+            let generation = ctx.font_generation();
+            self.preedit_metrics = Some(PreeditMetricsCache::capture(
+                &display,
+                &preedit_style,
+                typography.as_ref(),
+                scale,
+                generation,
+                self.password,
+                &shape,
+            ));
             let preedit_x = preedit_origin_x(caret_x, shape.direction, shape.width);
             if shape.width > 0.0 {
-                if shape.runs.is_empty() {
-                    ctx.draw_text_directional(
-                        Pos::new(preedit_x, caret_y),
-                        &display,
-                        &preedit_style,
-                        shape.direction,
-                    );
-                } else {
-                    ctx.draw_text_runs(
-                        Pos::new(preedit_x, caret_y),
-                        &display,
-                        &preedit_style,
-                        &shape.runs,
-                    );
-                }
-                ctx.fill_rect(
-                    Rect::new(preedit_x, caret_y + line_h - 2.0, shape.width, 1.5),
-                    Color::rgba(0.55, 0.72, 1.0, 1.0),
+                paint_preedit_composition(
+                    ctx,
+                    &self.preedit,
+                    &display,
+                    self.password,
+                    &preedit_style,
+                    typography.as_ref(),
+                    &shape,
+                    Pos::new(preedit_x, caret_y),
+                    line_h,
                 );
             }
-            caret_x = preedit_after_x(caret_x, shape.direction, shape.width);
+            let base_x = caret_x;
+            caret_x = preedit_cursor_x_in_shape(
+                &shape,
+                &self.preedit,
+                &display,
+                self.password,
+                preedit_x,
+            )
+            .or_else(|| {
+                let approximate = self.approximate_preedit_shape();
+                let approximate_x =
+                    preedit_origin_x(base_x, approximate.direction, approximate.width);
+                preedit_cursor_x_in_shape(
+                    &approximate,
+                    &self.preedit,
+                    &display,
+                    self.password,
+                    approximate_x,
+                )
+            })
+            .unwrap_or_else(|| preedit_after_x(base_x, shape.direction, shape.width));
         }
 
         // 7) 光标
@@ -3663,26 +4813,36 @@ impl Widget for TextArea {
             && caret_x >= content_left
             && caret_x <= inner.right()
         {
-            ctx.fill_rect(
-                Rect::new(caret_x, caret_y, CARET_W, line_h),
-                self.caret_color,
-            );
+            ctx.fill_rect(Rect::new(caret_x, caret_y, CARET_W, line_h), themed.caret);
         }
 
         // 8) 占位提示（完全空时）
-        if text.is_empty() && self.preedit.is_empty() {
+        if text.is_empty() && !self.preedit.is_active() {
             if let Some(hint) = self.placeholder.as_deref() {
                 if !hint.is_empty() {
-                    ctx.draw_text(
-                        Pos::new(text_x, inner.y),
-                        hint,
-                        &TextStyle::fg(Color::rgba(0.55, 0.58, 0.64, 1.0)),
-                    );
+                    let placeholder = ctx.theme().muted_text_color();
+                    if let Some(typography) = typography.as_ref() {
+                        let mut hint_style = self.styled_text_style(typography);
+                        hint_style.fg = placeholder;
+                        hint_style.bg = Color::TRANSPARENT;
+                        hint_style.underline = false;
+                        ctx.draw_text_styled(
+                            Pos::new(text_x, inner.y),
+                            hint,
+                            &hint_style,
+                            typography,
+                        );
+                    } else {
+                        ctx.draw_text(Pos::new(text_x, inner.y), hint, &TextStyle::fg(placeholder));
+                    }
                 }
             }
         }
 
         ctx.pop_clip();
+        if self.disabled {
+            ctx.pop_opacity();
+        }
     }
 
     fn semantics(&self) -> Semantics {
@@ -3741,6 +4901,39 @@ impl Widget for TextArea {
         let y = self.rect.y + self.padding_scaled(self.ui_scale).top + self.line_top(index);
         Some(Pos::new(x, y + self.line_h))
     }
+
+    fn ime_caret_rect(&self) -> Option<Rect> {
+        if !self.focused
+            || self.line_h <= 0.0
+            || self.inner_w <= 0.0
+            || !self.rect.x.is_finite()
+            || !self.rect.y.is_finite()
+            || !self.rect.w.is_finite()
+            || !self.rect.h.is_finite()
+            || !self.line_h.is_finite()
+            || !self.inner_w.is_finite()
+        {
+            return None;
+        }
+        let index = self.line_index_of_byte(self.buffer.cursor());
+        let text_left = self.rect.x + self.padding_scaled(self.ui_scale).left + self.gutter_w;
+        let base_x = self.cursor_x_in_line(index, self.buffer.cursor());
+        let x = text_left + self.preedit_after_in_line(base_x) - self.scroll_x;
+        let y = self.rect.y + self.padding_scaled(self.ui_scale).top + self.line_top(index);
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        Some(Rect::new(x, y, CARET_W, self.line_h))
+    }
+
+    fn ime_text_store_snapshot(
+        &self,
+        capabilities: TextStoreCapabilities,
+    ) -> Option<TextStoreSnapshot> {
+        let selection = DocumentSelection::new(self.buffer.anchor(), self.buffer.cursor());
+        let window = ime_surrounding_window(self.buffer.text(), selection)?;
+        self.text_store_snapshot(window, capabilities)
+    }
 }
 
 /// 非 shaped 逻辑行的软换行区间（相对逻辑行起点）。
@@ -3796,13 +4989,16 @@ fn cluster_is_whitespace(slice: &str) -> bool {
 
 /// 行尾 U+00AD 是否表示一次**真实软断行**（后面还有同一段落内的正文）。
 ///
-/// 段落末尾（或紧接 `\n`）的 U+00AD 不是断行点：显示它会在换行符前多画一条
-/// 连字符。可视行 `end` 只到段落内容末尾，下一字节就是段落分隔符。
+/// 段落末尾（或紧接任一 Unicode 段落分隔符）的 U+00AD 不是断行点：显示它
+/// 会在换行符前多画一条连字符。可视行 `end` 只到段落内容末尾，下一字节就是
+/// 段落分隔符。
 fn soft_hyphen_break_at(text: &str, end: usize) -> bool {
     end < text.len()
         && text[..end].ends_with('\u{00AD}')
-        && !text[end..].starts_with('\n')
-        && !text[end..].starts_with('\r')
+        && text[end..]
+            .chars()
+            .next()
+            .is_some_and(|ch| !y901_ui::is_paragraph_separator(ch))
 }
 
 /// 候选行尾是 soft hyphen 且后面还有正文时，绘制需要额外预留的连字符宽度。
@@ -4435,8 +5631,12 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use y901_ui::layout::LayoutCache;
+    use y901_ui::theme::Theme;
     use y901_ui::tree::TabRoute;
-    use y901_ui::{EventPhase, FontGeneration, MouseButton, ShapedLineMetrics, TextCaret, UiTree};
+    use y901_ui::{
+        CompositionAttribute, CompositionAttributeRange, EventPhase, FontGeneration, FontLanguage,
+        FontMetrics, FontStyle, FontWeight, MouseButton, ShapedLineMetrics, TextCaret, UiTree,
+    };
 
     /// 等宽度量：ASCII 8px、CJK 16px、行高 16px（与 TextInput 的测试口径一致）。
     struct Mono;
@@ -4481,6 +5681,10 @@ mod tests {
     }
 
     fn mount(widget: &mut TextArea, w: f32, h: f32) {
+        if !widget.padding_explicit {
+            widget.padding = Edges::symmetric(8.0, 4.0);
+            widget.padding_explicit = true;
+        }
         let mut cache = LayoutCache::new();
         widget.measure(&Mono, Constraints::loose(Size::new(w, h)), &mut cache);
         widget.arrange(Rect::new(0.0, 0.0, w, h), &Mono, &mut cache);
@@ -4594,7 +5798,9 @@ mod tests {
 
     #[test]
     fn ascii_width_cache_keeps_proportional_glyph_widths_distinct() {
-        let mut area = TextArea::new("a").with_text("iiiiWWWW");
+        let mut area = TextArea::new("a")
+            .with_text("iiiiWWWW")
+            .padding(Edges::symmetric(8.0, 4.0));
         let mut cache = LayoutCache::new();
         area.measure(
             &Proportional,
@@ -4613,7 +5819,9 @@ mod tests {
 
     #[test]
     fn word_wrap_keeps_segment_widths_without_rescan() {
-        let mut area = TextArea::new("a").with_text("iiii WWWW iiii WWWW");
+        let mut area = TextArea::new("a")
+            .with_text("iiii WWWW iiii WWWW")
+            .padding(Edges::symmetric(8.0, 4.0));
         let mut cache = LayoutCache::new();
         area.measure(
             &Proportional,
@@ -4779,6 +5987,27 @@ mod tests {
     }
 
     #[test]
+    fn text_area_keeps_trailing_soft_hyphen_invisible_before_all_paragraph_separators() {
+        for separator in [
+            "\n", "\r", "\r\n", "\u{001C}", "\u{001D}", "\u{001E}", "\u{0085}", "\u{2028}",
+            "\u{2029}",
+        ] {
+            let text = format!("hy\u{00AD}{separator}next");
+            let mut area = TextArea::new(format!("a.sep.{separator:?}")).with_text(text);
+            mount(&mut area, 240.0, 100.0);
+            assert_eq!(area.visual_line_count(), 2, "分隔符 {separator:?}");
+
+            let mut rec = Recorder::default();
+            area.render(&mut rec);
+            assert!(
+                !rec.texts.iter().any(|line| line == "-"),
+                "分隔符 {separator:?} 前的段落末尾 soft hyphen 不是断行点：{:?}",
+                rec.texts
+            );
+        }
+    }
+
+    #[test]
     fn cell_wrap_keeps_closing_punctuation_off_line_start() {
         let text = "中文，中文";
         let mut area = TextArea::new("a").with_text(text);
@@ -4938,7 +6167,9 @@ mod tests {
     fn shaped_wrap_work_scales_near_linearly_for_long_narrow_text() {
         fn layout_work(text: &str) -> usize {
             let metrics = CountingShaped::new(8.0, 8.0);
-            let mut area = TextArea::new("a").with_text(text);
+            let mut area = TextArea::new("a")
+                .with_text(text)
+                .padding(Edges::symmetric(8.0, 4.0));
             let mut cache = LayoutCache::new();
             area.measure(
                 &metrics,
@@ -5486,6 +6717,97 @@ mod tests {
     }
 
     #[test]
+    fn linear_replacement_preserves_selection_direction_and_one_undo_step() {
+        let mut area = TextArea::new("linear.direction").with_text("abc\ndef");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        area.buffer.set_selection(5, 2);
+        assert!(
+            area.buffer.anchor() > area.buffer.cursor(),
+            "测试必须从反向连续选区开始"
+        );
+
+        let revision = area.revision();
+        let mut c = ctx();
+        assert_eq!(
+            area.event(&mut c, &UiEvent::Text("X".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(area.text(), "abXef");
+        assert_eq!((area.buffer.anchor(), area.buffer.cursor()), (3, 3));
+        assert_eq!(area.buffer.undo_depth(), 1, "替换选区只能记一步撤销");
+        assert!(area.revision() > revision, "真实正文修改必须 bump revision");
+
+        assert_eq!(ctrl_key(&mut area, Key::Char('z')), EventResult::Redraw);
+        assert_eq!(area.text(), "abc\ndef");
+        assert_eq!(
+            (area.buffer.anchor(), area.buffer.cursor()),
+            (5, 2),
+            "撤销必须恢复原选区方向"
+        );
+        assert_eq!(area.buffer.undo_depth(), 0);
+        assert!(area.buffer.can_redo());
+
+        assert_eq!(ctrl_key(&mut area, Key::Char('y')), EventResult::Redraw);
+        assert_eq!(area.text(), "abXef");
+        assert_eq!((area.buffer.anchor(), area.buffer.cursor()), (3, 3));
+        assert_eq!(area.buffer.undo_depth(), 1);
+    }
+
+    #[test]
+    fn noop_linear_edits_keep_revision_history_and_callbacks_unchanged() {
+        let calls = Rc::new(Cell::new(0));
+        let calls_for = Rc::clone(&calls);
+        let mut area = TextArea::new("linear.noop")
+            .with_text("one\ntwo")
+            .with_clipboard(Box::new(crate::text_input::MemoryClipboard::default()))
+            .on_change(move |_| calls_for.set(calls_for.get() + 1));
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        area.buffer.set_cursor(0);
+        let revision = area.revision();
+        let text_epoch = area.text_epoch;
+
+        assert_eq!(key(&mut area, Key::Backspace), EventResult::Handled);
+        assert_eq!(
+            ctrl_key(&mut area, Key::Backspace),
+            EventResult::Handled,
+            "文首按词退格必须是 no-op"
+        );
+        area.buffer.set_cursor(area.text().len());
+        assert_eq!(key(&mut area, Key::Delete), EventResult::Handled);
+        assert_eq!(
+            ctrl_key(&mut area, Key::Delete),
+            EventResult::Handled,
+            "文末按词删除必须是 no-op"
+        );
+        assert_eq!(
+            ctrl_key(&mut area, Key::Char('c')),
+            EventResult::Handled,
+            "无选区复制仍由控件消费"
+        );
+        assert_eq!(
+            ctrl_key(&mut area, Key::Char('v')),
+            EventResult::Handled,
+            "空剪贴板粘贴必须是 no-op"
+        );
+        assert_eq!(ctrl_key(&mut area, Key::Char('z')), EventResult::Handled);
+        assert_eq!(ctrl_key(&mut area, Key::Char('y')), EventResult::Handled);
+        let mut c = ctx();
+        assert_eq!(
+            area.event(&mut c, &UiEvent::Text(String::new())),
+            EventResult::Ignored
+        );
+
+        assert_eq!(area.text(), "one\ntwo");
+        assert_eq!(area.revision(), revision);
+        assert_eq!(area.text_epoch, text_epoch);
+        assert_eq!(area.buffer.undo_depth(), 0);
+        assert!(!area.buffer.can_redo());
+        assert_eq!(calls.get(), 0, "no-op 不得触发 on_change");
+    }
+
+    #[test]
     fn preedit_does_not_enter_buffer() {
         let mut area = TextArea::new("a");
         mount(&mut area, 240.0, 100.0);
@@ -5497,6 +6819,150 @@ mod tests {
         area.event(&mut c, &UiEvent::Text("你好".into()));
         assert_eq!(area.text(), "你好");
         assert!(area.preedit().is_empty(), "提交后必须清空预编辑串");
+    }
+
+    #[test]
+    fn compose_snapshot_commit_is_one_undo_step_and_consumes_metadata() {
+        let calls = Rc::new(Cell::new(0));
+        let calls_for = Rc::clone(&calls);
+        let mut area = TextArea::new("ime.commit")
+            .with_text("A")
+            .on_change(move |_| calls_for.set(calls_for.get() + 1));
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        area.buffer.set_cursor(1);
+
+        let mut preedit = Composition::empty();
+        assert!(preedit.set_with_metadata(
+            "中",
+            Some((0, 3)),
+            Some(3),
+            [y901_ui::CompositionAttributeRange {
+                start: 0,
+                end: 3,
+                attribute: y901_ui::CompositionAttribute::TargetConverted,
+            }],
+            [y901_ui::CompositionClauseRange { start: 0, end: 3 }],
+        ));
+        let mut c = ctx();
+        assert_eq!(
+            area.event(&mut c, &UiEvent::ComposeSnapshot(preedit)),
+            EventResult::Redraw
+        );
+        assert_eq!(area.text(), "A");
+        assert_eq!(area.buffer.undo_depth(), 0);
+        assert_eq!(area.preedit(), "中");
+
+        let revision = area.revision();
+        let mut c = ctx();
+        assert_eq!(
+            area.event(&mut c, &UiEvent::Text("中".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(area.text(), "A中");
+        assert!(area.preedit().is_empty());
+        assert!(area.preedit.attributes().is_empty());
+        assert!(area.preedit.clauses().is_empty());
+        assert!(c.ime_candidate.is_none(), "提交后必须清掉候选窗锚点");
+        assert_eq!(area.buffer.undo_depth(), 1, "IME 提交必须独立记一步撤销");
+        assert_eq!(calls.get(), 1, "IME 提交必须触发一次 on_change");
+        assert!(area.revision() > revision);
+
+        assert_eq!(ctrl_key(&mut area, Key::Char('z')), EventResult::Redraw);
+        assert_eq!(area.text(), "A");
+        assert_eq!(area.buffer.undo_depth(), 0);
+        assert_eq!(ctrl_key(&mut area, Key::Char('y')), EventResult::Redraw);
+        assert_eq!(area.text(), "A中");
+        assert_eq!(area.buffer.undo_depth(), 1);
+    }
+
+    #[test]
+    fn ime_commit_prefers_text_event_over_stale_preedit() {
+        let mut area = TextArea::new("ime.commit.text");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+
+        let mut preedit = Composition::empty();
+        assert!(preedit.set("候補", Some((0, 6)), Some(6)));
+        let mut c = ctx();
+        assert_eq!(
+            area.event(&mut c, &UiEvent::ComposeSnapshot(preedit)),
+            EventResult::Redraw
+        );
+        assert_eq!(area.preedit(), "候補");
+
+        let mut c = ctx();
+        assert_eq!(
+            area.event(&mut c, &UiEvent::Text("选".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            area.text(),
+            "选",
+            "平台提交文本就是最终正文，不能被旧 preedit 覆盖"
+        );
+        assert!(area.preedit().is_empty());
+        assert_eq!(area.buffer.undo_depth(), 1);
+        assert_eq!(ctrl_key(&mut area, Key::Char('z')), EventResult::Redraw);
+        assert_eq!(area.text(), "");
+    }
+
+    #[test]
+    fn compose_snapshot_retains_cursor_selection_and_candidate_anchor_in_text_area() {
+        let mut area = TextArea::new("ime.snapshot.area");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+
+        let mut preedit = Composition::empty();
+        assert!(preedit.set_with_metadata(
+            "中a",
+            Some((0, 3)),
+            Some(3),
+            [y901_ui::CompositionAttributeRange {
+                start: 0,
+                end: 3,
+                attribute: y901_ui::CompositionAttribute::TargetConverted,
+            }],
+            [y901_ui::CompositionClauseRange { start: 0, end: 3 }],
+        ));
+        let mut c = ctx();
+        let result = area.event(&mut c, &UiEvent::ComposeSnapshot(preedit));
+
+        assert_eq!(result, EventResult::Redraw);
+        assert_eq!(area.text(), "", "结构化预编辑不得进入多行正文");
+        assert_eq!(area.preedit(), "中a");
+        assert_eq!(area.preedit.cursor(), Some(3));
+        assert_eq!(area.preedit.selection(), Some((0, 3)));
+        assert_eq!(
+            area.preedit.attributes(),
+            &[y901_ui::CompositionAttributeRange {
+                start: 0,
+                end: 3,
+                attribute: y901_ui::CompositionAttribute::TargetConverted,
+            }],
+            "多行控件必须保留组合属性元数据"
+        );
+        assert_eq!(
+            area.preedit.clauses(),
+            &[y901_ui::CompositionClauseRange { start: 0, end: 3 }]
+        );
+        let candidate = c.ime_candidate.expect("多行预编辑必须产生候选窗锚点");
+        assert!(
+            (candidate.x - 24.0).abs() < 0.01,
+            "候选窗必须落在 preedit 光标后：8px padding + 16px CJK 宽度，实际 {}",
+            candidate.x
+        );
+        assert!((candidate.y - 20.0).abs() < 0.01);
+
+        let mut rec = Recorder::default();
+        area.render(&mut rec);
+        assert!(
+            rec.fills
+                .iter()
+                .any(|rect| (rect.x - 24.0).abs() < 0.01 && (rect.w - 1.5).abs() < 0.01),
+            "多行光标必须画在预编辑光标处：{:?}",
+            rec.fills
+        );
     }
 
     #[test]
@@ -5594,6 +7060,139 @@ mod tests {
         assert_eq!(area.text(), "已有");
         assert_eq!(area.revision(), before);
         assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn rpc_insert_text_clears_preedit_and_redraws() {
+        let mut area = TextArea::new("rpc.insert.text").with_text("a");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        let mut c = ctx();
+        area.event(&mut c, &UiEvent::Compose("ni".into()));
+        assert_eq!(area.preedit(), "ni");
+
+        let mut c = ctx();
+        let result = area.event(
+            &mut c,
+            &UiEvent::Action {
+                name: "insert_text".into(),
+                args: Json::obj().set("text", "你"),
+            },
+        );
+        assert_eq!(result, EventResult::Redraw);
+        assert_eq!(area.text(), "a你");
+        assert!(
+            area.preedit().is_empty(),
+            "RPC insert_text 必须消费旧组合串"
+        );
+        assert!(c.ime_candidate.is_none(), "必须清掉候选窗锚点");
+    }
+
+    #[test]
+    fn rpc_insert_text_noop_still_redraws_when_clearing_preedit() {
+        let mut area = TextArea::new("rpc.insert.noop").with_text("a");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        let mut c = ctx();
+        area.event(&mut c, &UiEvent::Compose("ni".into()));
+
+        let mut c = ctx();
+        let result = area.event(
+            &mut c,
+            &UiEvent::Action {
+                name: "insert_text".into(),
+                args: Json::obj().set("text", ""),
+            },
+        );
+        assert_eq!(result, EventResult::Redraw, "清掉可见预编辑必须重绘");
+        assert_eq!(area.text(), "a", "空插入不得改动正文");
+        assert!(area.preedit().is_empty());
+        assert!(c.ime_candidate.is_none());
+
+        let mut c = ctx();
+        let result = area.event(
+            &mut c,
+            &UiEvent::Action {
+                name: "insert_text".into(),
+                args: Json::obj().set("text", ""),
+            },
+        );
+        assert_eq!(
+            result,
+            EventResult::Handled,
+            "既无正文变化也无预编辑清理时保持 no-op"
+        );
+    }
+
+    #[test]
+    fn set_text_selection_clearing_rect_selection_requests_redraw() {
+        let mut area = TextArea::new("rect.selection.clear").with_text("abc");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        area.rect_selection = Some(RectangularSelection::new(
+            Pos::new(8.0, 8.0),
+            Pos::new(32.0, 24.0),
+        ));
+
+        let mut c = ctx();
+        let result = area.event(
+            &mut c,
+            &UiEvent::Action {
+                name: "set_text_selection".into(),
+                args: Json::obj()
+                    .set("text", "abc")
+                    .set("anchor", 3usize)
+                    .set("cursor", 3usize),
+            },
+        );
+        assert_eq!(result, EventResult::Redraw, "清除矩形选区也必须重绘");
+        assert!(area.rect_selection.is_none());
+        assert_eq!(area.text(), "abc");
+        assert_eq!(area.selection(), None);
+        assert_eq!(area.buffer().undo_depth(), 0, "同文本写回不得产生撤销步骤");
+    }
+
+    #[test]
+    fn char_and_enter_noop_at_length_cap_do_not_touch_epoch_or_callbacks() {
+        let calls = Rc::new(Cell::new(0));
+        let calls_for = Rc::clone(&calls);
+        let limit = y901_ui::text::MAX_TEXT_LEN;
+        let near_full = "a".repeat(limit - 1);
+        let mut area = TextArea::new("limit.noop")
+            .with_text(near_full)
+            .on_change(move |_| calls_for.set(calls_for.get() + 1));
+        focus(&mut area);
+        area.buffer.set_cursor(area.text().len());
+        let epoch = area.text_epoch;
+
+        assert_eq!(
+            key(&mut area, Key::Char('中')),
+            EventResult::Handled,
+            "剩余 1 字节放不下 3 字节字符，必须是 no-op"
+        );
+        assert_eq!(area.text().len(), limit - 1);
+        assert_eq!(area.text_epoch, epoch);
+        assert_eq!(calls.get(), 0, "no-op 不得触发 on_change");
+
+        assert_eq!(key(&mut area, Key::Char('a')), EventResult::Redraw);
+        assert_eq!(area.text().len(), limit);
+        assert_eq!(area.text_epoch, epoch + 1);
+        assert_eq!(calls.get(), 1);
+
+        let full_epoch = area.text_epoch;
+        assert_eq!(
+            key(&mut area, Key::Char('b')),
+            EventResult::Handled,
+            "达到上限后的字符输入是 no-op"
+        );
+        assert_eq!(
+            key(&mut area, Key::Enter),
+            EventResult::Handled,
+            "达到上限后的换行输入是 no-op"
+        );
+        assert_eq!(area.text().len(), limit);
+        assert_eq!(area.text_epoch, full_epoch, "no-op 不得推进 text_epoch");
+        assert_eq!(calls.get(), 1, "no-op 不得触发 on_change");
     }
 
     #[test]
@@ -5798,6 +7397,289 @@ mod tests {
     }
 
     #[test]
+    fn tabbed_shaped_line_builds_segments_and_paints_at_tab_stops() {
+        let mut area = TextArea::new("tab.shaped").with_text("a\tb").tab_width(4);
+        mount_with(&mut area, &MixedBidiShaped, 240.0, 100.0);
+
+        let shape = area.line_shapes[0]
+            .as_ref()
+            .expect("含制表符的行必须保留 shaped 分段");
+        assert_eq!(shape.segments.len(), 2);
+        assert_eq!(shape.segments[0].range, 0..1);
+        assert_eq!(shape.segments[0].x, 0.0);
+        assert_eq!(shape.segments[0].width, 8.0);
+        assert_eq!(shape.segments[1].range, 2..3);
+        assert_eq!(shape.segments[1].x, 32.0);
+        assert_eq!(shape.segments[1].width, 8.0);
+        assert_eq!(
+            shape.tabs,
+            vec![LineTabStop {
+                offset: 1,
+                x0: 8.0,
+                x1: 32.0,
+            }]
+        );
+        assert_eq!(shape.width, 40.0);
+        assert_eq!(
+            shape.carets,
+            vec![
+                TextCaret { offset: 0, x: 0.0 },
+                TextCaret { offset: 1, x: 8.0 },
+                TextCaret { offset: 2, x: 32.0 },
+                TextCaret { offset: 3, x: 40.0 },
+            ]
+        );
+
+        assert_eq!(area.x_in_line(0, 2), 32.0);
+        assert_eq!(area.byte_of_line_x(0, 12.0), 1);
+        assert_eq!(area.byte_of_line_x(0, 25.0), 2);
+        assert_eq!(
+            area.selection_spans_for_line(&MixedBidiShaped, 0, 1, 2),
+            vec![(8.0, 32.0)],
+            "选中制表符必须高亮完整制表位间隙"
+        );
+        assert_eq!(
+            area.selection_spans_for_line(&MixedBidiShaped, 0, 0, 3),
+            vec![(0.0, 40.0)],
+            "跨制表符选区必须覆盖两端分段与间隙"
+        );
+
+        let mut rec = ShapedRecorder::default();
+        area.render(&mut rec);
+        assert_eq!(
+            rec.lines.len(),
+            2,
+            "每个非空 shaped 分段各调用一次 draw_text_line：{:?}",
+            rec.lines
+        );
+        assert_eq!(rec.lines[0].1, "a");
+        assert_eq!(rec.lines[1].1, "b");
+        assert!((rec.lines[0].0.x - 8.0).abs() <= 0.01);
+        assert!((rec.lines[1].0.x - 40.0).abs() <= 0.01);
+        assert!(
+            rec.plain.is_empty(),
+            "shaped 制表符行不得退回 draw_text：{:?}",
+            rec.plain
+        );
+        assert!(
+            rec.lines.iter().all(|line| !line.1.contains('\t')),
+            "制表符本身不得交给文本后端"
+        );
+    }
+
+    #[test]
+    fn tabbed_shaped_line_preserves_mixed_bidi_run_geometry() {
+        let text = "aאב\tb";
+        let mut area = TextArea::new("tab.bidi").with_text(text).tab_width(4);
+        mount_with(&mut area, &MixedBidiShaped, 260.0, 100.0);
+
+        let shape = area.line_shapes[0]
+            .as_ref()
+            .expect("混合 bidi + tab 行必须使用 shaped 分段");
+        assert_eq!(shape.direction, TextDirection::Ltr);
+        assert_eq!(shape.segments.len(), 2);
+        assert_eq!(shape.segments[0].range, 0..5);
+        assert_eq!(shape.segments[0].width, 24.0);
+        assert_eq!(shape.segments[1].range, 6..7);
+        assert_eq!(shape.segments[1].x, 32.0);
+        assert_eq!(
+            shape.tabs,
+            vec![LineTabStop {
+                offset: 5,
+                x0: 24.0,
+                x1: 32.0,
+            }]
+        );
+        assert_eq!(shape.width, 40.0);
+        assert!(
+            shape.segments[0]
+                .runs
+                .iter()
+                .any(|run| run.direction == TextDirection::Rtl),
+            "分段内必须保留 RTL 视觉 run：{:?}",
+            shape.segments[0].runs
+        );
+        assert_eq!(
+            area.selection_spans_for_line(&MixedBidiShaped, 0, 1, 5),
+            vec![(8.0, 24.0)],
+            "选中的希伯来字母必须落在其 shaped 视觉 run 内"
+        );
+        assert_eq!(
+            area.byte_of_line_x(0, 18.0),
+            3,
+            "命中 RTL 分段内部时使用 shaped 光标几何"
+        );
+        assert_eq!(area.x_in_line(0, 6), 32.0);
+    }
+
+    #[test]
+    fn rtl_paragraph_with_tab_keeps_bidi_segments_and_stop_geometry() {
+        let text = "אב\tc";
+        let mut area = TextArea::new("tab.rtl").with_text(text).tab_width(4);
+        mount_with(&mut area, &MixedBidiShaped, 260.0, 100.0);
+
+        let shape = area.line_shapes[0]
+            .as_ref()
+            .expect("RTL 段落同样必须走 shaped 制表符路径");
+        assert_eq!(shape.direction, TextDirection::Rtl);
+        assert_eq!(shape.segments.len(), 2);
+        assert_eq!(shape.segments[0].range, 0..4);
+        assert_eq!(shape.segments[0].width, 16.0);
+        assert_eq!(shape.segments[1].range, 5..6);
+        assert_eq!(shape.segments[1].x, 32.0);
+        assert_eq!(
+            shape.tabs,
+            vec![LineTabStop {
+                offset: 4,
+                x0: 16.0,
+                x1: 32.0,
+            }]
+        );
+        assert_eq!(shape.width, 40.0);
+        assert_eq!(
+            area.selection_spans_for_line(&MixedBidiShaped, 0, 0, 4),
+            vec![(0.0, 16.0)]
+        );
+        assert_eq!(area.x_in_line(0, 5), 32.0);
+    }
+
+    #[test]
+    fn tabbed_shaped_wrap_resets_stops_on_continuation_and_keeps_offsets() {
+        let text = "a\tb\tc";
+        let mut area = TextArea::new("tab.wrap.shaped")
+            .with_text(text)
+            .tab_width(4)
+            .wrap(true)
+            .wrap_mode(y901_ui::WrapMode::Character);
+        // 正文宽 32px：`a\t`、`b\t` 各占满一行，`c` 落到第三行。
+        mount_with(&mut area, &MixedBidiShaped, 48.0, 100.0);
+
+        assert_eq!(area.visual_line_count(), 3);
+        assert_eq!(
+            area.lines
+                .iter()
+                .map(|line| line.start..line.end)
+                .collect::<Vec<_>>(),
+            vec![0..2, 2..4, 4..5]
+        );
+
+        let first = area.line_shapes[0].as_ref().expect("第一行 shaped");
+        assert_eq!(first.segments.len(), 1);
+        assert_eq!(first.segments[0].range, 0..1);
+        assert_eq!(first.tabs[0].offset, 1);
+        assert_eq!((first.tabs[0].x0, first.tabs[0].x1), (8.0, 32.0));
+        assert_eq!(first.width, 32.0);
+
+        let second = area.line_shapes[1].as_ref().expect("续行 shaped");
+        assert_eq!(second.segments.len(), 1);
+        assert_eq!(second.segments[0].range, 0..1);
+        assert_eq!(second.segments[0].x, 0.0);
+        assert_eq!(second.segments[0].width, 8.0);
+        assert_eq!(second.tabs[0].offset, 1);
+        assert_eq!(
+            (second.tabs[0].x0, second.tabs[0].x1),
+            (8.0, 32.0),
+            "续行的制表位必须从可视行左缘重新计算"
+        );
+        assert_eq!(second.width, 32.0);
+        assert_eq!(area.x_in_line(1, 4), 32.0);
+        assert_eq!(
+            area.selection_spans_for_line(&MixedBidiShaped, 1, 2, 4),
+            vec![(0.0, 32.0)]
+        );
+
+        let third = area.line_shapes[2].as_ref().expect("第三行 shaped");
+        assert_eq!(third.segments.len(), 1);
+        assert!(third.tabs.is_empty());
+        assert_eq!(third.width, 8.0);
+
+        let mut rec = ShapedRecorder::default();
+        area.render(&mut rec);
+        assert_eq!(
+            rec.lines
+                .iter()
+                .map(|line| line.1.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
+        assert!(rec.plain.is_empty());
+    }
+
+    #[test]
+    fn tabbed_shaped_no_wrap_keeps_full_advance_and_one_visual_line() {
+        let text = "a\tbbbbbb";
+        let mut area = TextArea::new("tab.nowrap.shaped")
+            .with_text(text)
+            .tab_width(4)
+            .wrap(true)
+            .wrap_mode(y901_ui::WrapMode::NoWrap);
+        mount_with(&mut area, &MixedBidiShaped, 48.0, 100.0);
+
+        assert_eq!(area.visual_line_count(), 1);
+        let shape = area.line_shapes[0].as_ref().expect("NoWrap 仍须 shaped");
+        assert_eq!(shape.segments.len(), 2);
+        assert_eq!(shape.segments[1].x, 32.0);
+        assert_eq!(shape.segments[1].width, 48.0);
+        assert_eq!(shape.width, 80.0);
+        assert_eq!(area.max_line_w, 80.0);
+    }
+
+    #[test]
+    fn tabbed_shaped_word_wrap_uses_uax14_break_after_tab() {
+        let text = "a\tbb cc";
+        let mut area = TextArea::new("tab.word.shaped")
+            .with_text(text)
+            .tab_width(4)
+            .wrap(true)
+            .wrap_mode(y901_ui::WrapMode::Word);
+        // 正文宽 40px：`a\tb` 恰好填满，但 Tab 后是 UAX #14 词边界，
+        // 因此第一行停在制表符后，后一行放完整的 `bb cc`。
+        mount_with(&mut area, &MixedBidiShaped, 56.0, 100.0);
+
+        assert_eq!(area.visual_line_count(), 2);
+        assert_eq!(
+            area.lines
+                .iter()
+                .map(|line| line.start..line.end)
+                .collect::<Vec<_>>(),
+            vec![0..2, 2..7]
+        );
+        let first = area.line_shapes[0].as_ref().expect("第一行 shaped");
+        assert_eq!(first.width, 32.0);
+        assert_eq!(first.segments.len(), 1);
+        assert_eq!(first.tabs.len(), 1);
+        let second = area.line_shapes[1].as_ref().expect("续行 shaped");
+        assert_eq!(second.width, 40.0);
+        assert!(second.tabs.is_empty());
+        assert_eq!(area.x_in_line(1, 3), 8.0, "制表符后的续行从第一列重新开始");
+    }
+
+    #[test]
+    fn same_frame_approximate_relayout_keeps_tabbed_bidi_geometry() {
+        let mut area = TextArea::new("tab.approx").with_text("aאב\tb").tab_width(4);
+        mount_with(&mut area, &MixedBidiShaped, 260.0, 100.0);
+        area.relayout_cells(cell_width);
+
+        let shape = area.line_shapes[0]
+            .as_ref()
+            .expect("事件阶段近似也必须保留 shaped 制表符几何");
+        assert_eq!(shape.direction, TextDirection::Ltr);
+        assert_eq!(shape.segments.len(), 2);
+        assert_eq!(shape.segments[0].width, 24.0);
+        assert_eq!(shape.segments[1].x, 32.0);
+        assert_eq!(
+            shape.tabs,
+            vec![LineTabStop {
+                offset: 5,
+                x0: 24.0,
+                x1: 32.0,
+            }]
+        );
+        assert_eq!(shape.width, 40.0);
+        assert_eq!(area.x_in_line(0, 6), 32.0);
+    }
+
+    #[test]
     fn bidi_same_byte_affinity_move_requests_redraw() {
         // "aאבb" 的 byte 1 有两个视觉停靠点（x=8 与 x=24）。去重表只保留
         // x=8；导航选中另一侧时字节不变、X 变，必须仍然算移动并请求重绘。
@@ -5929,6 +7811,7 @@ mod tests {
             },
         );
         assert!(!area.rectangular_ranges().is_empty());
+        let undo_depth = area.buffer.undo_depth();
         assert!(key(&mut area, Key::Tab).needs_redraw());
         assert_eq!(
             area.text(),
@@ -5936,6 +7819,11 @@ mod tests {
             "矩形选区下 Tab 必须按逻辑行缩进，而不是替换整块正文"
         );
         assert!(area.rect_selection.is_none(), "缩进后应清除矩形状态");
+        assert_eq!(
+            area.buffer.undo_depth(),
+            undo_depth + 1,
+            "块缩进仍必须只形成一个撤销步骤"
+        );
     }
 
     #[test]
@@ -5985,10 +7873,11 @@ mod tests {
 
         let mut rec = Recorder::default();
         area.render(&mut rec);
+        let expected_selection = Theme::DARK.style(Role::TEXT_INPUT, State::Normal).selection;
         let selection_fills: Vec<Rect> = rec
             .colored_fills
             .iter()
-            .filter(|(_, color)| *color == area.selection_color)
+            .filter(|(_, color)| *color == expected_selection)
             .map(|(rect, _)| *rect)
             .collect();
         // 两条被覆盖行的矩形在 y=20 处相接；绘制前取几何并集，因此应得到
@@ -6204,6 +8093,8 @@ mod tests {
                     direction: TextDirection::Ltr,
                 },
             ],
+            segments: Vec::new(),
+            tabs: Vec::new(),
         })];
 
         // 视觉列 [16,24) 正好覆盖 RTL run 的 "א"（逻辑 1..3）。
@@ -6278,6 +8169,8 @@ mod tests {
                 range: 0..3,
                 direction: TextDirection::Ltr,
             }],
+            segments: Vec::new(),
+            tabs: Vec::new(),
         })];
 
         area.rect_selection = Some(RectangularSelection::new(
@@ -6975,9 +8868,100 @@ mod tests {
     }
 
     fn mount_with(area: &mut TextArea, metrics: &dyn TextMetrics, w: f32, h: f32) {
+        if !area.padding_explicit {
+            area.padding = Edges::symmetric(8.0, 4.0);
+            area.padding_explicit = true;
+        }
         let mut cache = LayoutCache::new();
         area.measure(metrics, Constraints::loose(Size::new(w, h)), &mut cache);
         area.arrange(Rect::new(0.0, 0.0, w, h), metrics, &mut cache);
+    }
+
+    #[derive(Default)]
+    struct StrictFailureMetrics {
+        measured: RefCell<Vec<String>>,
+        legacy_shaped: RefCell<Vec<String>>,
+    }
+
+    impl TextMetrics for StrictFailureMetrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            self.measured.borrow_mut().push(text.to_owned());
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn shaped_line(&self, text: &str, _style: &TextStyle) -> Option<ShapedLineMetrics> {
+            self.legacy_shaped.borrow_mut().push(text.to_owned());
+            Some(ShapedLineMetrics {
+                width: 777.0,
+                carets: vec![
+                    TextCaret { offset: 0, x: 0.0 },
+                    TextCaret {
+                        offset: text.len(),
+                        x: 777.0,
+                    },
+                ],
+            })
+        }
+
+        fn shaped_line_full_with_runs(
+            &self,
+            _text: &str,
+            _style: &TextStyle,
+            _runs: &[TextRun],
+        ) -> Option<(ShapedLineLayout, Vec<VisualCaretStop>)> {
+            None
+        }
+
+        fn shaping_fail_closed(&self) -> bool {
+            true
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    #[test]
+    fn strict_shaping_failure_clears_text_area_without_legacy_fallback() {
+        let text = "e\u{301}x";
+        let metrics = StrictFailureMetrics::default();
+        let mut area = TextArea::new("strict.area").with_text(text);
+        mount_with(&mut area, &metrics, 240.0, 100.0);
+
+        assert_eq!(area.visual_line_count(), 1);
+        assert_eq!(
+            area.lines,
+            vec![VisLine {
+                start: 0,
+                end: 0,
+                number: Some(1),
+            }],
+            "严格失败只保留一条空可视行，供光标与滚动安全查询"
+        );
+        assert_eq!(area.line_shapes.len(), 1);
+        assert!(
+            area.line_shapes[0].is_none(),
+            "失败行不得保留近似或遗留 shaped 几何"
+        );
+        assert_eq!(area.max_line_w, 0.0);
+        assert!(
+            metrics
+                .measured
+                .borrow()
+                .iter()
+                .all(|measured| matches!(measured.as_str(), "M" | "中" | "*")),
+            "严格失败只能读取格宽探针，不能回退测量正文：{:?}",
+            metrics.measured.borrow()
+        );
+        assert!(
+            metrics.legacy_shaped.borrow().is_empty(),
+            "严格失败不得转入旧 shaped_line：{:?}",
+            metrics.legacy_shaped.borrow()
+        );
     }
 
     fn click_area(area: &mut TextArea, x: f32, y: f32) {
@@ -7042,6 +9026,174 @@ mod tests {
             "RTL 选区应按 min/max 归一化而不是画出负宽：{:?}",
             rec.fills
         );
+    }
+
+    fn assert_disjoint_selection_fills(fills: &[Rect]) {
+        for (index, left) in fills.iter().enumerate() {
+            for right in &fills[index + 1..] {
+                let overlap = left.intersect(*right);
+                assert!(
+                    overlap.w <= 0.0 || overlap.h <= 0.0,
+                    "半透明选区填充不得有正面积重叠：{left:?} 与 {right:?}"
+                );
+            }
+        }
+    }
+
+    fn assert_selection_point_fills(fills: &[Rect], point: Pos, expected: usize) {
+        let count = fills.iter().filter(|rect| rect.contains(point)).count();
+        assert_eq!(
+            count, expected,
+            "点 {point:?} 应被选区填充 {expected} 次，实际 {count} 次：{fills:?}"
+        );
+    }
+
+    /// 线性选区同样必须走几何并集：RTL 行的逻辑行尾在视觉左缘，选中换行符时
+    /// 行内 span 与“剩余宽度”高亮会在同一区域重叠，直接两次填充会把半透明
+    /// 选区画深。
+    #[test]
+    fn linear_selection_paint_unions_rtl_newline_overlap() {
+        let text = "مرحبا\nx";
+        let mut area = TextArea::new("a").with_text(text);
+        mount_with(&mut area, &RtlShaped, 100.0, 100.0);
+        area.buffer.set_selection(0, 11);
+
+        let mut rec = Recorder::default();
+        area.render(&mut rec);
+        let expected_selection = Theme::DARK.style(Role::TEXT_INPUT, State::Normal).selection;
+        let fills: Vec<Rect> = rec
+            .colored_fills
+            .iter()
+            .filter(|(_, color)| *color == expected_selection)
+            .map(|(rect, _)| *rect)
+            .collect();
+        assert_eq!(
+            fills,
+            vec![
+                Rect::new(8.0, 4.0, 40.0, 16.0),
+                Rect::new(48.0, 4.0, 44.0, 16.0),
+            ],
+            "重叠 span 与换行高亮应合并为不重叠并集：{fills:?}"
+        );
+        assert_disjoint_selection_fills(&fills);
+        let covered: f32 = fills.iter().map(|rect| rect.w * rect.h).sum();
+        let expected_area = 84.0 * 16.0;
+        assert!(
+            (covered - expected_area).abs() < 0.01,
+            "并集面积必须只覆盖整行一次：{covered} vs {expected_area}"
+        );
+        assert_selection_point_fills(&fills, Pos::new(9.0, 5.0), 1);
+        assert_selection_point_fills(&fills, Pos::new(80.0, 5.0), 1);
+        assert_selection_point_fills(&fills, Pos::new(9.0, 25.0), 0);
+    }
+
+    /// 跨多行、混合 Bidi 的线性选区在最终渲染结果中保持互不重叠且精确覆盖：
+    /// 第一行选中整行与换行符，第二行只选中前缀 "aא" 的两个不连续视觉段。
+    #[test]
+    fn linear_selection_paint_unions_multiline_bidi_spans() {
+        struct BidiRecorder {
+            colored_fills: Vec<(Rect, Color)>,
+        }
+
+        impl BidiRecorder {
+            fn new() -> Self {
+                Self {
+                    colored_fills: Vec::new(),
+                }
+            }
+        }
+
+        impl TextMetrics for BidiRecorder {
+            fn measure_text(&self, text: &str, style: &TextStyle) -> Size {
+                MixedBidiShaped.measure_text(text, style)
+            }
+
+            fn shaped_line_full_directional(
+                &self,
+                text: &str,
+                style: &TextStyle,
+                direction: TextDirection,
+            ) -> Option<ShapedLineLayout> {
+                MixedBidiShaped.shaped_line_full_directional(text, style, direction)
+            }
+
+            fn line_height(&self, style: &TextStyle) -> f32 {
+                MixedBidiShaped.line_height(style)
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        impl RenderCtx for BidiRecorder {
+            fn size(&self) -> Size {
+                Size::new(240.0, 100.0)
+            }
+
+            fn fill_rect(&mut self, rect: Rect, color: Color) {
+                self.colored_fills.push((rect, color));
+            }
+
+            fn fill_round_rect(&mut self, rect: Rect, color: Color, _radius: f32) {
+                self.colored_fills.push((rect, color));
+            }
+
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+            fn stroke_round_rect(&mut self, _rect: Rect, _color: Color, _width: f32, _radius: f32) {
+            }
+
+            fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+                text.chars().count() as f32 * 8.0
+            }
+
+            fn push_clip(&mut self, _rect: Rect) {}
+
+            fn pop_clip(&mut self) {}
+        }
+
+        let text = "aאבb\naאבb";
+        let mut area = TextArea::new("a").with_text(text);
+        mount_with(&mut area, &MixedBidiShaped, 240.0, 100.0);
+        area.buffer.set_selection(0, 10);
+
+        let mut rec = BidiRecorder::new();
+        area.render(&mut rec);
+        let expected_selection = Theme::DARK.style(Role::TEXT_INPUT, State::Normal).selection;
+        let fills: Vec<Rect> = rec
+            .colored_fills
+            .iter()
+            .filter(|(_, color)| *color == expected_selection)
+            .map(|(rect, _)| *rect)
+            .collect();
+        assert_eq!(
+            fills,
+            vec![
+                Rect::new(8.0, 4.0, 8.0, 32.0),
+                Rect::new(16.0, 4.0, 8.0, 16.0),
+                Rect::new(24.0, 4.0, 8.0, 32.0),
+                Rect::new(32.0, 4.0, 8.0, 16.0),
+                Rect::new(40.0, 4.0, 192.0, 16.0),
+            ],
+            "多行 Bidi 选区应分解为精确的不重叠并集：{fills:?}"
+        );
+        assert_disjoint_selection_fills(&fills);
+        let covered: f32 = fills.iter().map(|rect| rect.w * rect.h).sum();
+        let expected_area = 224.0 * 16.0 + 8.0 * 16.0 * 2.0;
+        assert!(
+            (covered - expected_area).abs() < 0.01,
+            "并集面积必须等于选区真实面积：{covered} vs {expected_area}"
+        );
+        // 第一行整行（含换行高亮）只混合一次。
+        assert_selection_point_fills(&fills, Pos::new(12.0, 10.0), 1);
+        assert_selection_point_fills(&fills, Pos::new(20.0, 10.0), 1);
+        assert_selection_point_fills(&fills, Pos::new(100.0, 10.0), 1);
+        // 第二行前缀 "aא" 的两个视觉段分别覆盖，中间是未选中的 "ב"。
+        assert_selection_point_fills(&fills, Pos::new(12.0, 28.0), 1);
+        assert_selection_point_fills(&fills, Pos::new(28.0, 28.0), 1);
+        assert_selection_point_fills(&fills, Pos::new(20.0, 28.0), 0);
+        assert_selection_point_fills(&fills, Pos::new(100.0, 28.0), 0);
     }
 
     #[test]
@@ -7267,8 +9419,8 @@ mod tests {
             area.scroll_x()
         );
         assert!(
-            area.scroll_x() <= 76.0 + 0.01,
-            "滚动不能超过 160 - 84 = 76px：{}",
+            area.scroll_x() <= 77.5 + 0.01,
+            "滚动不能超过 160 + 1.5 - 84 = 77.5px：{}",
             area.scroll_x()
         );
     }
@@ -7282,7 +9434,8 @@ mod tests {
         focus(&mut area);
         area.buffer.set_cursor(area.text().len());
         area.ensure_caret_visible();
-        // 视口已右移 76px；屏幕 x=20 对应文本世界坐标 20 - 8 + 76 = 88 → 第 11 个字节。
+        // 视口已右移 77.5px；屏幕 x=20 对应文本世界坐标 20 - 8 + 77.5 = 89.5
+        // → 第 11 个字节（88..96）。
         let mut c = ctx();
         area.event(
             &mut c,
@@ -7389,7 +9542,14 @@ mod tests {
             self.fills.push(r);
             self.colored_fills.push((r, c));
         }
+        fn fill_round_rect(&mut self, r: Rect, c: Color, _radius: f32) {
+            self.fills.push(r);
+            self.colored_fills.push((r, c));
+        }
         fn stroke_rect(&mut self, r: Rect, _c: Color, _w: f32) {
+            self.fills.push(r);
+        }
+        fn stroke_round_rect(&mut self, r: Rect, _c: Color, _w: f32, _radius: f32) {
             self.fills.push(r);
         }
         fn draw_text(&mut self, o: Pos, t: &str, _s: &TextStyle) -> f32 {
@@ -7398,6 +9558,234 @@ mod tests {
             t.chars().count() as f32 * 8.0
         }
         fn push_clip(&mut self, _r: Rect) {}
+        fn pop_clip(&mut self) {}
+    }
+
+    #[derive(Clone, Copy)]
+    struct TokenFill {
+        rect: Rect,
+        color: Color,
+        radius: f32,
+        opacity: f32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct TokenStroke {
+        rect: Rect,
+        color: Color,
+        width: f32,
+        radius: f32,
+        opacity: f32,
+    }
+
+    struct TokenText {
+        origin: Pos,
+        text: String,
+        fg: Color,
+        opacity: f32,
+    }
+
+    struct TokenRecorder {
+        theme: Theme,
+        scale: f32,
+        fills: Vec<TokenFill>,
+        strokes: Vec<TokenStroke>,
+        texts: Vec<TokenText>,
+        opacity_stack: Vec<f32>,
+        opacity_pushes: Vec<f32>,
+        opacity_mismatch: bool,
+        clip_depth: i32,
+    }
+
+    impl TokenRecorder {
+        fn new(theme: Theme, scale: f32) -> Self {
+            Self {
+                theme,
+                scale,
+                fills: Vec::new(),
+                strokes: Vec::new(),
+                texts: Vec::new(),
+                opacity_stack: Vec::new(),
+                opacity_pushes: Vec::new(),
+                opacity_mismatch: false,
+                clip_depth: 0,
+            }
+        }
+
+        fn current_opacity(&self) -> f32 {
+            self.opacity_stack.iter().copied().product()
+        }
+    }
+
+    impl TextMetrics for TokenRecorder {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(
+                text.chars().count() as f32 * 8.0 * self.scale,
+                16.0 * self.scale,
+            )
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0 * self.scale
+        }
+
+        fn scale(&self) -> f32 {
+            self.scale
+        }
+
+        fn theme_tokens(&self) -> ThemeTokens {
+            *self.theme.tokens()
+        }
+    }
+
+    impl RenderCtx for TokenRecorder {
+        fn size(&self) -> Size {
+            Size::new(400.0, 200.0)
+        }
+
+        fn fill_rect(&mut self, rect: Rect, color: Color) {
+            self.fills.push(TokenFill {
+                rect,
+                color,
+                radius: 0.0,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn fill_round_rect(&mut self, rect: Rect, color: Color, radius: f32) {
+            self.fills.push(TokenFill {
+                rect,
+                color,
+                radius,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
+            self.strokes.push(TokenStroke {
+                rect,
+                color,
+                width,
+                radius: 0.0,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn stroke_round_rect(&mut self, rect: Rect, color: Color, width: f32, radius: f32) {
+            self.strokes.push(TokenStroke {
+                rect,
+                color,
+                width,
+                radius,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn draw_text(&mut self, origin: Pos, text: &str, style: &TextStyle) -> f32 {
+            self.texts.push(TokenText {
+                origin,
+                text: text.to_string(),
+                fg: style.fg,
+                opacity: self.current_opacity(),
+            });
+            text.chars().count() as f32 * 8.0 * self.scale
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {
+            self.clip_depth += 1;
+        }
+
+        fn pop_clip(&mut self) {
+            self.clip_depth -= 1;
+        }
+
+        fn push_opacity(&mut self, opacity: f32) {
+            self.opacity_stack.push(opacity);
+            self.opacity_pushes.push(opacity);
+        }
+
+        fn pop_opacity(&mut self) {
+            if self.opacity_stack.pop().is_none() {
+                self.opacity_mismatch = true;
+            }
+        }
+
+        fn theme(&self) -> &Theme {
+            &self.theme
+        }
+    }
+
+    fn custom_tokens() -> (ThemeTokens, Theme) {
+        let mut tokens = ThemeTokens::DEFAULT;
+        tokens.control.padding_x = 20.0;
+        tokens.control.padding_y = 8.0;
+        tokens.radius.md = 9.0;
+        tokens.border.width = 3.0;
+        tokens.focus_ring.width = 3.0;
+        tokens.focus_ring.offset = 2.0;
+        tokens.focus_ring.color = Color::rgba(0.93, 0.24, 0.37, 1.0);
+        tokens.disabled_opacity = 0.58;
+        (tokens, Theme::DARK.with_tokens(tokens))
+    }
+
+    /// 记录 shaped 行绘制指令的后端；用于直接验证 TextArea 对每个 tab
+    /// 分段调用的是 `draw_text_line`，而不是退回整行/分段 `draw_text`。
+    #[derive(Default)]
+    struct ShapedRecorder {
+        lines: Vec<(Pos, String, Vec<TextRun>, TextDirection)>,
+        plain: Vec<(Pos, String)>,
+    }
+
+    impl TextMetrics for ShapedRecorder {
+        fn measure_text(&self, text: &str, style: &TextStyle) -> Size {
+            MixedBidiShaped.measure_text(text, style)
+        }
+
+        fn shaped_line_full_directional(
+            &self,
+            text: &str,
+            style: &TextStyle,
+            direction: TextDirection,
+        ) -> Option<ShapedLineLayout> {
+            MixedBidiShaped.shaped_line_full_directional(text, style, direction)
+        }
+
+        fn line_height(&self, style: &TextStyle) -> f32 {
+            MixedBidiShaped.line_height(style)
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    impl RenderCtx for ShapedRecorder {
+        fn size(&self) -> Size {
+            Size::new(400.0, 200.0)
+        }
+
+        fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+        fn draw_text(&mut self, origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+            self.plain.push((origin, text.to_string()));
+            text.chars().count() as f32 * 8.0
+        }
+
+        fn draw_text_line(
+            &mut self,
+            origin: Pos,
+            text: &str,
+            _style: &TextStyle,
+            runs: &[TextRun],
+            direction: TextDirection,
+        ) -> f32 {
+            self.lines
+                .push((origin, text.to_string(), runs.to_vec(), direction));
+            text.chars().count() as f32 * 8.0
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
         fn pop_clip(&mut self) {}
     }
 
@@ -7430,45 +9818,7 @@ mod tests {
 
     #[test]
     fn focus_ring_follows_focus_visibility() {
-        #[derive(Default)]
-        struct RingRecorder {
-            strokes: usize,
-        }
-
-        impl TextMetrics for RingRecorder {
-            fn measure_text(&self, text: &str, style: &TextStyle) -> Size {
-                Mono.measure_text(text, style)
-            }
-
-            fn line_height(&self, style: &TextStyle) -> f32 {
-                Mono.line_height(style)
-            }
-
-            fn scale(&self) -> f32 {
-                1.0
-            }
-        }
-
-        impl RenderCtx for RingRecorder {
-            fn size(&self) -> Size {
-                Size::new(240.0, 100.0)
-            }
-
-            fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
-
-            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {
-                self.strokes += 1;
-            }
-
-            fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
-                text.chars().count() as f32 * 8.0
-            }
-
-            fn push_clip(&mut self, _rect: Rect) {}
-
-            fn pop_clip(&mut self) {}
-        }
-
+        let tokens = ThemeTokens::DEFAULT;
         let mut area = TextArea::new("focus.area");
         mount(&mut area, 240.0, 100.0);
 
@@ -7478,9 +9828,14 @@ mod tests {
             area.event(&mut c, &UiEvent::Focus(true)),
             EventResult::Redraw
         );
-        let mut rec = RingRecorder::default();
+        let mut rec = TokenRecorder::new(Theme::DARK, 1.0);
         area.render(&mut rec);
-        assert_eq!(rec.strokes, 0, "指针点击聚焦不得画焦点环");
+        assert!(
+            rec.strokes
+                .iter()
+                .all(|stroke| stroke.color != tokens.focus_ring.color),
+            "指针点击聚焦不得画焦点环"
+        );
 
         let mut c = ctx();
         c.focus_visible = true;
@@ -7489,18 +9844,28 @@ mod tests {
             EventResult::Redraw,
             "同一控件再次聚焦、仅可见性变化也必须重绘"
         );
-        let mut rec = RingRecorder::default();
+        let mut rec = TokenRecorder::new(Theme::DARK, 1.0);
         area.render(&mut rec);
-        assert_eq!(rec.strokes, 1, "键盘/程序化聚焦必须画焦点环");
+        let ring = rec
+            .strokes
+            .iter()
+            .find(|stroke| stroke.color == tokens.focus_ring.color)
+            .expect("键盘/程序化聚焦必须画焦点环");
+        assert_eq!(ring.radius, tokens.radius.md - tokens.focus_ring.offset);
 
         let mut c = ctx();
         assert_eq!(
             area.event(&mut c, &UiEvent::Focus(false)),
             EventResult::Redraw
         );
-        let mut rec = RingRecorder::default();
+        let mut rec = TokenRecorder::new(Theme::DARK, 1.0);
         area.render(&mut rec);
-        assert_eq!(rec.strokes, 0, "失焦后焦点环必须消失");
+        assert!(
+            rec.strokes
+                .iter()
+                .all(|stroke| stroke.color != tokens.focus_ring.color),
+            "失焦后焦点环必须消失"
+        );
     }
 
     /// 画出来的行数受可视高度约束：长文档只画可见行（虚拟化）。
@@ -7742,12 +10107,12 @@ mod tests {
             .on_change(move |_| *counter.borrow_mut() += 1);
         mount(&mut area, 240.0, 120.0);
         focus(&mut area);
-        area.preedit = "ni".into();
+        area.preedit.set("ni", None, None);
         area.dragging = true;
         area.gutter_anchor = Some((0, 1));
         area.last_click = Some((Instant::now(), Pos::new(8.0, 8.0)));
         area.set_text("external");
-        assert!(area.preedit.is_empty(), "整体替换必须清掉旧 IME 组合串");
+        assert!(area.preedit().is_empty(), "整体替换必须清掉旧 IME 组合串");
         assert!(!area.dragging, "整体替换必须结束旧拖拽态");
         assert!(area.gutter_anchor.is_none(), "整体替换必须清掉旧行号槽锚点");
         assert!(
@@ -7780,10 +10145,10 @@ mod tests {
         );
 
         area.last_click = Some((Instant::now(), Pos::new(8.0, 8.0)));
-        area.preedit = "ni".into();
+        area.preedit.set("ni", None, None);
         let mut c = ctx();
         area.event(&mut c, &UiEvent::Focus(false));
-        assert!(area.preedit.is_empty(), "失焦必须清掉 IME 组合串");
+        assert!(area.preedit().is_empty(), "失焦必须清掉 IME 组合串");
         assert!(
             area.last_click.is_none(),
             "失焦后不得保留上一次点击的双击判定"
@@ -7821,6 +10186,17 @@ mod tests {
         source.buffer.set_selection(2, 9);
         source.scroll_x = 12.5;
         source.scroll_y = 24.5;
+        assert!(source.preedit.set_with_metadata(
+            "中a",
+            Some((0, 3)),
+            Some(3),
+            [y901_ui::CompositionAttributeRange {
+                start: 0,
+                end: 3,
+                attribute: y901_ui::CompositionAttribute::InputError,
+            }],
+            [y901_ui::CompositionClauseRange { start: 0, end: 3 }],
+        ));
         source.focused = true;
 
         let state = source.save_state().expect("text area state");
@@ -7834,6 +10210,27 @@ mod tests {
         assert_eq!(restored.cursor(), 9);
         assert_eq!(restored.scroll_x(), 12.5);
         assert_eq!(restored.scroll_y(), 24.5);
+        assert_eq!(
+            restored.preedit(),
+            "中a",
+            "IME 组合串必须随多行编辑状态迁移"
+        );
+        assert_eq!(restored.preedit.cursor(), Some(3));
+        assert_eq!(restored.preedit.selection(), Some((0, 3)));
+        assert_eq!(
+            restored.preedit.attributes(),
+            &[y901_ui::CompositionAttributeRange {
+                start: 0,
+                end: 3,
+                attribute: y901_ui::CompositionAttribute::InputError,
+            }],
+            "IME 属性区间必须随状态快照迁移"
+        );
+        assert_eq!(
+            restored.preedit.clauses(),
+            &[y901_ui::CompositionClauseRange { start: 0, end: 3 }],
+            "IME 子句区间必须随状态快照迁移"
+        );
         assert!(restored.needs_relayout, "恢复文本后必须重新软换行");
         assert!(
             !restored.cached_relayout,
@@ -8055,7 +10452,7 @@ mod tests {
             ),
             EventResult::Redraw
         );
-        assert!(area.preedit.is_empty());
+        assert!(area.preedit().is_empty());
         assert_eq!(area.text(), "abc");
     }
 
@@ -8109,6 +10506,142 @@ mod tests {
         );
         assert_eq!(ignored, EventResult::Ignored);
         assert!(c.pointer_capture.is_none());
+    }
+
+    #[test]
+    fn non_left_release_does_not_end_drag_selection() {
+        let mut area = TextArea::new("editor").with_text("abcdef");
+        mount(&mut area, 240.0, 100.0);
+        let mut c = ctx();
+        area.event(
+            &mut c,
+            &UiEvent::MouseDown {
+                pos: Pos::new(24.0, 24.0),
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert!(area.dragging);
+        area.event(
+            &mut c,
+            &UiEvent::MouseMove {
+                pos: Pos::new(1000.0, 500.0),
+            },
+        );
+        let selection_before = area.selection();
+        assert!(selection_before.is_some(), "拖拽应产生选区");
+
+        let mut right_ctx = ctx();
+        assert_eq!(
+            area.event(
+                &mut right_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(1000.0, 500.0),
+                    button: MouseButton::Right,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(area.dragging, "非左键抬起不得结束左键拖拽选区");
+        assert!(area.capture_owned, "非左键抬起不得放弃指针捕获");
+        assert!(right_ctx.pointer_capture.is_none());
+        assert_eq!(area.selection(), selection_before);
+
+        let mut up_ctx = ctx();
+        assert_eq!(
+            area.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(1000.0, 500.0),
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert!(!area.dragging);
+        assert!(!area.capture_owned);
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+    }
+
+    #[test]
+    fn state_roundtrip_continues_active_drag_and_preserves_capture() {
+        let mut source = TextArea::new("editor").with_text("abcdef");
+        mount(&mut source, 240.0, 100.0);
+        let mut focus_ctx = ctx();
+        source.event(&mut focus_ctx, &UiEvent::Focus(true));
+        let mut down_ctx = ctx();
+        assert_eq!(
+            source.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(24.0, 24.0),
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(source.dragging);
+        assert!(source.capture_owned);
+        let anchor = source.buffer.anchor();
+        let state = source.save_state().expect("text area state");
+
+        let mut restored = TextArea::new("editor").with_text("abcdef");
+        mount(&mut restored, 240.0, 100.0);
+        restored.restore_state(state);
+        assert!(restored.dragging, "活动拖拽必须随快照迁移");
+        assert!(restored.capture_owned, "捕获归属必须随快照迁移");
+        let mut focus_ctx = ctx();
+        restored.event(&mut focus_ctx, &UiEvent::Focus(true));
+
+        let mut move_ctx = ctx();
+        assert_eq!(
+            restored.event(
+                &mut move_ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(1000.0, 500.0),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            restored.selection(),
+            Some((anchor, 6)),
+            "恢复后的多行编辑器必须继续扩展同一拖拽选区"
+        );
+
+        let mut up_ctx = ctx();
+        assert_eq!(
+            restored.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(1000.0, 500.0),
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+        assert!(!restored.dragging);
+        assert!(!restored.capture_owned);
+
+        let state = source.save_state().expect("text area state");
+        let mut replaced = TextArea::new("editor").with_text("external");
+        mount(&mut replaced, 240.0, 100.0);
+        replaced.restore_state(state);
+        assert!(
+            !replaced.dragging && !replaced.capture_owned,
+            "外部文本替换拒绝旧快照时也不得继承旧拖拽或捕获归属"
+        );
     }
 
     #[test]
@@ -8352,5 +10885,1142 @@ mod tests {
         );
         assert_eq!(area.buffer.cursor(), before);
         assert!(area.semantics().text_selection.is_none());
+    }
+
+    #[test]
+    fn custom_tokens_drive_area_measure_click_ime_and_render_geometry() {
+        let (tokens, theme) = custom_tokens();
+        let metrics = TokenRecorder::new(theme, 1.0);
+        let mut area = TextArea::new("tokens.area").with_text("ab");
+        let mut cache = LayoutCache::new();
+        let measured = area.measure(
+            &metrics,
+            Constraints::loose(Size::new(f32::INFINITY, f32::INFINITY)),
+            &mut cache,
+        );
+        assert_eq!(
+            measured.h,
+            16.0 * DEFAULT_ROWS as f32 + tokens.control.padding_y * 2.0,
+            "measure 高度必须消费令牌垂直内距"
+        );
+
+        let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+        area.arrange(rect, &metrics, &mut cache);
+        assert_eq!(
+            area.padding_dip(),
+            Edges::symmetric(tokens.control.padding_x, tokens.control.padding_y)
+        );
+        assert_eq!(area.inner_w, rect.w - tokens.control.padding_x * 2.0);
+        assert_eq!(area.inner_h, rect.h - tokens.control.padding_y * 2.0);
+
+        let mut event_ctx = EventCtx::new(None, Size::new(240.0, 100.0));
+        area.event(&mut event_ctx, &UiEvent::Focus(true));
+        area.event(
+            &mut event_ctx,
+            &UiEvent::MouseDown {
+                pos: Pos::new(
+                    tokens.control.padding_x + 8.0,
+                    tokens.control.padding_y + 8.0,
+                ),
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert_eq!(area.cursor(), 1, "点击命中必须使用令牌内距");
+        let anchor = area.ime_anchor().expect("聚焦后应有 IME 锚点");
+        assert_eq!(anchor.x, tokens.control.padding_x + 8.0);
+        assert_eq!(anchor.y, tokens.control.padding_y + 16.0);
+
+        let mut recorder = TokenRecorder::new(theme, 1.0);
+        area.render(&mut recorder);
+        let fill = recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect == rect)
+            .expect("编辑框背景");
+        assert_eq!(fill.radius, tokens.radius.md);
+        let themed = theme.style(Role::TEXT_INPUT, State::Focused);
+        let border = recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.rect == rect && stroke.width == tokens.border.width)
+            .expect("编辑框边框");
+        assert_eq!(border.radius, tokens.radius.md);
+        assert_eq!(border.color, themed.border);
+        let text = recorder
+            .texts
+            .iter()
+            .find(|text| text.text == "ab")
+            .expect("正文");
+        assert_eq!(
+            text.origin,
+            Pos::new(tokens.control.padding_x, tokens.control.padding_y)
+        );
+        assert_eq!(recorder.clip_depth, 0);
+        assert!(recorder.opacity_pushes.is_empty());
+
+        let mut explicit = TextArea::new("tokens.area.explicit")
+            .with_text("ab")
+            .padding(Edges::symmetric(3.0, 2.0));
+        let measured = explicit.measure(
+            &metrics,
+            Constraints::loose(Size::new(f32::INFINITY, f32::INFINITY)),
+            &mut cache,
+        );
+        assert_eq!(
+            measured.h,
+            16.0 * DEFAULT_ROWS as f32 + 4.0,
+            "显式 padding 必须优先于令牌"
+        );
+        explicit.arrange(rect, &metrics, &mut cache);
+        let mut recorder = TokenRecorder::new(theme, 1.0);
+        explicit.render(&mut recorder);
+        let text = recorder
+            .texts
+            .iter()
+            .find(|text| text.text == "ab")
+            .expect("显式内距正文");
+        assert_eq!(text.origin, Pos::new(3.0, 2.0));
+    }
+
+    #[test]
+    fn focus_ring_radius_comes_from_tokens_and_pointer_focus_hides_it() {
+        let (tokens, theme) = custom_tokens();
+        let metrics = TokenRecorder::new(theme, 1.0);
+        let mut area = TextArea::new("tokens.area.focus").with_text("ab");
+        let mut cache = LayoutCache::new();
+        area.measure(
+            &metrics,
+            Constraints::loose(Size::new(240.0, 100.0)),
+            &mut cache,
+        );
+        area.arrange(Rect::new(0.0, 0.0, 240.0, 100.0), &metrics, &mut cache);
+
+        let mut event_ctx = EventCtx::new(None, Size::new(240.0, 100.0));
+        event_ctx.focus_visible = false;
+        area.event(&mut event_ctx, &UiEvent::Focus(true));
+        let mut recorder = TokenRecorder::new(theme, 1.0);
+        area.render(&mut recorder);
+        assert!(
+            recorder
+                .strokes
+                .iter()
+                .all(|stroke| stroke.color != tokens.focus_ring.color),
+            "指针聚焦不得画焦点环"
+        );
+        assert!(area.caret_visible, "指针聚焦仍应保留插入符");
+
+        let mut event_ctx = EventCtx::new(None, Size::new(240.0, 100.0));
+        event_ctx.focus_visible = true;
+        area.event(&mut event_ctx, &UiEvent::Focus(true));
+        let mut recorder = TokenRecorder::new(theme, 1.0);
+        area.render(&mut recorder);
+        let ring = recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.color == tokens.focus_ring.color)
+            .expect("键盘聚焦必须画焦点环");
+        assert_eq!(ring.width, tokens.focus_ring.width);
+        assert_eq!(
+            ring.radius,
+            (tokens.radius.md - tokens.focus_ring.offset).max(0.0),
+            "焦点环半径必须来自令牌圆角"
+        );
+        assert_eq!(recorder.clip_depth, 0);
+    }
+
+    #[test]
+    fn disabled_area_applies_opacity_token_to_all_draws() {
+        let (tokens, theme) = custom_tokens();
+        let metrics = TokenRecorder::new(theme, 1.0);
+        let mut area = TextArea::new("tokens.area.disabled")
+            .with_text("ab")
+            .disabled(true);
+        let mut cache = LayoutCache::new();
+        area.measure(
+            &metrics,
+            Constraints::loose(Size::new(240.0, 100.0)),
+            &mut cache,
+        );
+        area.arrange(Rect::new(0.0, 0.0, 240.0, 100.0), &metrics, &mut cache);
+
+        let mut recorder = TokenRecorder::new(theme, 1.0);
+        area.render(&mut recorder);
+        let alpha = tokens.disabled_alpha();
+        assert_eq!(recorder.opacity_pushes, vec![alpha]);
+        assert!(recorder.opacity_stack.is_empty());
+        assert!(!recorder.opacity_mismatch);
+        assert!(!recorder.fills.is_empty());
+        assert!(recorder
+            .fills
+            .iter()
+            .all(|fill| (fill.opacity - alpha).abs() < 0.0001));
+        assert!(recorder
+            .strokes
+            .iter()
+            .all(|stroke| (stroke.opacity - alpha).abs() < 0.0001));
+        assert!(recorder.texts.iter().any(|text| text.text == "ab"));
+        assert!(recorder
+            .texts
+            .iter()
+            .all(|text| (text.opacity - alpha).abs() < 0.0001));
+        assert!(recorder
+            .strokes
+            .iter()
+            .all(|stroke| stroke.color != tokens.focus_ring.color));
+        assert_eq!(recorder.clip_depth, 0);
+    }
+
+    #[test]
+    fn ime_caret_rect_requires_layout_and_tracks_lines_and_scroll() {
+        let mut area = TextArea::new("ime.rect").with_text("a\nb");
+        let mut event_ctx = ctx();
+        area.event(&mut event_ctx, &UiEvent::Focus(true));
+        assert_eq!(
+            area.ime_caret_rect(),
+            None,
+            "尚未 arrange 时不得伪造 IME 矩形"
+        );
+
+        mount(&mut area, 240.0, 100.0);
+        assert_eq!(ctrl_key(&mut area, Key::Home), EventResult::Redraw);
+        let first = area.ime_caret_rect().expect("首行 caret 矩形");
+        assert_eq!(
+            (first.x, first.y, first.w, first.h),
+            (8.0, 4.0, CARET_W, 16.0)
+        );
+
+        assert_eq!(ctrl_key(&mut area, Key::End), EventResult::Redraw);
+        let anchor = area.ime_anchor().expect("文末应有 IME 锚点");
+        let rect = area.ime_caret_rect().expect("布局后应有完整 caret 矩形");
+        assert_eq!(
+            (rect.x, rect.y, rect.w, rect.h),
+            (16.0, 20.0, CARET_W, 16.0),
+            "第二行末尾 caret 必须同时包含行内 x、行高并扣除纵向内边距"
+        );
+        assert_eq!(rect.x, anchor.x);
+        assert_eq!(rect.bottom(), anchor.y);
+
+        let mut scrolled = TextArea::new("ime.rect.scroll")
+            .with_text("abcdefghijklmnopqrstuvwxyz0123456789")
+            .wrap(false);
+        mount(&mut scrolled, 120.0, 100.0);
+        focus(&mut scrolled);
+        assert_eq!(ctrl_key(&mut scrolled, Key::Home), EventResult::Redraw);
+        assert_eq!(ctrl_key(&mut scrolled, Key::End), EventResult::Redraw);
+        assert!(scrolled.scroll_x() > 0.0, "长行必须水平滚动到光标");
+        let anchor = scrolled.ime_anchor().expect("滚动后 IME 锚点");
+        let rect = scrolled.ime_caret_rect().expect("滚动后 caret 矩形");
+        assert_eq!(rect.x, anchor.x);
+        assert_eq!(rect.bottom(), anchor.y);
+        assert!(
+            (rect.x + rect.w - 112.0).abs() <= 0.01,
+            "caret 必须留在右内框内：scroll={} rect={:?}",
+            scrolled.scroll_x(),
+            rect
+        );
+    }
+
+    #[test]
+    fn ime_caret_rect_follows_active_preedit_cursor_in_text_area() {
+        let mut area = TextArea::new("ime.rect.preedit").with_text("ab");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        let plain = area.ime_caret_rect().expect("plain caret");
+        assert_eq!(plain.x, 24.0);
+
+        let mut preedit = Composition::empty();
+        preedit.set("中a", Some((0, 3)), Some(3));
+        let mut event_ctx = ctx();
+        area.event(&mut event_ctx, &UiEvent::ComposeSnapshot(preedit));
+        let anchor = area.ime_anchor().expect("preedit anchor");
+        let rect = area.ime_caret_rect().expect("preedit caret rect");
+        assert_eq!(rect.x, 40.0);
+        assert_eq!(rect.x, anchor.x);
+        assert_eq!(rect.bottom(), anchor.y);
+        assert_eq!(
+            event_ctx.ime_candidate,
+            Some(Pos::new(rect.x, rect.bottom()))
+        );
+    }
+
+    #[test]
+    fn masked_preedit_cursor_maps_source_offsets_to_display_stars_in_text_area() {
+        let mut area = TextArea::new("ime.rect.preedit.masked")
+            .password(true)
+            .with_text("ab");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+
+        let mut preedit = Composition::empty();
+        assert!(preedit.set("中a", None, Some(3)));
+        let mut event_ctx = ctx();
+        assert_eq!(
+            area.event(&mut event_ctx, &UiEvent::ComposeSnapshot(preedit)),
+            EventResult::Redraw
+        );
+
+        let anchor = area.ime_anchor().expect("masked preedit anchor");
+        let rect = area.ime_caret_rect().expect("masked preedit caret rect");
+        assert_eq!(area.preedit(), "中a");
+        assert_eq!(rect.x, 32.0, "源 UTF-8 偏移 3 必须映射到第一个 `*` 之后");
+        assert_eq!(anchor.x, rect.x);
+        assert_eq!(anchor.y, rect.bottom());
+        assert_eq!(
+            event_ctx.ime_candidate,
+            Some(Pos::new(rect.x, rect.bottom()))
+        );
+
+        let mut recorder = Recorder::default();
+        area.render(&mut recorder);
+        assert!(recorder.texts.iter().any(|text| text == "**"));
+        assert!(
+            recorder
+                .fills
+                .iter()
+                .any(|fill| (fill.x - 32.0).abs() < 0.01 && (fill.w - CARET_W).abs() < 0.01),
+            "绘制 caret 也必须落在第一个打码字符之后：{:?}",
+            recorder.fills
+        );
+    }
+
+    #[test]
+    fn rtl_preedit_explicit_cursor_uses_directional_origin_in_text_area() {
+        let mut area = TextArea::new("ime.rect.preedit.rtl").with_text("x");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+
+        let mut preedit = Composition::empty();
+        assert!(preedit.set("אב", None, Some(2)));
+        let mut event_ctx = ctx();
+        assert_eq!(
+            area.event(&mut event_ctx, &UiEvent::ComposeSnapshot(preedit)),
+            EventResult::Redraw
+        );
+
+        let anchor = area.ime_anchor().expect("RTL preedit anchor");
+        let rect = area.ime_caret_rect().expect("RTL preedit caret rect");
+        assert_eq!(rect.x, 8.0);
+        assert_eq!(anchor.x, rect.x);
+        assert_eq!(anchor.y, rect.bottom());
+        assert_eq!(
+            event_ctx.ime_candidate,
+            Some(Pos::new(rect.x, rect.bottom()))
+        );
+
+        let mut recorder = Recorder::default();
+        area.render(&mut recorder);
+        assert!(recorder
+            .origins
+            .iter()
+            .zip(recorder.texts.iter())
+            .any(|(origin, text)| text == "אב" && origin.x.abs() < 0.01));
+        assert!(
+            recorder
+                .fills
+                .iter()
+                .any(|fill| (fill.x - 8.0).abs() < 0.01 && (fill.w - CARET_W).abs() < 0.01),
+            "RTL preedit 的显式光标必须画在方向化起点之后：{:?}",
+            recorder.fills
+        );
+    }
+
+    #[test]
+    fn ltr_preedit_width_extends_horizontal_scroll_extent_in_text_area() {
+        let mut area = TextArea::new("ime.scroll.preedit.ltr")
+            .with_text("ab")
+            .wrap(false);
+        mount(&mut area, 80.0, 100.0);
+        focus(&mut area);
+        assert_eq!(area.scroll_x(), 0.0);
+
+        let mut preedit = Composition::empty();
+        assert!(preedit.set("abcdefgh", None, None));
+        let mut event_ctx = EventCtx::new(None, Size::new(80.0, 100.0));
+        assert_eq!(
+            area.event(&mut event_ctx, &UiEvent::ComposeSnapshot(preedit)),
+            EventResult::Redraw
+        );
+
+        assert!(
+            (area.scroll_x() - 17.5).abs() < 0.01,
+            "LTR preedit 右边界必须进入水平滚动范围：{}",
+            area.scroll_x()
+        );
+        let anchor = area.ime_anchor().expect("scrolled preedit anchor");
+        let rect = area.ime_caret_rect().expect("scrolled preedit caret rect");
+        assert!((rect.x - 70.5).abs() < 0.01);
+        assert!(rect.x + rect.w <= 72.01);
+        assert_eq!(anchor.x, rect.x);
+        assert_eq!(
+            event_ctx.ime_candidate,
+            Some(Pos::new(rect.x, rect.bottom()))
+        );
+
+        let mut recorder = Recorder::default();
+        area.render(&mut recorder);
+        assert!(
+            recorder
+                .origins
+                .iter()
+                .zip(recorder.texts.iter())
+                .any(|(origin, text)| text == "abcdefgh" && (origin.x - 6.5).abs() < 0.01),
+            "texts={:?} origins={:?}",
+            recorder.texts,
+            recorder.origins
+        );
+        assert!(recorder
+            .fills
+            .iter()
+            .any(|fill| (fill.x - 70.5).abs() < 0.01 && (fill.w - CARET_W).abs() < 0.01));
+    }
+
+    #[test]
+    fn rtl_preedit_left_edge_participates_in_horizontal_scroll_in_text_area() {
+        let mut area = TextArea::new("ime.scroll.preedit.rtl")
+            .with_text("abcdefghij")
+            .wrap(false);
+        mount(&mut area, 80.0, 100.0);
+        focus(&mut area);
+        assert!(
+            (area.scroll_x() - 17.5).abs() < 0.01,
+            "提交文本末尾先把视口推到右侧：{}",
+            area.scroll_x()
+        );
+
+        let mut preedit = Composition::empty();
+        assert!(preedit.set("אבגדהוזחטי", None, None));
+        let mut event_ctx = EventCtx::new(None, Size::new(80.0, 100.0));
+        assert_eq!(
+            area.event(&mut event_ctx, &UiEvent::ComposeSnapshot(preedit)),
+            EventResult::Redraw
+        );
+
+        assert_eq!(
+            area.scroll_x(),
+            0.0,
+            "RTL preedit 左边界在 x=0，必须回滚水平滚动"
+        );
+        let anchor = area.ime_anchor().expect("RTL scrolled preedit anchor");
+        let rect = area
+            .ime_caret_rect()
+            .expect("RTL scrolled preedit caret rect");
+        assert!((rect.x - 8.0).abs() < 0.01);
+        assert_eq!(anchor.x, rect.x);
+        assert_eq!(
+            event_ctx.ime_candidate,
+            Some(Pos::new(rect.x, rect.bottom()))
+        );
+
+        let mut recorder = Recorder::default();
+        area.render(&mut recorder);
+        assert!(
+            recorder
+                .origins
+                .iter()
+                .zip(recorder.texts.iter())
+                .any(|(origin, text)| text == "אבגדהוזחטי" && (origin.x - 8.0).abs() < 0.01),
+            "texts={:?} origins={:?}",
+            recorder.texts,
+            recorder.origins
+        );
+        assert!(recorder
+            .fills
+            .iter()
+            .any(|fill| (fill.x - 8.0).abs() < 0.01 && (fill.w - CARET_W).abs() < 0.01));
+    }
+
+    #[test]
+    fn ime_anchor_reuses_last_rendered_shaped_preedit_metrics_in_text_area() {
+        #[derive(Default)]
+        struct WidePreeditRender {
+            fills: Vec<Rect>,
+        }
+
+        impl TextMetrics for WidePreeditRender {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 8.0, 16.0)
+            }
+
+            fn shaped_line_directional(
+                &self,
+                text: &str,
+                _style: &TextStyle,
+                _direction: TextDirection,
+            ) -> Option<ShapedLineMetrics> {
+                let width = text.chars().count() as f32 * 12.0;
+                Some(ShapedLineMetrics {
+                    width,
+                    carets: y901_ui::cluster_boundaries(text)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, offset)| TextCaret {
+                            offset,
+                            x: index as f32 * 12.0,
+                        })
+                        .collect(),
+                })
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        impl RenderCtx for WidePreeditRender {
+            fn size(&self) -> Size {
+                Size::new(400.0, 200.0)
+            }
+
+            fn fill_rect(&mut self, rect: Rect, _color: Color) {
+                self.fills.push(rect);
+            }
+
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+            fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+                text.chars().count() as f32 * 12.0
+            }
+
+            fn push_clip(&mut self, _rect: Rect) {}
+
+            fn pop_clip(&mut self) {}
+        }
+
+        let mut area = TextArea::new("ime.cache.shaped").with_text("ab");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+
+        let mut preedit = Composition::empty();
+        assert!(preedit.set("ab", None, Some(1)));
+        let mut event_ctx = ctx();
+        assert_eq!(
+            area.event(&mut event_ctx, &UiEvent::ComposeSnapshot(preedit)),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            event_ctx.ime_candidate,
+            Some(Pos::new(32.0, 20.0)),
+            "尚未 render 时只能使用 8px 近似宽度"
+        );
+
+        let mut recorder = WidePreeditRender::default();
+        area.render(&mut recorder);
+        assert!(
+            recorder
+                .fills
+                .iter()
+                .any(|fill| (fill.x - 36.0).abs() < 0.01 && (fill.w - CARET_W).abs() < 0.01),
+            "真实 shaped caret 必须画在 text_left(8)+base(16)+12：{:?}",
+            recorder.fills
+        );
+        let rect = area.ime_caret_rect().expect("shaped preedit caret rect");
+        assert_eq!(rect.x, 36.0, "render 后锚点必须复用真实 shaped 度量");
+        assert_eq!(area.ime_anchor().expect("anchor").x, 36.0);
+
+        let mut moved_cursor = Composition::empty();
+        assert!(moved_cursor.set("ab", None, Some(2)));
+        let mut second_ctx = ctx();
+        assert_eq!(
+            area.event(&mut second_ctx, &UiEvent::ComposeSnapshot(moved_cursor)),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            second_ctx.ime_candidate,
+            Some(Pos::new(48.0, 20.0)),
+            "同一显示串的纯光标更新也必须复用真实 shaped caret 表"
+        );
+    }
+
+    #[test]
+    fn text_store_snapshot_preserves_direction_and_rejects_non_linear_state() {
+        let mut area = TextArea::new("ime.store").with_text("e\u{0301}x");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        let initial_revision = area.text_store_revision();
+        let full = area
+            .text_store_snapshot(
+                0.."e\u{0301}x".len(),
+                TextStoreCapabilities::READ_ONLY_SURROUNDING,
+            )
+            .expect("完整窗口应产生只读快照");
+        assert_eq!(full.revision(), initial_revision);
+        assert_eq!(full.text(), "e\u{0301}x");
+        assert_eq!(full.selection(), DocumentSelection::new(4, 4));
+        assert!(full.is_full_document());
+
+        assert_eq!(shift_key(&mut area, Key::Home), EventResult::Redraw);
+        assert_eq!(area.selection(), Some((0, 4)));
+        assert!(area.text_store_revision() > initial_revision);
+        let selected = area
+            .text_store_snapshot(0..4, TextStoreCapabilities::READ_ONLY_SURROUNDING)
+            .expect("覆盖反向选区的窗口");
+        assert_eq!(selected.selection(), DocumentSelection::new(4, 0));
+        assert_eq!(selected.selection().range(), (0, 4));
+        assert!(area
+            .text_store_snapshot(0..1, TextStoreCapabilities::READ_ONLY_SURROUNDING)
+            .is_none());
+
+        let mut event_ctx = ctx();
+        area.event(&mut event_ctx, &UiEvent::Compose("ni".into()));
+        assert!(!area.preedit().is_empty(), "组合串必须处于活动态");
+        assert!(area
+            .text_store_snapshot(0..4, TextStoreCapabilities::READ_ONLY_SURROUNDING)
+            .is_none());
+        area.preedit.clear();
+        assert!(area
+            .text_store_snapshot(0..4, TextStoreCapabilities::READ_ONLY_SURROUNDING)
+            .is_some());
+
+        area.rect_selection = Some(RectangularSelection::new(
+            Pos::new(0.0, 0.0),
+            Pos::new(12.0, 16.0),
+        ));
+        assert!(area
+            .text_store_snapshot(0..4, TextStoreCapabilities::READ_ONLY_SURROUNDING)
+            .is_none());
+        area.rect_selection = None;
+
+        let secret = TextArea::new("ime.store.secret")
+            .password(true)
+            .with_text("secret");
+        assert!(secret
+            .text_store_snapshot(0..6, TextStoreCapabilities::READ_ONLY_SURROUNDING)
+            .is_none());
+        let disabled = TextArea::new("ime.store.disabled")
+            .disabled(true)
+            .with_text("plain");
+        assert!(disabled
+            .text_store_snapshot(0..5, TextStoreCapabilities::READ_ONLY_SURROUNDING)
+            .is_none());
+    }
+
+    #[test]
+    fn widget_ime_surrounding_snapshot_is_bounded_in_text_area() {
+        let text = format!("{}e\u{0301}x{}", "a".repeat(600), "b".repeat(600));
+        let mut area = TextArea::new("ime.bounded").with_text(&text);
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        let capabilities = TextStoreCapabilities::READ_ONLY_SURROUNDING;
+        let snapshot = Widget::ime_text_store_snapshot(&area, capabilities)
+            .expect("多行控件应产生有界 surrounding 快照");
+        assert!(!snapshot.is_full_document());
+        assert!(snapshot.text().len() <= crate::text_input::IME_SURROUNDING_MAX_BYTES);
+        assert_eq!(snapshot.window_end(), text.len());
+        assert_eq!(snapshot.document_len(), text.len());
+        assert_eq!(
+            y901_ui::snap(&text, snapshot.window_start()),
+            snapshot.window_start()
+        );
+
+        let mut event_ctx = ctx();
+        area.event(&mut event_ctx, &UiEvent::Compose("ni".into()));
+        assert!(Widget::ime_text_store_snapshot(&area, capabilities).is_none());
+
+        let secret = TextArea::new("ime.bounded.secret")
+            .password(true)
+            .with_text("secret");
+        assert!(Widget::ime_text_store_snapshot(&secret, capabilities).is_none());
+        let disabled = TextArea::new("ime.bounded.disabled")
+            .disabled(true)
+            .with_text("plain");
+        assert!(Widget::ime_text_store_snapshot(&disabled, capabilities).is_none());
+    }
+
+    #[test]
+    fn ime_preedit_attributes_draw_error_background_and_foreground_in_text_area() {
+        #[derive(Default)]
+        struct AttrRecorder {
+            clip_stack: Vec<Rect>,
+            fills: Vec<(Rect, Color)>,
+            texts: Vec<(String, Color, Option<Rect>)>,
+        }
+
+        impl TextMetrics for AttrRecorder {
+            fn measure_text(&self, text: &str, style: &TextStyle) -> Size {
+                Mono.measure_text(text, style)
+            }
+
+            fn line_height(&self, style: &TextStyle) -> f32 {
+                Mono.line_height(style)
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        impl RenderCtx for AttrRecorder {
+            fn size(&self) -> Size {
+                Size::new(240.0, 100.0)
+            }
+
+            fn fill_rect(&mut self, rect: Rect, color: Color) {
+                self.fills.push((rect, color));
+            }
+
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+            fn draw_text(&mut self, _origin: Pos, text: &str, style: &TextStyle) -> f32 {
+                self.texts
+                    .push((text.to_string(), style.fg, self.clip_stack.last().copied()));
+                text.chars().count() as f32 * 8.0
+            }
+
+            fn push_clip(&mut self, rect: Rect) {
+                self.clip_stack.push(rect);
+            }
+
+            fn pop_clip(&mut self) {
+                self.clip_stack.pop();
+            }
+
+            fn theme(&self) -> &Theme {
+                &Theme::DARK
+            }
+        }
+
+        let mut area = TextArea::new("ime.attrs.area");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        let mut preedit = Composition::empty();
+        assert!(preedit.set_with_metadata(
+            "abcdef",
+            None,
+            None,
+            [
+                CompositionAttributeRange {
+                    start: 1,
+                    end: 2,
+                    attribute: CompositionAttribute::Background(0x0000_00FF),
+                },
+                CompositionAttributeRange {
+                    start: 2,
+                    end: 4,
+                    attribute: CompositionAttribute::UnderlineError,
+                },
+                CompositionAttributeRange {
+                    start: 4,
+                    end: 6,
+                    attribute: CompositionAttribute::Foreground(0x00FF_0000),
+                },
+            ],
+            [],
+        ));
+        let mut event_ctx = ctx();
+        assert_eq!(
+            area.event(&mut event_ctx, &UiEvent::ComposeSnapshot(preedit)),
+            EventResult::Redraw
+        );
+
+        let mut recorder = AttrRecorder::default();
+        area.render(&mut recorder);
+        assert!(recorder.clip_stack.is_empty(), "前景着色剪辑必须完整配对");
+
+        let background = Color::from_rgb8(0, 0, 255);
+        assert!(recorder
+            .fills
+            .iter()
+            .any(|(rect, color)| { *color == background && (rect.w - 8.0).abs() < 0.01 }));
+        let error = Theme::DARK.error_color();
+        assert!(recorder.fills.iter().any(|(rect, color)| {
+            *color == error && (rect.w - 16.0).abs() < 0.01 && (rect.h - 2.0).abs() < 0.01
+        }));
+        let foreground = Color::from_rgb8(255, 0, 0);
+        assert!(recorder.texts.iter().any(|(text, color, clip)| {
+            text == "abcdef"
+                && *color == foreground
+                && clip.is_some_and(|rect| (rect.w - 16.0).abs() < 0.01)
+        }));
+    }
+
+    const STYLED_PROBE_ADVANCE: f32 = 7.0;
+    const STYLED_PROBE_HEIGHT: f32 = 20.0;
+    const STYLED_PROBE_BASELINE: f32 = 12.0;
+
+    #[derive(Clone, Debug)]
+    struct StyledDrawCall {
+        text: String,
+        style: TextStyle,
+        typography: TypographyStyle,
+        baseline_offset: f32,
+        via_line: bool,
+    }
+
+    #[derive(Default)]
+    struct StyledProbe {
+        measure_styled_calls: Cell<usize>,
+        line_height_styled_calls: Cell<usize>,
+        ink_bounds_styled_calls: Cell<usize>,
+        legacy_draws: Cell<usize>,
+        styled_calls: RefCell<Vec<StyledDrawCall>>,
+    }
+
+    impl StyledProbe {
+        fn record(
+            &self,
+            text: &str,
+            style: &TextStyle,
+            typography: &TypographyStyle,
+            baseline_offset: f32,
+            via_line: bool,
+        ) -> f32 {
+            self.styled_calls.borrow_mut().push(StyledDrawCall {
+                text: text.to_owned(),
+                style: *style,
+                typography: typography.clone(),
+                baseline_offset,
+                via_line,
+            });
+            text.chars().count() as f32 * STYLED_PROBE_ADVANCE
+        }
+    }
+
+    impl TextMetrics for StyledProbe {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 10.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+
+        fn font_metrics(&self, _style: &TextStyle) -> FontMetrics {
+            FontMetrics::new(8.0, 4.0, 0.0, 16.0, 0)
+        }
+
+        fn styled_metrics_supported(&self) -> bool {
+            true
+        }
+
+        fn measure_text_styled(&self, text: &str, _style: &TypographyStyle) -> Size {
+            self.measure_styled_calls
+                .set(self.measure_styled_calls.get() + 1);
+            Size::new(
+                text.chars().count() as f32 * STYLED_PROBE_ADVANCE,
+                STYLED_PROBE_HEIGHT,
+            )
+        }
+
+        fn line_height_styled(&self, _style: &TypographyStyle) -> f32 {
+            self.line_height_styled_calls
+                .set(self.line_height_styled_calls.get() + 1);
+            STYLED_PROBE_HEIGHT
+        }
+
+        fn baseline_offset_styled(&self, _style: &TypographyStyle) -> f32 {
+            STYLED_PROBE_BASELINE
+        }
+
+        fn ink_bounds_styled(&self, _style: &TypographyStyle) -> (f32, f32) {
+            self.ink_bounds_styled_calls
+                .set(self.ink_bounds_styled_calls.get() + 1);
+            (0.0, 26.0)
+        }
+
+        fn font_metrics_styled(&self, _style: &TypographyStyle) -> FontMetrics {
+            FontMetrics::new(12.0, 4.0, 4.0, 20.0, 1000)
+        }
+
+        fn line_font_metrics_directional_styled(
+            &self,
+            _text: &str,
+            _style: &TypographyStyle,
+            _direction: TextDirection,
+        ) -> FontMetrics {
+            FontMetrics::new(12.0, 4.0, 4.0, 20.0, 1000)
+        }
+
+        fn line_font_metrics_with_runs_styled(
+            &self,
+            _text: &str,
+            _style: &TypographyStyle,
+            _runs: &[TextRun],
+        ) -> FontMetrics {
+            FontMetrics::new(12.0, 4.0, 4.0, 20.0, 1000)
+        }
+    }
+
+    impl RenderCtx for StyledProbe {
+        fn size(&self) -> Size {
+            Size::new(240.0, 120.0)
+        }
+
+        fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+        fn draw_text(&mut self, _pos: Pos, text: &str, _style: &TextStyle) -> f32 {
+            self.legacy_draws.set(self.legacy_draws.get() + 1);
+            text.chars().count() as f32 * 10.0
+        }
+
+        fn draw_text_styled(
+            &mut self,
+            _origin: Pos,
+            text: &str,
+            style: &TextStyle,
+            typography: &TypographyStyle,
+        ) -> f32 {
+            self.record(text, style, typography, 0.0, false)
+        }
+
+        fn draw_text_directional_styled(
+            &mut self,
+            _origin: Pos,
+            text: &str,
+            style: &TextStyle,
+            typography: &TypographyStyle,
+            _direction: TextDirection,
+        ) -> f32 {
+            self.record(text, style, typography, 0.0, false)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn draw_text_line_styled(
+            &mut self,
+            _origin: Pos,
+            baseline_offset: f32,
+            text: &str,
+            style: &TextStyle,
+            typography: &TypographyStyle,
+            _runs: &[TextRun],
+            _direction: TextDirection,
+        ) -> f32 {
+            self.record(text, style, typography, baseline_offset, true)
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+    }
+
+    fn styled_probe_typography() -> TypographyStyle {
+        TypographyStyle::new("DejaVu Sans")
+            .with_weight(FontWeight::NORMAL)
+            .with_style(FontStyle::Italic)
+            .with_size(18.0)
+            .with_language(FontLanguage::parse("tr").expect("Turkish language tag"))
+    }
+
+    #[test]
+    fn typography_text_area_uses_styled_measure_and_render_hooks() {
+        let typography = styled_probe_typography();
+        let mut area = TextArea::new("styled.area")
+            .with_text("abc")
+            .typography(typography.clone());
+        let probe = StyledProbe::default();
+        mount_with(&mut area, &probe, 240.0, 120.0);
+        assert_eq!(
+            area.line_h, STYLED_PROBE_HEIGHT,
+            "styled 行高必须来自 line_height_styled"
+        );
+        assert!(probe.measure_styled_calls.get() > 0);
+        assert!(probe.line_height_styled_calls.get() > 0);
+        assert_eq!(
+            area.x_in_line(0, 3),
+            3.0 * STYLED_PROBE_ADVANCE,
+            "命中/选区几何必须使用 styled 格宽"
+        );
+        assert_eq!(area.ink_overflow(&probe), Some(6.0));
+        assert!(probe.ink_bounds_styled_calls.get() > 0);
+
+        let mut probe = probe;
+        area.render(&mut probe);
+        assert_eq!(
+            probe.legacy_draws.get(),
+            0,
+            "styled TextArea 不得调用 legacy draw_text"
+        );
+        let calls = probe.styled_calls.borrow();
+        let call = calls
+            .iter()
+            .find(|call| call.text == "abc" && call.typography == typography)
+            .expect("正文必须带完整 TypographyStyle 走 styled 绘制");
+        assert_eq!(call.style.size, Some(18.0));
+        assert!(call.style.italic);
+        assert!(!call.style.bold);
+
+        let mut event_ctx = EventCtx::new(None, Size::new(240.0, 120.0));
+        let _ = area.event(&mut event_ctx, &UiEvent::Focus(true));
+        let mut preedit = Composition::empty();
+        assert!(preedit.set("xy", None, None));
+        let mut event_ctx = EventCtx::new(None, Size::new(240.0, 120.0));
+        assert_eq!(
+            area.event(&mut event_ctx, &UiEvent::ComposeSnapshot(preedit)),
+            EventResult::Redraw
+        );
+        drop(calls);
+        let before = probe.measure_styled_calls.get();
+        area.render(&mut probe);
+        assert!(
+            probe.measure_styled_calls.get() > before,
+            "TextArea preedit shaping 必须走 styled 度量"
+        );
+        assert_eq!(probe.legacy_draws.get(), 0);
+        let calls = probe.styled_calls.borrow();
+        let preedit = calls
+            .iter()
+            .find(|call| call.text == "xy" && call.typography == typography)
+            .unwrap_or_else(|| panic!("preedit 必须带完整 TypographyStyle 绘制：{:?}", *calls));
+        assert!(
+            preedit.via_line,
+            "带 runs 的 preedit 必须走 draw_text_line_styled"
+        );
+        assert_eq!(preedit.baseline_offset, STYLED_PROBE_BASELINE);
+    }
+
+    #[test]
+    fn legacy_text_area_without_typography_never_uses_styled_hooks() {
+        let mut area = TextArea::new("legacy.area").with_text("abc");
+        let mut probe = StyledProbe::default();
+        mount_with(&mut area, &probe, 240.0, 120.0);
+        assert_eq!(area.line_h, 16.0);
+        assert_eq!(probe.measure_styled_calls.get(), 0);
+        assert_eq!(probe.line_height_styled_calls.get(), 0);
+        assert_eq!(area.x_in_line(0, 3), 3.0 * 10.0);
+
+        area.render(&mut probe);
+        assert!(probe.legacy_draws.get() > 0);
+        assert!(
+            probe.styled_calls.borrow().is_empty(),
+            "未 opt-in typography 的 TextArea 不得进入 styled 绘制"
+        );
+    }
+
+    #[test]
+    fn render_uses_theme_for_placeholder_gutter_and_body_text() {
+        for theme in [Theme::DARK, Theme::LIGHT, Theme::HIGH_CONTRAST] {
+            let metrics = TokenRecorder::new(theme, 1.0);
+            let mut area = TextArea::new("theme.area.placeholder")
+                .placeholder("hint")
+                .line_numbers(true);
+            let mut cache = LayoutCache::new();
+            area.measure(
+                &metrics,
+                Constraints::loose(Size::new(240.0, 100.0)),
+                &mut cache,
+            );
+            area.arrange(Rect::new(0.0, 0.0, 240.0, 100.0), &metrics, &mut cache);
+            let mut rec = TokenRecorder::new(theme, 1.0);
+            area.render(&mut rec);
+
+            let muted = theme.muted_text_color();
+            let hint = rec
+                .texts
+                .iter()
+                .find(|text| text.text == "hint")
+                .expect("占位提示");
+            assert_eq!(hint.fg, muted, "占位提示必须使用主题 muted 色");
+            let line_number = rec
+                .texts
+                .iter()
+                .find(|text| text.text == "1")
+                .expect("行号 1");
+            assert_eq!(line_number.fg, muted, "行号文字必须使用主题 muted 色");
+            assert!(
+                rec.fills.iter().any(|fill| {
+                    fill.color == theme.style(Role::PANEL, State::Normal).bg
+                        && (fill.rect.w - area.gutter_w).abs() < 0.01
+                }),
+                "行号槽底色必须来自主题 panel 表面"
+            );
+            assert!(
+                rec.fills.iter().any(|fill| {
+                    fill.color == theme.divider_color() && (fill.rect.w - 1.0).abs() < 0.01
+                }),
+                "行号槽分隔线必须来自主题 divider 色"
+            );
+
+            let mut body = TextArea::new("theme.area.body").with_text("ab");
+            let mut cache = LayoutCache::new();
+            body.measure(
+                &metrics,
+                Constraints::loose(Size::new(240.0, 100.0)),
+                &mut cache,
+            );
+            body.arrange(Rect::new(0.0, 0.0, 240.0, 100.0), &metrics, &mut cache);
+            let mut rec = TokenRecorder::new(theme, 1.0);
+            body.render(&mut rec);
+            let text = rec
+                .texts
+                .iter()
+                .find(|text| text.text == "ab")
+                .expect("正文");
+            assert_eq!(
+                text.fg,
+                theme.style(Role::TEXT_INPUT, State::Normal).fg,
+                "正文前景色必须跟随主题"
+            );
+        }
+    }
+
+    #[test]
+    fn render_uses_theme_selection_caret_and_explicit_style_override() {
+        for theme in [Theme::DARK, Theme::LIGHT, Theme::HIGH_CONTRAST] {
+            let themed = theme.style(Role::TEXT_INPUT, State::Focused);
+            let metrics = TokenRecorder::new(theme, 1.0);
+            let mut area = TextArea::new("theme.area.selection").with_text("ab");
+            let mut cache = LayoutCache::new();
+            area.measure(
+                &metrics,
+                Constraints::loose(Size::new(240.0, 100.0)),
+                &mut cache,
+            );
+            area.arrange(Rect::new(0.0, 0.0, 240.0, 100.0), &metrics, &mut cache);
+            let mut event_ctx = ctx();
+            let _ = area.event(&mut event_ctx, &UiEvent::Focus(true));
+            area.buffer.set_selection(0, 1);
+
+            let mut rec = TokenRecorder::new(theme, 1.0);
+            area.render(&mut rec);
+            let body = rec
+                .texts
+                .iter()
+                .find(|text| text.text == "ab")
+                .expect("正文");
+            assert_eq!(body.fg, themed.fg, "聚焦正文色必须来自主题 Focused 状态");
+            assert!(
+                rec.fills
+                    .iter()
+                    .any(|fill| fill.color == themed.selection && fill.rect.w > 0.0),
+                "选区必须使用主题 Style::selection"
+            );
+            assert!(
+                rec.fills.iter().any(|fill| {
+                    fill.color == themed.caret && (fill.rect.w - CARET_W).abs() < 0.01
+                }),
+                "光标必须使用主题 Style::caret"
+            );
+        }
+
+        let explicit = Color::rgba(0.9, 0.2, 0.1, 1.0);
+        let metrics = TokenRecorder::new(Theme::LIGHT, 1.0);
+        let mut area = TextArea::new("theme.area.explicit")
+            .with_text("ab")
+            .style(TextStyle::fg(explicit));
+        let mut cache = LayoutCache::new();
+        area.measure(
+            &metrics,
+            Constraints::loose(Size::new(240.0, 100.0)),
+            &mut cache,
+        );
+        area.arrange(Rect::new(0.0, 0.0, 240.0, 100.0), &metrics, &mut cache);
+        let mut rec = TokenRecorder::new(Theme::LIGHT, 1.0);
+        area.render(&mut rec);
+        let body = rec
+            .texts
+            .iter()
+            .find(|text| text.text == "ab")
+            .expect("正文");
+        assert_eq!(body.fg, explicit, "显式 .style(...) 前景色必须优先于主题");
     }
 }

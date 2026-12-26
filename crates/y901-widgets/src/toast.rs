@@ -29,7 +29,7 @@ use web_time::Instant;
 use y901_ui::{
     wrap, Color, Command, Constraints, Cursor, EventCtx, EventResult, FlexItem, Json, Key,
     LiveRegion, NodeInfo, Pos, Rect, RenderCtx, Role, Semantics, Size, State, TextMetrics,
-    TextStyle, UiEvent, Widget,
+    TextStyle, TypographyStyle, UiEvent, Widget,
 };
 
 /// 默认自动过期时间。
@@ -42,11 +42,16 @@ pub const DEFAULT_MAX_QUEUE: usize = 8;
 pub const DEFAULT_MAX_VISIBLE: usize = 3;
 
 const CARD_W: f32 = 340.0;
-const MARGIN: f32 = 16.0;
-const GAP: f32 = 8.0;
-const PAD: f32 = 12.0;
 const CLOSE: f32 = 24.0;
 const BAR: f32 = 3.0;
+
+fn token_metric(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
 
 /// 通知类型。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -262,7 +267,7 @@ enum ButtonHit {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ToastSelection {
+struct ToastButtonRef {
     toast: ToastId,
     button: ButtonHit,
 }
@@ -291,8 +296,16 @@ pub struct ToastQueue {
     scale: f32,
     /// 框架焦点是否落在队列上；只由 `Focus(bool)` 更新。
     focused: bool,
+    /// 当前焦点是否应显示 `:focus-visible` 焦点环。
+    focus_visible: bool,
     /// 键盘当前选中的虚拟按钮。
-    selection: Option<ToastSelection>,
+    selection: Option<ToastButtonRef>,
+    /// 鼠标当前悬停的虚拟按钮。
+    hovered: Option<ToastButtonRef>,
+    /// 左键按下并持有指针捕获的虚拟按钮。
+    pressed: Option<ToastButtonRef>,
+    /// 可选的完整 Typography 样式；`None` 保持旧的 `TextStyle` 路径。
+    typography: Option<TypographyStyle>,
 }
 
 impl ToastQueue {
@@ -309,7 +322,11 @@ impl ToastQueue {
             rect: Rect::ZERO,
             scale: 1.0,
             focused: false,
+            focus_visible: false,
             selection: None,
+            hovered: None,
+            pressed: None,
+            typography: None,
         }
     }
 
@@ -335,6 +352,16 @@ impl ToastQueue {
     /// 命令参数仍包含 `toast` id 与 `action`；通知自身动作配置的命令优先。
     pub fn command(mut self, command: Command) -> Self {
         self.default_command = Some(command);
+        self
+    }
+
+    /// 设置完整 Typography 样式（family / weight / style / fallback / language / 行高）。
+    ///
+    /// 通知正文与动作按钮标签走 styled 度量、折行与绘制 hook（卡片换行宽度与
+    /// 高度随之重算）；关闭符号 `×` 与卡片几何保持既有约定，文字颜色仍来自
+    /// 主题状态。与 `TextLabel::typography` 采用同一 opt-in 契约。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
         self
     }
 
@@ -376,6 +403,8 @@ impl ToastQueue {
         self.layouts.clear();
         self.rect = Rect::ZERO;
         self.selection = None;
+        self.hovered = None;
+        self.pressed = None;
     }
 
     /// 保留的通知总数，包含因 `max_visible` 未显示的项。
@@ -432,11 +461,25 @@ impl ToastQueue {
         if index >= self.items.len() {
             return None;
         }
-        let removed_selected = self.selection.as_ref().is_some_and(|selection| {
-            self.items
-                .get(index)
-                .is_some_and(|toast| toast.id == selection.toast)
-        });
+        let removed_id = self.items[index].id.clone();
+        let removed_selected = self
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.toast == removed_id);
+        if self
+            .hovered
+            .as_ref()
+            .is_some_and(|target| target.toast == removed_id)
+        {
+            self.hovered = None;
+        }
+        if self
+            .pressed
+            .as_ref()
+            .is_some_and(|target| target.toast == removed_id)
+        {
+            self.pressed = None;
+        }
         if index < self.layouts.len() {
             self.layouts.remove(index);
         }
@@ -503,6 +546,9 @@ impl ToastQueue {
     }
 
     fn hit_button(&self, pos: Pos) -> Option<(usize, ButtonHit)> {
+        if !self.rect.contains(pos) {
+            return None;
+        }
         for index in self.visible_range().rev() {
             let Some(layout) = self.layouts.get(index) else {
                 continue;
@@ -517,6 +563,57 @@ impl ToastQueue {
         None
     }
 
+    fn button_target_at(&self, pos: Pos) -> Option<ToastButtonRef> {
+        let (index, button) = self.hit_button(pos)?;
+        Some(ToastButtonRef {
+            toast: self.items.get(index)?.id.clone(),
+            button,
+        })
+    }
+
+    fn resolve_button_target(&self, target: &ToastButtonRef) -> Option<(usize, ButtonHit)> {
+        let index = self
+            .items
+            .iter()
+            .position(|toast| toast.id == target.toast)?;
+        self.button_rect(index, target.button)?;
+        Some((index, target.button))
+    }
+
+    fn update_hover(&mut self, pos: Pos) -> bool {
+        let next = self.hit_button(pos);
+        let current = self
+            .hovered
+            .as_ref()
+            .and_then(|target| self.resolve_button_target(target));
+        if next == current {
+            return false;
+        }
+        self.hovered = next.and_then(|(index, button)| {
+            Some(ToastButtonRef {
+                toast: self.items.get(index)?.id.clone(),
+                button,
+            })
+        });
+        true
+    }
+
+    fn button_is(&self, target: &Option<ToastButtonRef>, toast: &str, button: ButtonHit) -> bool {
+        target
+            .as_ref()
+            .is_some_and(|target| target.toast == toast && target.button == button)
+    }
+
+    fn button_state(&self, toast: &str, button: ButtonHit) -> State {
+        if self.button_is(&self.pressed, toast, button) {
+            State::Pressed
+        } else if self.button_is(&self.hovered, toast, button) {
+            State::Hovered
+        } else {
+            State::Normal
+        }
+    }
+
     fn visible_cards_rect(&self) -> Rect {
         let mut union = Rect::ZERO;
         for index in self.visible_range() {
@@ -528,7 +625,12 @@ impl ToastQueue {
     }
 
     fn refresh_hit_rect(&mut self) {
-        self.rect = self.visible_cards_rect();
+        let visible = self.visible_cards_rect().intersect(self.area);
+        self.rect = if visible.is_empty() {
+            Rect::ZERO
+        } else {
+            visible
+        };
     }
 
     fn layout_visible(&mut self, metrics: &dyn TextMetrics) {
@@ -541,7 +643,9 @@ impl ToastQueue {
             return;
         }
         self.scale = safe_scale(metrics.scale());
-        let margin = MARGIN * self.scale;
+        let tokens = metrics.theme_tokens();
+        let margin = token_metric(tokens.spacing.lg) * self.scale;
+        let gap = token_metric(tokens.control.gap) * self.scale;
         let width = (CARD_W * self.scale).min((self.area.w - margin * 2.0).max(0.0));
         if width <= 0.0 {
             self.ensure_selection();
@@ -550,12 +654,20 @@ impl ToastQueue {
         let x = self.area.right() - margin - width;
         let mut bottom = self.area.bottom() - margin;
         for index in self.visible_range().rev() {
-            let layout = layout_card(&self.items[index], metrics, self.scale, x, bottom, width);
-            if layout.card.is_empty() {
+            let layout = layout_card(
+                &self.items[index],
+                metrics,
+                self.scale,
+                x,
+                bottom,
+                width,
+                self.typography.as_ref(),
+            );
+            if layout.card.is_empty() || layout.card.y < self.area.y + margin {
                 break;
             }
             self.layouts[index] = layout;
-            bottom = self.layouts[index].card.y - GAP * self.scale;
+            bottom = self.layouts[index].card.y - gap;
         }
         self.refresh_hit_rect();
         self.ensure_selection();
@@ -640,7 +752,7 @@ impl ToastQueue {
     }
 
     fn focused_button_rect(&self) -> Option<Rect> {
-        if !self.focused {
+        if !self.focused || !self.focus_visible {
             return None;
         }
         let index = self.selected_index()?;
@@ -648,7 +760,7 @@ impl ToastQueue {
         self.button_rect(index, button)
     }
 
-    fn default_selection(&self) -> Option<ToastSelection> {
+    fn default_selection(&self) -> Option<ToastButtonRef> {
         for index in self.visible_range().rev() {
             let Some(button) = self.first_visible_button(index) else {
                 continue;
@@ -656,7 +768,7 @@ impl ToastQueue {
             let Some(toast) = self.items.get(index) else {
                 continue;
             };
-            return Some(ToastSelection {
+            return Some(ToastButtonRef {
                 toast: toast.id.clone(),
                 button,
             });
@@ -678,7 +790,7 @@ impl ToastQueue {
                     return;
                 }
                 if let Some(button) = self.first_visible_button(index) {
-                    self.selection = Some(ToastSelection {
+                    self.selection = Some(ToastButtonRef {
                         toast: selection.toast,
                         button,
                     });
@@ -710,7 +822,7 @@ impl ToastQueue {
         let Some(toast) = self.items.get(index) else {
             return false;
         };
-        self.selection = Some(ToastSelection {
+        self.selection = Some(ToastButtonRef {
             toast: toast.id.clone(),
             button: next,
         });
@@ -734,7 +846,7 @@ impl ToastQueue {
                 let Some(toast) = self.items.get(next_index) else {
                     return false;
                 };
-                self.selection = Some(ToastSelection {
+                self.selection = Some(ToastButtonRef {
                     toast: toast.id.clone(),
                     button,
                 });
@@ -824,6 +936,14 @@ fn safe_scale(scale: f32) -> f32 {
     }
 }
 
+fn safe_radius(radius: f32) -> f32 {
+    if radius.is_finite() && radius > 0.0 {
+        radius
+    } else {
+        0.0
+    }
+}
+
 fn sanitize_rect(rect: Rect) -> Rect {
     if !rect.x.is_finite() || !rect.y.is_finite() || !rect.w.is_finite() || !rect.h.is_finite() {
         return Rect::ZERO;
@@ -838,25 +958,35 @@ fn layout_card(
     x: f32,
     bottom: f32,
     width: f32,
+    typography: Option<&TypographyStyle>,
 ) -> ToastLayout {
-    let pad = PAD * scale;
+    let tokens = metrics.theme_tokens();
+    let pad = token_metric(tokens.spacing.md) * scale;
     let close = CLOSE * scale;
     let bar = BAR * scale;
+    let text_gap = token_metric(tokens.control.padding_y) * scale;
+    let button_pad = token_metric(tokens.spacing.md) + token_metric(tokens.spacing.sm);
+    let button_min_h = token_metric(tokens.spacing.xl);
+    let button_extra_y = token_metric(tokens.control.padding_y) + token_metric(tokens.spacing.xs);
     let style = TextStyle::default();
     let close_space = if toast.manual_close {
-        close + 6.0 * scale
+        close + text_gap
     } else {
         0.0
     };
     let text_w = (width - pad * 2.0 - bar - close_space).max(1.0);
-    let lines: Vec<String> = wrap(&toast.message, text_w, |text| {
-        metrics.measure_text(text, &style).w
+    let lines: Vec<String> = wrap(&toast.message, text_w, |text| match typography {
+        Some(typography) => metrics.measure_text_styled(text, typography).w,
+        None => metrics.measure_text(text, &style).w,
     })
     .into_iter()
     .map(|line| line.text)
     .collect();
     let line_height = {
-        let h = metrics.line_height(&style);
+        let h = match typography {
+            Some(typography) => metrics.line_height_styled(typography),
+            None => metrics.line_height(&style),
+        };
         if h.is_finite() && h > 0.0 {
             h
         } else {
@@ -872,8 +1002,8 @@ fn layout_card(
     let button_h = toast
         .action
         .as_ref()
-        .map(|_| (line_height + 10.0 * scale).max(24.0 * scale));
-    let gap = if button_h.is_some() { 6.0 * scale } else { 0.0 };
+        .map(|_| (line_height + button_extra_y * scale).max(button_min_h * scale));
+    let gap = if button_h.is_some() { text_gap } else { 0.0 };
     let height = pad * 2.0 + text_h + gap + button_h.unwrap_or(0.0);
     let card = Rect::new(x, bottom - height, width, height);
     let dismiss = toast
@@ -881,7 +1011,11 @@ fn layout_card(
         .then(|| Rect::new(card.right() - pad - close, card.y + pad, close, close));
     let action = toast.action.as_ref().and_then(|action| {
         let h = button_h?;
-        let w = (metrics.measure_text(action.label(), &style).w + 20.0 * scale)
+        let label_w = match typography {
+            Some(typography) => metrics.measure_text_styled(action.label(), typography).w,
+            None => metrics.measure_text(action.label(), &style).w,
+        };
+        let w = (label_w + button_pad * scale)
             .min((width - pad * 2.0).max(1.0))
             .max(1.0);
         Some(Rect::new(card.x + pad + bar, card.bottom() - pad - h, w, h))
@@ -945,6 +1079,12 @@ impl Widget for ToastQueue {
         self.rect
     }
 
+    /// opt-in Typography 下的墨迹溢出（脏区外扩用）；未设置时保持默认 `None`。
+    fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        let typography = self.typography.as_ref()?;
+        Some(crate::style::typography_ink_overflow(metrics, typography))
+    }
+
     fn clip(&self) -> Option<Rect> {
         Some(self.rect)
     }
@@ -957,11 +1097,18 @@ impl Widget for ToastQueue {
         }
     }
 
+    fn pointer_capture_lost(&mut self) {
+        self.hovered = None;
+        self.pressed = None;
+    }
+
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         match event {
             UiEvent::Focus(focused) => {
-                let changed = self.focused != *focused;
+                let visible = *focused && ctx.is_focus_visible();
+                let changed = self.focused != *focused || self.focus_visible != visible;
                 self.focused = *focused;
+                self.focus_visible = visible;
                 if *focused {
                     self.ensure_selection();
                 } else {
@@ -972,6 +1119,26 @@ impl Widget for ToastQueue {
                 } else {
                     EventResult::Ignored
                 }
+            }
+            UiEvent::MouseMove { pos } => {
+                if self.update_hover(*pos) {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            UiEvent::MouseDown {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } => {
+                let Some(target) = self.button_target_at(*pos) else {
+                    return EventResult::Ignored;
+                };
+                self.hovered = Some(target.clone());
+                self.pressed = Some(target);
+                ctx.set_pointer_capture(self.id.clone());
+                EventResult::Redraw
             }
             UiEvent::Key { key, .. } => self.handle_key(ctx, *key),
             UiEvent::KeyRepeat { key, .. } => self.handle_key_repeat(ctx, *key),
@@ -987,16 +1154,38 @@ impl Widget for ToastQueue {
                 button: y901_ui::MouseButton::Left,
                 ..
             } => {
-                let Some((index, hit)) = self.hit_button(*pos) else {
+                let Some(pressed) = self.pressed.take() else {
                     return EventResult::Ignored;
+                };
+                let released_on = self.button_target_at(*pos);
+                self.hovered = released_on.clone();
+                ctx.release_pointer_capture();
+                ctx.stop_propagation();
+                if released_on.as_ref() != Some(&pressed) {
+                    return EventResult::Redraw;
+                }
+                let Some((index, hit)) = self.resolve_button_target(&pressed) else {
+                    return EventResult::Redraw;
                 };
                 let changed = match hit {
                     ButtonHit::Dismiss => self.emit_dismiss(ctx, index),
                     ButtonHit::Action => self.emit_action(ctx, index),
                 };
                 if changed {
-                    ctx.stop_propagation();
+                    self.ensure_selection();
                     EventResult::Relayout
+                } else {
+                    EventResult::Redraw
+                }
+            }
+            UiEvent::MouseLeave => {
+                let had_hover = self.hovered.take().is_some();
+                let had_press = self.pressed.take().is_some();
+                if had_press {
+                    ctx.release_pointer_capture();
+                }
+                if had_hover || had_press {
+                    EventResult::Redraw
                 } else {
                     EventResult::Ignored
                 }
@@ -1030,15 +1219,16 @@ impl Widget for ToastQueue {
             return;
         }
         let scale = safe_scale(self.scale);
-        let radius = 8.0 * scale;
-        let text_style = TextStyle::fg(ctx.theme().style(Role::TEXT, State::Normal).fg);
-        let muted_style = TextStyle::fg(ctx.theme().muted_text_color());
-        let button_bg = ctx.theme().style(Role::BUTTON, State::Normal).bg;
-        let button_fg = ctx.theme().style(Role::BUTTON, State::Normal).fg;
-        let button_style = TextStyle::fg(button_fg);
+        let tokens = *ctx.theme().tokens();
+        let card_radius = safe_radius(tokens.radius.lg) * scale;
+        let button_radius = safe_radius(tokens.radius.md) * scale;
+        let border_width = safe_radius(tokens.border.width) * scale;
+        let text_fg = ctx.theme().style(Role::TEXT, State::Normal).fg;
+        let muted_fg = ctx.theme().muted_text_color();
         let border = ctx.theme().divider_color();
         let panel_bg = ctx.theme().style(Role::PANEL, State::Hovered).bg;
         let focused_rect = self.focused_button_rect();
+        let typography = self.typography.clone();
 
         ctx.push_clip(self.rect);
         for index in self.visible_range() {
@@ -1053,44 +1243,97 @@ impl Widget for ToastQueue {
             }
             let accent = toast.kind.accent(ctx.theme());
             ctx.push_clip(layout.card);
-            ctx.fill_round_rect(layout.card, panel_bg, radius);
-            ctx.stroke_round_rect(layout.card, border, 1.0, radius);
+            ctx.fill_round_rect(layout.card, panel_bg, card_radius);
+            if border_width > 0.0 {
+                ctx.stroke_round_rect(layout.card, border, border_width, card_radius);
+            }
             ctx.fill_rect(
-                Rect::new(layout.card.x, layout.card.y, 3.0 * scale, layout.card.h),
+                Rect::new(layout.card.x, layout.card.y, BAR * scale, layout.card.h),
                 accent,
             );
+            let text_style = match typography.as_ref() {
+                Some(typography) => crate::style::typography_text_style(typography, text_fg),
+                None => TextStyle::fg(text_fg),
+            };
             let mut y = layout.text_y;
             for line in &layout.lines {
-                ctx.draw_text(Pos::new(layout.text_x, y), line, &text_style);
+                match typography.as_ref() {
+                    Some(typography) => {
+                        ctx.draw_text_styled(
+                            Pos::new(layout.text_x, y),
+                            line,
+                            &text_style,
+                            typography,
+                        );
+                    }
+                    None => {
+                        ctx.draw_text(Pos::new(layout.text_x, y), line, &text_style);
+                    }
+                }
                 y += layout.line_height;
             }
             if let (Some(action), Some(rect)) = (toast.action.as_ref(), layout.action) {
-                ctx.fill_round_rect(rect, button_bg, 5.0 * scale);
-                let label_w = ctx.measure_text(action.label(), &button_style).w;
-                let label_h = ctx.line_height(&button_style);
-                ctx.draw_text(
-                    Pos::new(
-                        rect.x + (rect.w - label_w) * 0.5,
-                        rect.y + (rect.h - label_h) * 0.5,
+                let state = self.button_state(&toast.id, ButtonHit::Action);
+                let (bg, fg) = {
+                    let style = ctx.theme().style(Role::BUTTON, state);
+                    (style.bg, style.fg)
+                };
+                ctx.fill_round_rect(rect, bg, button_radius);
+                let label_style = match typography.as_ref() {
+                    Some(typography) => crate::style::typography_text_style(typography, fg),
+                    None => TextStyle::fg(fg),
+                };
+                let (label_w, label_h) = match typography.as_ref() {
+                    Some(typography) => (
+                        ctx.measure_text_styled(action.label(), typography).w,
+                        ctx.line_height_styled(typography),
                     ),
-                    action.label(),
-                    &button_style,
+                    None => (
+                        ctx.measure_text(action.label(), &label_style).w,
+                        ctx.line_height(&label_style),
+                    ),
+                };
+                let label_origin = Pos::new(
+                    rect.x + (rect.w - label_w) * 0.5,
+                    rect.y + (rect.h - label_h) * 0.5,
                 );
+                match typography.as_ref() {
+                    Some(typography) => {
+                        ctx.draw_text_styled(
+                            label_origin,
+                            action.label(),
+                            &label_style,
+                            typography,
+                        );
+                    }
+                    None => {
+                        ctx.draw_text(label_origin, action.label(), &label_style);
+                    }
+                }
             }
             if let Some(rect) = layout.dismiss {
-                let close_w = ctx.measure_text("×", &muted_style).w;
-                let close_h = ctx.line_height(&muted_style);
+                let state = self.button_state(&toast.id, ButtonHit::Dismiss);
+                let (bg, fg) = {
+                    let style = ctx.theme().style(Role::BUTTON, state);
+                    (style.bg, style.fg)
+                };
+                if state != State::Normal {
+                    ctx.fill_round_rect(rect, bg, button_radius);
+                }
+                let close_style = TextStyle::fg(if state == State::Normal { muted_fg } else { fg });
+                let close_w = ctx.measure_text("×", &close_style).w;
+                let close_h = ctx.line_height(&close_style);
                 ctx.draw_text(
                     Pos::new(
                         rect.x + (rect.w - close_w) * 0.5,
                         rect.y + (rect.h - close_h) * 0.5,
                     ),
                     "×",
-                    &muted_style,
+                    &close_style,
                 );
             }
             if let Some(rect) = focused_rect {
-                crate::style::paint_focus_ring(ctx, rect, 5.0 * scale);
+                crate::style::paint_focus_ring(ctx, rect, button_radius);
             }
             ctx.pop_clip();
         }
@@ -1315,13 +1558,26 @@ mod tests {
         assert_eq!(queue.focused_button_rect(), selected_rect);
     }
 
-    fn rect_overlaps(a: Rect, b: Rect) -> bool {
-        a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+    struct FocusRecorder {
+        theme: y901_ui::Theme,
+        fills: Vec<(Rect, Color)>,
+        round_fills: Vec<(Rect, Color, f32)>,
+        round_strokes: Vec<(Rect, Color, f32, f32)>,
+        texts: Vec<(String, Color)>,
+        text_origins: Vec<(Pos, String)>,
     }
 
-    #[derive(Default)]
-    struct FocusRecorder {
-        fills: Vec<(Rect, Color)>,
+    impl Default for FocusRecorder {
+        fn default() -> Self {
+            Self {
+                theme: y901_ui::Theme::DARK,
+                fills: Vec::new(),
+                round_fills: Vec::new(),
+                round_strokes: Vec::new(),
+                texts: Vec::new(),
+                text_origins: Vec::new(),
+            }
+        }
     }
 
     impl TextMetrics for FocusRecorder {
@@ -1336,6 +1592,10 @@ mod tests {
         fn scale(&self) -> f32 {
             1.0
         }
+
+        fn theme_tokens(&self) -> y901_ui::theme::ThemeTokens {
+            *self.theme.tokens()
+        }
     }
 
     impl RenderCtx for FocusRecorder {
@@ -1347,18 +1607,66 @@ mod tests {
             self.fills.push((rect, color));
         }
 
+        fn fill_round_rect(&mut self, rect: Rect, color: Color, radius: f32) {
+            self.round_fills.push((rect, color, radius));
+        }
+
         fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
 
-        fn draw_text(&mut self, _origin: Pos, _text: &str, _style: &TextStyle) -> f32 {
-            0.0
+        fn stroke_round_rect(&mut self, rect: Rect, color: Color, width: f32, radius: f32) {
+            self.round_strokes.push((rect, color, width, radius));
+        }
+
+        fn draw_text(&mut self, origin: Pos, text: &str, style: &TextStyle) -> f32 {
+            self.text_origins.push((origin, text.to_string()));
+            self.texts.push((text.to_string(), style.fg));
+            text.chars().count() as f32 * 7.0
         }
 
         fn push_clip(&mut self, _rect: Rect) {}
 
         fn pop_clip(&mut self) {}
+
+        fn theme(&self) -> &y901_ui::Theme {
+            &self.theme
+        }
     }
 
     fn click(queue: &mut ToastQueue, pos: Pos) -> (EventResult, EventCtx) {
+        let mut ctx = EventCtx::new(None, Size::new(640.0, 480.0));
+        let _ = queue.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        let result = queue.event(
+            &mut ctx,
+            &UiEvent::MouseUp {
+                pos,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        (result, ctx)
+    }
+
+    fn mouse_down(queue: &mut ToastQueue, pos: Pos) -> (EventResult, EventCtx) {
+        let mut ctx = EventCtx::new(None, Size::new(640.0, 480.0));
+        let result = queue.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        (result, ctx)
+    }
+
+    fn mouse_up(queue: &mut ToastQueue, pos: Pos) -> (EventResult, EventCtx) {
         let mut ctx = EventCtx::new(None, Size::new(640.0, 480.0));
         let result = queue.event(
             &mut ctx,
@@ -1369,6 +1677,26 @@ mod tests {
             },
         );
         (result, ctx)
+    }
+
+    fn button_center(rect: Rect) -> Pos {
+        Pos::new(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
+    }
+
+    fn button_fill(recorder: &FocusRecorder, rect: Rect) -> Option<(Color, f32)> {
+        recorder
+            .round_fills
+            .iter()
+            .find(|(fill, _, _)| *fill == rect)
+            .map(|(_, color, radius)| (*color, *radius))
+    }
+
+    fn text_color(recorder: &FocusRecorder, text: &str) -> Option<Color> {
+        recorder
+            .texts
+            .iter()
+            .find(|(drawn, _)| drawn == text)
+            .map(|(_, color)| *color)
     }
 
     fn tick(queue: &mut ToastQueue) -> EventResult {
@@ -1487,6 +1815,383 @@ mod tests {
         assert_eq!(commands.len(), 1);
         let (name, _) = app_command(&commands[0]);
         assert_eq!(name, "underlay.click");
+    }
+
+    #[test]
+    fn orphan_mouse_up_and_non_left_buttons_do_not_activate() {
+        let mut queue = ToastQueue::new("toast");
+        queue.push(
+            Toast::new("a")
+                .message("hello")
+                .no_timeout()
+                .action_default("Retry"),
+        );
+        arrange(&mut queue);
+        let dismiss = queue.layouts[0].dismiss.expect("dismiss button");
+        let pos = button_center(dismiss);
+
+        let mut ctx = EventCtx::new(None, Size::new(640.0, 480.0));
+        assert_eq!(
+            queue.event(
+                &mut ctx,
+                &UiEvent::MouseUp {
+                    pos,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            queue.event(
+                &mut ctx,
+                &UiEvent::MouseDown {
+                    pos,
+                    button: MouseButton::Right,
+                    modifiers: Modifiers::default(),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            queue.event(
+                &mut ctx,
+                &UiEvent::MouseUp {
+                    pos,
+                    button: MouseButton::Right,
+                    modifiers: Modifiers::default(),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert!(ctx.pointer_capture.is_none());
+        assert!(ctx.commands.is_empty());
+        assert!(queue.pressed.is_none());
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn pointer_gesture_requires_same_button_and_drag_out_cancels() {
+        let mut queue = ToastQueue::new("toast");
+        queue.push(
+            Toast::new("a")
+                .message("hello")
+                .no_timeout()
+                .action_default("Retry"),
+        );
+        arrange(&mut queue);
+        let dismiss = queue.layouts[0].dismiss.expect("dismiss button");
+        let action = queue.layouts[0].action.expect("action button");
+
+        let (result, down_ctx) = mouse_down(&mut queue, button_center(dismiss));
+        assert_eq!(result, EventResult::Redraw);
+        assert!(matches!(
+            &down_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture(id)) if id == "toast"
+        ));
+        assert!(queue.button_is(&queue.pressed, "a", ButtonHit::Dismiss));
+        assert!(queue.button_is(&queue.hovered, "a", ButtonHit::Dismiss));
+
+        let mut move_ctx = EventCtx::new(None, Size::new(640.0, 480.0));
+        assert_eq!(
+            queue.event(
+                &mut move_ctx,
+                &UiEvent::MouseMove {
+                    pos: button_center(action)
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(queue.button_is(&queue.pressed, "a", ButtonHit::Dismiss));
+        assert!(queue.button_is(&queue.hovered, "a", ButtonHit::Action));
+
+        let (result, up_ctx) = mouse_up(&mut queue, button_center(action));
+        assert_eq!(result, EventResult::Redraw);
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+        assert!(up_ctx.stop_propagation);
+        assert!(up_ctx.commands.is_empty());
+        assert!(queue.pressed.is_none());
+        assert!(queue.button_is(&queue.hovered, "a", ButtonHit::Action));
+        assert_eq!(queue.len(), 1);
+
+        let (_, down_ctx) = mouse_down(&mut queue, button_center(dismiss));
+        assert!(matches!(
+            &down_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture(id)) if id == "toast"
+        ));
+        let (result, up_ctx) = mouse_up(&mut queue, Pos::new(10.0, 10.0));
+        assert_eq!(result, EventResult::Redraw);
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+        assert!(up_ctx.commands.is_empty());
+        assert!(queue.pressed.is_none());
+        assert!(queue.hovered.is_none());
+        assert_eq!(queue.len(), 1);
+
+        let (result, ctx) = click(&mut queue, button_center(dismiss));
+        assert_eq!(result, EventResult::Relayout);
+        assert_eq!(ctx.pointer_capture, Some(y901_ui::PointerCapture::Release));
+        assert!(queue.is_empty());
+        let (name, args) = app_command(&ctx.commands[0]);
+        assert_eq!(name, "toast.dismiss");
+        assert_eq!(args.get("toast").and_then(Json::as_str), Some("a"));
+    }
+
+    #[test]
+    fn mouse_leave_and_capture_loss_cancel_pending_activation() {
+        let mut queue = ToastQueue::new("toast");
+        queue.push(Toast::new("a").message("hello").no_timeout());
+        arrange(&mut queue);
+        let dismiss = queue.layouts[0].dismiss.expect("dismiss button");
+        let pos = button_center(dismiss);
+
+        let (_, down_ctx) = mouse_down(&mut queue, pos);
+        assert!(matches!(
+            down_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture(_))
+        ));
+        let mut leave_ctx = EventCtx::new(None, Size::new(640.0, 480.0));
+        assert_eq!(
+            queue.event(&mut leave_ctx, &UiEvent::MouseLeave),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            leave_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+        assert!(queue.hovered.is_none());
+        assert!(queue.pressed.is_none());
+
+        let (_, _) = mouse_down(&mut queue, pos);
+        queue.pointer_capture_lost();
+        assert!(queue.hovered.is_none());
+        assert!(queue.pressed.is_none());
+        let (result, ctx) = mouse_up(&mut queue, pos);
+        assert_eq!(result, EventResult::Ignored);
+        assert!(ctx.commands.is_empty());
+        assert_eq!(queue.len(), 1);
+
+        let mut tree = layered_tree();
+        let dismiss = tree
+            .node_as_mut::<ToastQueue>("toast")
+            .expect("toast queue")
+            .layouts[0]
+            .dismiss
+            .expect("dismiss button");
+        let pos = button_center(dismiss);
+        let _ = tree.dispatch(&UiEvent::MouseDown {
+            pos,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        });
+        assert!(
+            tree.notify_pointer_capture_lost(),
+            "Toast 按钮按下后必须持有真实树指针捕获"
+        );
+        let queue = tree
+            .node_as_mut::<ToastQueue>("toast")
+            .expect("toast queue");
+        assert!(queue.hovered.is_none());
+        assert!(queue.pressed.is_none());
+
+        let _ = tree.dispatch(&UiEvent::MouseUp {
+            pos,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        });
+        assert!(tree.drain_commands().is_empty());
+        assert_eq!(
+            tree.node_as_mut::<ToastQueue>("toast")
+                .expect("toast queue")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn hover_press_and_release_render_theme_button_states() {
+        let mut queue = ToastQueue::new("toast");
+        queue.push(
+            Toast::new("a")
+                .message("hello")
+                .no_timeout()
+                .action_default("Retry"),
+        );
+        arrange(&mut queue);
+        let dismiss = queue.layouts[0].dismiss.expect("dismiss button");
+        let action = queue.layouts[0].action.expect("action button");
+        let theme = y901_ui::Theme::DARK;
+        let normal = theme.style(Role::BUTTON, State::Normal);
+        let hovered = theme.style(Role::BUTTON, State::Hovered);
+        let pressed = theme.style(Role::BUTTON, State::Pressed);
+        let expected_radius = theme.tokens().radius.md;
+
+        let mut recorder = FocusRecorder::default();
+        queue.render(&mut recorder);
+        assert_eq!(
+            button_fill(&recorder, action),
+            Some((normal.bg, expected_radius))
+        );
+        assert!(button_fill(&recorder, dismiss).is_none());
+        assert_eq!(text_color(&recorder, "Retry"), Some(normal.fg));
+        assert_eq!(text_color(&recorder, "×"), Some(theme.muted_text_color()));
+
+        let mut move_ctx = EventCtx::new(None, Size::new(640.0, 480.0));
+        assert_eq!(
+            queue.event(
+                &mut move_ctx,
+                &UiEvent::MouseMove {
+                    pos: button_center(action)
+                }
+            ),
+            EventResult::Redraw
+        );
+        let mut recorder = FocusRecorder::default();
+        queue.render(&mut recorder);
+        assert_eq!(
+            button_fill(&recorder, action),
+            Some((hovered.bg, expected_radius))
+        );
+        assert_eq!(text_color(&recorder, "Retry"), Some(hovered.fg));
+
+        let (_, _) = mouse_down(&mut queue, button_center(action));
+        let mut recorder = FocusRecorder::default();
+        queue.render(&mut recorder);
+        assert_eq!(
+            button_fill(&recorder, action),
+            Some((pressed.bg, expected_radius))
+        );
+        assert_eq!(text_color(&recorder, "Retry"), Some(pressed.fg));
+
+        let _ = mouse_up(&mut queue, Pos::new(10.0, 10.0));
+        let mut recorder = FocusRecorder::default();
+        queue.render(&mut recorder);
+        assert_eq!(
+            button_fill(&recorder, action),
+            Some((normal.bg, expected_radius))
+        );
+        assert!(button_fill(&recorder, dismiss).is_none());
+
+        let mut move_ctx = EventCtx::new(None, Size::new(640.0, 480.0));
+        assert_eq!(
+            queue.event(
+                &mut move_ctx,
+                &UiEvent::MouseMove {
+                    pos: button_center(dismiss),
+                },
+            ),
+            EventResult::Redraw
+        );
+        let mut recorder = FocusRecorder::default();
+        queue.render(&mut recorder);
+        assert_eq!(
+            button_fill(&recorder, dismiss),
+            Some((hovered.bg, expected_radius))
+        );
+        assert_eq!(text_color(&recorder, "×"), Some(hovered.fg));
+
+        let (_, _) = mouse_down(&mut queue, button_center(dismiss));
+        let mut recorder = FocusRecorder::default();
+        queue.render(&mut recorder);
+        assert_eq!(
+            button_fill(&recorder, dismiss),
+            Some((pressed.bg, expected_radius))
+        );
+        assert_eq!(text_color(&recorder, "×"), Some(pressed.fg));
+    }
+
+    #[test]
+    fn toast_layout_and_render_consume_theme_tokens() {
+        let mut tokens = y901_ui::theme::ThemeTokens::DEFAULT;
+        tokens.control.gap = 7.0;
+        tokens.control.padding_y = 4.0;
+        tokens.spacing.xs = 3.0;
+        tokens.spacing.sm = 5.0;
+        tokens.spacing.md = 10.0;
+        tokens.spacing.lg = 20.0;
+        tokens.spacing.xl = 40.0;
+        tokens.radius.md = 6.0;
+        tokens.radius.lg = 12.0;
+        tokens.border.width = 2.0;
+        let theme = y901_ui::Theme::DARK.with_tokens(tokens);
+
+        let mut queue = ToastQueue::new("toast");
+        queue.push(
+            Toast::new("a")
+                .message("old")
+                .no_timeout()
+                .action_default("OldAction"),
+        );
+        queue.push(
+            Toast::new("b")
+                .message("hello")
+                .no_timeout()
+                .action_default("Retry"),
+        );
+        let metrics = FocusRecorder {
+            theme,
+            ..FocusRecorder::default()
+        };
+        let mut cache = LayoutCache::new();
+        let constraints = Constraints::loose(Size::new(640.0, 480.0));
+        queue.measure(&metrics, constraints, &mut cache);
+        queue.arrange(Rect::new(0.0, 0.0, 640.0, 480.0), &metrics, &mut cache);
+
+        let older = queue.layouts[0].card;
+        let newer = queue.layouts[1].card;
+        assert_eq!(newer, Rect::new(280.0, 382.0, 340.0, 78.0));
+        assert_eq!(older.right(), newer.right());
+        assert_eq!(older.w, 340.0);
+        assert_eq!(older.h, 78.0);
+        assert_eq!(older.bottom(), newer.y - tokens.control.gap);
+        assert_eq!(queue.layouts[1].text_x, 293.0);
+        assert_eq!(queue.layouts[1].text_y, 392.0);
+        assert_eq!(
+            queue.layouts[1].dismiss,
+            Some(Rect::new(586.0, 392.0, 24.0, 24.0))
+        );
+        assert_eq!(
+            queue.layouts[1].action,
+            Some(Rect::new(293.0, 410.0, 50.0, 40.0)),
+            "动作按钮必须消费 spacing.md/sm、control.padding_y、spacing.xs/xl"
+        );
+
+        let mut recorder = FocusRecorder {
+            theme,
+            ..FocusRecorder::default()
+        };
+        queue.render(&mut recorder);
+        let panel_bg = theme.style(Role::PANEL, State::Hovered).bg;
+        let button_bg = theme.style(Role::BUTTON, State::Normal).bg;
+        assert!(recorder.round_fills.iter().any(|(rect, color, radius)| {
+            *rect == newer && *color == panel_bg && *radius == tokens.radius.lg
+        }));
+        assert!(recorder.round_fills.iter().any(|(rect, color, radius)| {
+            *rect == Rect::new(293.0, 410.0, 50.0, 40.0)
+                && *color == button_bg
+                && *radius == tokens.radius.md
+        }));
+        assert!(recorder
+            .round_strokes
+            .iter()
+            .any(|(rect, _, width, radius)| {
+                *rect == newer
+                    && (*width - tokens.border.width).abs() < 0.001
+                    && *radius == tokens.radius.lg
+            }));
+        assert!(recorder
+            .text_origins
+            .iter()
+            .any(|(origin, text)| *origin == Pos::new(293.0, 392.0) && text == "hello"));
+        assert!(recorder
+            .text_origins
+            .iter()
+            .any(|(origin, text)| *origin == Pos::new(300.5, 423.0) && text == "Retry"));
     }
 
     #[test]
@@ -1837,13 +2542,206 @@ mod tests {
         tree.node_as_mut::<ToastQueue>("toast")
             .expect("toast queue")
             .render(&mut recorder);
-        let focus_color = y901_ui::Theme::DARK.tokens().focus_ring.color;
+        let tokens = y901_ui::Theme::DARK.tokens();
+        let ring = tokens.focus_ring;
+        let expected_ring = Rect::new(
+            target.x + ring.offset,
+            target.y + ring.offset,
+            target.w - ring.offset * 2.0,
+            target.h - ring.offset * 2.0,
+        );
         assert!(
             recorder
-                .fills
+                .round_strokes
                 .iter()
-                .any(|(rect, color)| { *color == focus_color && rect_overlaps(*rect, target) }),
+                .any(|(rect, color, width, radius)| {
+                    *color == ring.color
+                        && *rect == expected_ring
+                        && (*width - ring.width).abs() < 0.001
+                        && (*radius - (tokens.radius.md - ring.offset).max(0.0)).abs() < 0.001
+                }),
             "当前 active_descendant 的按钮应收到主题令牌色的可见焦点环"
         );
+    }
+
+    #[test]
+    fn focus_ring_requires_focus_visible_source() {
+        let mut queue = ToastQueue::new("toast");
+        queue.push(
+            Toast::new("a")
+                .message("hello")
+                .no_timeout()
+                .action_default("Retry"),
+        );
+        arrange(&mut queue);
+
+        let mut pointer_ctx = EventCtx::new(None, Size::new(640.0, 480.0));
+        pointer_ctx.focus_visible = false;
+        assert_eq!(
+            queue.event(&mut pointer_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert!(queue.focused);
+        assert!(!queue.focus_visible);
+        assert!(queue.focused_button_rect().is_none());
+        let ring = y901_ui::Theme::DARK.tokens().focus_ring;
+        let mut recorder = FocusRecorder::default();
+        queue.render(&mut recorder);
+        assert!(recorder
+            .round_strokes
+            .iter()
+            .all(|(_, color, _, _)| *color != ring.color));
+
+        let mut keyboard_ctx = EventCtx::new(None, Size::new(640.0, 480.0));
+        keyboard_ctx.focus_visible = true;
+        assert_eq!(
+            queue.event(&mut keyboard_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw,
+            "仅焦点可见性变化也必须重绘"
+        );
+        assert!(queue.focused);
+        assert!(queue.focus_visible);
+        assert!(queue.focused_button_rect().is_some());
+        let mut recorder = FocusRecorder::default();
+        queue.render(&mut recorder);
+        assert!(recorder.round_strokes.iter().any(|(_, color, width, _)| {
+            *color == ring.color && (*width - ring.width).abs() < 0.001
+        }));
+    }
+
+    #[test]
+    fn short_viewport_keeps_cards_and_hit_rects_inside_area() {
+        let mut queue = ToastQueue::new("toast");
+        queue.push(Toast::new("a").message("first").no_timeout());
+        queue.push(Toast::new("b").message("second").no_timeout());
+        let mut cache = LayoutCache::new();
+
+        let tiny = Rect::new(10.0, 20.0, 180.0, 36.0);
+        queue.measure(
+            &Metrics,
+            Constraints::loose(Size::new(tiny.w, tiny.h)),
+            &mut cache,
+        );
+        queue.arrange(tiny, &Metrics, &mut cache);
+        assert!(queue.layouts.iter().all(|layout| layout.card.is_empty()));
+        assert_eq!(queue.rect(), Rect::ZERO);
+        assert_eq!(queue.clip(), Some(Rect::ZERO));
+        assert_eq!(
+            queue.button_target_at(Pos::new(tiny.right() - 24.0, tiny.bottom() - 18.0)),
+            None
+        );
+
+        let larger = Rect::new(10.0, 20.0, 200.0, 80.0);
+        queue.measure(
+            &Metrics,
+            Constraints::loose(Size::new(larger.w, larger.h)),
+            &mut cache,
+        );
+        queue.arrange(larger, &Metrics, &mut cache);
+        assert!(
+            queue.layouts[0].card.is_empty(),
+            "older card must not overflow"
+        );
+        let card = queue.layouts[1].card;
+        assert!(!card.is_empty());
+        assert!(card.y >= larger.y);
+        assert!(card.bottom() <= larger.bottom());
+        assert_eq!(queue.rect(), card);
+        assert_eq!(queue.clip(), Some(card));
+        assert_eq!(
+            queue.button_target_at(Pos::new(larger.x + 2.0, larger.bottom() - 2.0)),
+            None,
+            "area outside the visible card must not accept button hits"
+        );
+    }
+
+    #[test]
+    fn typography_toast_queue_uses_styled_measure_and_render_hooks() {
+        use crate::typography_test_support::{probe_typography, StyledProbe, STYLED_HEIGHT};
+
+        let typography = probe_typography();
+        let mut queue = ToastQueue::new("styled.toast").typography(typography.clone());
+        queue.push(
+            Toast::new("t1")
+                .message("Hello")
+                .no_timeout()
+                .action("Undo", Command::app("undo", Json::obj())),
+        );
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = queue.measure(
+            &probe,
+            Constraints::loose(Size::new(640.0, 480.0)),
+            &mut cache,
+        );
+        assert_eq!(size, Size::new(640.0, 480.0));
+        assert_eq!(queue.ink_overflow(&probe), Some(6.0));
+        queue.arrange(Rect::new(0.0, 0.0, 640.0, 480.0), &probe, &mut cache);
+        assert!(probe.measure_styled_calls.get() > 0);
+
+        let tokens = y901_ui::theme::ThemeTokens::DEFAULT;
+        let card_w = CARD_W;
+        let card_x = 640.0 - tokens.spacing.lg - card_w;
+        let text_x = card_x + tokens.spacing.md + BAR;
+        let text_w =
+            (card_w - 2.0 * tokens.spacing.md - BAR - (CLOSE + tokens.control.padding_y)).max(1.0);
+        assert!(text_w > 0.0);
+
+        let mut render_probe = StyledProbe::default();
+        queue.render(&mut render_probe);
+        // `×` 关闭符号保持 legacy 绘制，其余文字走 styled 路径。
+        assert!(render_probe.legacy_draws.get() >= 1);
+        let calls = render_probe.styled_calls.borrow();
+        let texts: Vec<&str> = calls.iter().map(|call| call.text.as_str()).collect();
+        assert_eq!(texts, vec!["Hello", "Undo"]);
+        for call in calls.iter() {
+            assert_eq!(call.typography, typography);
+            assert_eq!(call.style.size, Some(18.0));
+            assert!(call.style.italic);
+            assert!(!call.style.bold);
+        }
+        assert!((calls[0].origin.x - text_x).abs() < 1e-4);
+        let pad = tokens.spacing.md;
+        let button_h =
+            (STYLED_HEIGHT + tokens.control.padding_y + tokens.spacing.xs).max(tokens.spacing.xl);
+        let card_h = pad * 2.0 + STYLED_HEIGHT + tokens.control.padding_y + button_h;
+        let card_y = 480.0 - tokens.spacing.lg - card_h;
+        assert!((calls[0].origin.y - (card_y + pad)).abs() < 1e-4);
+        let button_w = 4.0 * 7.0 + tokens.spacing.md + tokens.spacing.sm;
+        let button_x = text_x;
+        let button_y = 480.0 - tokens.spacing.lg - pad - button_h;
+        let expected_label_x = button_x + (button_w - 4.0 * 7.0) * 0.5;
+        let expected_label_y = button_y + (button_h - STYLED_HEIGHT) * 0.5;
+        assert!((calls[1].origin.x - expected_label_x).abs() < 1e-4);
+        assert!((calls[1].origin.y - expected_label_y).abs() < 1e-4);
+    }
+
+    #[test]
+    fn legacy_toast_queue_without_typography_never_uses_styled_hooks() {
+        use crate::typography_test_support::StyledProbe;
+
+        let mut queue = ToastQueue::new("legacy.toast");
+        queue.push(
+            Toast::new("t1")
+                .message("Hello")
+                .no_timeout()
+                .action("Undo", Command::app("undo", Json::obj())),
+        );
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        queue.measure(
+            &probe,
+            Constraints::loose(Size::new(640.0, 480.0)),
+            &mut cache,
+        );
+        assert_eq!(queue.ink_overflow(&probe), None);
+        assert_eq!(probe.measure_styled_calls.get(), 0);
+        assert_eq!(probe.line_height_styled_calls.get(), 0);
+        queue.arrange(Rect::new(0.0, 0.0, 640.0, 480.0), &probe, &mut cache);
+        assert_eq!(probe.measure_styled_calls.get(), 0);
+        let mut render_probe = StyledProbe::default();
+        queue.render(&mut render_probe);
+        assert!(render_probe.styled_calls.borrow().is_empty());
+        assert_eq!(render_probe.legacy_draws.get(), 3);
     }
 }

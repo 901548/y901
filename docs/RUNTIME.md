@@ -1,6 +1,6 @@
 # 运行时权威指南
 
-> 事实基线：workspace `0.15.0` 为**已发布**（crates.io `0.15.0`）；`y901::app` 为实验性声明式应用层 v1。本文与
+> 事实基线：crates.io 最新已发布版本为 `0.15.0`；当前工作树是未发布的 `0.16.0` 候选；`y901::app` 为实验性声明式应用层 v1。本文与
 > [design/runtime-architecture.md](design/runtime-architecture.md) 保持一致，并按
 > 当前 `y901-runtime` 与 `y901::app` 源码核对；两者冲突时以源码与平台状态文档
 > [PLATFORMS.md](PLATFORMS.md) 为准。本文不表示已完成真实设备验收。
@@ -44,11 +44,14 @@ Task          y901_runtime::task（TaskRuntime / TaskSpawner / JoinHandle）
   `clear_focus`、`set_theme`、`send`、`send_without_redraw`。
 - **`CxHandle`**：可跨线程投递消息；队列容量 4096，每帧 `Host::idle` 预算 1024，
   满时 drop-newest，`dropped()` 返回累计丢弃数。后台任务通过它回到 UI 线程修改状态。
-- **初始化约束**：`AppHost::new` 的初始化消息最多处理 64 轮，仍不清空会 panic；
-  树内重复节点 id 会触发断言失败。`on_close_request` 否决后 `AppHost` 会同步 pump
+- **初始化约束**：`AppHost::try_new` / `try_new_in_session` 通过 `AppError`
+  报告初始化消息超过 64 轮、重复节点 id、重复命令名或多个自定义命令回退；
+  `AppHost::new*` 保留兼容 panic 外壳。运行期重建失败保留旧树并通过
+  `AppHost::take_error()` 报告。`on_close_request` 否决后 `AppHost` 会同步 pump
   重建，使确认对话框可立即显示。
-- **错误入口**：`run_app*` 返回 `Result<(), String>`；`wasm32` 上 `run_app` 安装树与
-  rAF 后立即返回，其他多窗口入口直接返回单 canvas 错误。
+- **错误入口**：`run_app*` 返回 `Result<(), String>`；`run_app` 会把首帧前的
+  `AppError` 转成 `Err(String)`。`wasm32` 上 `run_app` 安装树与 rAF 后立即返回，
+  其他多窗口入口直接返回单 canvas 错误。
 
 ### 2.2 Session 层（`y901_runtime::session`）
 
@@ -56,10 +59,13 @@ Task          y901_runtime::task（TaskRuntime / TaskSpawner / JoinHandle）
 
 - **身份**：`WindowId` 为非零 `u64`，会话内单调分配且不复用；不是线程下标、`run_many`
   索引或平台句柄。
-- **请求**：`SessionHandle::open` / `close` / `focus` / `update_window` / `quit`。
-  `Ok(())` 通常表示请求已入队，平台结果通过 `SessionEvent` 异步观察。
+- **请求**：`SessionHandle::open` / `close` / `focus` / `set_window_state` /
+  `update_window` / `quit`。`Ok(())` 通常表示请求已入队，平台结果通过
+  `SessionEvent` 异步观察。`set_window_state` 只接受
+  `WindowState::{Normal, Minimized, Maximized}`；后端不支持时以
+  `WindowStateFailed` 异步报告，不伪造成功。
 - **事件**：`Ended`、`CloseVetoed`、`Opened`、`OpenFailed`、`Closed`、`CloseFailed`、
-  `FocusFailed`、`WindowUpdateFailed`。队列容量 256，满时丢最旧；`dropped_events()`
+  `FocusFailed`、`WindowStateFailed`、`WindowUpdateFailed`。队列容量 256，满时丢最旧；`dropped_events()`
   暴露累计丢弃数，建议只由单一协调点 `drain_events()`。
 - **更新一致性**：`update_window` 同步校验“已确认状态 + pending 投影”；平台失败时
   丢弃对应 pending 更新，使投影回退到最近 confirmed 快照，但不会自动回滚平台已部分
@@ -141,9 +147,10 @@ Task          y901_runtime::task（TaskRuntime / TaskSpawner / JoinHandle）
 3. `drain_commands_to_host`（最多 8 轮）→ `Host::idle`；
 4. `tree.tick_animations(dt)` → 再 `drain_commands_to_host`；
 5. 处理强制关闭、`SessionEnd`、`take_exit_request` 与 `on_close_request`；
-6. 如需要，`window.relayout(tree)`；
-7. `Host::take_theme_request` → `window.set_theme`；成功则 `tree.invalidate_all()`，
-   失败仅记录日志；
+6. `Host::take_theme_request` / `take_system_theme_update` → `window.set_theme`；
+   成功则 `tree.invalidate_all()`、标记本帧需要重排，失败仅记录日志；
+7. 如需要（含刚切换主题），`window.relayout(tree)`——布局缓存身份包含
+   `ThemeTokens`，因此切题后的控件几何会在同一帧更新；
 8. `window.after_frame`；
 9. `window.render`；
 10. `window.after_present`；
@@ -185,21 +192,23 @@ Task          y901_runtime::task（TaskRuntime / TaskSpawner / JoinHandle）
 ### 4.4 窗口几何与状态事件
 
 `RawEvent::Window` 不经过 `translate`，也不进入 `UiTree` 的命中/捕获/冒泡链；它直接交给
-`Host::on_window_event`（`App` 层对应 `App::on_window_event`）。三种事件：
+`Host::on_window_event`（`App` 层对应 `App::on_window_event`）。四种事件：
 
 - `WindowEvent::Moved { x, y }`：**客户区**左上角，屏幕坐标、物理像素；
 - `WindowEvent::StateChanged(WindowState::{Normal, Minimized, Maximized})`：只描述
   操作系统窗口状态，不是控件可见性；
+- `WindowEvent::DisplayChanged`：显示器拓扑/分辨率/工作区可能变化，不携带快照；
+  后端不保证一次物理变化只产生一条事件，应用应去抖并在下一次布局时自行查询；
 - `WindowEvent::ScaleChanged(scale)`：`1.0` = 96 DPI。只有字体引擎与软后端都已按新
   scale 生效后才上报；重建失败时不上报（不谎报）。
 
 平台来源与去重：
 
-| 平台 | Moved | StateChanged | ScaleChanged |
-|---|---|---|---|
-| Win32 | `WM_MOVE`（坐标去重） | `WM_SIZE` 的 `SIZE_*`（状态去重） | `WM_DPICHANGED` 消费成功 |
-| X11 | 帧边界 `TranslateCoordinates` | `WM_STATE` + `_NET_WM_STATE`（`PropertyNotify`/映射变化触发复查） | 缩放提交成功 |
-| Web | 不伪造（浏览器不提供窗口坐标） | 不伪造 | `devicePixelRatio` 变化且引擎重建成功 |
+| 平台 | Moved | StateChanged | DisplayChanged | ScaleChanged |
+|---|---|---|---|---|
+| Win32 | `WM_MOVE`（坐标去重） | `WM_SIZE` 的 `SIZE_*`（状态去重） | `WM_DISPLAYCHANGE`（触发整窗重绘） | `WM_DPICHANGED` 消费成功 |
+| X11 | 帧边界 `TranslateCoordinates` | `WM_STATE` + `_NET_WM_STATE`（`PropertyNotify`/映射变化触发复查） | 不伪造（RandR 变化当前不投影） | 缩放提交成功 |
+| Web | 不伪造（浏览器不提供窗口坐标） | 不伪造 | 不伪造 | `devicePixelRatio` 变化且引擎重建成功 |
 
 注意 X11 没有“窗口被最小化”的专用事件；`WM_STATE = IconicState` 才是权威信号，
 `UnmapNotify` 只触发一次帧边界复查，不直接推断状态。重复的同一坐标/同一状态会被
@@ -216,14 +225,14 @@ Task          y901_runtime::task（TaskRuntime / TaskSpawner / JoinHandle）
 
 | 请求 | 当前消费路径 | 说明 |
 |---|---|---|
-| 主题 | runtime 每帧消费 `Host::take_theme_request` 并调用 `window.set_theme` | 平台通用；成功全树失效，失败只记日志 |
+| 主题 | runtime 每帧消费 `Host::take_theme_request` 并调用 `window.set_theme` | 平台通用；成功全树失效并在同帧布局前重排，失败只记日志 |
 | 系统主题跟随 | runtime 每帧调用 `WindowBackend::take_system_theme_update`（默认 `None`） | 仅 `Options::theme_mode(ThemeMode::System)` 窗口；与应用显式请求同帧时应用优先 |
-| 字体 | 启动期 `Options::font` 通用；运行期 `Host::take_font_request` 当前仅 Win32 `after_frame` 消费 | X11 `set_font` 不支持；Web 无对应运行期消费路径 |
+| 字体 | 启动期 `Options::font` 通用；运行期 `Host::take_font_request` 由 Win32 与 X11 `after_frame` 消费 | X11 真机运行仍为 **NOT VERIFIED**；Web 无对应运行期消费路径 |
 | 快照 | `Host::take_snapshot_request` / `on_snapshot` 契约存在；当前主要 Win32 路径消费与回传 | 不能当作所有后端统一的现成能力 |
 
 `system_theme()` 探测仍是快照（Win32 注册表/高对比度、X11 环境变量与 XSettings
 主题名、Web 媒体查询）。显式选择 `Options::theme_mode(ThemeMode::System)` 后，
-后端才监听/轮询平台信号；成功应用时 runtime 全树失效并调用
+后端才监听/轮询平台信号；成功应用时 runtime 全树失效、同帧重排并调用
 `Host::on_system_theme_changed`。`Cx::set_theme` 只写一次性请求，不触发重建或
 唤醒；没有 `Cx::set_font` API。
 
@@ -246,8 +255,9 @@ Task          y901_runtime::task（TaskRuntime / TaskSpawner / JoinHandle）
   （**NOT VERIFIED**）；默认 Linux 路径仍是 X11/XWayland。原生 Wayland 是 opt-in
   实验性后端，已接入私有 XKB keymap/dead-key Compose 与 German Weston 冒烟，
   但完整 IME、非 Latin 布局、真实桌面多布局切换与 UTF-8 文本剪贴板之外的平台服务
-  仍有明确缺口；客户端指针光标已实现 Xcursor 主题与六种内置形状，但真实桌面主题
-  视觉、高 DPI/fractional 渲染与 `wp_cursor_shape_v1` 未验证。
+  仍有明确缺口；指针光标已接入机会式 `wp_cursor_shape_v1`，协议缺失时回退客户端
+  Xcursor 主题与六种内置形状，但支持该协议的真实 compositor 路径、真实桌面主题
+  视觉与高 DPI/fractional 渲染未验证。
 - Web 当前浏览器、IME、WebGL2 上下文丢失恢复与读屏器本轮未验证
   （**NOT VERIFIED**）。
 - macOS 后端未实现；`system_theme()` 为快照，实时跟随是
@@ -255,7 +265,7 @@ Task          y901_runtime::task（TaskRuntime / TaskSpawner / JoinHandle）
   原生 AccessKit 已映射文本 selection/caret，Web 只读 ARIA 镜像不复制选区；
   Win32 文件对话框与 WinRT Toast 通知已有自动化配置测试，但真实交互/显示
   （Toast 需注册 AUMID）仍为手工验收项。
-- 历史 `v0.14.0` 的设备、读屏器或手工验收证据不能冒充当前 `0.15.0` 候选版本的
+- 历史 `v0.14.0` 的设备、读屏器或手工验收证据不能冒充当前 `0.16.0` 候选版本的
   验收结果。
 
 相关文档：[design/runtime-architecture.md](design/runtime-architecture.md)、

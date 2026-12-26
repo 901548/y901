@@ -3,15 +3,23 @@
 //! **实验性**原生 Wayland 后端。当前实现目标是：
 //!
 //! - `xdg-shell` 顶层窗口生命周期；
+//! - 基础原生 `xdg_popup` 弹层：`xdg_positioner` / `xdg_popup` 创建、
+//!   configure 校验与 ack、`wl_shm` 上屏、`popup_done` 关闭、多弹层按栈顺序
+//!   管理与失败闭合回退到窗口内 Overlay；不调用 `xdg_popup.grab`，外部点击/
+//!   键盘焦点转移的自动 dismiss 与真实桌面多弹层交互尚未验收；
 //! - `wl_shm` CPU 软件上屏（与 `SoftBackend` 同一份像素）；
-//! - `wl_seat` 指针/键盘输入、私有 XKB keymap/keysym/Compose dead-key 翻译与
-//!   `wl_pointer.set_cursor` 光标主题/内置形状；
+//! - `wl_seat` 指针/键盘/触摸输入、私有 XKB keymap/keysym/Compose dead-key
+//!   翻译，以及机会式 `wp_cursor_shape_v1` 枚举光标（不可用时回退
+//!   `wl_pointer.set_cursor` 的 Xcursor 主题/内置形状）；
 //! - `wp_viewporter` / `wp_fractional_scale_v1` 能力探测，以及
 //!   `wp_presentation` 呈现反馈诊断（clock id、presented/discarded 计数、
 //!   刷新周期与提交到呈现延迟；不参与帧调度）；
 //! - `zwp_text_input_v3` 机会式接入（compositor 提供时）；
 //! - `wl_data_device` UTF-8 文本剪贴板（路由到当前获得键盘焦点的窗口）与接收端
-//!   文件拖放。
+//!   文件拖放；
+//! - 可选 feature `a11y` 的实验性主窗口 AT-SPI 桥（surface-local 物理像素
+//!   bounds、`wl_keyboard` 焦点、基于最近 `NodeIdMap` 的动作回派；AT-SPI 没有
+//!   `xdg_popup` 独立根，真实 GNOME/KDE/Orca 验收尚未完成）。
 //!
 //! 它不是 X11 后端的替代品：默认平台选择仍是 X11，原生 Wayland 只能通过
 //! `Y901_BACKEND=wayland`（或 `y901` 的 `wayland` feature 自动探测）显式启用。
@@ -24,6 +32,8 @@
 #![cfg(target_os = "linux")]
 #![deny(missing_docs)]
 
+#[cfg(feature = "a11y")]
+mod a11y;
 mod clipboard;
 mod compose;
 mod cursor;

@@ -1,0 +1,129 @@
+name: Platform Smoke
+
+on:
+  schedule:
+    # Weekly opt-in platform automation. Hardware, IME and human screen-reader
+    # acceptance remain manual and must not be inferred from this workflow.
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: platform-smoke-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-uia:
+    name: Windows / real HWND UIA
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust 1.92
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.92.0"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: windows-platform-smoke-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: windows-platform-smoke-cargo-
+      - name: Run real UIA smoke
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $target = Join-Path $env:RUNNER_TEMP 'y901-platform-smoke-uia'
+          pwsh -NoProfile -File scripts/uia-smoke.ps1 -TargetDir $target
+
+  linux-atspi:
+    name: Linux / Xvfb AT-SPI
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust 1.92
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.92.0"
+      - name: Install AT-SPI runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            at-spi2-core dbus dbus-x11 python3-dbus xvfb
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: linux-platform-smoke-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: linux-platform-smoke-cargo-
+      - name: Run private-bus AT-SPI smoke
+        run: |
+          bash scripts/atspi-smoke.sh \
+            --target-dir "$RUNNER_TEMP/y901-platform-smoke-atspi"
+
+  web-browser:
+    name: Web / headless browser and AXTree
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust 1.92
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.92.0"
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: web-platform-smoke-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: web-platform-smoke-cargo-
+      - name: Cache wasm-bindgen CLI
+        id: wasm-bindgen-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: >-
+            wasm-bindgen-cli-0.2.129
+      - name: Install wasm-bindgen CLI 0.2.129
+        if: steps.wasm-bindgen-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked wasm-bindgen-cli --version 0.2.129
+      - name: Verify browser is available
+        run: |
+          for browser in google-chrome google-chrome-stable chromium chromium-browser; do
+            if command -v "$browser" >/dev/null 2>&1; then
+              "$browser" --version
+              exit 0
+            fi
+          done
+          echo "No Chrome/Chromium executable is installed on the runner" >&2
+          exit 1
+      - name: Build plain A11y bundle and verify optional probes
+        run: |
+          pwsh -NoProfile -File scripts/web-build.ps1 \
+            -Profile dev -A11y -Online
+          node scripts/web-smoke.mjs --page a11y-form
+      - name: Build dev browser bundles
+        run: |
+          pwsh -NoProfile -File scripts/web-build.ps1 \
+            -Profile dev -DevTools -A11y -WebGl -Online
+      - name: Run Canvas 2D, WebGL2, ARIA AXTree and browser interaction smoke
+        run: |
+          node scripts/web-smoke.mjs --interaction
+          node scripts/web-smoke.mjs \
+            --pkg-dir www/pkg-webgl --expect-backend webgl2 --interaction
+          node scripts/web-smoke.mjs \
+            --page a11y-form --interaction \
+            --dump-ax target/web-smoke/a11y-ax.json

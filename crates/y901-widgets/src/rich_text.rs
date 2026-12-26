@@ -8,10 +8,30 @@
 //!   限制在最后一块。
 
 use unicode_bidi::BidiInfo;
+use y901_ui::theme::ThemeTokens;
 use y901_ui::{
-    Color, Constraints, EventCtx, EventResult, Pos, Rect, RenderCtx, Role, Semantics, Size,
-    TextCaret, TextDirection, TextMetrics, TextStyle, UiEvent, Widget,
+    Color, Constraints, EventCtx, EventResult, FontGeneration, Pos, Rect, RenderCtx, Role,
+    Semantics, Size, TextCaret, TextDirection, TextMetrics, TextStyle, TypographyStyle, UiEvent,
+    Widget,
 };
+
+fn normalized_scale(metrics: &dyn TextMetrics) -> f32 {
+    let scale = metrics.scale();
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+fn token_padding(metrics: &dyn TextMetrics) -> f32 {
+    let value = metrics.theme_tokens().control.padding_y;
+    if value.is_finite() {
+        value.max(0.0) * normalized_scale(metrics)
+    } else {
+        0.0
+    }
+}
 
 /// 行内样式（缺省 = 继承主题正文色、常规字重）。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -69,6 +89,27 @@ impl InlineStyle {
         // **字号要传下去**：否则行高算了大字号、绘制却用默认字号，字会溢出行高。
         s.size = self.size;
         s
+    }
+
+    /// 派生到 opt-in Typography 样式：行内加粗/斜体/字号覆盖基础轴，
+    /// 未显式覆盖的部分继承基础样式（包括字族、fallback 与 language）。
+    fn to_typography(self, base: &TypographyStyle) -> TypographyStyle {
+        let mut style = base.clone();
+        if self.bold && style.weight().get() < y901_ui::FontWeight::BOLD.get() {
+            style = style.with_weight(y901_ui::FontWeight::BOLD);
+        }
+        if self.italic
+            && !matches!(
+                style.style(),
+                y901_ui::FontStyle::Italic | y901_ui::FontStyle::Oblique
+            )
+        {
+            style = style.with_style(y901_ui::FontStyle::Italic);
+        }
+        if let Some(px) = self.size {
+            style = style.with_size(px);
+        }
+        style
     }
 }
 
@@ -149,6 +190,8 @@ struct ParagraphLayout {
     lines: Vec<WrappedLine>,
     /// 每行行高（与 `lines` 等长）。
     heights: Vec<f32>,
+    /// opt-in Typography 下的逐行首基线；legacy 路径为空。
+    baselines: Vec<f32>,
     /// 所有行高之和。
     height: f32,
 }
@@ -180,6 +223,12 @@ pub struct StyledText {
     layout: Vec<BlockLayout>,
     /// `layout` 对应的外层宽度；`None` = 缓存还没建立或已失效。
     layout_width: Option<f32>,
+    /// `layout` 对应的内边距令牌值；令牌变化后必须重建折行缓存。
+    layout_pad: Option<f32>,
+    /// `layout` 对应的 DPI 缩放；窗口仅缩放而不重新 measure 时也必须重建。
+    layout_scale: Option<f32>,
+    /// `layout` 对应的字体 generation；换字体后旧折行宽度不可复用。
+    layout_generation: Option<FontGeneration>,
     /// `layout` 对应的内容版本；内容变化后禁止继续消费旧折行结果。
     layout_content_version: u64,
     content_h: f32,
@@ -187,6 +236,8 @@ pub struct StyledText {
     pad: f32,
     code_bg: Option<Color>,
     code_pad: f32,
+    /// 可选的完整 Typography 样式；`None` 保持旧 `TextStyle` 路径。
+    typography: Option<TypographyStyle>,
     /// 最后一个代码块是否以尚未完成 CRLF 的孤立 `\r` 结尾。
     ///
     /// `paragraph_ranges` 已经把该 CR 变成一次换行（因此 `lines` 末尾有空行）；
@@ -206,14 +257,34 @@ impl StyledText {
             item: y901_ui::FlexItem::default(),
             layout: Vec::new(),
             layout_width: None,
+            layout_pad: None,
+            layout_scale: None,
+            layout_generation: None,
             layout_content_version: 0,
             content_h: 0.0,
             version: 0,
-            pad: 6.0,
+            pad: ThemeTokens::DEFAULT.control.padding_y,
             code_bg: None,
-            code_pad: 6.0,
+            code_pad: ThemeTokens::DEFAULT.control.padding_y,
+            typography: None,
             code_pending_cr: false,
         }
+    }
+
+    /// 设置完整 Typography 样式。
+    ///
+    /// 字体族、字重、字形、字号、fallback、language 与行高策略以此为准；
+    /// 段内 `InlineStyle` 的加粗/斜体/字号只在显式设置时覆盖对应轴，颜色仍由
+    /// 行内/主题决定。未调用本方法时保持旧 `TextStyle` 路径不变。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
+        self.layout.clear();
+        self.layout_width = None;
+        self.layout_pad = None;
+        self.layout_scale = None;
+        self.layout_generation = None;
+        self.version += 1;
+        self
     }
 
     /// 设置代码块背景色（`None` = 用主题 panel 色）。
@@ -274,6 +345,9 @@ impl StyledText {
         self.code_pending_cr = false;
         self.layout.clear();
         self.layout_width = None;
+        self.layout_pad = None;
+        self.layout_scale = None;
+        self.layout_generation = None;
         self.version += 1;
     }
 
@@ -288,6 +362,9 @@ impl StyledText {
         self.code_pending_cr = false;
         self.layout.clear();
         self.layout_width = None;
+        self.layout_pad = None;
+        self.layout_scale = None;
+        self.layout_generation = None;
         self.content_h = 0.0;
         self.version += 1;
     }
@@ -358,19 +435,33 @@ impl StyledText {
 
     /// 只重测最后一块；layout 未建立时返回 false，调用方退回全量 measure。
     pub fn measure_last(&mut self, metrics: &dyn TextMetrics, c: Constraints) -> bool {
+        let pad = token_padding(metrics);
+        let scale = normalized_scale(metrics);
+        let generation = metrics.font_generation();
         if self.layout.len() != self.blocks.len()
             || self.blocks.is_empty()
             || self.layout_width != Some(c.max.w)
+            || self.layout_pad != Some(pad)
+            || self.layout_scale != Some(scale)
+            || self.layout_generation != Some(generation)
         {
             return false;
         }
-        let line_h = metrics.line_height(&TextStyle::default());
+        self.pad = pad;
+        self.code_pad = pad;
+        let line_h = Self::base_line_height(metrics, self.typography.as_ref());
         let wrap_width = self.wrap_width(c.max.w);
         let index = self.blocks.len() - 1;
         let y = self.layout[index].y;
         let block = match &self.blocks[index] {
             Block::Paragraph(spans) => {
-                let paragraph = Self::layout_paragraph(metrics, spans, wrap_width, line_h);
+                let paragraph = Self::layout_paragraph(
+                    metrics,
+                    spans,
+                    wrap_width,
+                    line_h,
+                    self.typography.as_ref(),
+                );
                 BlockLayout {
                     y,
                     h: paragraph.height,
@@ -386,8 +477,23 @@ impl StyledText {
         let h = block.h;
         self.layout[index] = block;
         self.content_h = y + h + self.pad;
+        self.layout_pad = Some(pad);
+        self.layout_scale = Some(scale);
+        self.layout_generation = Some(generation);
         self.layout_content_version = self.version;
         true
+    }
+
+    fn base_line_height(metrics: &dyn TextMetrics, typography: Option<&TypographyStyle>) -> f32 {
+        let height = match typography {
+            Some(typography) => metrics.line_height_styled(typography),
+            None => metrics.line_height(&TextStyle::default()),
+        };
+        if height.is_finite() {
+            height.max(0.0)
+        } else {
+            0.0
+        }
     }
 
     /// 可用折行宽度：控件宽度减去左右 pad；非有限宽度视为不折行。
@@ -405,15 +511,25 @@ impl StyledText {
     /// `measure`、`height_for_width` 与 `render` 的宽度兜底必须共用这里，
     /// 避免先生成一份布局、绘制时又按另一个宽度临时重排造成 caret/高度分叉。
     fn relayout(&mut self, metrics: &dyn TextMetrics, width: f32) -> f32 {
-        let line_h = metrics.line_height(&TextStyle::default());
+        let pad = token_padding(metrics);
+        self.pad = pad;
+        self.code_pad = pad;
+        self.layout_pad = Some(pad);
+        let line_h = Self::base_line_height(metrics, self.typography.as_ref());
         let wrap_width = self.wrap_width(width);
-        self.ink_margin = Self::max_span_margin(metrics, &self.blocks);
+        self.ink_margin = Self::max_span_margin(metrics, &self.blocks, self.typography.as_ref());
         self.layout.clear();
         let mut y = self.pad;
         for block in &self.blocks {
             let block_layout = match block {
                 Block::Paragraph(spans) => {
-                    let paragraph = Self::layout_paragraph(metrics, spans, wrap_width, line_h);
+                    let paragraph = Self::layout_paragraph(
+                        metrics,
+                        spans,
+                        wrap_width,
+                        line_h,
+                        self.typography.as_ref(),
+                    );
                     BlockLayout {
                         y,
                         h: paragraph.height,
@@ -431,6 +547,8 @@ impl StyledText {
         }
         self.content_h = y + self.pad;
         self.layout_width = Some(width);
+        self.layout_scale = Some(normalized_scale(metrics));
+        self.layout_generation = Some(metrics.font_generation());
         self.layout_content_version = self.version;
         self.content_h
     }
@@ -443,17 +561,62 @@ impl StyledText {
         metrics: &dyn TextMetrics,
         lines: &[WrappedLine],
         base: f32,
+        typography: Option<&TypographyStyle>,
     ) -> Vec<f32> {
         lines
             .iter()
             .map(|line| {
                 let mut h = base;
-                for run in &line.runs {
-                    if let Some(px) = run.style.size {
-                        h = h.max(metrics.line_height(&TextStyle::default().size(px)));
+                if let Some(base_style) = typography {
+                    for run in &line.runs {
+                        let styled = run.style.to_typography(base_style);
+                        let line_h = metrics.line_height_styled(&styled);
+                        if line_h.is_finite() {
+                            h = h.max(line_h.max(0.0));
+                        }
+                    }
+                } else {
+                    for run in &line.runs {
+                        if let Some(px) = run.style.size {
+                            let line_h = metrics.line_height(&TextStyle::default().size(px));
+                            if line_h.is_finite() {
+                                h = h.max(line_h.max(0.0));
+                            }
+                        }
                     }
                 }
                 h
+            })
+            .collect()
+    }
+
+    fn compute_line_baselines(
+        metrics: &dyn TextMetrics,
+        lines: &[WrappedLine],
+        typography: Option<&TypographyStyle>,
+    ) -> Vec<f32> {
+        let Some(base) = typography else {
+            return Vec::new();
+        };
+        lines
+            .iter()
+            .map(|line| {
+                let mut baseline = 0.0_f32;
+                if line.runs.is_empty() {
+                    let value = metrics.baseline_offset_styled(base);
+                    if value.is_finite() {
+                        baseline = value.max(0.0);
+                    }
+                } else {
+                    for run in &line.runs {
+                        let styled = run.style.to_typography(base);
+                        let value = metrics.baseline_offset_styled(&styled);
+                        if value.is_finite() {
+                            baseline = baseline.max(value.max(0.0));
+                        }
+                    }
+                }
+                baseline
             })
             .collect()
     }
@@ -464,9 +627,11 @@ impl StyledText {
         spans: &[Span],
         max_width: f32,
         base_line_h: f32,
+        typography: Option<&TypographyStyle>,
     ) -> ParagraphLayout {
-        let (text, lines) = wrap_paragraph(metrics, spans, max_width);
-        let heights = Self::compute_line_heights(metrics, &lines, base_line_h);
+        let (text, lines) = wrap_paragraph(metrics, spans, max_width, typography);
+        let heights = Self::compute_line_heights(metrics, &lines, base_line_h, typography);
+        let baselines = Self::compute_line_baselines(metrics, &lines, typography);
         let height = if heights.is_empty() {
             base_line_h
         } else {
@@ -476,24 +641,39 @@ impl StyledText {
             text,
             lines,
             heights,
+            baselines,
             height,
         }
     }
 
     /// 所有段落 span 里最大的墨迹边距（代码块按默认 16px 口径，含在初值内）。
-    fn max_span_margin(metrics: &dyn TextMetrics, blocks: &[Block]) -> f32 {
-        let mut worst = y901_ui::ink_margin_for(metrics, &TextStyle::default());
+    fn max_span_margin(
+        metrics: &dyn TextMetrics,
+        blocks: &[Block],
+        typography: Option<&TypographyStyle>,
+    ) -> f32 {
+        let mut worst = match typography {
+            Some(base) => crate::style::typography_ink_overflow(metrics, base),
+            None => y901_ui::ink_margin_for(metrics, &TextStyle::default()),
+        };
         for block in blocks {
             let spans: &[Span] = match block {
                 Block::Paragraph(spans) => spans,
                 Block::Code { .. } => continue,
             };
-            for span in spans {
-                let Some(px) = span.style.size else { continue };
-                worst = worst.max(y901_ui::ink_margin_for(
-                    metrics,
-                    &TextStyle::default().size(px),
-                ));
+            if let Some(base) = typography {
+                for span in spans {
+                    let styled = span.style.to_typography(base);
+                    worst = worst.max(crate::style::typography_ink_overflow(metrics, &styled));
+                }
+            } else {
+                for span in spans {
+                    let Some(px) = span.style.size else { continue };
+                    worst = worst.max(y901_ui::ink_margin_for(
+                        metrics,
+                        &TextStyle::default().size(px),
+                    ));
+                }
             }
         }
         worst
@@ -586,13 +766,56 @@ fn measure_run(
     metrics: &dyn TextMetrics,
     text: &str,
     style: &TextStyle,
+    typography: Option<&TypographyStyle>,
     direction: TextDirection,
 ) -> f32 {
-    let width = metrics
-        .shaped_line_directional(text, style, direction)
-        .map(|line| line.width)
-        .filter(|width| width.is_finite())
-        .unwrap_or_else(|| metrics.measure_text(text, style).w);
+    if let Some(typography) = typography {
+        if let Some(line) = metrics.shaped_line_directional_styled(text, typography, direction) {
+            if line.width.is_finite() {
+                return line.width.max(0.0);
+            }
+            if metrics.shaping_fail_closed() {
+                return 0.0;
+            }
+        }
+        if metrics.shaping_fail_closed() {
+            if direction == TextDirection::Auto {
+                if let Some(line) =
+                    metrics.shaped_line_full_directional_styled(text, typography, direction)
+                {
+                    if line.width.is_finite() {
+                        return line.width.max(0.0);
+                    }
+                }
+            }
+            return 0.0;
+        }
+        let width = metrics.measure_text_styled(text, typography).w;
+        return if width.is_finite() {
+            width.max(0.0)
+        } else {
+            0.0
+        };
+    }
+    if let Some(line) = metrics.shaped_line_directional(text, style, direction) {
+        if line.width.is_finite() {
+            return line.width.max(0.0);
+        }
+        if metrics.shaping_fail_closed() {
+            return 0.0;
+        }
+    }
+    if metrics.shaping_fail_closed() {
+        if direction == TextDirection::Auto {
+            if let Some(line) = metrics.shaped_line_full_directional(text, style, direction) {
+                if line.width.is_finite() {
+                    return line.width.max(0.0);
+                }
+            }
+        }
+        return 0.0;
+    }
+    let width = metrics.measure_text(text, style).w;
     if width.is_finite() {
         width.max(0.0)
     } else {
@@ -677,12 +900,18 @@ struct ParagraphMeasure<'a> {
     metrics: &'a dyn TextMetrics,
     text: &'a str,
     clusters: &'a [ClusterRef],
+    typography: Option<&'a TypographyStyle>,
     runs: Vec<ParagraphRun>,
     run_of_cluster: Vec<usize>,
 }
 
 impl<'a> ParagraphMeasure<'a> {
-    fn new(metrics: &'a dyn TextMetrics, text: &'a str, clusters: &'a [ClusterRef]) -> Self {
+    fn new(
+        metrics: &'a dyn TextMetrics,
+        text: &'a str,
+        clusters: &'a [ClusterRef],
+        typography: Option<&'a TypographyStyle>,
+    ) -> Self {
         let mut runs = Vec::new();
         let mut run_of_cluster = vec![0usize; clusters.len()];
         let mut start = 0usize;
@@ -699,9 +928,21 @@ impl<'a> ParagraphMeasure<'a> {
             let text_start = clusters[start].start;
             let text_end = clusters[end - 1].end;
             let text_style = style.to_text_style(Color::WHITE);
-            let shaped = metrics
-                .shaped_line_directional(&text[text_start..text_end], &text_style, direction)
-                .map(ShapedRunProbe::new);
+            let shaped = match typography {
+                Some(base) => {
+                    let styled = style.to_typography(base);
+                    metrics
+                        .shaped_line_directional_styled(
+                            &text[text_start..text_end],
+                            &styled,
+                            direction,
+                        )
+                        .map(ShapedRunProbe::new)
+                }
+                None => metrics
+                    .shaped_line_directional(&text[text_start..text_end], &text_style, direction)
+                    .map(ShapedRunProbe::new),
+            };
             for slot in &mut run_of_cluster[start..end] {
                 *slot = runs.len();
             }
@@ -716,6 +957,7 @@ impl<'a> ParagraphMeasure<'a> {
             metrics,
             text,
             clusters,
+            typography,
             runs,
             run_of_cluster,
         }
@@ -736,7 +978,14 @@ impl<'a> ParagraphMeasure<'a> {
                 shape.width_between(byte_start - run.text_start, byte_end - run.text_start)
             });
             total += measured.unwrap_or_else(|| {
-                measure_range(self.metrics, self.text, self.clusters, cursor, segment_end)
+                measure_range(
+                    self.metrics,
+                    self.text,
+                    self.clusters,
+                    cursor,
+                    segment_end,
+                    self.typography,
+                )
             });
             cursor = segment_end;
         }
@@ -754,6 +1003,7 @@ fn measure_range(
     clusters: &[ClusterRef],
     start: usize,
     end: usize,
+    typography: Option<&TypographyStyle>,
 ) -> f32 {
     if start >= end {
         return 0.0;
@@ -772,10 +1022,13 @@ fn measure_range(
             run_end_index += 1;
         }
         let run_end = clusters[run_end_index - 1].end;
+        let legacy_style = style.to_text_style(Color::WHITE);
+        let styled = typography.map(|base| style.to_typography(base));
         total += measure_run(
             metrics,
             &text[run_start..run_end],
-            &style.to_text_style(Color::WHITE),
+            &legacy_style,
+            styled.as_ref(),
             direction,
         );
         index = run_end_index;
@@ -983,12 +1236,13 @@ fn wrap_paragraph(
     metrics: &dyn TextMetrics,
     spans: &[Span],
     max_width: f32,
+    typography: Option<&TypographyStyle>,
 ) -> (String, Vec<WrappedLine>) {
     let (paragraph_text, clusters) = collect_clusters(spans);
     if clusters.is_empty() {
         return (paragraph_text, vec![WrappedLine::default()]);
     }
-    let measure = ParagraphMeasure::new(metrics, &paragraph_text, &clusters);
+    let measure = ParagraphMeasure::new(metrics, &paragraph_text, &clusters, typography);
     let measure_range = |start, end| measure.width(start, end);
     let paragraph_bidi = BidiInfo::new(&paragraph_text, None);
     let paragraph_has_rtl = paragraph_bidi.has_rtl();
@@ -1111,15 +1365,32 @@ fn draw_paragraph(
     top: f32,
     fg: Color,
     fallback_line_h: f32,
+    typography: Option<&TypographyStyle>,
 ) {
     let mut line_y = top;
     for (line_index, line) in paragraph.lines.iter().enumerate() {
+        let baseline = paragraph.baselines.get(line_index).copied().unwrap_or(0.0);
         let mut pen_x = x;
         for run in &line.visual_runs {
-            let style = run.style.to_text_style(fg);
             let text = &paragraph.text[run.start..run.end];
-            pen_x +=
-                ctx.draw_text_directional(Pos::new(pen_x, line_y), text, &style, run.direction);
+            if let Some(base) = typography {
+                let styled = run.style.to_typography(base);
+                let color = run.style.color.unwrap_or(fg);
+                let style = crate::style::typography_text_style(&styled, color);
+                pen_x += ctx.draw_text_line_styled(
+                    Pos::new(pen_x, line_y),
+                    baseline,
+                    text,
+                    &style,
+                    &styled,
+                    &[],
+                    run.direction,
+                );
+            } else {
+                let style = run.style.to_text_style(fg);
+                pen_x +=
+                    ctx.draw_text_directional(Pos::new(pen_x, line_y), text, &style, run.direction);
+            }
         }
         line_y += paragraph
             .heights
@@ -1142,7 +1413,11 @@ impl Widget for StyledText {
     /// 为什么不是默认 16px：`RichText` 的行高按每行最大 `size` 算，
     /// 所以溢出也由最大字号决定；用树级默认会低估 `InlineStyle::size(32)` 这类行。
     fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
-        Some(Self::max_span_margin(metrics, &self.blocks))
+        Some(Self::max_span_margin(
+            metrics,
+            &self.blocks,
+            self.typography.as_ref(),
+        ))
     }
 
     fn layout_version(&self) -> u64 {
@@ -1171,9 +1446,14 @@ impl Widget for StyledText {
     ) -> Size {
         let layout = std::mem::take(&mut self.layout);
         let layout_width = self.layout_width;
+        let layout_pad = self.layout_pad;
+        let layout_scale = self.layout_scale;
+        let layout_generation = self.layout_generation;
         let layout_content_version = self.layout_content_version;
         let content_h = self.content_h;
         let ink_margin = self.ink_margin;
+        let pad = self.pad;
+        let code_pad = self.code_pad;
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.measure(metrics, constraints, cache)
@@ -1181,9 +1461,14 @@ impl Widget for StyledText {
 
         self.layout = layout;
         self.layout_width = layout_width;
+        self.layout_pad = layout_pad;
+        self.layout_scale = layout_scale;
+        self.layout_generation = layout_generation;
         self.layout_content_version = layout_content_version;
         self.content_h = content_h;
         self.ink_margin = ink_margin;
+        self.pad = pad;
+        self.code_pad = code_pad;
         match result {
             Ok(size) => size,
             Err(payload) => std::panic::resume_unwind(payload),
@@ -1202,6 +1487,9 @@ impl Widget for StyledText {
     ) -> Option<f32> {
         if self.layout.len() != self.blocks.len()
             || self.layout_width != Some(width)
+            || self.layout_pad != Some(token_padding(metrics))
+            || self.layout_scale != Some(normalized_scale(metrics))
+            || self.layout_generation != Some(metrics.font_generation())
             || self.layout_content_version != self.version
         {
             self.relayout(metrics, width);
@@ -1234,6 +1522,9 @@ impl Widget for StyledText {
         // 必须先按最终宽度重建，再消费 layout；否则会把旧折行直接画进新矩形。
         if self.layout.len() != self.blocks.len()
             || self.layout_width != Some(self.rect.w)
+            || self.layout_pad != Some(token_padding(ctx))
+            || self.layout_scale != Some(normalized_scale(ctx))
+            || self.layout_generation != Some(ctx.font_generation())
             || self.layout_content_version != self.version
         {
             let width = self.rect.w;
@@ -1257,7 +1548,7 @@ impl Widget for StyledText {
         // 早期写成 `PANEL`：一旦主题里 panel 的 fg 是深色（浅色面板），
         // 文字就与背景同色 → "代码画了但屏幕没字"。
         let fg = theme.style(y901_ui::Role::TEXT, y901_ui::State::Normal).fg;
-        let line_h = ctx.line_height(&TextStyle::default());
+        let line_h = Self::base_line_height(ctx, self.typography.as_ref());
         let wrap_width = self.wrap_width(self.rect.w);
         let code_bg = self.code_bg.unwrap_or_else(|| {
             theme
@@ -1274,12 +1565,34 @@ impl Widget for StyledText {
             match block {
                 Block::Paragraph(spans) => {
                     if let Some(paragraph) = &block_layout.paragraph {
-                        draw_paragraph(ctx, paragraph, self.rect.x + self.pad, top, fg, line_h);
+                        draw_paragraph(
+                            ctx,
+                            paragraph,
+                            self.rect.x + self.pad,
+                            top,
+                            fg,
+                            line_h,
+                            self.typography.as_ref(),
+                        );
                     } else {
                         // 正常情况下 measure 一定缓存了折行结果；只有外部直接
                         // 构造/跳过 measure 时才走这里，仍用同一纯函数兜底。
-                        let paragraph = Self::layout_paragraph(ctx, spans, wrap_width, line_h);
-                        draw_paragraph(ctx, &paragraph, self.rect.x + self.pad, top, fg, line_h);
+                        let paragraph = Self::layout_paragraph(
+                            ctx,
+                            spans,
+                            wrap_width,
+                            line_h,
+                            self.typography.as_ref(),
+                        );
+                        draw_paragraph(
+                            ctx,
+                            &paragraph,
+                            self.rect.x + self.pad,
+                            top,
+                            fg,
+                            line_h,
+                            self.typography.as_ref(),
+                        );
                     }
                 }
                 Block::Code { lines, .. } => {
@@ -1293,14 +1606,39 @@ impl Widget for StyledText {
                         code_bg,
                         6.0,
                     );
-                    let style = TextStyle::fg(fg);
-                    for (li, text) in lines.iter().enumerate() {
-                        let y = top + self.code_pad + li as f32 * line_h;
-                        ctx.draw_text(
-                            Pos::new(self.rect.x + self.pad + self.code_pad, y),
-                            text,
-                            &style,
-                        );
+                    match self.typography.as_ref() {
+                        Some(typography) => {
+                            let style = crate::style::typography_text_style(typography, fg);
+                            let baseline = ctx.baseline_offset_styled(typography);
+                            let baseline = if baseline.is_finite() {
+                                baseline.max(0.0)
+                            } else {
+                                0.0
+                            };
+                            for (li, text) in lines.iter().enumerate() {
+                                let y = top + self.code_pad + li as f32 * line_h;
+                                ctx.draw_text_line_styled(
+                                    Pos::new(self.rect.x + self.pad + self.code_pad, y),
+                                    baseline,
+                                    text,
+                                    &style,
+                                    typography,
+                                    &[],
+                                    TextDirection::Auto,
+                                );
+                            }
+                        }
+                        None => {
+                            let style = TextStyle::fg(fg);
+                            for (li, text) in lines.iter().enumerate() {
+                                let y = top + self.code_pad + li as f32 * line_h;
+                                ctx.draw_text(
+                                    Pos::new(self.rect.x + self.pad + self.code_pad, y),
+                                    text,
+                                    &style,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1345,7 +1683,11 @@ mod tests {
     use std::rc::Rc;
 
     use y901_ui::layout::LayoutCache;
-    use y901_ui::{Size, TextCaret};
+    use y901_ui::theme::ThemeTokens;
+    use y901_ui::{
+        FontLanguage, FontStyle, FontWeight, ShapedLineMetrics, Size, TextCaret, Theme,
+        TypographyStyle,
+    };
 
     struct CountingRuns {
         shaped_calls: Cell<usize>,
@@ -1356,6 +1698,41 @@ mod tests {
             Self {
                 shaped_calls: Cell::new(0),
             }
+        }
+    }
+
+    #[derive(Default)]
+    struct StrictFailureMetrics {
+        measure_calls: Cell<usize>,
+        full_shaped_calls: Cell<usize>,
+    }
+
+    impl TextMetrics for StrictFailureMetrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            self.measure_calls.set(self.measure_calls.get() + 1);
+            Size::new(text.chars().count() as f32 * 777.0, 16.0)
+        }
+
+        fn shaped_line_full_directional(
+            &self,
+            _text: &str,
+            _style: &TextStyle,
+            _direction: TextDirection,
+        ) -> Option<y901_ui::ShapedLineLayout> {
+            self.full_shaped_calls.set(self.full_shaped_calls.get() + 1);
+            None
+        }
+
+        fn shaping_fail_closed(&self) -> bool {
+            true
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
         }
     }
 
@@ -1393,22 +1770,52 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
     struct RenderRecorder {
+        theme: Theme,
+        scale: f32,
+        generation: FontGeneration,
+        char_width: f32,
         draws: Vec<String>,
+        origins: Vec<(Pos, String)>,
+        round_fills: Vec<(Rect, Color, f32)>,
+    }
+
+    impl Default for RenderRecorder {
+        fn default() -> Self {
+            Self {
+                theme: Theme::DARK,
+                scale: 1.0,
+                generation: FontGeneration::legacy(0),
+                char_width: 8.0,
+                draws: Vec::new(),
+                origins: Vec::new(),
+                round_fills: Vec::new(),
+            }
+        }
     }
 
     impl TextMetrics for RenderRecorder {
         fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
-            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+            Size::new(
+                text.chars().count() as f32 * self.char_width * self.scale,
+                16.0 * self.scale,
+            )
         }
 
         fn line_height(&self, _style: &TextStyle) -> f32 {
-            16.0
+            16.0 * self.scale
         }
 
         fn scale(&self) -> f32 {
-            1.0
+            self.scale
+        }
+
+        fn font_generation(&self) -> FontGeneration {
+            self.generation
+        }
+
+        fn theme_tokens(&self) -> ThemeTokens {
+            *self.theme.tokens()
         }
     }
 
@@ -1419,20 +1826,26 @@ mod tests {
 
         fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
 
+        fn fill_round_rect(&mut self, rect: Rect, color: Color, radius: f32) {
+            self.round_fills.push((rect, color, radius));
+        }
+
         fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
 
-        fn draw_text(&mut self, _origin: Pos, text: &str, style: &TextStyle) -> f32 {
+        fn draw_text(&mut self, origin: Pos, text: &str, style: &TextStyle) -> f32 {
+            self.origins.push((origin, text.to_string()));
             self.draws.push(text.to_string());
             self.measure_text(text, style).w
         }
 
         fn draw_text_directional(
             &mut self,
-            _origin: Pos,
+            origin: Pos,
             text: &str,
             style: &TextStyle,
             _direction: TextDirection,
         ) -> f32 {
+            self.origins.push((origin, text.to_string()));
             self.draws.push(text.to_string());
             self.measure_text(text, style).w
         }
@@ -1440,6 +1853,10 @@ mod tests {
         fn push_clip(&mut self, _rect: Rect) {}
 
         fn pop_clip(&mut self) {}
+
+        fn theme(&self) -> &Theme {
+            &self.theme
+        }
     }
 
     struct IntrinsicCacheLeaf {
@@ -1546,10 +1963,43 @@ mod tests {
     }
 
     #[test]
+    fn strict_shaping_failure_does_not_fall_back_to_run_measure() {
+        let metrics = StrictFailureMetrics::default();
+        let style = TextStyle::default();
+
+        assert_eq!(
+            measure_run(&metrics, "abc", &style, None, TextDirection::Ltr),
+            0.0,
+            "显式方向 shaped 失败不得回退 measure_text"
+        );
+        assert_eq!(metrics.measure_calls.get(), 0);
+        assert_eq!(metrics.full_shaped_calls.get(), 0);
+
+        let auto = StrictFailureMetrics::default();
+        assert_eq!(
+            measure_run(&auto, "abc", &style, None, TextDirection::Auto),
+            0.0,
+            "Auto 下完整 shaped 尝试失败也不得回退 measure_text"
+        );
+        assert_eq!(auto.measure_calls.get(), 0);
+        assert_eq!(auto.full_shaped_calls.get(), 1);
+
+        let wrapped = StrictFailureMetrics::default();
+        let text = "مرحبا بالعالم";
+        let (_, lines) = wrap_paragraph(&wrapped, &[Span::new(text)], 80.0, None);
+        assert!(!lines.is_empty());
+        assert_eq!(
+            wrapped.measure_calls.get(),
+            0,
+            "RichText 折行全链都不得在严格失败后调用 legacy measure_text"
+        );
+    }
+
+    #[test]
     fn rtl_wrap_reuses_one_run_probe_for_all_candidates() {
         let metrics = CountingRuns::new();
         let text = "مرحبا".repeat(128);
-        let (_paragraph, lines) = wrap_paragraph(&metrics, &[Span::new(&text)], 80.0);
+        let (_paragraph, lines) = wrap_paragraph(&metrics, &[Span::new(&text)], 80.0, None);
 
         assert!(lines.len() > 1);
         let rejoined: String = lines
@@ -1569,7 +2019,7 @@ mod tests {
     fn wrap_paragraph_splits_all_unicode_paragraph_separators() {
         let metrics = CountingRuns::new();
         let text = "ab\r\ncd\u{2028}ef\u{2029}gh";
-        let (paragraph, lines) = wrap_paragraph(&metrics, &[Span::new(text)], 200.0);
+        let (paragraph, lines) = wrap_paragraph(&metrics, &[Span::new(text)], 200.0, None);
 
         let visual: Vec<String> = lines
             .iter()
@@ -1670,6 +2120,83 @@ mod tests {
     }
 
     #[test]
+    fn rich_text_padding_and_layout_cache_consume_theme_tokens() {
+        let mut tokens = ThemeTokens::DEFAULT;
+        tokens.control.padding_y = 10.0;
+        let custom_theme = Theme::DARK.with_tokens(tokens);
+        let custom_metrics = RenderRecorder {
+            theme: custom_theme,
+            ..RenderRecorder::default()
+        };
+        let mut text = StyledText::new("rich-tokens");
+        text.push_text("hello");
+        text.push_code("text", "a\nb");
+        let mut cache = LayoutCache::new();
+        let measured = text.measure(
+            &custom_metrics,
+            Constraints::loose(Size::new(200.0, 400.0)),
+            &mut cache,
+        );
+        assert_eq!(measured, Size::new(200.0, 88.0));
+        assert_eq!(text.pad, 10.0);
+        assert_eq!(text.code_pad, 10.0);
+        assert_eq!(text.layout[0].y, 10.0);
+        assert_eq!(text.layout[1].y, 26.0);
+
+        text.arrange(
+            Rect::new(0.0, 20.0, 200.0, 88.0),
+            &custom_metrics,
+            &mut cache,
+        );
+        let mut recorder = RenderRecorder {
+            theme: custom_theme,
+            ..RenderRecorder::default()
+        };
+        text.render(&mut recorder);
+        assert!(recorder
+            .origins
+            .iter()
+            .any(|(origin, drawn)| *origin == Pos::new(10.0, 30.0) && drawn == "hello"));
+        assert!(recorder.round_fills.iter().any(|(rect, _, radius)| {
+            *rect == Rect::new(10.0, 46.0, 180.0, 52.0) && *radius == 6.0
+        }));
+        assert!(recorder
+            .origins
+            .iter()
+            .any(|(origin, drawn)| *origin == Pos::new(20.0, 56.0) && drawn == "a"));
+        assert!(recorder
+            .origins
+            .iter()
+            .any(|(origin, drawn)| *origin == Pos::new(20.0, 72.0) && drawn == "b"));
+
+        let default_metrics = RenderRecorder::default();
+        let mut recorder = RenderRecorder::default();
+        text.render(&mut recorder);
+        assert!(
+            recorder
+                .origins
+                .iter()
+                .any(|(origin, drawn)| *origin == Pos::new(6.0, 26.0) && drawn == "hello"),
+            "render 必须在令牌变化后重建布局，不能沿用旧 padding 折行"
+        );
+        assert!(recorder
+            .round_fills
+            .iter()
+            .any(|(rect, _, _)| { *rect == Rect::new(6.0, 42.0, 188.0, 44.0) }));
+
+        assert_eq!(
+            text.height_for_width(&custom_metrics, 200.0, &mut cache),
+            Some(88.0)
+        );
+        assert_eq!(text.pad, 10.0);
+        assert_eq!(
+            text.height_for_width(&default_metrics, 200.0, &mut cache),
+            Some(72.0)
+        );
+        assert_eq!(text.pad, 6.0);
+    }
+
+    #[test]
     fn render_rebuilds_layout_when_arranged_width_changes() {
         let mut text = StyledText::new("rich");
         text.push_text("aaaa bbbb cccc dddd eeee");
@@ -1695,6 +2222,118 @@ mod tests {
             ctx.draws.len() > 1,
             "最终宽度下应绘制多行，而不是旧宽度的一整行"
         );
+    }
+
+    #[test]
+    fn render_only_scale_and_generation_changes_rebuild_rich_layout() {
+        let mut text = StyledText::new("rich-scale");
+        text.push_text("aaaa bbbb cccc dddd");
+        text.push_code("text", "a\nb");
+        let mut cache = LayoutCache::new();
+        let base = RenderRecorder::default();
+        let measured = text.measure(
+            &base,
+            Constraints::loose(Size::new(160.0, 400.0)),
+            &mut cache,
+        );
+        assert_eq!(measured, Size::new(160.0, 88.0));
+        text.arrange(Rect::new(0.0, 0.0, 160.0, measured.h), &base, &mut cache);
+
+        let generation = FontGeneration::legacy(7);
+        let mut scaled = RenderRecorder {
+            scale: 2.0,
+            generation,
+            ..RenderRecorder::default()
+        };
+        text.render(&mut scaled);
+
+        assert_eq!(text.layout_scale, Some(2.0));
+        assert_eq!(text.layout_generation, Some(generation));
+        assert_eq!(text.pad, 12.0);
+        assert_eq!(text.code_pad, 12.0);
+        assert_eq!(text.content_height(), 240.0);
+        assert_eq!(text.layout[0].h, 128.0, "缩放后段落必须按 4 行重建");
+        assert_eq!(text.layout[1].y, 140.0);
+        assert_eq!(text.layout[1].h, 88.0);
+
+        for (origin, drawn) in [
+            (Pos::new(12.0, 12.0), "aaaa "),
+            (Pos::new(12.0, 44.0), "bbbb "),
+            (Pos::new(12.0, 76.0), "cccc "),
+            (Pos::new(12.0, 108.0), "dddd"),
+        ] {
+            assert!(
+                scaled
+                    .origins
+                    .iter()
+                    .any(|(existing, text)| *existing == origin && text == drawn),
+                "2x 段落行原点/文本不匹配：{origin:?} {drawn:?} in {:?}",
+                scaled.origins
+            );
+        }
+        assert!(scaled.round_fills.iter().any(|(rect, _, radius)| {
+            *rect == Rect::new(12.0, 140.0, 136.0, 88.0) && *radius == 6.0
+        }));
+        assert!(scaled
+            .origins
+            .iter()
+            .any(|(origin, drawn)| *origin == Pos::new(24.0, 152.0) && drawn == "a"));
+        assert!(scaled
+            .origins
+            .iter()
+            .any(|(origin, drawn)| *origin == Pos::new(24.0, 184.0) && drawn == "b"));
+    }
+
+    #[test]
+    fn render_rebuilds_wrap_cache_when_font_generation_changes() {
+        let mut text = StyledText::new("rich-generation");
+        text.push_text("aaaa bbbb cccc");
+        let mut cache = LayoutCache::new();
+        let base = RenderRecorder::default();
+        let measured = text.measure(
+            &base,
+            Constraints::loose(Size::new(140.0, 400.0)),
+            &mut cache,
+        );
+        assert_eq!(measured, Size::new(140.0, 28.0));
+        text.arrange(Rect::new(0.0, 0.0, 140.0, measured.h), &base, &mut cache);
+        assert_eq!(
+            text.layout[0].paragraph.as_ref().unwrap().lines.len(),
+            1,
+            "1x 宽度下整段一行"
+        );
+
+        let generation = FontGeneration::legacy(9);
+        let mut wider = RenderRecorder {
+            generation,
+            char_width: 20.0,
+            ..RenderRecorder::default()
+        };
+        text.render(&mut wider);
+
+        assert_eq!(text.layout_scale, Some(1.0));
+        assert_eq!(text.layout_generation, Some(generation));
+        assert_eq!(text.pad, 6.0);
+        assert_eq!(text.content_height(), 60.0);
+        assert_eq!(
+            text.layout[0].paragraph.as_ref().unwrap().lines.len(),
+            3,
+            "同 DPI 换字体 generation 后必须按新宽度重新折行"
+        );
+        for (origin, drawn) in [
+            (Pos::new(6.0, 6.0), "aaaa "),
+            (Pos::new(6.0, 22.0), "bbbb "),
+            (Pos::new(6.0, 38.0), "cccc"),
+        ] {
+            assert!(
+                wider
+                    .origins
+                    .iter()
+                    .any(|(existing, text)| *existing == origin && text == drawn),
+                "新 generation 行原点/文本不匹配：{origin:?} {drawn:?} in {:?}",
+                wider.origins
+            );
+        }
     }
 
     #[test]
@@ -1773,5 +2412,324 @@ mod tests {
             2,
             "public with_intrinsic 不得用 query 结果覆盖正式 Entry"
         );
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct StyledRichDraw {
+        origin: Pos,
+        baseline_offset: f32,
+        text: String,
+        fg: Color,
+        typography: TypographyStyle,
+        direction: TextDirection,
+    }
+
+    struct StyledRichRecorder {
+        theme: Theme,
+        styled_shape_calls: Cell<usize>,
+        styled_measure_calls: Cell<usize>,
+        legacy_measure_calls: Cell<usize>,
+        legacy_draw_calls: Cell<usize>,
+        styled_draws: Vec<StyledRichDraw>,
+    }
+
+    impl Default for StyledRichRecorder {
+        fn default() -> Self {
+            Self {
+                theme: Theme::DARK,
+                styled_shape_calls: Cell::new(0),
+                styled_measure_calls: Cell::new(0),
+                legacy_measure_calls: Cell::new(0),
+                legacy_draw_calls: Cell::new(0),
+                styled_draws: Vec::new(),
+            }
+        }
+    }
+
+    impl TextMetrics for StyledRichRecorder {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            self.legacy_measure_calls
+                .set(self.legacy_measure_calls.get() + 1);
+            Size::new(text.chars().count() as f32 * 777.0, 16.0)
+        }
+
+        fn measure_text_styled(&self, text: &str, _style: &TypographyStyle) -> Size {
+            self.styled_measure_calls
+                .set(self.styled_measure_calls.get() + 1);
+            Size::new(text.chars().count() as f32 * 10.0, 24.0)
+        }
+
+        fn shaped_line_directional_styled(
+            &self,
+            text: &str,
+            _style: &TypographyStyle,
+            _direction: TextDirection,
+        ) -> Option<ShapedLineMetrics> {
+            self.styled_shape_calls
+                .set(self.styled_shape_calls.get() + 1);
+            let width = text.len() as f32 * 10.0;
+            let carets = (0..=text.len())
+                .map(|offset| TextCaret {
+                    offset,
+                    x: offset as f32 * 10.0,
+                })
+                .collect();
+            Some(ShapedLineMetrics { width, carets })
+        }
+
+        fn styled_metrics_supported(&self) -> bool {
+            true
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
+        }
+
+        fn line_height_styled(&self, style: &TypographyStyle) -> f32 {
+            let size = style.size().unwrap_or(16.0);
+            if style.weight().get() >= FontWeight::BOLD.get() {
+                size + 4.0
+            } else {
+                size
+            }
+        }
+
+        fn baseline_offset_styled(&self, style: &TypographyStyle) -> f32 {
+            style.size().unwrap_or(16.0)
+        }
+
+        fn ink_bounds_styled(&self, style: &TypographyStyle) -> (f32, f32) {
+            (0.0, style.size().unwrap_or(16.0) + 10.0)
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+
+        fn theme_tokens(&self) -> ThemeTokens {
+            *self.theme.tokens()
+        }
+    }
+
+    impl RenderCtx for StyledRichRecorder {
+        fn size(&self) -> Size {
+            Size::new(400.0, 400.0)
+        }
+
+        fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+        fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+            self.legacy_draw_calls.set(self.legacy_draw_calls.get() + 1);
+            text.chars().count() as f32 * 10.0
+        }
+
+        fn draw_text_directional(
+            &mut self,
+            _origin: Pos,
+            text: &str,
+            _style: &TextStyle,
+            _direction: TextDirection,
+        ) -> f32 {
+            self.legacy_draw_calls.set(self.legacy_draw_calls.get() + 1);
+            text.chars().count() as f32 * 10.0
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn draw_text_line_styled(
+            &mut self,
+            origin: Pos,
+            baseline_offset: f32,
+            text: &str,
+            style: &TextStyle,
+            typography: &TypographyStyle,
+            _runs: &[y901_ui::TextRun],
+            direction: TextDirection,
+        ) -> f32 {
+            self.styled_draws.push(StyledRichDraw {
+                origin,
+                baseline_offset,
+                text: text.to_string(),
+                fg: style.fg,
+                typography: typography.clone(),
+                direction,
+            });
+            text.chars().count() as f32 * 10.0
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+
+        fn theme(&self) -> &Theme {
+            &self.theme
+        }
+    }
+
+    #[test]
+    fn typography_rich_text_uses_styled_measure_per_span_axes_and_styled_draw() {
+        let language = FontLanguage::parse("tr").expect("Turkish language tag");
+        let base = TypographyStyle::new("Y901 Audit Sans")
+            .with_size(18.0)
+            .with_language(language.clone());
+        let custom_color = Color::rgba(0.9, 0.2, 0.1, 1.0);
+        let mut text = StyledText::new("rich-typography").typography(base.clone());
+        text.push_paragraph(vec![
+            Span::new("ab"),
+            Span::styled(
+                "cd",
+                InlineStyle {
+                    bold: true,
+                    italic: true,
+                    color: Some(custom_color),
+                    size: Some(24.0),
+                },
+            ),
+        ]);
+
+        let metrics = StyledRichRecorder::default();
+        let mut cache = LayoutCache::new();
+        let measured = text.measure(
+            &metrics,
+            Constraints::loose(Size::new(200.0, 200.0)),
+            &mut cache,
+        );
+        assert_eq!(measured.h, 40.0);
+        assert!(metrics.styled_shape_calls.get() >= 2);
+        assert_eq!(metrics.legacy_measure_calls.get(), 0);
+        let overflow = text.ink_overflow(&metrics).expect("styled ink overflow");
+        assert!(overflow.is_finite() && overflow > 0.0);
+
+        text.arrange(Rect::new(0.0, 0.0, 200.0, measured.h), &metrics, &mut cache);
+        let mut ctx = StyledRichRecorder::default();
+        text.render(&mut ctx);
+
+        assert_eq!(ctx.legacy_draw_calls.get(), 0);
+        assert_eq!(ctx.styled_draws.len(), 2);
+        let plain = &ctx.styled_draws[0];
+        assert_eq!(plain.text, "ab");
+        assert_eq!(plain.origin, Pos::new(6.0, 6.0));
+        assert_eq!(plain.baseline_offset, 24.0);
+        assert_eq!(plain.typography, base);
+        assert_eq!(plain.typography.language(), Some(&language));
+        assert_eq!(
+            plain.fg,
+            Theme::DARK.style(Role::TEXT, y901_ui::State::Normal).fg
+        );
+        let styled = &ctx.styled_draws[1];
+        assert_eq!(styled.text, "cd");
+        assert_eq!(styled.origin, Pos::new(26.0, 6.0));
+        assert_eq!(styled.baseline_offset, 24.0);
+        assert_eq!(styled.typography.weight(), FontWeight::BOLD);
+        assert_eq!(styled.typography.style(), FontStyle::Italic);
+        assert_eq!(styled.typography.size(), Some(24.0));
+        assert_eq!(styled.typography.language(), Some(&language));
+        assert_eq!(styled.fg, custom_color);
+    }
+
+    #[test]
+    fn typography_rich_text_wraps_with_styled_metrics_and_draws_each_line() {
+        let base = TypographyStyle::new("Y901 Audit Sans").with_size(18.0);
+        let mut text = StyledText::new("rich-typography-wrap").typography(base.clone());
+        text.push_text("aa bb");
+
+        let metrics = StyledRichRecorder::default();
+        let mut cache = LayoutCache::new();
+        let measured = text.measure(
+            &metrics,
+            Constraints::loose(Size::new(32.0, 200.0)),
+            &mut cache,
+        );
+        assert_eq!(measured.h, 48.0);
+        assert!(metrics.styled_shape_calls.get() > 0);
+        assert_eq!(metrics.legacy_measure_calls.get(), 0);
+        assert_eq!(
+            text.layout[0]
+                .paragraph
+                .as_ref()
+                .expect("paragraph layout")
+                .lines
+                .len(),
+            2
+        );
+
+        text.arrange(Rect::new(0.0, 0.0, 32.0, measured.h), &metrics, &mut cache);
+        let mut ctx = StyledRichRecorder::default();
+        text.render(&mut ctx);
+
+        assert_eq!(ctx.legacy_draw_calls.get(), 0);
+        assert_eq!(ctx.styled_draws.len(), 2);
+        assert_eq!(ctx.styled_draws[0].text, "aa");
+        assert_eq!(ctx.styled_draws[0].origin, Pos::new(6.0, 6.0));
+        assert_eq!(ctx.styled_draws[1].text, "bb");
+        assert_eq!(ctx.styled_draws[1].origin, Pos::new(6.0, 24.0));
+        assert!(ctx
+            .styled_draws
+            .iter()
+            .all(|call| call.typography == base && call.baseline_offset == 18.0));
+    }
+
+    #[test]
+    fn typography_rich_text_code_block_uses_styled_hook_and_line_height() {
+        let base = TypographyStyle::new("Y901 Audit Sans").with_size(18.0);
+        let mut text = StyledText::new("rich-typography-code").typography(base.clone());
+        text.push_code("rust", "let\nx");
+
+        let metrics = StyledRichRecorder::default();
+        let mut cache = LayoutCache::new();
+        let measured = text.measure(
+            &metrics,
+            Constraints::loose(Size::new(200.0, 200.0)),
+            &mut cache,
+        );
+        assert_eq!(measured.h, 60.0);
+        assert_eq!(metrics.styled_shape_calls.get(), 0);
+        assert_eq!(metrics.legacy_measure_calls.get(), 0);
+
+        text.arrange(Rect::new(0.0, 0.0, 200.0, measured.h), &metrics, &mut cache);
+        let mut ctx = StyledRichRecorder::default();
+        text.render(&mut ctx);
+
+        assert_eq!(ctx.legacy_draw_calls.get(), 0);
+        assert_eq!(ctx.styled_draws.len(), 2);
+        assert_eq!(ctx.styled_draws[0].text, "let");
+        assert_eq!(ctx.styled_draws[0].origin, Pos::new(12.0, 12.0));
+        assert_eq!(ctx.styled_draws[0].baseline_offset, 18.0);
+        assert_eq!(ctx.styled_draws[0].direction, TextDirection::Auto);
+        assert_eq!(ctx.styled_draws[1].text, "x");
+        assert_eq!(ctx.styled_draws[1].origin, Pos::new(12.0, 30.0));
+        assert!(ctx
+            .styled_draws
+            .iter()
+            .all(|call| call.typography == base && call.baseline_offset == 18.0));
+    }
+
+    #[test]
+    fn legacy_rich_text_without_typography_never_uses_styled_hooks() {
+        let mut text = StyledText::new("rich-legacy");
+        text.push_text("legacy");
+        let metrics = StyledRichRecorder::default();
+        let mut cache = LayoutCache::new();
+        let measured = text.measure(
+            &metrics,
+            Constraints::loose(Size::new(6000.0, 200.0)),
+            &mut cache,
+        );
+        assert_eq!(measured.h, 28.0);
+        assert!(metrics.legacy_measure_calls.get() > 0);
+        assert_eq!(metrics.styled_shape_calls.get(), 0);
+        assert_eq!(metrics.styled_measure_calls.get(), 0);
+
+        text.arrange(
+            Rect::new(0.0, 0.0, 6000.0, measured.h),
+            &metrics,
+            &mut cache,
+        );
+        let mut ctx = StyledRichRecorder::default();
+        text.render(&mut ctx);
+
+        assert!(ctx.legacy_draw_calls.get() > 0);
+        assert!(ctx.styled_draws.is_empty());
     }
 }

@@ -73,6 +73,11 @@ pub mod toast;
 pub mod tooltip;
 pub mod tree_view;
 mod triangle;
+#[cfg(test)]
+mod typography_test_support;
+
+#[cfg(test)]
+mod a11y_tests;
 
 pub use accordion::{Accordion, AccordionMode, AccordionSection};
 pub use badge::{Badge, BadgeKind};
@@ -82,7 +87,7 @@ pub use clipboard::{Clipboard, MemoryClipboard, NullClipboard};
 pub use combo_box::{ComboBox, Select};
 pub use command_palette::{CommandPalette, PaletteCommand};
 pub use context_menu::ContextMenu;
-pub use date_picker::{Date, DatePicker};
+pub use date_picker::{Date, DatePicker, DatePickerText};
 pub use dock::{DockLayout, DockSide, DockState};
 pub use image::Image;
 pub use label::{parse_color, TextLabel};
@@ -460,12 +465,17 @@ mod contract_conformance_tests {
                 .label("选项")
                 .disabled(true),
         );
+        assert_disabled_contract(
+            &TreeView::new("cfg.tree", vec![TreeItem::leaf("节点")])
+                .label("文件树")
+                .disabled(true),
+        );
     }
 
     #[test]
     fn search_field_keeps_the_text_input_contract() {
         let field = SearchField::new("cfg.search").label("搜索");
-        assert_eq!(field.role(), y901_ui::Role::TEXT_INPUT);
+        assert_eq!(field.role(), y901_ui::Role::SEARCH_INPUT);
         assert!(field.focusable());
         assert_eq!(field.semantics().label, "搜索");
         assert!(!field.is_disabled());

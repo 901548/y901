@@ -242,6 +242,11 @@ pub struct DockLayout {
     hover: Option<DockSide>,
     active: Option<DockSide>,
     focused: bool,
+    focus_visible: bool,
+    /// 整个 Dock 的分隔条是否禁用。
+    disabled: bool,
+    /// 最近一次布局的 DPI 缩放；命中热区必须与绘制使用同一口径。
+    scale: f32,
 }
 
 impl DockLayout {
@@ -271,6 +276,9 @@ impl DockLayout {
             hover: None,
             active: None,
             focused: false,
+            focus_visible: false,
+            disabled: false,
+            scale: 1.0,
         }
     }
 
@@ -311,6 +319,38 @@ impl DockLayout {
             return false;
         }
         self.label = text;
+        true
+    }
+
+    /// 禁用所有分隔条。
+    ///
+    /// 禁用后：不进入 Tab 顺序、不响应指针拖拽/键盘调整/无障碍动作，
+    /// 语义 `disabled=true`，虚拟 splitter 子节点也不再暴露。
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        if disabled {
+            self.drag = None;
+            self.hover = None;
+            self.active = None;
+            self.focused = false;
+            self.focus_visible = false;
+        }
+        self
+    }
+
+    /// 运行时切换禁用状态；返回 `true` 表示状态发生变化。
+    pub fn set_disabled(&mut self, disabled: bool) -> bool {
+        if self.disabled == disabled {
+            return false;
+        }
+        self.disabled = disabled;
+        if disabled {
+            self.drag = None;
+            self.hover = None;
+            self.active = None;
+            self.focused = false;
+            self.focus_visible = false;
+        }
         true
     }
 
@@ -798,12 +838,13 @@ impl DockLayout {
     }
 
     fn divider_at(&self, pos: Pos) -> Option<DockSide> {
+        let slop = HIT_SLOP * self.scale.max(0.0);
         let near = |bar: Rect| {
             !bar.is_empty()
-                && pos.x >= bar.x - HIT_SLOP
-                && pos.x <= bar.right() + HIT_SLOP
-                && pos.y >= bar.y - HIT_SLOP
-                && pos.y <= bar.bottom() + HIT_SLOP
+                && pos.x >= bar.x - slop
+                && pos.x <= bar.right() + slop
+                && pos.y >= bar.y - slop
+                && pos.y <= bar.bottom() + slop
         };
         if self.layout.left_divider.is_some_and(near) {
             return Some(DockSide::Left);
@@ -924,7 +965,11 @@ impl Widget for DockLayout {
     }
 
     fn focusable(&self) -> bool {
-        self.first_divider().is_some()
+        !self.disabled && self.first_divider().is_some()
+    }
+
+    fn is_disabled(&self) -> bool {
+        self.disabled
     }
 
     fn children(&self) -> &[Box<dyn Widget>] {
@@ -963,6 +1008,7 @@ impl Widget for DockLayout {
         cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
+        self.scale = metrics.scale();
         self.layout = self.compute_layout(rect);
 
         let left = self.layout.left;
@@ -989,31 +1035,43 @@ impl Widget for DockLayout {
     }
 
     fn cursor(&self) -> Cursor {
+        if self.disabled {
+            return Cursor::Default;
+        }
         Self::cursor_for(self.drag.or(self.hover))
     }
 
     fn cursor_at(&self, pos: Pos) -> Cursor {
+        if self.disabled {
+            return Cursor::Default;
+        }
         Self::cursor_for(self.drag.or_else(|| self.divider_at(pos)))
     }
 
     fn pointer_capture_lost(&mut self) {
         self.drag = None;
+        self.hover = None;
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
-        match event {
-            UiEvent::Focus(focused) => {
-                let changed = self.focused != *focused;
-                self.focused = *focused;
-                if self.focused && self.active.is_none_or(|side| !self.side_present(side)) {
-                    self.active = self.first_divider();
-                }
-                if changed {
-                    EventResult::Redraw
-                } else {
-                    EventResult::Ignored
-                }
+        if let UiEvent::Focus(focused) = event {
+            let visible = *focused && ctx.is_focus_visible();
+            let changed = self.focused != *focused || self.focus_visible != visible;
+            self.focused = *focused;
+            self.focus_visible = visible;
+            if self.focused && self.active.is_none_or(|side| !self.side_present(side)) {
+                self.active = self.first_divider();
             }
+            return if changed {
+                EventResult::Redraw
+            } else {
+                EventResult::Ignored
+            };
+        }
+        if self.disabled {
+            return EventResult::Ignored;
+        }
+        match event {
             UiEvent::MouseDown {
                 pos,
                 button: y901_ui::MouseButton::Left,
@@ -1022,6 +1080,7 @@ impl Widget for DockLayout {
                 let Some(side) = self.divider_at(*pos) else {
                     return EventResult::Ignored;
                 };
+                ctx.request_focus(self.id.clone());
                 ctx.set_pointer_capture(self.id.clone());
                 self.drag = Some(side);
                 self.active = Some(side);
@@ -1051,8 +1110,17 @@ impl Widget for DockLayout {
                     EventResult::Ignored
                 }
             }
-            UiEvent::MouseUp { .. } if self.drag.is_some() => {
+            UiEvent::MouseUp {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } if self.drag.is_some() => {
                 self.drag = None;
+                let hover = self.divider_at(*pos);
+                if self.hover != hover {
+                    self.hover = hover;
+                    ctx.request_redraw();
+                }
                 ctx.release_pointer_capture();
                 EventResult::Handled
             }
@@ -1184,6 +1252,8 @@ impl Widget for DockLayout {
             (DockSide::Right, self.layout.right_divider),
             (DockSide::Bottom, self.layout.bottom_divider),
         ];
+        let disabled = self.disabled;
+        let disabled_alpha = ctx.theme().tokens().disabled_alpha();
         for (side, bar) in bars {
             let Some(bar) = bar else {
                 continue;
@@ -1191,7 +1261,9 @@ impl Widget for DockLayout {
             if bar.is_empty() {
                 continue;
             }
-            let state = if self.drag == Some(side) {
+            let state = if disabled {
+                State::Disabled
+            } else if self.drag == Some(side) {
                 State::Pressed
             } else if self.hover == Some(side) {
                 State::Hovered
@@ -1201,7 +1273,25 @@ impl Widget for DockLayout {
                 State::Normal
             };
             let color = ctx.theme().style(Role("split_view"), state).bg;
+            if disabled {
+                ctx.push_opacity(disabled_alpha);
+            }
             ctx.fill_rect(bar, color);
+            if !disabled && self.focused && self.focus_visible && self.active == Some(side) {
+                let scale = ctx.scale().max(0.0);
+                let hit = HIT_SLOP * scale;
+                let focus = match side {
+                    DockSide::Left | DockSide::Right => {
+                        Rect::new(bar.x - hit, bar.y, bar.w + hit * 2.0, bar.h)
+                    }
+                    DockSide::Bottom => Rect::new(bar.x, bar.y - hit, bar.w, bar.h + hit * 2.0),
+                };
+                let radius = ctx.theme().tokens().radius.sm.max(0.0) * scale;
+                crate::style::paint_focus_ring(ctx, focus, radius);
+            }
+            if disabled {
+                ctx.pop_opacity();
+            }
         }
     }
 
@@ -1230,6 +1320,7 @@ impl Widget for DockLayout {
         let mut sem = Semantics::default()
             .exposed(true)
             .label(self.label.clone())
+            .disabled(self.disabled)
             .state("left_present", self.has_left())
             .state("right_present", self.has_right())
             .state("bottom_present", self.has_bottom())
@@ -1241,14 +1332,17 @@ impl Widget for DockLayout {
             .state("bottom_height", self.bottom_height)
             .state("min_center", self.min_center)
             .state("min_panel", self.min_panel)
-            .state("dragging", self.drag.is_some())
-            .action_spec_named("set_left_width", InputKind::Number, "value")
-            .action_spec_named("set_right_width", InputKind::Number, "value")
-            .action_spec_named("set_bottom_height", InputKind::Number, "value")
-            .action_spec_named("set_left_visible", InputKind::Bool, "visible")
-            .action_spec_named("set_right_visible", InputKind::Bool, "visible")
-            .action_spec_named("set_bottom_visible", InputKind::Bool, "visible")
-            .action("reset_widths");
+            .state("dragging", self.drag.is_some());
+        if !self.disabled {
+            sem = sem
+                .action_spec_named("set_left_width", InputKind::Number, "value")
+                .action_spec_named("set_right_width", InputKind::Number, "value")
+                .action_spec_named("set_bottom_height", InputKind::Number, "value")
+                .action_spec_named("set_left_visible", InputKind::Bool, "visible")
+                .action_spec_named("set_right_visible", InputKind::Bool, "visible")
+                .action_spec_named("set_bottom_visible", InputKind::Bool, "visible")
+                .action("reset_widths");
+        }
         if let Some(side) = self.active {
             sem = sem.state("active_side", side.label());
         }
@@ -1261,6 +1355,9 @@ impl Widget for DockLayout {
     }
 
     fn a11y_virtual_children(&self) -> Vec<y901_ui::NodeInfo> {
+        if self.disabled {
+            return Vec::new();
+        }
         [DockSide::Left, DockSide::Right, DockSide::Bottom]
             .into_iter()
             .filter_map(|side| self.splitter_node(side))
@@ -1273,6 +1370,9 @@ impl Widget for DockLayout {
     }
 
     fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
+        if self.disabled {
+            return None;
+        }
         let side = self.virtual_splitter_side(target)?;
         if !self.is_side_visible(side) {
             return None;
@@ -1598,6 +1698,67 @@ mod tests {
 
         arrange_dock(&mut dock, 1000.0, 600.0);
         assert_eq!(dock.left_rect().expect("left").w, 300.0);
+    }
+
+    #[test]
+    fn non_left_release_does_not_end_divider_drag() {
+        let (left, _) = Probe::new("left");
+        let (center, _) = Probe::new("center");
+        let mut dock = DockLayout::new("dock", Box::new(center)).left(Box::new(left), 200.0);
+        arrange_dock(&mut dock, 800.0, 600.0);
+        let divider = dock.divider_rect(DockSide::Left).expect("left divider");
+        let start = Pos::new(divider.x + divider.w * 0.5, 100.0);
+
+        let mut down_ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert!(matches!(
+            dock.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: start,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Relayout
+        ));
+        assert!(dock.drag.is_some());
+        assert_eq!(
+            down_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture("dock".to_string()))
+        );
+
+        let mut right_ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dock.event(
+                &mut right_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(300.0, 100.0),
+                    button: MouseButton::Right,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(dock.drag.is_some(), "非左键抬起不得结束分隔条拖拽");
+        assert!(right_ctx.pointer_capture.is_none());
+
+        let mut up_ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dock.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(300.0, 100.0),
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert!(dock.drag.is_none());
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
     }
 
     #[test]
@@ -2279,6 +2440,210 @@ mod tests {
     }
 
     #[test]
+    fn focus_visibility_ring_tracks_active_divider() {
+        struct StrokeRec {
+            theme: y901_ui::Theme,
+            strokes: Vec<(Rect, y901_ui::Color, f32, f32)>,
+        }
+        impl TextMetrics for StrokeRec {
+            fn measure_text(&self, _: &str, _: &TextStyle) -> Size {
+                Size::ZERO
+            }
+            fn line_height(&self, _: &TextStyle) -> f32 {
+                0.0
+            }
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+        impl RenderCtx for StrokeRec {
+            fn size(&self) -> Size {
+                Size::new(1000.0, 600.0)
+            }
+            fn fill_rect(&mut self, _: Rect, _: y901_ui::Color) {}
+            fn stroke_rect(&mut self, _: Rect, _: y901_ui::Color, _: f32) {}
+            fn stroke_round_rect(
+                &mut self,
+                rect: Rect,
+                color: y901_ui::Color,
+                width: f32,
+                radius: f32,
+            ) {
+                self.strokes.push((rect, color, width, radius));
+            }
+            fn draw_text(&mut self, _: Pos, _: &str, _: &TextStyle) -> f32 {
+                0.0
+            }
+            fn push_clip(&mut self, _: Rect) {}
+            fn pop_clip(&mut self) {}
+            fn theme(&self) -> &y901_ui::Theme {
+                &self.theme
+            }
+        }
+
+        let (left, _) = Probe::new("left");
+        let (center, _) = Probe::new("center");
+        let (right, _) = Probe::new("right");
+        let mut dock = DockLayout::new("dock", Box::new(center))
+            .left(Box::new(left), 200.0)
+            .right(Box::new(right), 240.0);
+        arrange_dock(&mut dock, 1000.0, 600.0);
+        let theme = y901_ui::Theme::DARK;
+        let ring = theme.tokens().focus_ring;
+
+        let mut pointer_ctx = EventCtx::new(None, Size::new(1000.0, 600.0));
+        pointer_ctx.focus_visible = false;
+        assert_eq!(
+            dock.event(&mut pointer_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert!(dock.focused && !dock.focus_visible);
+        assert_eq!(dock.active, Some(DockSide::Left));
+        let mut rec = StrokeRec {
+            theme,
+            strokes: Vec::new(),
+        };
+        dock.render(&mut rec);
+        assert!(rec.strokes.is_empty(), "指针聚焦不得绘制焦点环");
+
+        let mut keyboard_ctx = EventCtx::new(None, Size::new(1000.0, 600.0));
+        keyboard_ctx.focus_visible = true;
+        assert_eq!(
+            dock.event(&mut keyboard_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        let mut rec = StrokeRec {
+            theme,
+            strokes: Vec::new(),
+        };
+        dock.render(&mut rec);
+        assert_eq!(
+            rec.strokes,
+            vec![(
+                Rect::new(198.0, 2.0, 5.0, 596.0),
+                ring.color,
+                ring.width,
+                (theme.tokens().radius.sm - ring.offset).max(0.0),
+            )],
+            "焦点环必须落在当前活动的左侧分隔条上"
+        );
+
+        let f6 = UiEvent::Key {
+            key: Key::Function(6),
+            modifiers: Modifiers::default(),
+        };
+        assert_eq!(dock.event(&mut keyboard_ctx, &f6), EventResult::Redraw);
+        assert_eq!(dock.active, Some(DockSide::Right));
+        let mut rec = StrokeRec {
+            theme,
+            strokes: Vec::new(),
+        };
+        dock.render(&mut rec);
+        assert_eq!(
+            rec.strokes,
+            vec![(
+                Rect::new(757.0, 2.0, 5.0, 596.0),
+                ring.color,
+                ring.width,
+                (theme.tokens().radius.sm - ring.offset).max(0.0),
+            )],
+            "F6 切换活动分隔条后焦点环必须跟随"
+        );
+    }
+
+    #[test]
+    fn right_press_and_leave_preserve_dock_capture_contract() {
+        let (left, _) = Probe::new("left");
+        let (center, _) = Probe::new("center");
+        let mut dock = DockLayout::new("dock", Box::new(center)).left(Box::new(left), 200.0);
+        arrange_dock(&mut dock, 800.0, 600.0);
+        let on_divider = Pos::new(200.5, 100.0);
+
+        let mut hover_ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dock.event(&mut hover_ctx, &UiEvent::MouseMove { pos: on_divider }),
+            EventResult::Redraw
+        );
+        assert_eq!(dock.hover, Some(DockSide::Left));
+
+        let mut right_ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dock.event(
+                &mut right_ctx,
+                &UiEvent::MouseDown {
+                    pos: on_divider,
+                    button: MouseButton::Right,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(dock.drag, None);
+        assert!(right_ctx.pointer_capture.is_none());
+        assert!(right_ctx.focus_request.is_none());
+
+        let mut down_ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dock.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: on_divider,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Relayout
+        );
+        assert_eq!(dock.drag, Some(DockSide::Left));
+        assert_eq!(down_ctx.focus_request.as_deref(), Some("dock"));
+        assert_eq!(
+            down_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture("dock".to_string()))
+        );
+
+        let mut leave_ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dock.event(&mut leave_ctx, &UiEvent::MouseLeave),
+            EventResult::Redraw
+        );
+        assert_eq!(dock.hover, None);
+        assert_eq!(dock.drag, Some(DockSide::Left), "离开不得取消已捕获拖拽");
+        assert!(leave_ctx.pointer_capture.is_none());
+
+        let mut up_ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dock.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(500.0, 100.0),
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert_eq!(dock.drag, None);
+        assert_eq!(dock.hover, None);
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+
+        let _ = dock.event(
+            &mut down_ctx,
+            &UiEvent::MouseDown {
+                pos: Pos::new(200.5, 100.0),
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        dock.hover = Some(DockSide::Left);
+        dock.pointer_capture_lost();
+        assert_eq!(dock.drag, None);
+        assert_eq!(dock.hover, None);
+    }
+
+    #[test]
     fn unmount_reaches_visible_and_hidden_panels_once() {
         let unmounted = Rc::new(Cell::new(0));
         let left = UnmountProbe::new("left", Rc::clone(&unmounted));
@@ -2289,5 +2654,108 @@ mod tests {
 
         dock.on_unmount();
         assert_eq!(unmounted.get(), 2);
+    }
+
+    #[test]
+    fn divider_hit_slop_scales_with_dpi() {
+        struct ScaledMetrics(f32);
+        impl TextMetrics for ScaledMetrics {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 7.0, 14.0)
+            }
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                14.0
+            }
+            fn scale(&self) -> f32 {
+                self.0
+            }
+        }
+
+        let (center, _) = Probe::new("center");
+        let (left, _) = Probe::new("left");
+        let mut dock = DockLayout::new("dock", Box::new(center)).left(Box::new(left), 200.0);
+        let metrics = ScaledMetrics(2.0);
+        let mut cache = LayoutCache::new();
+        let size = dock.measure(
+            &metrics,
+            Constraints::loose(Size::new(1000.0, 600.0)),
+            &mut cache,
+        );
+        dock.arrange(Rect::from_size(size), &metrics, &mut cache);
+
+        let center_y = 100.0;
+        assert_eq!(
+            dock.cursor_at(Pos::new(208.0, center_y)),
+            Cursor::ResizeHorizontal,
+            "2x DPI 下 4px 逻辑热区 = 8px 物理像素"
+        );
+        assert_eq!(
+            dock.cursor_at(Pos::new(210.0, center_y)),
+            Cursor::Default,
+            "超出 2x 缩放热区后不得命中"
+        );
+    }
+
+    #[test]
+    fn disabled_dock_rejects_focus_pointer_keyboard_actions_and_virtual_children() {
+        let (center, _) = Probe::new("center");
+        let (left, _) = Probe::new("left");
+        let mut dock = DockLayout::new("dock", Box::new(center))
+            .left(Box::new(left), 200.0)
+            .disabled(true);
+        arrange_dock(&mut dock, 800.0, 600.0);
+
+        assert!(dock.is_disabled());
+        assert!(!dock.focusable());
+        assert_eq!(dock.cursor_at(Pos::new(200.0, 100.0)), Cursor::Default);
+        let semantics = dock.semantics();
+        assert!(semantics.disabled);
+        assert!(semantics.actions.is_empty());
+        assert!(
+            dock.a11y_virtual_children().is_empty(),
+            "禁用 Dock 不得暴露 splitter 虚拟子节点"
+        );
+
+        let before = dock.widths().0;
+        let mut ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dock.event(
+                &mut ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(200.5, 100.0),
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert!(ctx.pointer_capture.is_none());
+        assert_eq!(dock.drag, None);
+        assert_eq!(
+            dock.event(
+                &mut ctx,
+                &UiEvent::Key {
+                    key: Key::Right,
+                    modifiers: Modifiers::default(),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            dock.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "set_left_width".to_string(),
+                    args: Json::obj().set("value", 300.0),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(dock.widths().0, before);
+
+        assert!(dock.set_disabled(false));
+        assert!(dock.focusable());
+        assert_eq!(dock.a11y_virtual_children().len(), 1);
+        assert!(!dock.semantics().actions.is_empty());
     }
 }

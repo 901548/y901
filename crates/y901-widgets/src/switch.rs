@@ -1,4 +1,4 @@
-//! Switch：44x24 的开关，用于设置面板。
+//! Switch：默认 44×24、尺寸由主题 token 推导的开关，用于设置面板。
 //!
 //! 视觉：圆角轨道 + 圆形滑块。未选中 = panel Hovered 轨道、滑块靠左；
 //! 选中 = accent 轨道（`BUTTON Pressed` 底）、滑块靠右。
@@ -7,19 +7,28 @@
 //! `UiTree::animate` 推进，每帧快照经 `render` 里的 `RenderCtx::animation(key)` 读回进度，
 //! 再插值成 `t`（0 = 左 / 1 = 右）。切换时记录 `anim_from`，因此从当前位置平滑过渡而不是跳变。
 
+use y901_ui::theme::ThemeTokens;
 use y901_ui::widget::FlexItem;
 use y901_ui::{
     Color, Command, Constraints, EventCtx, EventResult, Rect, RenderCtx, Role, Semantics, Size,
     State, TextMetrics, UiEvent, Widget,
 };
 
-/// 轨道尺寸（逻辑像素）。
-const TRACK_W: f32 = 44.0;
-const TRACK_H: f32 = 24.0;
-/// 滑块与轨道内边距。
-const PAD: f32 = 2.0;
+/// 轨道宽高比例（默认 44×24）。
+const TRACK_WIDTH_UNITS: f32 = 44.0;
+const TRACK_HEIGHT_UNITS: f32 = 24.0;
 /// 滑块过渡时长（毫秒）。
 const SLIDE_MS: u64 = 120;
+
+/// 由控件高度/图标尺寸 token 推导轨道尺寸。
+fn track_size(tokens: ThemeTokens, scale: f32) -> Size {
+    let scale = scale.max(0.0);
+    let icon = tokens.control.icon_size.max(0.0) * scale;
+    let height = (tokens.control.height.max(0.0) * scale)
+        .min(icon * 1.5)
+        .max(icon);
+    Size::new(height * TRACK_WIDTH_UNITS / TRACK_HEIGHT_UNITS, height)
+}
 
 /// 开关控件。
 pub struct Switch {
@@ -38,7 +47,8 @@ pub struct Switch {
     item: FlexItem,
     hovered: bool,
     pressed: bool,
-    scale: f32,
+    focused: bool,
+    focus_visible: bool,
 }
 
 impl Switch {
@@ -56,7 +66,8 @@ impl Switch {
             item: FlexItem::default(),
             hovered: false,
             pressed: false,
-            scale: 1.0,
+            focused: false,
+            focus_visible: false,
         }
     }
 
@@ -173,18 +184,16 @@ impl Widget for Switch {
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
         let s = m.scale();
-        self.scale = s;
-        c.constrain(Size::new(TRACK_W * s, TRACK_H * s))
+        c.constrain(track_size(m.theme_tokens(), s))
     }
 
     fn arrange(
         &mut self,
         rect: Rect,
-        m: &dyn TextMetrics,
+        _m: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
-        self.scale = m.scale();
     }
 
     fn flex(&self) -> FlexItem {
@@ -237,7 +246,11 @@ impl Widget for Switch {
                     EventResult::Ignored
                 }
             }
-            UiEvent::MouseUp { pos, button, .. } => {
+            UiEvent::MouseUp {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } => {
                 if !self.pressed {
                     return EventResult::Ignored;
                 }
@@ -245,12 +258,22 @@ impl Widget for Switch {
                 ctx.release_pointer_capture();
                 let inside = self.rect.contains(*pos);
                 self.hovered = inside;
-                if *button == y901_ui::MouseButton::Left && inside {
+                if inside {
                     // 滑块过渡：走框架动画系统（EventCtx::start_animation →
                     // UiTree::animate → 每帧快照 → render 里 ctx.animation(key)）。
                     self.toggle_with_animation(ctx);
                 }
                 EventResult::Redraw
+            }
+            UiEvent::Focus(focused) => {
+                let visible = *focused && ctx.is_focus_visible();
+                if self.focused == *focused && self.focus_visible == visible {
+                    EventResult::Ignored
+                } else {
+                    self.focused = *focused;
+                    self.focus_visible = visible;
+                    EventResult::Redraw
+                }
             }
             UiEvent::Key { key, .. } | UiEvent::KeyRepeat { key, .. }
                 if matches!(key, y901_ui::Key::Enter) || matches!(key, y901_ui::Key::Char(' ')) =>
@@ -280,6 +303,8 @@ impl Widget for Switch {
         if self.rect.w <= 0.0 || self.rect.h <= 0.0 {
             return;
         }
+        let tokens = *ctx.theme().tokens();
+        let scale = ctx.scale().max(0.0);
         // 先取色再绘制（避开 `&ctx` / `&mut ctx` 冲突）
         let (on_bg, off_bg, knob, disabled_track, disabled_knob) = {
             let theme = ctx.theme();
@@ -295,6 +320,9 @@ impl Widget for Switch {
                 disabled.fg,
             )
         };
+        if self.disabled {
+            ctx.push_opacity(tokens.disabled_alpha());
+        }
         let track = Rect::new(self.rect.x, self.rect.y, self.rect.w, self.rect.h);
         let radius = self.rect.h * 0.5;
         // **插值**：进度来自框架动画（事件里 start_animation 发起），不是硬切。
@@ -318,7 +346,7 @@ impl Widget for Switch {
         ctx.fill_round_rect(track, track_color, radius);
 
         // 滑块：直径 = 高 - 2*pad（按 rect 实际尺寸算，自动适应 DPI）
-        let pad = PAD * self.scale;
+        let pad = tokens.spacing.xs.max(0.0) * 0.5 * scale;
         let d = (self.rect.h - 2.0 * pad).max(2.0);
         let travel = (self.rect.w - 2.0 * pad - d).max(0.0);
         let kx = self.rect.x + pad + d * 0.5 + travel * t;
@@ -333,6 +361,12 @@ impl Widget for Switch {
             knob_color,
             d * 0.5,
         );
+        if self.focused && self.focus_visible && !self.disabled {
+            crate::style::paint_focus_ring(ctx, self.rect, tokens.radius.lg.max(0.0) * scale);
+        }
+        if self.disabled {
+            ctx.pop_opacity();
+        }
     }
 
     fn semantics(&self) -> Semantics {
@@ -353,6 +387,7 @@ impl Widget for Switch {
 mod tests {
     use super::*;
     use y901_ui::layout::LayoutCache;
+    use y901_ui::{Pos, TextStyle, Theme};
 
     struct Metrics;
     impl TextMetrics for Metrics {
@@ -368,6 +403,63 @@ mod tests {
     }
 
     #[test]
+    fn non_left_release_does_not_cancel_active_left_press() {
+        let mut sw = Switch::new("s", false);
+        let mut cache = LayoutCache::new();
+        sw.arrange(Rect::new(0.0, 0.0, 44.0, 24.0), &Metrics, &mut cache);
+        let inside = Pos::new(20.0, 12.0);
+
+        let mut down_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            sw.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: inside,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(sw.pressed);
+
+        let mut right_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            sw.event(
+                &mut right_ctx,
+                &UiEvent::MouseUp {
+                    pos: inside,
+                    button: y901_ui::MouseButton::Right,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(sw.pressed, "非左键抬起不得取消左键按压");
+        assert!(!sw.checked(), "非左键抬起不得提交切换");
+        assert!(right_ctx.pointer_capture.is_none());
+
+        let mut up_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            sw.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: inside,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(!sw.pressed);
+        assert!(sw.checked(), "随后的左键抬起仍必须提交切换");
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+    }
+
+    #[test]
     fn measure_is_track_size() {
         let mut sw = Switch::new("s", false);
         let mut cache = LayoutCache::new();
@@ -376,7 +468,7 @@ mod tests {
             Constraints::loose(Size::new(200.0, 100.0)),
             &mut cache,
         );
-        assert_eq!((size.w, size.h), (TRACK_W, TRACK_H));
+        assert_eq!((size.w, size.h), (44.0, 24.0));
     }
 
     #[test]
@@ -664,5 +756,286 @@ mod tests {
         assert!(ctx.commands.is_empty());
         assert!(sw.is_disabled());
         assert!(sw.semantics().disabled);
+    }
+
+    #[derive(Clone, Copy)]
+    struct RecordedFill {
+        rect: Rect,
+        radius: f32,
+        opacity: f32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct RecordedStroke {
+        rect: Rect,
+        color: Color,
+        width: f32,
+        radius: f32,
+        opacity: f32,
+    }
+
+    struct TokenRecorder {
+        theme: Theme,
+        scale: f32,
+        fills: Vec<RecordedFill>,
+        strokes: Vec<RecordedStroke>,
+        opacity_stack: Vec<f32>,
+        opacity_pushes: Vec<f32>,
+        opacity_mismatch: bool,
+    }
+
+    impl TokenRecorder {
+        fn new(theme: Theme, scale: f32) -> Self {
+            Self {
+                theme,
+                scale,
+                fills: Vec::new(),
+                strokes: Vec::new(),
+                opacity_stack: Vec::new(),
+                opacity_pushes: Vec::new(),
+                opacity_mismatch: false,
+            }
+        }
+
+        fn current_opacity(&self) -> f32 {
+            self.opacity_stack.last().copied().unwrap_or(1.0)
+        }
+    }
+
+    impl TextMetrics for TokenRecorder {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(
+                text.chars().count() as f32 * 7.0 * self.scale,
+                14.0 * self.scale,
+            )
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            14.0 * self.scale
+        }
+
+        fn scale(&self) -> f32 {
+            self.scale
+        }
+
+        fn theme_tokens(&self) -> ThemeTokens {
+            *self.theme.tokens()
+        }
+    }
+
+    impl RenderCtx for TokenRecorder {
+        fn size(&self) -> Size {
+            Size::new(200.0, 100.0)
+        }
+
+        fn fill_rect(&mut self, rect: Rect, _color: Color) {
+            self.fills.push(RecordedFill {
+                rect,
+                radius: 0.0,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn fill_round_rect(&mut self, rect: Rect, _color: Color, radius: f32) {
+            self.fills.push(RecordedFill {
+                rect,
+                radius,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
+            self.strokes.push(RecordedStroke {
+                rect,
+                color,
+                width,
+                radius: 0.0,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn stroke_round_rect(&mut self, rect: Rect, color: Color, width: f32, radius: f32) {
+            self.strokes.push(RecordedStroke {
+                rect,
+                color,
+                width,
+                radius,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+            text.chars().count() as f32 * 7.0 * self.scale
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+
+        fn push_opacity(&mut self, opacity: f32) {
+            self.opacity_stack.push(opacity);
+            self.opacity_pushes.push(opacity);
+        }
+
+        fn pop_opacity(&mut self) {
+            if self.opacity_stack.pop().is_none() {
+                self.opacity_mismatch = true;
+            }
+        }
+
+        fn theme(&self) -> &Theme {
+            &self.theme
+        }
+    }
+
+    fn custom_tokens() -> ThemeTokens {
+        let mut tokens = ThemeTokens::DEFAULT;
+        tokens.spacing.xs = 5.0;
+        tokens.control.height = 34.0;
+        tokens.control.icon_size = 20.0;
+        tokens.radius.lg = 10.0;
+        tokens.focus_ring.width = 4.0;
+        tokens.focus_ring.offset = 3.0;
+        tokens.focus_ring.color = Color::rgba(1.0, 0.9, 0.2, 1.0);
+        tokens.disabled_opacity = 0.7;
+        tokens
+    }
+
+    #[test]
+    fn theme_tokens_drive_geometry_and_focus_ring_visibility() {
+        let tokens = custom_tokens();
+        let theme = Theme::DARK.with_tokens(tokens);
+        let metrics = TokenRecorder::new(theme, 1.0);
+        let mut cache = LayoutCache::new();
+        let mut sw = Switch::new("s", false);
+
+        let measured = Widget::measure(
+            &mut sw,
+            &metrics,
+            Constraints::loose(Size::new(200.0, 100.0)),
+            &mut cache,
+        );
+        let expected_height = tokens
+            .control
+            .height
+            .min(tokens.control.icon_size * 1.5)
+            .max(tokens.control.icon_size);
+        assert_eq!(
+            measured,
+            Size::new(expected_height * 44.0 / 24.0, expected_height),
+            "轨道尺寸必须由控件高度/图标尺寸 token 推导并保持默认宽高比例"
+        );
+
+        let rect = Rect::new(5.0, 5.0, measured.w, measured.h);
+        Widget::arrange(&mut sw, rect, &metrics, &mut cache);
+        let mut recorder = TokenRecorder::new(theme, 1.0);
+        Widget::render(&mut sw, &mut recorder);
+
+        let track = recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect == rect)
+            .expect("轨道");
+        assert_eq!(track.radius, rect.h * 0.5);
+        let pad = tokens.spacing.xs * 0.5;
+        let knob_side = rect.h - pad * 2.0;
+        let knob = recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect == Rect::new(rect.x + pad, rect.y + pad, knob_side, knob_side))
+            .expect("关闭态滑块");
+        assert_eq!(knob.radius, knob_side * 0.5);
+        assert_eq!(knob.opacity, 1.0);
+
+        let mut focus_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus_ctx.focus_visible = true;
+        assert_eq!(
+            Widget::event(&mut sw, &mut focus_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            Widget::event(&mut sw, &mut focus_ctx, &UiEvent::Focus(true)),
+            EventResult::Ignored
+        );
+        let mut keyboard = TokenRecorder::new(theme, 1.0);
+        Widget::render(&mut sw, &mut keyboard);
+        let rings: Vec<_> = keyboard
+            .strokes
+            .iter()
+            .filter(|stroke| stroke.color == tokens.focus_ring.color)
+            .collect();
+        assert_eq!(rings.len(), 1, "键盘焦点必须绘制唯一焦点环");
+        let ring = rings[0];
+        assert_eq!(ring.width, tokens.focus_ring.width);
+        assert_eq!(
+            ring.rect,
+            Rect::new(
+                rect.x + tokens.focus_ring.offset,
+                rect.y + tokens.focus_ring.offset,
+                rect.w - tokens.focus_ring.offset * 2.0,
+                rect.h - tokens.focus_ring.offset * 2.0,
+            )
+        );
+        assert_eq!(
+            ring.radius,
+            (tokens.radius.lg - tokens.focus_ring.offset).max(0.0)
+        );
+
+        let mut pointer_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        pointer_ctx.focus_visible = false;
+        assert_eq!(
+            Widget::event(&mut sw, &mut pointer_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw,
+            "仅 focus-visible 变化也必须重绘"
+        );
+        let mut pointer = TokenRecorder::new(theme, 1.0);
+        Widget::render(&mut sw, &mut pointer);
+        assert!(
+            pointer
+                .strokes
+                .iter()
+                .all(|stroke| stroke.color != tokens.focus_ring.color),
+            "指针来源聚焦不得绘制焦点环"
+        );
+    }
+
+    #[test]
+    fn disabled_switch_applies_disabled_opacity_token() {
+        let tokens = custom_tokens();
+        let theme = Theme::DARK.with_tokens(tokens);
+        let metrics = TokenRecorder::new(theme, 1.0);
+        let mut cache = LayoutCache::new();
+        let mut sw = Switch::new("s", false).disabled(true);
+        let measured = Widget::measure(
+            &mut sw,
+            &metrics,
+            Constraints::loose(Size::new(200.0, 100.0)),
+            &mut cache,
+        );
+        Widget::arrange(
+            &mut sw,
+            Rect::new(0.0, 0.0, measured.w, measured.h),
+            &metrics,
+            &mut cache,
+        );
+
+        let mut recorder = TokenRecorder::new(theme, 1.0);
+        Widget::render(&mut sw, &mut recorder);
+        assert_eq!(recorder.opacity_pushes, vec![tokens.disabled_opacity]);
+        assert!(recorder.opacity_stack.is_empty());
+        assert!(!recorder.opacity_mismatch);
+        assert_eq!(recorder.fills.len(), 2, "禁用开关仍应绘制轨道与滑块");
+        assert!(recorder
+            .fills
+            .iter()
+            .all(|fill| fill.opacity == tokens.disabled_opacity));
+        assert!(recorder
+            .strokes
+            .iter()
+            .all(|stroke| stroke.opacity == tokens.disabled_opacity));
+        assert!(recorder
+            .strokes
+            .iter()
+            .all(|stroke| stroke.color != tokens.focus_ring.color));
     }
 }

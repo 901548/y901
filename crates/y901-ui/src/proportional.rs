@@ -20,13 +20,16 @@ use unicode_linebreak::{linebreaks, BreakOpportunity};
 use crate::cluster;
 use crate::color::TextStyle;
 use crate::geometry::{Pos, Rect, Size};
-use crate::text_bidi::{clip_line_runs, shape_line_runs, BidiParagraph};
+use crate::text_bidi::{clip_line_runs, shape_line_runs_outcome, BidiParagraph, ShapingFailure};
 use crate::text_layout::{
     line_index_at_y, CaretRect, LaidOutText, LineBox, LineBoxGeometry, LineHeight, TextAlign,
     TextLayoutEngine, TextMeasurement,
 };
-use crate::typography::FontGeneration;
-use crate::widget::{ShapedLineLayout, TextCaret, TextDirection, TextGlyph, TextMetrics, TextRun};
+use crate::typography::{FontGeneration, TypographyMetrics, TypographyStyle};
+use crate::widget::{
+    ShapedLineLayout, TextCaret, TextDirection, TextGlyph, TextLayoutReportLookup, TextMetrics,
+    TextRun, VisualCaretStop,
+};
 use crate::wrap::WrapMode;
 
 const DEFAULT_CACHE_CAPACITY: usize = 64;
@@ -68,17 +71,31 @@ struct LinePlan {
     direction: TextDirection,
     width: f32,
     layout: Option<ShapedLineLayout>,
+    visual_stops: Vec<VisualCaretStop>,
     runs: Vec<TextRun>,
     indent: f32,
     paragraph_start: bool,
+    paragraph_end: bool,
 }
 
 struct LineCandidate {
     cut: usize,
     width: f32,
     layout: Option<ShapedLineLayout>,
+    visual_stops: Vec<VisualCaretStop>,
     runs: Vec<TextRun>,
     mandatory: bool,
+}
+
+/// 两端对齐所需的行级上下文。
+struct JustifyRequest<'a> {
+    text: &'a str,
+    direction: TextDirection,
+    runs: &'a [TextRun],
+    visual_stops: &'a [VisualCaretStop],
+    offset_x: f32,
+    extra: f32,
+    target_right: f32,
 }
 
 /// 比例排版策略。
@@ -247,6 +264,18 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
         self.cache().len
     }
 
+    /// 查询与真实 shaping 同源的只读 layout report。
+    ///
+    /// **Experimental / layout-local**：本方法只按引擎当前基础方向转调
+    /// [`TextMetrics::shaped_layout_report_directional`]，不会在 UI 层重算映射。
+    /// 返回的 `Arc` 与字体后端的 shaped-layout 缓存共享同一份 ledger；
+    /// 旧 cell 后端或 shaping 失败会显式得到
+    /// [`TextLayoutReportLookup::Unavailable`]。
+    pub fn shaped_layout_report(&self, text: &str, style: &TextStyle) -> TextLayoutReportLookup {
+        self.metrics
+            .shaped_layout_report_directional(text, style, self.direction)
+    }
+
     /// 清空布局缓存。
     pub fn clear_layout_cache(&self) {
         let mut cache = self.cache();
@@ -261,7 +290,15 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
     pub fn layout_shared(&self, text: &str, style: &TextStyle, max_width: f32) -> Arc<LaidOutText> {
         let max_width = normalize_width(max_width);
         if self.cache().capacity == 0 {
-            return Arc::new(self.layout_uncached(text, style, max_width));
+            return match self.layout_uncached(text, style, max_width) {
+                Ok(layout) => Arc::new(layout),
+                Err(ShapingFailure) => Arc::new(LaidOutText {
+                    lines: Vec::new(),
+                    size: Size::new(0.0, 0.0),
+                    max_width,
+                    text_len: text.len(),
+                }),
+            };
         }
         let query = LayoutQuery::new(
             text,
@@ -282,7 +319,17 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
         if let Some(hit) = self.cache().get(hash, &query) {
             return hit;
         }
-        let layout = Arc::new(self.layout_uncached(text, style, max_width));
+        let layout = match self.layout_uncached(text, style, max_width) {
+            Ok(layout) => Arc::new(layout),
+            Err(ShapingFailure) => {
+                return Arc::new(LaidOutText {
+                    lines: Vec::new(),
+                    size: Size::new(0.0, 0.0),
+                    max_width,
+                    text_len: text.len(),
+                });
+            }
+        };
         self.cache()
             .insert(hash, LayoutKey::from_query(query), Arc::clone(&layout));
         layout
@@ -294,7 +341,12 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn layout_uncached(&self, text: &str, style: &TextStyle, max_width: f32) -> LaidOutText {
+    fn layout_uncached(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        max_width: f32,
+    ) -> Result<LaidOutText, ShapingFailure> {
         let legacy_line_height =
             finite_non_negative(self.line_height.resolve(self.metrics.line_height(style)));
         let legacy_baseline_offset = finite_non_negative(self.metrics.baseline_offset(style));
@@ -317,7 +369,7 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
                 paragraph_index > 0,
                 first_line_indent,
                 &mut line_plans,
-            );
+            )?;
         }
         if line_plans.is_empty() {
             line_plans.push(LinePlan {
@@ -325,10 +377,17 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
                 direction: TextDirection::Ltr,
                 width: 0.0,
                 layout: None,
+                visual_stops: Vec::new(),
                 runs: Vec::new(),
                 indent: 0.0,
                 paragraph_start: false,
+                paragraph_end: true,
             });
+        }
+        for index in 0..line_plans.len() {
+            line_plans[index].paragraph_end = line_plans
+                .get(index + 1)
+                .is_none_or(|next| next.paragraph_start);
         }
 
         let mut lines = Vec::with_capacity(line_plans.len());
@@ -348,7 +407,7 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
                         legacy_line_height,
                         top + legacy_baseline_offset,
                         max_width,
-                    );
+                    )?;
                     width = width.max(line.width);
                     lines.push(line);
                     top += legacy_line_height;
@@ -359,12 +418,12 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
                 } else {
                     width
                 };
-                LaidOutText {
+                Ok(LaidOutText {
                     size: Size::new(size_width, height),
                     lines,
                     max_width,
                     text_len: text.len(),
-                }
+                })
             }
             LineBoxGeometry::Typography => {
                 let primary = self.metrics.font_metrics(style);
@@ -376,9 +435,18 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
                     }
                     let line_metrics = if plan.range.is_empty() {
                         primary
+                    } else if plan.runs.is_empty() {
+                        self.metrics.line_font_metrics_directional(
+                            &text[plan.range.clone()],
+                            style,
+                            plan.direction,
+                        )
                     } else {
-                        self.metrics
-                            .line_font_metrics(&text[plan.range.clone()], style)
+                        self.metrics.line_font_metrics_with_runs(
+                            &text[plan.range.clone()],
+                            style,
+                            &plan.runs,
+                        )
                     };
                     let ascent = finite_non_negative(line_metrics.ascent());
                     let descent = finite_non_negative(line_metrics.descent());
@@ -399,7 +467,7 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
                         LineHeight::Fixed(_) | LineHeight::Multiple(_) => height,
                     };
                     let line =
-                        self.layout_line(text, plan, style, top, height, top + ascent, max_width);
+                        self.layout_line(text, plan, style, top, height, top + ascent, max_width)?;
                     width = width.max(line.width);
                     lines.push(line);
                     top += advance;
@@ -410,12 +478,12 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
                 } else {
                     width
                 };
-                LaidOutText {
+                Ok(LaidOutText {
                     size: Size::new(size_width, height),
                     lines,
                     max_width,
                     text_len: text.len(),
-                }
+                })
             }
         }
     }
@@ -432,27 +500,29 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
         paragraph_start: bool,
         first_line_indent: f32,
         out: &mut Vec<LinePlan>,
-    ) {
+    ) -> Result<(), ShapingFailure> {
         let paragraph = &text[range.clone()];
         let bidi = BidiParagraph::new(paragraph, base_direction);
         let direction = bidi.direction();
         if range.is_empty() || !wrap_enabled {
             let runs = bidi.runs_for_line(0..paragraph.len());
-            let (width, layout) = if range.is_empty() {
-                (0.0, None)
+            let (width, layout, visual_stops) = if range.is_empty() {
+                (0.0, None, Vec::new())
             } else {
-                self.probe_visible(text, range.clone(), style, direction, &runs)
+                self.probe_visible(text, range.clone(), style, direction, &runs)?
             };
             out.push(LinePlan {
                 range,
                 direction,
                 width,
                 layout,
+                visual_stops,
                 runs,
                 indent: first_line_indent,
                 paragraph_start,
+                paragraph_end: false,
             });
-            return;
+            return Ok(());
         }
 
         let boundaries: Vec<usize> = cluster::cluster_boundaries(paragraph)
@@ -502,48 +572,55 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
                 .map(|offset| first + offset)
                 .unwrap_or(opportunities.len() - 1);
             let mandatory_end = opportunities[mandatory_index].0;
-            let mut probe = |candidate_end: usize| {
+            let mut probe = |candidate_end: usize| -> Result<LineCandidate, ShapingFailure> {
                 let runs =
                     bidi.runs_for_line((line_start - range.start)..(candidate_end - range.start));
-                let (width, layout) =
-                    self.probe_visible(text, line_start..candidate_end, style, direction, &runs);
-                LineCandidate {
+                let (width, layout, visual_stops) =
+                    self.probe_visible(text, line_start..candidate_end, style, direction, &runs)?;
+                Ok(LineCandidate {
                     cut: candidate_end,
                     width,
                     layout,
+                    visual_stops,
                     runs,
                     mandatory: false,
-                }
+                })
             };
             let decision = if self.wrap_mode == WrapMode::Character {
                 None
             } else {
                 self.select_soft_candidate(
+                    text,
+                    line_start,
                     &opportunities,
                     first,
                     mandatory_index,
                     line_limit,
                     &mut probe,
-                )
+                )?
             };
 
-            let selected = decision.unwrap_or_else(|| {
-                // 所有 UAX #14 机会都放不下时（典型：单个超长英文单词），
-                // 仍要按字素簇**贪心填满**当前行，而不是每次只前进一个簇。
-                // 否则一个 9 字母单词在 40px 宽里会变成 9 行。
-                let first = boundaries.partition_point(|end| *end <= line_start);
-                self.select_grapheme_candidate(
-                    &boundaries,
-                    first,
-                    opportunities[mandatory_index].0,
-                    line_limit,
-                    &mut probe,
-                )
-            });
+            let selected = match decision {
+                Some(candidate) => candidate,
+                None => {
+                    // 所有 UAX #14 机会都放不下时（典型：单个超长英文单词），
+                    // 仍要按字素簇**贪心填满**当前行，而不是每次只前进一个簇。
+                    // 否则一个 9 字母单词在 40px 宽里会变成 9 行。
+                    let first = boundaries.partition_point(|end| *end <= line_start);
+                    self.select_grapheme_candidate(
+                        &boundaries,
+                        first,
+                        opportunities[mandatory_index].0,
+                        line_limit,
+                        &mut probe,
+                    )?
+                }
+            };
             let LineCandidate {
                 mut cut,
                 mut width,
                 mut layout,
+                mut visual_stops,
                 mut runs,
                 mandatory,
             } = selected;
@@ -557,9 +634,10 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
             } else {
                 cut = next_boundary(&boundaries, line_start, range.end);
                 runs = bidi.runs_for_line((line_start - range.start)..(cut - range.start));
-                let probed = self.probe_visible(text, line_start..cut, style, direction, &runs);
+                let probed = self.probe_visible(text, line_start..cut, style, direction, &runs)?;
                 width = probed.0;
                 layout = probed.1;
+                visual_stops = probed.2;
             }
             // 行首空白不应独占一条视觉行：若候选只覆盖空白，把首个非空白
             // 字素簇一并收进来。字符范围仍连续，光标/选区不会丢失空白。
@@ -626,61 +704,69 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
             }
             if needs_reprobe {
                 runs = bidi.runs_for_line((line_start - range.start)..(cut - range.start));
-                let probed = self.probe_visible(text, line_start..cut, style, direction, &runs);
+                let probed = self.probe_visible(text, line_start..cut, style, direction, &runs)?;
                 width = probed.0;
                 layout = probed.1;
+                visual_stops = probed.2;
             }
             out.push(LinePlan {
                 range: line_start..cut,
                 direction,
                 width,
                 layout,
+                visual_stops,
                 runs,
                 indent: if first_line { first_line_indent } else { 0.0 },
                 paragraph_start: paragraph_start && first_line,
+                paragraph_end: false,
             });
             line_start = cut;
             if mandatory && line_start >= range.end {
                 break;
             }
         }
+        Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn select_soft_candidate(
         &self,
+        text: &str,
+        line_start: usize,
         opportunities: &[(usize, bool)],
         first: usize,
         mandatory_index: usize,
         max_width: f32,
-        probe: &mut impl FnMut(usize) -> LineCandidate,
-    ) -> Option<LineCandidate> {
+        probe: &mut impl FnMut(usize) -> Result<LineCandidate, ShapingFailure>,
+    ) -> Result<Option<LineCandidate>, ShapingFailure> {
+        let candidates: Vec<usize> = opportunities[first..mandatory_index]
+            .iter()
+            .map(|(end, _)| *end)
+            .filter(|end| line_has_visible_content(text, line_start, *end))
+            .collect();
         match self.wrap_probe_strategy {
             WrapProbeStrategy::Linear => {
                 let mut last_fit = None;
-                for opportunity in opportunities
-                    .iter()
-                    .skip(first)
-                    .take(mandatory_index - first)
-                {
-                    let candidate = probe(opportunity.0);
+                for &end in &candidates {
+                    let candidate = probe(end)?;
                     if candidate.width <= max_width {
                         last_fit = Some(candidate);
                     } else {
                         // 保留旧语义：首次溢出就停止，不能因为后续候选又变窄
                         // 而跨过它。
-                        return last_fit;
+                        return Ok(last_fit);
                     }
                 }
-                let mut mandatory = probe(opportunities[mandatory_index].0);
+                let mut mandatory = probe(opportunities[mandatory_index].0)?;
                 mandatory.mandatory = true;
-                if mandatory.width <= max_width {
+                Ok(if mandatory.width <= max_width {
                     Some(mandatory)
                 } else {
                     last_fit
-                }
+                })
             }
             WrapProbeStrategy::Exponential => {
-                let candidate_count = mandatory_index.saturating_sub(first);
+                let candidate_count = candidates.len();
                 let mut last_fit: Option<LineCandidate> = None;
                 let mut last_fit_offset: Option<usize> = None;
                 let mut overflow_offset: Option<usize> = None;
@@ -689,7 +775,7 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
                 let mut step = 1usize;
                 while step <= candidate_count {
                     let offset = step - 1;
-                    let candidate = probe(opportunities[first + offset].0);
+                    let candidate = probe(candidates[offset])?;
                     if candidate.width <= max_width {
                         last_fit = Some(candidate);
                         last_fit_offset = Some(offset);
@@ -708,7 +794,7 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
                         let mut hi = overflow;
                         while lo < hi {
                             let mid = lo + (hi - lo) / 2;
-                            let candidate = probe(opportunities[first + mid].0);
+                            let candidate = probe(candidates[mid])?;
                             if candidate.width <= max_width {
                                 last_fit = Some(candidate);
                                 lo = mid + 1;
@@ -717,17 +803,17 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
                             }
                         }
                     }
-                    last_fit
+                    Ok(last_fit)
                 } else {
                     // 所有非强制机会都放得下，再检查第一个强制机会。若它放不下，
                     // 仍回退到最后一个可放下的软断点。
-                    let mut mandatory = probe(opportunities[mandatory_index].0);
+                    let mut mandatory = probe(opportunities[mandatory_index].0)?;
                     mandatory.mandatory = true;
-                    if mandatory.width <= max_width {
+                    Ok(if mandatory.width <= max_width {
                         Some(mandatory)
                     } else {
                         last_fit
-                    }
+                    })
                 }
             }
         }
@@ -739,18 +825,18 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
         first: usize,
         mandatory_end: usize,
         max_width: f32,
-        probe: &mut impl FnMut(usize) -> LineCandidate,
-    ) -> LineCandidate {
+        probe: &mut impl FnMut(usize) -> Result<LineCandidate, ShapingFailure>,
+    ) -> Result<LineCandidate, ShapingFailure> {
         let limit = boundaries.partition_point(|end| *end <= mandatory_end);
         if limit <= first || first >= boundaries.len() {
             return probe(mandatory_end);
         }
         let candidates = &boundaries[first..limit];
-        let mut selected = match self.wrap_probe_strategy {
+        let selected = match self.wrap_probe_strategy {
             WrapProbeStrategy::Linear => {
                 let mut last_fit = None;
                 for end in candidates {
-                    let candidate = probe(*end);
+                    let candidate = probe(*end)?;
                     if candidate.width <= max_width {
                         last_fit = Some(candidate);
                     } else {
@@ -767,7 +853,7 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
                 let mut step = 1usize;
                 while step <= count {
                     let offset = step - 1;
-                    let candidate = probe(candidates[offset]);
+                    let candidate = probe(candidates[offset])?;
                     if candidate.width <= max_width {
                         last_fit = Some(candidate);
                         last_fit_offset = Some(offset);
@@ -785,7 +871,7 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
                     let mut hi = overflow;
                     while lo < hi {
                         let mid = lo + (hi - lo) / 2;
-                        let candidate = probe(candidates[mid]);
+                        let candidate = probe(candidates[mid])?;
                         if candidate.width <= max_width {
                             last_fit = Some(candidate);
                             lo = mid + 1;
@@ -796,10 +882,13 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
                 }
                 last_fit
             }
-        }
-        .unwrap_or_else(|| probe(candidates[0]));
+        };
+        let mut selected = match selected {
+            Some(candidate) => candidate,
+            None => probe(candidates[0])?,
+        };
         selected.mandatory = selected.cut == mandatory_end;
-        selected
+        Ok(selected)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -812,23 +901,47 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
         height: f32,
         baseline: f32,
         container_width: f32,
-    ) -> LineBox {
+    ) -> Result<LineBox, ShapingFailure> {
         let LinePlan {
             range,
             direction,
             width,
             layout,
+            visual_stops,
             runs,
             indent,
             paragraph_start: _,
+            paragraph_end,
         } = plan;
         let line_text = &text[range.clone()];
-        let full = layout
-            .or_else(|| shape_line_runs(self.metrics, line_text, style, &runs))
-            .or_else(|| {
-                self.metrics
+        let (mut full, visual_stops) = if self.align == TextAlign::Justify
+            && !paragraph_end
+            && visual_stops.is_empty()
+            && !line_text.is_empty()
+            && !runs.is_empty()
+        {
+            match shape_line_runs_outcome(self.metrics, line_text, style, &runs)? {
+                Some((layout, stops)) => (Some(layout), stops),
+                None => (layout, Vec::new()),
+            }
+        } else {
+            (layout, visual_stops)
+        };
+        if full.is_none() {
+            full = match shape_line_runs_outcome(self.metrics, line_text, style, &runs)? {
+                Some((layout, _)) => Some(layout),
+                None => match self
+                    .metrics
                     .shaped_line_full_directional(line_text, style, direction)
-            });
+                {
+                    Some(layout) => Some(layout),
+                    None if self.metrics.shaping_fail_closed() => {
+                        return Err(ShapingFailure);
+                    }
+                    None => None,
+                },
+            };
+        }
         // 兼容只实现旧 `shaped_line` 的后端（RTL 测试替身、第三方后端）：
         // 完整方向化接口优先，其次旧接口，最后才是逐簇度量。
         let simple = if full.is_none() {
@@ -870,6 +983,7 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
                 TextAlign::Left => indent,
                 TextAlign::Center => indent + ((container_width - indent - width).max(0.0) * 0.5),
                 TextAlign::Right => indent + (container_width - indent - width).max(0.0),
+                TextAlign::Justify => indent,
             }
         } else {
             indent
@@ -882,6 +996,23 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
                 glyph.x += shift;
             }
         }
+        if self.align == TextAlign::Justify && !paragraph_end && container_width.is_finite() {
+            let available = (container_width - indent).max(0.0);
+            let extra = (available - width).max(0.0);
+            Self::justify_positions(
+                &mut carets,
+                &mut glyphs,
+                &JustifyRequest {
+                    text: line_text,
+                    direction,
+                    runs: &runs,
+                    visual_stops: &visual_stops,
+                    offset_x: shift,
+                    extra,
+                    target_right: container_width,
+                },
+            );
+        }
         let draw_runs = if !runs.is_empty() {
             runs
         } else {
@@ -890,7 +1021,7 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
                 direction,
             }]
         };
-        LineBox {
+        Ok(LineBox {
             start: range.start,
             end: range.end,
             top,
@@ -901,7 +1032,206 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
             glyphs,
             direction,
             runs: draw_runs,
+        })
+    }
+
+    /// 在光标/字形坐标上分配两端对齐的剩余空间。
+    ///
+    /// 有空白簇时只在词间空白后增加间距；没有空白簇（例如 CJK）时退化为
+    /// 字素簇间分配。字形与 caret 使用同一组视觉锚点，保证绘制、命中与
+    /// selection 不会互相错位。段落末行不调用本函数。
+    fn justify_positions(
+        carets: &mut [TextCaret],
+        glyphs: &mut [TextGlyph],
+        request: &JustifyRequest<'_>,
+    ) {
+        let JustifyRequest {
+            text,
+            direction,
+            runs,
+            visual_stops,
+            offset_x,
+            extra,
+            target_right,
+        } = *request;
+        if extra <= 0.0 || carets.len() < 2 || text.is_empty() || !extra.is_finite() {
+            return;
         }
+        let visible_end = trim_trailing_spaces(text, 0, text.len());
+        if visible_end == 0 {
+            return;
+        }
+
+        let ltr = direction != TextDirection::Rtl;
+        let mut anchors = Self::visual_justify_anchors(text, visible_end, runs, visual_stops, ltr);
+        if !anchors.is_empty() {
+            for anchor in &mut anchors {
+                *anchor += offset_x;
+            }
+        } else if !visual_stops.is_empty() {
+            // CJK 等没有词间空白的混排行：按视觉顺序取内部停靠点。不能按
+            // 逻辑偏移取首尾，否则 bidi run 边界上的双 X 会选错边缘。
+            let mut visual_x: Vec<f32> = visual_stops
+                .iter()
+                .filter(|stop| stop.caret.x.is_finite())
+                .map(|stop| stop.caret.x + offset_x)
+                .collect();
+            visual_x.sort_by(|left, right| left.total_cmp(right));
+            visual_x.dedup_by(|left, right| (*left - *right).abs() <= 0.001);
+            if visual_x.len() > 2 {
+                anchors.extend_from_slice(&visual_x[1..visual_x.len() - 1]);
+            }
+        }
+
+        let mut stops: Vec<(usize, f32)> = carets
+            .iter()
+            .filter(|caret| caret.offset <= visible_end && caret.x.is_finite())
+            .map(|caret| (caret.offset, caret.x))
+            .collect();
+        stops.sort_by_key(|(offset, _)| *offset);
+        stops.dedup_by_key(|(offset, _)| *offset);
+        if stops.len() < 2 {
+            return;
+        }
+
+        if anchors.is_empty() {
+            // 旧后端没有 visual stop 时保留逻辑偏移回退。对单方向文本结果
+            // 与视觉路径一致；混排路径必须优先走上面的 visual stops。
+            for pair in stops.windows(2) {
+                let (left, right) = (pair[0], pair[1]);
+                if left.0 >= visible_end || right.0 <= left.0 {
+                    continue;
+                }
+                let end = right.0.min(visible_end);
+                if end <= left.0 || !text[left.0..end].chars().all(char::is_whitespace) {
+                    continue;
+                }
+                // LTR 用空白簇的右边缘作切割点，让右侧内容右移；RTL 用左边缘，
+                // 让左侧内容左移。这样扩大的始终是空白本身，而不是字形推进。
+                anchors.push(if ltr {
+                    left.1.max(right.1)
+                } else {
+                    left.1.min(right.1)
+                });
+            }
+            if anchors.is_empty() {
+                // 没有 visual stops 且没有空白：每个内部字素边界都是一个可
+                // 分配间隙。首尾停靠点不是间隙，不能把行外空间算进去。
+                for (_, x) in &stops[1..stops.len() - 1] {
+                    anchors.push(*x);
+                }
+            }
+        }
+        if anchors.is_empty() {
+            return;
+        }
+        anchors.sort_by(|left, right| left.total_cmp(right));
+        anchors.dedup_by(|left, right| (*left - *right).abs() <= 0.001);
+
+        let per_gap = extra / anchors.len() as f32;
+        let adjust = |x: f32| {
+            let rank = if ltr {
+                anchors
+                    .iter()
+                    .filter(|anchor| **anchor <= x + 0.001)
+                    .count()
+            } else {
+                anchors
+                    .iter()
+                    .filter(|anchor| **anchor >= x - 0.001)
+                    .count()
+            };
+            if ltr {
+                x + per_gap * rank as f32
+            } else {
+                x - per_gap * rank as f32
+            }
+        };
+        for caret in carets.iter_mut() {
+            caret.x = adjust(caret.x);
+        }
+        for glyph in glyphs.iter_mut() {
+            glyph.x = adjust(glyph.x);
+        }
+        if !ltr {
+            // RTL 行以右边缘为锚；扩展后的可见内容必须收回容器内，避免把
+            // 行首推到负 X。只按可见停靠点计算右边界，尾随空格不参与。
+            let visible_max = carets
+                .iter()
+                .filter(|caret| caret.offset <= visible_end && caret.x.is_finite())
+                .map(|caret| caret.x)
+                .fold(f32::NEG_INFINITY, f32::max);
+            if visible_max.is_finite() {
+                let delta = target_right - visible_max;
+                for caret in carets.iter_mut() {
+                    caret.x += delta;
+                }
+                for glyph in glyphs.iter_mut() {
+                    glyph.x += delta;
+                }
+            }
+        }
+        // 正常路径下 RTL 在右对齐修正后不会越界；这里只兜底非有限容器与
+        // 异常后端返回的超宽行，不能让负 X 穿透到绘制/命中。
+        for caret in carets.iter_mut() {
+            caret.x = caret.x.max(0.0);
+        }
+        for glyph in glyphs.iter_mut() {
+            glyph.x = glyph.x.max(0.0);
+        }
+    }
+
+    fn visual_justify_anchors(
+        text: &str,
+        visible_end: usize,
+        runs: &[TextRun],
+        visual_stops: &[VisualCaretStop],
+        ltr: bool,
+    ) -> Vec<f32> {
+        if runs.is_empty() || visual_stops.is_empty() {
+            return Vec::new();
+        }
+        let mut anchors = Vec::new();
+        for (run_index, run) in runs.iter().enumerate() {
+            let run_end = run.range.end.min(visible_end);
+            if run.range.start >= run_end {
+                continue;
+            }
+            let Some(slice) = text.get(run.range.start..run_end) else {
+                continue;
+            };
+            let boundaries = cluster::cluster_boundaries(slice);
+            for pair in boundaries.windows(2) {
+                let (start, end) = (pair[0], pair[1]);
+                if !slice[start..end].chars().all(char::is_whitespace) {
+                    continue;
+                }
+                let global_start = run.range.start + start;
+                let global_end = run.range.start + end;
+                let x_for = |offset: usize| {
+                    visual_stops.iter().find_map(|stop| {
+                        (stop.run_index == run_index
+                            && stop.caret.offset == offset
+                            && stop.caret.x.is_finite())
+                        .then_some(stop.caret.x)
+                    })
+                };
+                let (Some(x_start), Some(x_end)) = (x_for(global_start), x_for(global_end)) else {
+                    continue;
+                };
+                // 段落方向决定扩展侧：LTR 段落保持左边缘，向右扩；RTL 段落
+                // 保持右边缘，向左扩。用视觉区间的实际两端，而不是逻辑
+                // 偏移去重后的 caret X。
+                anchors.push(if ltr {
+                    x_start.max(x_end)
+                } else {
+                    x_start.min(x_end)
+                });
+            }
+        }
+        anchors.sort_by(|left, right| left.total_cmp(right));
+        anchors.dedup_by(|left, right| (*left - *right).abs() <= 0.001);
+        anchors
     }
 
     fn fallback_carets(
@@ -974,34 +1304,55 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
         style: &TextStyle,
         direction: TextDirection,
         runs: &[TextRun],
-    ) -> (f32, Option<ShapedLineLayout>) {
+    ) -> Result<(f32, Option<ShapedLineLayout>, Vec<VisualCaretStop>), ShapingFailure> {
         let end = trim_trailing_spaces(text, range.start, range.end);
         if end <= range.start {
-            return (0.0, None);
+            return Ok((0.0, None, Vec::new()));
         }
+        let hyphen_extra =
+            soft_hyphen_extra_width(self.metrics, text, range.start, range.end, style);
         let slice = &text[range.start..end];
         let visible_runs = if end == range.end {
             runs.to_vec()
         } else {
             clip_line_runs(runs, end - range.start)
         };
-        if let Some(layout) = shape_line_runs(self.metrics, slice, style, &visible_runs) {
-            let width = finite_non_negative(layout.width);
-            return (width, (end == range.end).then_some(layout));
+        if let Some((layout, stops)) =
+            shape_line_runs_outcome(self.metrics, slice, style, &visible_runs)?
+        {
+            let width = finite_non_negative(layout.width) + hyphen_extra;
+            let visual_stops = if self.align == TextAlign::Justify && end == range.end {
+                stops
+            } else {
+                Vec::new()
+            };
+            return Ok((width, (end == range.end).then_some(layout), visual_stops));
         }
         if let Some(layout) = self
             .metrics
             .shaped_line_full_directional(slice, style, direction)
         {
-            return (
-                finite_non_negative(layout.width),
+            return Ok((
+                finite_non_negative(layout.width) + hyphen_extra,
                 (end == range.end).then_some(layout),
-            );
+                Vec::new(),
+            ));
+        }
+        if self.metrics.shaping_fail_closed() {
+            return Err(ShapingFailure);
         }
         if let Some(layout) = self.metrics.shaped_line(slice, style) {
-            return (finite_non_negative(layout.width), None);
+            return Ok((
+                finite_non_negative(layout.width) + hyphen_extra,
+                None,
+                Vec::new(),
+            ));
         }
-        (measure_visible_text(self.metrics, slice, style), None)
+        Ok((
+            measure_visible_text(self.metrics, slice, style) + hyphen_extra,
+            None,
+            Vec::new(),
+        ))
     }
 }
 
@@ -1136,6 +1487,26 @@ pub fn min_content_width<M: TextMetrics + ?Sized>(
     min_content_width_directional(metrics, text, style, TextDirection::Auto)
 }
 
+/// 带 [`TypographyStyle`] 的 `min-content` 宽度。
+///
+/// 与 [`TextLayoutCache::layout_shared_typography_with_options`] 使用同一份
+/// [`TypographyMetrics`] 绑定，因此 styled 后端的折行最小宽度与最终行盒同源；
+/// 未实现 styled hooks 的后端按 `legacy_text_style()` 兼容路径计算。
+#[doc(hidden)]
+pub fn min_content_width_typography(
+    metrics: &dyn TextMetrics,
+    text: &str,
+    style: &TypographyStyle,
+) -> f32 {
+    let styled = TypographyMetrics::new(metrics, style);
+    min_content_width_directional(
+        &styled,
+        text,
+        &style.legacy_text_style(),
+        TextDirection::Auto,
+    )
+}
+
 /// 计算文本在指定基础方向下的 `min-content` 宽度。
 ///
 /// `TextDirection::Auto` 逐段落执行 Unicode Bidi P2/P3；显式 `Ltr`/`Rtl`
@@ -1172,14 +1543,22 @@ pub fn min_content_width_directional<M: TextMetrics + ?Sized>(
             if visible_end > start {
                 let slice = &paragraph[start..visible_end];
                 let runs = bidi.runs_for_line(start..visible_end);
-                let piece = shape_line_runs(metrics, slice, style, &runs)
-                    .map(|layout| finite_non_negative(layout.width))
-                    .or_else(|| {
-                        metrics
-                            .shaped_line_full_directional(slice, style, direction)
-                            .map(|layout| finite_non_negative(layout.width))
-                    })
-                    .unwrap_or_else(|| measure_visible_text(metrics, slice, style));
+                let shaped = match shape_line_runs_outcome(metrics, slice, style, &runs) {
+                    Ok(shaped) => shaped,
+                    Err(ShapingFailure) => return 0.0,
+                };
+                let mut piece = if let Some((layout, _)) = shaped {
+                    finite_non_negative(layout.width)
+                } else if let Some(layout) =
+                    metrics.shaped_line_full_directional(slice, style, direction)
+                {
+                    finite_non_negative(layout.width)
+                } else if metrics.shaping_fail_closed() {
+                    return 0.0;
+                } else {
+                    measure_visible_text(metrics, slice, style)
+                };
+                piece += soft_hyphen_extra_width(metrics, paragraph, start, end, style);
                 width = width.max(piece);
             }
             start = end;
@@ -1398,6 +1777,67 @@ fn measure_visible_text<M: TextMetrics + ?Sized>(
     finite_non_negative(metrics.measure_text(&visible, style).w)
 }
 
+/// 当前行是否在段内真实断于 U+00AD，并需要显示可见 `-`。
+///
+/// - 行尾必须是 `U+00AD`，而不是包含它的更长候选（行尾空白也不触发）；
+/// - 后续字符必须存在且不是 Unicode 段落分隔符；
+/// - 行内必须有除 `U+00AD`/空白外的可见内容，避免只含软连字符的应急行被
+///   替换成可见连字符。
+///
+/// 与 `y901_ui::wrap::visible_text` 和 `TextArea` 的软连字符语义一致；这里
+/// 需要 `start`，因为比例排版可能从 `U+00AD` 之后或之前切出独立行。
+fn soft_hyphen_break_at(text: &str, start: usize, end: usize) -> bool {
+    if end <= start || end > text.len() {
+        return false;
+    }
+    let Some(line) = text.get(start..end) else {
+        return false;
+    };
+    if !line.ends_with('\u{00AD}') {
+        return false;
+    }
+    let Some(rest) = text.get(end..) else {
+        return false;
+    };
+    let Some(next) = rest.chars().next() else {
+        return false;
+    };
+    if crate::wrap::is_paragraph_separator(next) {
+        return false;
+    }
+    let before = &line[..line.len() - '\u{00AD}'.len_utf8()];
+    before
+        .chars()
+        .any(|ch| ch != '\u{00AD}' && !ch.is_whitespace())
+}
+
+/// 候选行是否包含除 `U+00AD` 与空白外的可见内容。
+///
+/// 软连字符断点可能让窗口从 `U+00AD` 开始；若再把同一字符后作为可选断点，
+/// 会生成宽度为零的空视觉行。可选 UAX #14 候选必须排除这种切片。
+fn line_has_visible_content(text: &str, start: usize, end: usize) -> bool {
+    text.get(start..end).is_some_and(|slice| {
+        slice
+            .chars()
+            .any(|ch| ch != '\u{00AD}' && !ch.is_whitespace())
+    })
+}
+
+/// 段内软断行需要额外计入的可见连字符宽度。
+fn soft_hyphen_extra_width<M: TextMetrics + ?Sized>(
+    metrics: &M,
+    text: &str,
+    start: usize,
+    end: usize,
+    style: &TextStyle,
+) -> f32 {
+    if soft_hyphen_break_at(text, start, end) {
+        finite_non_negative(metrics.measure_text("-", style).w)
+    } else {
+        0.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct StyleKey {
     size_bits: Option<u32>,
@@ -1526,6 +1966,7 @@ impl<'a> LayoutQuery<'a> {
                 TextAlign::Left => 0,
                 TextAlign::Center => 1,
                 TextAlign::Right => 2,
+                TextAlign::Justify => 3,
             },
             first_line_indent_bits: first_line_indent.to_bits(),
             paragraph_spacing_bits: paragraph_spacing.to_bits(),
@@ -1755,6 +2196,74 @@ mod tests {
     }
 
     #[test]
+    fn soft_hyphen_break_reserves_hyphen_width_and_rejects_overflowing_break() {
+        let metrics = FakeMetrics::default();
+        let engine = ProportionalEngine::new(&metrics);
+        let text = "hy\u{00AD}phen";
+
+        // FakeMetrics：ASCII 8px，`hy-` = 24px，`phen` = 32px。
+        let fitted = engine.layout(text, &style(), 24.0);
+        let ranges: Vec<_> = fitted
+            .lines
+            .iter()
+            .map(|line| (line.start, line.end))
+            .collect();
+        let widths: Vec<_> = fitted.lines.iter().map(|line| line.width).collect();
+        assert_eq!(ranges, vec![(0, 4), (4, 7), (7, 8)]);
+        assert_eq!(widths, vec![24.0, 24.0, 8.0]);
+        assert_eq!(fitted.size.w, 24.0);
+
+        // 宽度 20 时 `hy-` 放不下，不能在 soft hyphen 处断成超宽行；
+        // 只能先按字素落到 `hy`，后续再继续拆词。
+        let tight = engine.layout(text, &style(), 20.0);
+        let tight_ranges: Vec<_> = tight
+            .lines
+            .iter()
+            .map(|line| (line.start, line.end))
+            .collect();
+        let tight_widths: Vec<_> = tight.lines.iter().map(|line| line.width).collect();
+        assert_eq!(tight_ranges, vec![(0, 2), (2, 6), (6, 8)]);
+        assert_eq!(tight_widths, vec![16.0, 16.0, 16.0]);
+        assert!(tight.lines.iter().all(|line| line.width <= 20.0));
+    }
+
+    #[test]
+    fn soft_hyphen_is_zero_width_when_not_broken_or_before_a_paragraph_separator() {
+        let metrics = FakeMetrics::default();
+        let engine = ProportionalEngine::new(&metrics);
+
+        let whole = engine.layout("hy\u{00AD}phen", &style(), 200.0);
+        assert_eq!(whole.lines.len(), 1);
+        assert_eq!(whole.lines[0].width, 48.0, "未断行时 U+00AD 不得占宽");
+
+        let paragraph = engine.layout("hy\u{00AD}\nnext", &style(), 200.0);
+        assert_eq!(paragraph.lines.len(), 2);
+        assert_eq!(paragraph.lines[0].start, 0);
+        assert_eq!(paragraph.lines[0].end, 4);
+        assert_eq!(
+            paragraph.lines[0].width, 16.0,
+            "段落分隔符前的 soft hyphen 不得计入可见连字符宽度"
+        );
+        assert_eq!(paragraph.lines[1].width, 32.0);
+    }
+
+    #[test]
+    fn min_content_width_counts_a_soft_hyphen_only_for_a_real_paragraph_internal_break() {
+        let metrics = FakeMetrics::default();
+        let text = "abc\u{00AD}d";
+        assert_eq!(
+            min_content_width(&metrics, text, &style()),
+            32.0,
+            "`abc-` = 32px 是该文本最大不可断片段"
+        );
+        assert_eq!(
+            min_content_width(&metrics, "abc\u{00AD}\nd", &style()),
+            24.0,
+            "段落末尾 soft hyphen 不得扩大 min-content"
+        );
+    }
+
+    #[test]
     fn linear_probe_preserves_first_overflow_and_cache_keys_the_strategy() {
         const WIDTHS: &[(&str, f32)] = &[
             ("a", 10.0),
@@ -1862,21 +2371,26 @@ mod tests {
         let engine = ProportionalEngine::new(&metrics)
             .with_wrap_probe_strategy(WrapProbeStrategy::Exponential);
         let boundaries = [0, 1, 2, 3, 4, 5, 6];
-        let mut probe = |cut: usize| LineCandidate {
-            cut,
-            width: match cut {
-                1 => 5.0,
-                2 => 8.0,
-                3 => 30.0,
-                4 => 4.0,
-                5 => 4.0,
-                _ => 50.0,
-            },
-            layout: None,
-            runs: Vec::new(),
-            mandatory: false,
+        let mut probe = |cut: usize| -> Result<LineCandidate, ShapingFailure> {
+            Ok(LineCandidate {
+                cut,
+                width: match cut {
+                    1 => 5.0,
+                    2 => 8.0,
+                    3 => 30.0,
+                    4 => 4.0,
+                    5 => 4.0,
+                    _ => 50.0,
+                },
+                layout: None,
+                visual_stops: Vec::new(),
+                runs: Vec::new(),
+                mandatory: false,
+            })
         };
-        let selected = engine.select_grapheme_candidate(&boundaries, 1, 3, 10.0, &mut probe);
+        let selected = engine
+            .select_grapheme_candidate(&boundaries, 1, 3, 10.0, &mut probe)
+            .expect("探测不应失败");
         assert_eq!(
             selected.cut, 2,
             "回退搜索不得跨过 U+000B/U+000C 等强制机会后的候选"
@@ -2241,6 +2755,80 @@ mod tests {
         }
     }
 
+    struct VisualRunsProbe;
+
+    impl TextMetrics for VisualRunsProbe {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 10.0, 20.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            20.0
+        }
+
+        fn baseline_offset(&self, _style: &TextStyle) -> f32 {
+            15.0
+        }
+
+        fn shaped_line_full_with_runs(
+            &self,
+            text: &str,
+            _style: &TextStyle,
+            runs: &[TextRun],
+        ) -> Option<(ShapedLineLayout, Vec<VisualCaretStop>)> {
+            let mut pen = 0.0f32;
+            let mut stops = Vec::new();
+            let mut glyphs = Vec::new();
+            for (run_index, run) in runs.iter().enumerate() {
+                let slice = text.get(run.range.clone())?;
+                let boundaries = cluster::cluster_boundaries(slice);
+                let count = boundaries.len().checked_sub(1)?;
+                let width = count as f32 * 10.0;
+                let run_x = |index: usize| {
+                    if run.direction == TextDirection::Rtl {
+                        (count - index) as f32 * 10.0
+                    } else {
+                        index as f32 * 10.0
+                    }
+                };
+                for (index, offset) in boundaries.iter().enumerate() {
+                    stops.push(VisualCaretStop {
+                        caret: TextCaret {
+                            offset: run.range.start + offset,
+                            x: pen + run_x(index),
+                        },
+                        run_index,
+                    });
+                }
+                for (index, pair) in boundaries.windows(2).enumerate() {
+                    glyphs.push(TextGlyph {
+                        offset: run.range.start + pair[0],
+                        face: 0,
+                        glyph: 0,
+                        x: pen + run_x(index),
+                        y: 0.0,
+                    });
+                }
+                pen += width;
+            }
+            let mut carets: Vec<_> = stops.iter().map(|stop| stop.caret).collect();
+            carets.sort_by_key(|caret| caret.offset);
+            carets.dedup_by_key(|caret| caret.offset);
+            Some((
+                ShapedLineLayout {
+                    width: pen,
+                    carets,
+                    glyphs,
+                },
+                stops,
+            ))
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
     #[test]
     fn rtl_carets_and_selection_use_visual_x() {
         let metrics = RtlProbe;
@@ -2331,6 +2919,98 @@ mod tests {
             layout.lines[0].carets.last().map(|caret| caret.x),
             Some(27.0)
         );
+    }
+
+    #[test]
+    fn strict_shaping_failure_returns_empty_layout_without_legacy_fallback() {
+        struct StrictFailureMetrics {
+            measure_calls: Cell<usize>,
+            legacy_shaped_calls: Cell<usize>,
+        }
+
+        impl TextMetrics for StrictFailureMetrics {
+            fn measure_text(&self, _text: &str, _style: &TextStyle) -> Size {
+                self.measure_calls.set(self.measure_calls.get() + 1);
+                Size::new(999.0, 20.0)
+            }
+
+            fn shaped_line(&self, _text: &str, _style: &TextStyle) -> Option<ShapedLineMetrics> {
+                self.legacy_shaped_calls
+                    .set(self.legacy_shaped_calls.get() + 1);
+                Some(ShapedLineMetrics {
+                    width: 999.0,
+                    carets: vec![TextCaret { offset: 0, x: 0.0 }],
+                })
+            }
+
+            fn shaped_line_full_directional(
+                &self,
+                _text: &str,
+                _style: &TextStyle,
+                _direction: TextDirection,
+            ) -> Option<ShapedLineLayout> {
+                None
+            }
+
+            fn shaped_line_full_with_runs(
+                &self,
+                _text: &str,
+                _style: &TextStyle,
+                _runs: &[TextRun],
+            ) -> Option<(ShapedLineLayout, Vec<VisualCaretStop>)> {
+                None
+            }
+
+            fn shaping_fail_closed(&self) -> bool {
+                true
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                20.0
+            }
+
+            fn baseline_offset(&self, _style: &TextStyle) -> f32 {
+                15.0
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        let metrics = StrictFailureMetrics {
+            measure_calls: Cell::new(0),
+            legacy_shaped_calls: Cell::new(0),
+        };
+        let engine = ProportionalEngine::new(&metrics);
+        let layout = engine.layout("ab\ncd", &style(), 40.0);
+
+        assert!(layout.lines.is_empty());
+        assert_eq!(layout.size, Size::new(0.0, 0.0));
+        assert_eq!(layout.max_width, 40.0);
+        assert_eq!(layout.text_len, 5);
+        assert_eq!(
+            layout.measurement(),
+            TextMeasurement {
+                width: 0.0,
+                height: 0.0,
+                line_count: 0,
+                first_baseline: 0.0,
+            }
+        );
+        assert_eq!(engine.caret_position(&layout, 2), CaretRect::default());
+        assert_eq!(engine.cluster_at(&layout, Pos::new(10.0, 10.0)), 0);
+        assert!(engine
+            .selection_rects(&layout, 0..layout.text_len)
+            .is_empty());
+        assert_eq!(engine.cached_layout_count(), 0, "失败布局不得写入成功缓存");
+        assert_eq!(
+            min_content_width(&metrics, "abc", &style()),
+            0.0,
+            "严格 shaping 失败时 intrinsic width 只能 fail closed"
+        );
+        assert_eq!(metrics.measure_calls.get(), 0);
+        assert_eq!(metrics.legacy_shaped_calls.get(), 0);
     }
 
     #[derive(Clone, Copy)]
@@ -2566,6 +3246,266 @@ mod tests {
         assert_eq!(
             right.lines[0].carets.last().map(|caret| caret.x),
             Some(40.0)
+        );
+    }
+
+    #[test]
+    fn justify_expands_soft_wrapped_lines_but_not_paragraph_last_lines() {
+        let metrics = FakeMetrics::default();
+        let style = style();
+        let text = "aa bb cc";
+        let layout = ProportionalEngine::new(&metrics)
+            .with_align(TextAlign::Justify)
+            .layout(text, &style, 40.0);
+
+        assert_eq!(layout.lines.len(), 2);
+        let first = &layout.lines[0];
+        let last = &layout.lines[1];
+        assert_eq!(&text[first.start..first.end], "aa bb ");
+        assert_eq!(&text[last.start..last.end], "cc");
+        assert_eq!(first.width, 36.0);
+        assert_eq!(last.width, 16.0);
+        assert_eq!(layout.size.w, 40.0);
+
+        // 词间空白后分配 4px；caret 与 glyph 必须得到同一平移。
+        assert_eq!(
+            first
+                .carets
+                .iter()
+                .map(|caret| (caret.offset, caret.x))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 0.0),
+                (1, 8.0),
+                (2, 16.0),
+                (3, 24.0),
+                (4, 32.0),
+                (5, 40.0),
+                (6, 44.0),
+            ]
+        );
+        assert_eq!(
+            first.glyphs.iter().map(|glyph| glyph.x).collect::<Vec<_>>(),
+            vec![0.0, 8.0, 16.0, 24.0, 32.0, 40.0, 44.0]
+        );
+
+        // 段落末行不拉伸，历史左对齐原点保持不变。
+        assert_eq!(last.glyphs.first().map(|glyph| glyph.x), Some(0.0));
+        assert_eq!(last.carets.last().map(|caret| caret.x), Some(16.0));
+    }
+
+    #[test]
+    fn justify_without_wrap_stays_at_the_left_origin() {
+        let metrics = FakeMetrics::default();
+        let style = style();
+        let with_align = ProportionalEngine::new(&metrics)
+            .with_align(TextAlign::Justify)
+            .layout("aa bb", &style, 0.0);
+        let left = ProportionalEngine::new(&metrics).layout("aa bb", &style, 0.0);
+        assert_eq!(with_align, left);
+    }
+
+    #[test]
+    fn justify_distributes_cjk_grapheme_gaps_and_keeps_glyphs_aligned() {
+        let metrics = FakeMetrics::default();
+        let text = "中文字符";
+        let layout = ProportionalEngine::new(&metrics)
+            .with_wrap_mode(WrapMode::Character)
+            .with_align(TextAlign::Justify)
+            .layout(text, &style(), 40.0);
+
+        assert_eq!(layout.lines.len(), 2);
+        let first = &layout.lines[0];
+        assert_eq!(&text[first.start..first.end], "中文");
+        assert_eq!(first.width, 32.0);
+        assert_eq!(
+            first.carets.iter().map(|caret| caret.x).collect::<Vec<_>>(),
+            vec![0.0, 24.0, 40.0]
+        );
+        assert_eq!(
+            first.glyphs.iter().map(|glyph| glyph.x).collect::<Vec<_>>(),
+            vec![0.0, 24.0, 40.0],
+            "字形位置必须和 caret 使用同一组扩展间距"
+        );
+    }
+
+    #[test]
+    fn justify_rtl_expands_gaps_in_visual_x_without_reversing_source_order() {
+        let metrics = RtlProbe;
+        let text = "א ב ג ד";
+        let layout = ProportionalEngine::new(&metrics)
+            .with_direction(TextDirection::Rtl)
+            .with_wrap_mode(WrapMode::Character)
+            .with_align(TextAlign::Justify)
+            .layout(text, &style(), 40.0);
+
+        assert_eq!(layout.lines.len(), 2);
+        let first = &layout.lines[0];
+        assert_eq!(&text[first.start..first.end], "א ב ");
+        assert_eq!(first.width, 30.0);
+        assert_eq!(
+            first
+                .carets
+                .iter()
+                .map(|caret| (caret.offset, caret.x))
+                .collect::<Vec<_>>(),
+            vec![(0, 40.0), (2, 30.0), (3, 10.0), (5, 0.0), (6, 0.0)],
+            "RTL 的右边缘保持 40，空白间隙向左扩展；字节偏移不能反转"
+        );
+        assert_eq!(first.carets[0].x, 40.0);
+        assert!(
+            first.carets.windows(2).all(|pair| pair[0].x >= pair[1].x),
+            "RTL 视觉停靠点必须从右向左单调"
+        );
+        assert_eq!(
+            first.glyphs.iter().map(|glyph| glyph.x).collect::<Vec<_>>(),
+            first.carets.iter().map(|caret| caret.x).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn justify_mixed_bidi_ltr_uses_visual_space_boundaries() {
+        let metrics = VisualRunsProbe;
+        let text = "abc אבג de fg";
+        let layout = ProportionalEngine::new(&metrics)
+            .with_align(TextAlign::Justify)
+            .layout(text, &style(), 115.0);
+
+        assert_eq!(layout.lines.len(), 2);
+        let first = &layout.lines[0];
+        assert_eq!(&text[first.start..first.end], "abc אבג de ");
+        assert_eq!(first.width, 100.0);
+        assert_eq!(
+            first
+                .glyphs
+                .iter()
+                .map(|glyph| (glyph.offset, glyph.x))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 0.0),
+                (1, 10.0),
+                (2, 20.0),
+                (3, 30.0),
+                (4, 77.5),
+                (6, 67.5),
+                (8, 57.5),
+                (10, 77.5),
+                (11, 95.0),
+                (12, 105.0),
+                (13, 115.0),
+            ],
+            "两个词间空白各扩展 7.5px，RTL run 的字形与 LTR run 同步平移"
+        );
+        assert_eq!(
+            first
+                .carets
+                .iter()
+                .map(|caret| (caret.offset, caret.x))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 0.0),
+                (1, 10.0),
+                (2, 20.0),
+                (3, 30.0),
+                (4, 47.5),
+                (6, 67.5),
+                (8, 57.5),
+                (10, 47.5),
+                (11, 95.0),
+                (12, 105.0),
+                (13, 115.0),
+                (14, 125.0),
+            ],
+            "逻辑 caret 去重后仍保持正确视觉平移；行尾空白保持既有越界语义"
+        );
+        assert!(first.glyphs.iter().all(|glyph| glyph.x >= 0.0));
+    }
+
+    #[test]
+    fn justify_mixed_bidi_rtl_expands_visual_gaps_without_clamping_words() {
+        let metrics = VisualRunsProbe;
+        let line_text = "אבג abc דהו";
+        let bidi = BidiParagraph::new(line_text, TextDirection::Rtl);
+        let direction = bidi.direction();
+        let runs = bidi.runs_for_line(0..line_text.len());
+        let engine = ProportionalEngine::new(&metrics)
+            .with_direction(TextDirection::Rtl)
+            .with_align(TextAlign::Justify);
+        let (width, layout, visual_stops) = engine
+            .probe_visible(line_text, 0..line_text.len(), &style(), direction, &runs)
+            .expect("探测不应失败");
+        let first = engine
+            .layout_line(
+                line_text,
+                LinePlan {
+                    range: 0..line_text.len(),
+                    direction,
+                    width,
+                    layout,
+                    visual_stops,
+                    runs,
+                    indent: 0.0,
+                    paragraph_start: true,
+                    paragraph_end: false,
+                },
+                &style(),
+                0.0,
+                20.0,
+                15.0,
+                120.0,
+            )
+            .expect("出图行不应失败");
+        assert_eq!(first.width, 110.0);
+        assert_eq!(
+            first
+                .glyphs
+                .iter()
+                .map(|glyph| (glyph.offset, glyph.x))
+                .collect::<Vec<_>>(),
+            vec![
+                (10, 45.0),
+                (11, 30.0),
+                (13, 20.0),
+                (15, 10.0),
+                (7, 45.0),
+                (8, 55.0),
+                (9, 65.0),
+                (0, 120.0),
+                (2, 110.0),
+                (4, 100.0),
+                (6, 90.0),
+            ],
+            "RTL 段落向左扩两个空白；三个脚本 run 内部 10px 字形间距不得被 clamp 合并"
+        );
+        assert_eq!(
+            first
+                .carets
+                .iter()
+                .map(|caret| (caret.offset, caret.x))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 120.0),
+                (2, 110.0),
+                (4, 100.0),
+                (6, 90.0),
+                (7, 45.0),
+                (8, 55.0),
+                (9, 65.0),
+                (10, 45.0),
+                (11, 30.0),
+                (13, 20.0),
+                (15, 10.0),
+                (17, 0.0),
+            ],
+            "右边缘保持 120，逻辑偏移与视觉 X 的对应关系保持稳定"
+        );
+        assert_eq!(
+            first.glyphs.iter().map(|glyph| glyph.x).fold(0.0, f32::max),
+            120.0
+        );
+        assert_eq!(
+            first.carets.iter().map(|caret| caret.x).fold(0.0, f32::max),
+            120.0
         );
     }
 

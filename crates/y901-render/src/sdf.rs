@@ -44,6 +44,40 @@ pub fn fill_coverage(d: f32, softness: f32) -> f32 {
     (0.5 - d / soft).clamp(0.0, 1.0)
 }
 
+/// 外阴影的线性衰减带宽：`max(2 * blur, 1)`。
+///
+/// 与 Soft 参考实现及 GLSL/HLSL 阴影分支共用同一口径。`blur == 0` 时保留
+/// 1px 抗锯过渡，等价于普通 SDF 填充。
+#[inline]
+pub(crate) fn shadow_softness(blur: f32) -> f32 {
+    (2.0 * blur.max(0.0)).max(1.0)
+}
+
+/// 外阴影覆盖率：`fill_coverage(d, shadow_softness(blur))`。
+///
+/// `d` 是平移后圆角矩形形状的有向距离（内部为负、外部为正）。形状边界处
+/// 覆盖率为 `0.5`，向外 `blur` 像素降到 `0`，向内 `blur` 像素升到 `1`。
+#[inline]
+pub(crate) fn shadow_coverage(d: f32, blur: f32) -> f32 {
+    fill_coverage(d, shadow_softness(blur))
+}
+
+/// 内阴影覆盖率。
+///
+/// `inside_d` 是**原始**圆角矩形形状的有向距离（内部为负），用于把内阴影
+/// 裁剪在形状内部并保留 1px 抗锯边；`shifted_d` 是同一形状按 `offset` 平移
+/// 后的有向距离。令 `softness = max(2 * blur, 1)`，则
+/// `coverage = clamp(0.5 - inside_d, 0, 1) * clamp(0.5 + shifted_d / softness, 0, 1)`。
+/// 第一项在原形状边界处为 `0.5`、向内 0.5px 起为 `1`；第二项在平移形状边界
+/// 处为 `0.5`，向其内部 `blur` 像素线性降到 `0`，向外 `blur` 像素升到 `1`。
+/// `blur == 0` 仍保留 1px 抗锯过渡；未平移且未模糊时除抗锯边外没有内阴影面积。
+#[inline]
+pub(crate) fn inner_shadow_coverage(inside_d: f32, shifted_d: f32, blur: f32) -> f32 {
+    let inside = fill_coverage(inside_d, 1.0);
+    let falloff = (0.5 + shifted_d / shadow_softness(blur)).clamp(0.0, 1.0);
+    inside * falloff
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,5 +153,52 @@ mod tests {
         assert!((fill_coverage(0.0, 1.0) - 0.5).abs() < 1e-6);
         assert_eq!(fill_coverage(0.6, 1.0), 0.0);
         assert_eq!(fill_coverage(-0.6, 1.0), 1.0);
+    }
+
+    #[test]
+    fn shadow_coverage_is_a_linear_outward_decay() {
+        // blur=8 → 总带宽 16：边界 0.5，向外 4px 为 0.25，向外 8px 为 0；
+        // 向内 8px 为 1。
+        assert!((shadow_coverage(0.0, 8.0) - 0.5).abs() < 1e-6);
+        assert!((shadow_coverage(4.0, 8.0) - 0.25).abs() < 1e-6);
+        assert_eq!(shadow_coverage(8.0, 8.0), 0.0);
+        assert!((shadow_coverage(-4.0, 8.0) - 0.75).abs() < 1e-6);
+        assert_eq!(shadow_coverage(-8.0, 8.0), 1.0);
+    }
+
+    #[test]
+    fn zero_blur_shadow_keeps_the_one_pixel_antialias_band() {
+        assert_eq!(shadow_softness(0.0), 1.0);
+        assert!((shadow_coverage(0.0, 0.0) - 0.5).abs() < 1e-6);
+        assert_eq!(shadow_coverage(0.5, 0.0), 0.0);
+        assert_eq!(shadow_coverage(-0.5, 0.0), 1.0);
+        assert_eq!(shadow_softness(-3.0), 1.0);
+    }
+
+    #[test]
+    fn inner_shadow_coverage_clips_to_shape_and_decays_inward() {
+        // 8px blur → 总带宽 16：原形状外为 0；平移边界处为 0.5，向平移形状
+        // 内部 8px 降到 0，向外 8px 升到 1。
+        assert_eq!(inner_shadow_coverage(0.5, 0.0, 8.0), 0.0);
+        assert!((inner_shadow_coverage(-0.5, 0.0, 8.0) - 0.5).abs() < 1e-6);
+        assert!((inner_shadow_coverage(-0.5, -4.0, 8.0) - 0.25).abs() < 1e-6);
+        assert_eq!(inner_shadow_coverage(-0.5, -8.0, 8.0), 0.0);
+        assert_eq!(inner_shadow_coverage(-0.5, 8.0, 8.0), 1.0);
+        assert!(
+            (inner_shadow_coverage(-0.5, -0.5, 8.0) - (0.5 - 0.5 / 16.0)).abs() < 1e-6,
+            "未平移时边界内侧半像素应按 1px 抗锯带衰减"
+        );
+    }
+
+    #[test]
+    fn zero_blur_inner_shadow_keeps_the_one_pixel_antialias_band() {
+        // 未平移：1px 抗锯带在边界处半覆盖，向内 0.5px 即归零。
+        assert_eq!(inner_shadow_coverage(-0.5, -0.5, 0.0), 0.0);
+        assert!((inner_shadow_coverage(-0.25, -0.25, 0.0) - 0.75 * 0.25).abs() < 1e-6);
+        assert_eq!(inner_shadow_coverage(0.5, -0.5, 0.0), 0.0);
+        // 平移后：平移形状边界外立即达到全覆盖，边界处仍有 1px 过渡。
+        assert!((inner_shadow_coverage(-0.5, 0.0, 0.0) - 0.5).abs() < 1e-6);
+        assert_eq!(inner_shadow_coverage(-0.5, 0.5, 0.0), 1.0);
+        assert_eq!(inner_shadow_coverage(-0.5, 1.0, 0.0), 1.0);
     }
 }

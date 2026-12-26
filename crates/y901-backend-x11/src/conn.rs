@@ -22,6 +22,19 @@ use crate::encode::{
 };
 use crate::randr::{OutputDpi, EXTENSION_NAME, REQUIRED_MAJOR, REQUIRED_MINOR};
 
+/// 主连接轮询交付的内部事件。
+///
+/// `X11Event` 是公开的稳定事件枚举，不把 XI2 触控混入其中；主窗口改为通过
+/// [`Connection::poll_input_events`] 消费这个内部枚举，从而保持普通 X11
+/// 事件与 XI2 触控事件在连接上的到达顺序。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnectionEvent {
+    /// 普通 X11 事件。
+    Core(X11Event),
+    /// 已协商 XInput2 2.2+ 后解码出的触控事件。
+    Touch(crate::xinput2::Xi2TouchEvent),
+}
+
 /// `PutImage` 单包数据上限（字节）。
 ///
 /// 定义在 [`crate::encode`]（协议常量、非 unix 平台也编译）；这里 re-export
@@ -210,8 +223,8 @@ pub struct Connection {
     stream: UnixStream,
     seq: u16,
     info: ServerInfo,
-    /// 读到但尚未交付的事件（键盘之前可能混着 Expose）
-    pending: Vec<X11Event>,
+    /// 读到但尚未交付的事件（键盘之前可能混着 Expose 或 XI2 触控）
+    pending: Vec<ConnectionEvent>,
     /// **尚未凑满 32 字节的半个包**。
     ///
     /// 为什么必须有它：X11 事件包固定 32 字节，但 `read(2)` 只保证"至少读到 1 字节"。
@@ -233,6 +246,11 @@ pub struct Connection {
     tail_needed: usize,
     /// 已经读到、但附加数据还没跟上来的包头（重试时接着用，不重读）。
     pending_head: Option<[u8; 32]>,
+    /// 已协商成功的 XInput2 扩展主 opcode；`None` 时不解码 GenericEvent 触控。
+    xinput2_opcode: Option<u8>,
+    /// 已成功订阅映射事件的 XKEYBOARD `first_event`；`None` 时不把该
+    /// event code 当作 XKB 事件解码。
+    xkb_event_base: Option<u8>,
     /// 阻塞读取路径（reply / 附加数据）的总等待上限。
     ///
     /// 做成字段而不是常量：测试需要把 5s 缩短到几十毫秒来验证"超时后仍可续读"。
@@ -271,6 +289,8 @@ impl Connection {
             tail: Vec::new(),
             tail_needed: 0,
             pending_head: None,
+            xinput2_opcode: None,
+            xkb_event_base: None,
             reply_timeout: DEFAULT_REPLY_TIMEOUT,
         }
     }
@@ -309,6 +329,8 @@ impl Connection {
             tail: Vec::new(),
             tail_needed: 0,
             pending_head: None,
+            xinput2_opcode: None,
+            xkb_event_base: None,
             reply_timeout: DEFAULT_REPLY_TIMEOUT,
         };
         c.handshake(number)?;
@@ -512,14 +534,14 @@ impl Connection {
         self.flush()?;
         let want = self.seq;
         let mut errors = Vec::new();
-        let mut events = Vec::new();
+        let mut events: Vec<ConnectionEvent> = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if Instant::now() > deadline {
                 return Err("等待 GetInputFocus 响应超时".to_string());
             }
             // 读包与 drain 由 `read_packet` 负责；本函数只做**序列号匹配**与分派。
-            let (head, _extra) = self.read_packet()?;
+            let (head, extra) = self.read_packet()?;
             match head[0] {
                 0 => errors.push(parse_error(&head)),
                 1 => {
@@ -533,7 +555,11 @@ impl Connection {
                     // 附加数据已在 `read_packet` 里 drain，不会污染流。
                 }
                 _ => {
-                    events.push(decode_event(&head).unwrap_or(X11Event::Unknown { code: head[0] }));
+                    // GenericEvent 只有已启用 XI2 且载荷有效时才入队；其它
+                    // GenericEvent（含畸形触控载荷）按 fail-closed 丢弃。
+                    if let Some(event) = self.decode_forwarded_event(&head, &extra) {
+                        events.push(event);
+                    }
                 }
             }
         }
@@ -1073,12 +1099,72 @@ impl Connection {
     /// 为什么要问而不是硬编码：X11 扩展的 opcode 是**服务器分配的**，
     /// 不同服务器/不同加载顺序都可能不同。硬编码就是猜。
     pub fn query_extension(&mut self, name: &[u8]) -> Result<Option<u8>, String> {
+        Ok(self
+            .query_extension_details(name)?
+            .map(|(opcode, _first_event)| opcode))
+    }
+
+    /// 探测扩展：返回 `(major_opcode, first_event)`（不支持则 `None`）。
+    fn query_extension_details(&mut self, name: &[u8]) -> Result<Option<(u8, u8)>, String> {
         self.send(&crate::encode::encode_query_extension(name))?;
         self.flush()?;
         let (head, _extra) = self.read_reply_packet()?;
         // QueryExtension 响应布局（X11 规范）：
         //   byte8 = present，byte9 = major-opcode，byte10 = first-event，byte11 = first-error
-        Ok(if head[8] != 0 { Some(head[9]) } else { None })
+        Ok(if head[8] != 0 {
+            Some((head[9], head[10]))
+        } else {
+            None
+        })
+    }
+
+    /// 尝试协商 XInput2 2.2+ 并在 `window` 上选择 TouchBegin/Update/End。
+    ///
+    /// 返回 `Ok(true)` 表示选择成功；`Ok(false)` 表示服务器没有
+    /// `XInputExtension`，或回复的版本低于 2.2（包括只有旧 XI 的服务器），
+    /// 调用方应保留传统核心指针路径。失败时不会留下半启用的触控解码状态。
+    /// 不选择 `TouchOwnership`，也不支持笔设备分类。
+    pub(crate) fn enable_xinput2_touch(&mut self, window: u32) -> Result<bool, String> {
+        if self.xinput2_opcode.is_some() {
+            return Ok(true);
+        }
+        let Some(opcode) = self.query_extension(b"XInputExtension")? else {
+            return Ok(false);
+        };
+        self.send(&crate::xinput2::encode_query_version(
+            opcode,
+            crate::xinput2::XI2_VERSION_MAJOR,
+            crate::xinput2::XI2_VERSION_MINOR,
+        ))?;
+        self.flush()?;
+        let (head, _extra) = self.read_reply_packet()?;
+        let Some((major, minor)) = crate::xinput2::parse_query_version_reply(&head) else {
+            return Err("XIQueryVersion 响应格式无效".to_string());
+        };
+        if major < crate::xinput2::XI2_VERSION_MAJOR
+            || (major == crate::xinput2::XI2_VERSION_MAJOR
+                && minor < crate::xinput2::XI2_VERSION_MINOR)
+        {
+            return Ok(false);
+        }
+        self.send(&crate::xinput2::encode_select_touch(opcode, window))?;
+        // 先记录 opcode，确保 `sync` 等待响应期间先到的触控 GenericEvent
+        // 也能按 XI2 载荷解码；若选择失败则回滚。
+        self.xinput2_opcode = Some(opcode);
+        let selected = match self.flush() {
+            Ok(()) => match self.sync() {
+                Ok(errors) if errors.is_empty() => Ok(true),
+                Ok(errors) => Err(format!("XISelectEvents 失败：{errors:?}")),
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        };
+        if selected.is_err() {
+            self.xinput2_opcode = None;
+            self.pending
+                .retain(|event| matches!(event, ConnectionEvent::Core(_)));
+        }
+        selected
     }
 
     /// Discover physical geometry and DPI for currently active XRandR outputs.
@@ -1430,6 +1516,35 @@ impl Connection {
         Ok((head, extra))
     }
 
+    /// 解码一个已经从 socket 完整读出的包（含其附加数据）。
+    ///
+    /// GenericEvent（byte0 = 35）只有在 XInput2 已启用且载荷是合法触控事件时
+    /// 才进入 `pending`；其余 GenericEvent 的附加数据已经 drain，事件本身丢弃，
+    /// 绝不把半截数据或未知扩展事件伪装成普通 `X11Event`。
+    fn decode_forwarded_event(&self, head: &[u8; 32], extra: &[u8]) -> Option<ConnectionEvent> {
+        if head[0] == 0 || head[0] == 1 {
+            return None;
+        }
+        if let Some(event_base) = self.xkb_event_base {
+            if head[0] == event_base {
+                return crate::xkb::decode_keyboard_notify(head, event_base).map(|notify| {
+                    let (request, first_keycode, count) = notify.as_mapping_notify();
+                    ConnectionEvent::Core(X11Event::MappingNotify {
+                        request,
+                        first_keycode,
+                        count,
+                    })
+                });
+            }
+        }
+        if head[0] == 35 {
+            let opcode = self.xinput2_opcode?;
+            return crate::xinput2::decode_touch_event(head, extra, opcode)
+                .map(ConnectionEvent::Touch);
+        }
+        decode_event(head).ok().map(ConnectionEvent::Core)
+    }
+
     /// 注意：事件包一般 `units = 0`，但协议没保证，所以同样 drain。
     fn read_reply_packet(&mut self) -> Result<([u8; 32], Vec<u8>), String> {
         loop {
@@ -1441,7 +1556,7 @@ impl Connection {
                 0 => return Err(format!("X11 错误包（字节 0 = 0，错误码 = {}）", head[1])),
                 // 事件包：解码后存 `pending`（不丢），继续等响应
                 _ => {
-                    if let Ok(ev) = decode_event(&head) {
+                    if let Some(ev) = self.decode_forwarded_event(&head, &extra) {
                         self.pending.push(ev);
                     }
                 }
@@ -1520,13 +1635,91 @@ impl Connection {
         })
     }
 
-    /// 非阻塞地读一批事件（`timeout_ms = 0` 表示不等）。
+    /// 查询 XKEYBOARD 扩展并拉取完整的 KeyTypes / KeySyms client map。
+    ///
+    /// 返回 `Ok(None)` 表示服务器没有 XKEYBOARD、拒绝本客户端使用的版本，
+    /// 或扩展 opcode / 事件基址无效；调用方应继续使用 core keyboard mapping。
+    /// 回复格式错误或协议错误返回 `Err`，由窗口层记录诊断并回退，不能把
+    /// 半份 XKB 表当成有效映射。
+    ///
+    /// 先发 `XkbUseExtension(1, 0)` 完成每客户端初始化。服务端接受后本客户端
+    /// 会被标记为 XKB 已初始化，legacy core `MappingNotify` 不再无条件发送，
+    /// 所以必须先 `XkbSelectEvents` 订阅 `XkbMapNotify` /
+    /// `XkbNewKeyboardNotify` 并同步确认成功，再发
+    /// `XkbGetMap(full=KeyTypes|KeySyms)`。每个请求各自同步等待回复，
+    /// 期间到达的普通 X11 事件由 `read_reply_packet` 保留在 `pending`。
+    pub(crate) fn get_xkb_keymap(&mut self) -> Result<Option<crate::xkb::XkbKeymap>, String> {
+        let Some((opcode, event_base)) = self.query_extension_details(b"XKEYBOARD")? else {
+            return Ok(None);
+        };
+        if opcode == 0 || event_base == 0 {
+            return Ok(None);
+        }
+
+        self.send(&crate::xkb::encode_use_extension(opcode, 1, 0))?;
+        self.flush()?;
+        let (head, _extra) = self.read_reply_packet()?;
+        let Some((server_major, _server_minor)) = crate::xkb::parse_use_extension_reply(&head)
+        else {
+            return Ok(None);
+        };
+        if server_major != 1 {
+            return Ok(None);
+        }
+
+        // 先记录事件基址，确保 `sync` 等待响应期间先到的 XKB 映射通知
+        // 也能被解码并保留；若订阅失败则回滚。
+        self.xkb_event_base = Some(event_base);
+        self.send(&crate::xkb::encode_select_events(opcode))?;
+        let selected = match self.flush() {
+            Ok(()) => match self.sync() {
+                Ok(errors) if errors.is_empty() => Ok(()),
+                Ok(errors) => Err(format!("XkbSelectEvents 失败：{errors:?}")),
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        };
+        if let Err(error) = selected {
+            self.xkb_event_base = None;
+            return Err(error);
+        }
+
+        self.send(&crate::xkb::encode_get_map(opcode))?;
+        self.flush()?;
+        let (head, extra) = self.read_reply_packet()?;
+        let keymap = crate::xkb::parse_get_map_reply(&head, &extra)?;
+        Ok(Some(keymap))
+    }
+
+    /// 非阻塞地读一批普通 X11 事件（`timeout_ms = 0` 表示不等）。
     ///
     /// 返回：事件列表与错误列表（错误不吞掉，交给调用方决定）。
+    ///
+    /// XInput2 触控只通过 crate 内部的 [`Self::poll_input_events`] 交付，
+    /// 不进入公开的 [`X11Event`] 枚举；本函数保持既有公开签名并过滤触控项。
     pub fn poll_events(
         &mut self,
         timeout_ms: u32,
     ) -> Result<(Vec<X11Event>, Vec<X11Error>), String> {
+        let (events, errors) = self.poll_input_events(timeout_ms)?;
+        let events = events
+            .into_iter()
+            .filter_map(|event| match event {
+                ConnectionEvent::Core(event) => Some(event),
+                ConnectionEvent::Touch(_) => None,
+            })
+            .collect();
+        Ok((events, errors))
+    }
+
+    /// 非阻塞地读一批内部输入事件（普通 X11 事件 + 已启用的 XI2 触控）。
+    ///
+    /// 两类事件共用同一个队列，按 X server 到达顺序交付给主窗口；
+    /// 错误不吞掉，交给调用方决定。
+    pub(crate) fn poll_input_events(
+        &mut self,
+        timeout_ms: u32,
+    ) -> Result<(Vec<ConnectionEvent>, Vec<X11Error>), String> {
         // **`timeout_ms == 0` 必须用 `set_nonblocking`，不能用 `set_read_timeout(0)`**。
         //
         // 为何：Linux 下 `set_read_timeout(Some(0ms))` 会返回 `InvalidInput`（EINVAL）——
@@ -1565,7 +1758,7 @@ impl Connection {
     /// `events` 里既有上一次遗留的 `pending`，也有本次刚解码的事件（典型：`WM_DELETE_WINDOW`）
     /// —— 错误返回时它们随栈帧一起销毁，关闭请求就此消失。现在错误路径把事件放回
     /// `self.pending`，下一次轮询仍能拿到（顺序天然正确：旧 `pending` 在前，按到达顺序追加）。
-    fn poll_events_inner(&mut self) -> Result<(Vec<X11Event>, Vec<X11Error>), String> {
+    fn poll_events_inner(&mut self) -> Result<(Vec<ConnectionEvent>, Vec<X11Error>), String> {
         let mut events = std::mem::take(&mut self.pending);
         let mut errors = Vec::new();
         match self.poll_events_drain(&mut events, &mut errors) {
@@ -1584,7 +1777,7 @@ impl Connection {
     /// 只有 EOF / 不可恢复 I/O / 协议长度异常才返回 `Err`。
     fn poll_events_drain(
         &mut self,
-        events: &mut Vec<X11Event>,
+        events: &mut Vec<ConnectionEvent>,
         errors: &mut Vec<X11Error>,
     ) -> Result<(), String> {
         loop {
@@ -1595,8 +1788,13 @@ impl Connection {
                     // 暂时没读完：进度保存在 `tail` 里，下次调用接着读。
                     return Ok(());
                 }
-                self.pending_head = None;
-                self.take_tail(); // poll_events 不需要 reply 载荷，但必须消费掉
+                let head = self.pending_head.take();
+                let extra = self.take_tail();
+                if let Some(head) = head {
+                    if let Some(event) = self.decode_forwarded_event(&head, &extra) {
+                        events.push(event);
+                    }
+                }
                 continue;
             }
             // ② 读包头：`rx` 里可能已有上次的半个包；读不满就带着已读字节返回。
@@ -1640,8 +1838,8 @@ impl Connection {
                     }
                 }
                 _ => {
-                    if let Ok(ev) = decode_event(&buf) {
-                        events.push(ev);
+                    if let Some(event) = self.decode_forwarded_event(&buf, &[]) {
+                        events.push(event);
                     }
                 }
             }
@@ -3359,5 +3557,1046 @@ mod deadline_and_generic_event_tests {
         let (again, _) = c.poll_events(0).expect("再次 poll");
         assert!(again.is_empty(), "不得重复交付：{again:?}");
         let _ = ev;
+    }
+}
+
+/// XInput2 触控在连接层的解码、排队与协商行为。
+///
+/// 这些用例只走 `UnixStream::pair()` 的脚本化字节流，不需要真实 X server；
+/// 窗口层的真实协商与指针翻译在 `window::xinput2_window_tests` 中覆盖。
+#[cfg(test)]
+mod xinput2_connection_tests {
+    use super::*;
+    use crate::xinput2::{test_touch_packet, Xi2TouchEvent, Xi2TouchKind};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    const XI2_OPCODE: u8 = 0x40;
+    const XI2_WINDOW: u32 = 0x00A1_B2C3;
+
+    fn conn_pair() -> (Connection, UnixStream) {
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        (Connection::from_stream(ours), theirs)
+    }
+
+    fn enabled_conn_pair() -> (Connection, UnixStream) {
+        let (mut conn, peer) = conn_pair();
+        conn.xinput2_opcode = Some(XI2_OPCODE);
+        (conn, peer)
+    }
+
+    fn reply_head(sequence: u16, fill: impl FnOnce(&mut [u8; 32])) -> [u8; 32] {
+        let mut head = [0u8; 32];
+        head[0] = 1;
+        head[2..4].copy_from_slice(&sequence.to_le_bytes());
+        fill(&mut head);
+        head
+    }
+
+    fn motion_event(window: u32, sequence: u16, x: i16, y: i16) -> X11Event {
+        X11Event::Motion {
+            event: window,
+            state: 0x0004,
+            event_x: x,
+            event_y: y,
+            root_x: x + 100,
+            root_y: y + 200,
+            sequence,
+            synthetic: false,
+        }
+    }
+
+    fn motion_packet(window: u32, sequence: u16, x: i16, y: i16) -> [u8; 32] {
+        let mut bytes = [0u8; 32];
+        bytes[0] = crate::event_code::MOTION_NOTIFY;
+        bytes[2..4].copy_from_slice(&sequence.to_le_bytes());
+        bytes[12..16].copy_from_slice(&window.to_le_bytes());
+        bytes[20..22].copy_from_slice(&(x + 100).to_le_bytes());
+        bytes[22..24].copy_from_slice(&(y + 200).to_le_bytes());
+        bytes[24..26].copy_from_slice(&x.to_le_bytes());
+        bytes[26..28].copy_from_slice(&y.to_le_bytes());
+        bytes[28..30].copy_from_slice(&0x0004u16.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn poll_input_events_delivers_enabled_touch_exactly_once() {
+        let (mut conn, mut peer) = enabled_conn_pair();
+        let (head, extra) = test_touch_packet(
+            XI2_OPCODE,
+            Xi2TouchKind::Begin,
+            0x1234,
+            5,
+            7,
+            0xDEAD_BEEF,
+            0x5566_7788,
+            98_304,
+            -16_384,
+            0x0D,
+        );
+        peer.write_all(&head).expect("touch head");
+        peer.write_all(&extra).expect("touch extra");
+        peer.flush().expect("flush");
+
+        let (events, errors) = conn.poll_input_events(0).expect("poll");
+        assert!(errors.is_empty(), "不应产生 X11 错误：{errors:?}");
+        assert_eq!(
+            events,
+            vec![ConnectionEvent::Touch(Xi2TouchEvent {
+                kind: Xi2TouchKind::Begin,
+                sequence: 0x1234,
+                device_id: 5,
+                source_id: 7,
+                touch_id: 0xDEAD_BEEF,
+                event: 0x5566_7788,
+                event_x: 98_304,
+                event_y: -16_384,
+                mods_effective: 0x0D,
+            })]
+        );
+
+        let (again, errors) = conn.poll_input_events(0).expect("poll again");
+        assert!(errors.is_empty());
+        assert!(again.is_empty(), "同一触控包不得重复交付：{again:?}");
+        assert_eq!(conn.pending_events_len(), 0);
+    }
+
+    #[test]
+    fn split_touch_payload_is_reassembled_before_following_core_event() {
+        let (mut conn, mut peer) = enabled_conn_pair();
+        let (head, extra) = test_touch_packet(
+            XI2_OPCODE,
+            Xi2TouchKind::Begin,
+            9,
+            5,
+            7,
+            0x77,
+            XI2_WINDOW,
+            65_536,
+            -65_536,
+            0,
+        );
+        peer.write_all(&head).expect("touch head");
+        peer.write_all(&extra[..3]).expect("partial touch extra");
+        peer.flush().expect("flush");
+
+        let (events, errors) = conn.poll_input_events(0).expect("poll partial");
+        assert!(errors.is_empty());
+        assert!(
+            events.is_empty(),
+            "附加数据未收齐前不得产生触控事件：{events:?}"
+        );
+        assert_eq!(
+            conn.pending_reply_extra_bytes(),
+            extra.len() - 3,
+            "已读附加数据进度必须保留"
+        );
+        assert_eq!(conn.partial_packet_bytes(), 0);
+
+        let motion = motion_packet(XI2_WINDOW, 77, 12, -34);
+        peer.write_all(&extra[3..]).expect("rest touch extra");
+        peer.write_all(&motion).expect("motion");
+        peer.flush().expect("flush");
+
+        let (events, errors) = conn.poll_input_events(0).expect("poll complete");
+        assert!(errors.is_empty(), "不应产生 X11 错误：{errors:?}");
+        assert_eq!(
+            events,
+            vec![
+                ConnectionEvent::Touch(Xi2TouchEvent {
+                    kind: Xi2TouchKind::Begin,
+                    sequence: 9,
+                    device_id: 5,
+                    source_id: 7,
+                    touch_id: 0x77,
+                    event: XI2_WINDOW,
+                    event_x: 65_536,
+                    event_y: -65_536,
+                    mods_effective: 0,
+                }),
+                ConnectionEvent::Core(motion_event(XI2_WINDOW, 77, 12, -34)),
+            ],
+            "触控与紧随其后的核心事件必须按到达顺序各交付一次"
+        );
+        assert_eq!(conn.pending_reply_extra_bytes(), 0);
+        assert_eq!(conn.partial_packet_bytes(), 0);
+    }
+
+    #[test]
+    fn touch_is_dropped_without_negotiation_and_following_core_event_stays_aligned() {
+        let (mut conn, mut peer) = conn_pair();
+        let (head, extra) = test_touch_packet(
+            XI2_OPCODE,
+            Xi2TouchKind::Begin,
+            1,
+            5,
+            7,
+            0x10,
+            XI2_WINDOW,
+            0,
+            0,
+            0,
+        );
+        let motion = motion_packet(XI2_WINDOW, 3, 5, 6);
+        peer.write_all(&head).expect("touch head");
+        peer.write_all(&extra).expect("touch extra");
+        peer.write_all(&motion).expect("motion");
+        peer.flush().expect("flush");
+
+        let (events, errors) = conn.poll_input_events(0).expect("poll");
+        assert!(errors.is_empty());
+        assert_eq!(
+            events,
+            vec![ConnectionEvent::Core(motion_event(XI2_WINDOW, 3, 5, 6))],
+            "未协商 XInput2 时 GenericEvent 必须整体丢弃并保持流对齐"
+        );
+    }
+
+    #[test]
+    fn malformed_touch_fails_closed_without_desynchronizing_following_core_events() {
+        let (mut conn, mut peer) = enabled_conn_pair();
+
+        // 1) 扩展 opcode 不匹配：连接按 0x40 协商，载荷声明 0x41。
+        let (wrong_head, wrong_extra) =
+            test_touch_packet(0x41, Xi2TouchKind::Begin, 1, 5, 7, 0x10, 0x100, 0, 0, 0);
+        let motion_a = motion_packet(0x100, 11, 1, 2);
+
+        // 2) 附加数据尾部多出 4 字节：声明长度一并改成 13 单位（52 字节），
+        //    使读取层面长度自洽，但解码层面 axis_end != total 必须拒绝。
+        let (mut trailing_head, mut trailing_extra) = test_touch_packet(
+            XI2_OPCODE,
+            Xi2TouchKind::Update,
+            2,
+            5,
+            7,
+            0x10,
+            0x200,
+            0,
+            0,
+            0,
+        );
+        trailing_extra.extend_from_slice(&[0u8; 4]);
+        trailing_head[4..8].copy_from_slice(&13u32.to_le_bytes());
+        let motion_b = motion_packet(0x200, 12, 3, 4);
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&wrong_head);
+        stream.extend_from_slice(&wrong_extra);
+        stream.extend_from_slice(&motion_a);
+        stream.extend_from_slice(&trailing_head);
+        stream.extend_from_slice(&trailing_extra);
+        stream.extend_from_slice(&motion_b);
+        peer.write_all(&stream).expect("stream");
+        peer.flush().expect("flush");
+
+        let (events, errors) = conn.poll_input_events(0).expect("poll");
+        assert!(
+            errors.is_empty(),
+            "畸形载荷是丢弃而非 X11 协议错误：{errors:?}"
+        );
+        assert_eq!(
+            events,
+            vec![
+                ConnectionEvent::Core(motion_event(0x100, 11, 1, 2)),
+                ConnectionEvent::Core(motion_event(0x200, 12, 3, 4)),
+            ],
+            "畸形触控不得产生事件，也不得吞掉/错位后续核心事件"
+        );
+        assert_eq!(conn.pending_reply_extra_bytes(), 0);
+        assert_eq!(conn.partial_packet_bytes(), 0);
+    }
+
+    #[test]
+    fn read_reply_packet_queues_interleaved_touch_event() {
+        let (mut conn, mut peer) = enabled_conn_pair();
+        let (head, extra) = test_touch_packet(
+            XI2_OPCODE,
+            Xi2TouchKind::Begin,
+            9,
+            5,
+            7,
+            0x77,
+            XI2_WINDOW,
+            65_536,
+            32_768,
+            0x0D,
+        );
+        let reply = reply_head(5, |_| {});
+        peer.write_all(&head).expect("touch head");
+        peer.write_all(&extra).expect("touch extra");
+        peer.write_all(&reply).expect("reply");
+        peer.flush().expect("flush");
+
+        let (got, payload) = conn.read_reply_packet().expect("read reply");
+        assert_eq!(got, reply, "响应头不得被触控事件替换");
+        assert!(payload.is_empty());
+        assert_eq!(
+            conn.pending_events_len(),
+            1,
+            "等待响应期间先到的触控事件必须暂存而不是丢弃"
+        );
+
+        let (events, errors) = conn.poll_input_events(0).expect("poll queued touch");
+        assert!(errors.is_empty());
+        assert_eq!(
+            events,
+            vec![ConnectionEvent::Touch(Xi2TouchEvent {
+                kind: Xi2TouchKind::Begin,
+                sequence: 9,
+                device_id: 5,
+                source_id: 7,
+                touch_id: 0x77,
+                event: XI2_WINDOW,
+                event_x: 65_536,
+                event_y: 32_768,
+                mods_effective: 0x0D,
+            })]
+        );
+        assert_eq!(conn.pending_events_len(), 0);
+    }
+
+    #[test]
+    fn sync_queues_interleaved_touch_until_get_input_focus_reply() {
+        let (mut conn, mut peer) = enabled_conn_pair();
+        let (head, extra) = test_touch_packet(
+            XI2_OPCODE,
+            Xi2TouchKind::Begin,
+            9,
+            5,
+            7,
+            0x99,
+            XI2_WINDOW,
+            -65_536,
+            0,
+            0,
+        );
+        // from_stream 初始 seq = 0；sync 发送 GetInputFocus 后为 1。
+        let reply = reply_head(1, |_| {});
+        peer.write_all(&head).expect("touch head");
+        peer.write_all(&extra).expect("touch extra");
+        peer.write_all(&reply).expect("reply");
+        peer.flush().expect("flush");
+
+        let errors = conn.sync().expect("sync");
+        assert!(errors.is_empty(), "sync 不应产生错误：{errors:?}");
+        assert_eq!(conn.sequence(), 1);
+        assert_eq!(
+            conn.pending_events_len(),
+            1,
+            "sync 等待响应期间到达的触控事件必须随响应一并保留"
+        );
+
+        let (events, errors) = conn.poll_input_events(0).expect("poll queued touch");
+        assert!(errors.is_empty());
+        assert_eq!(
+            events,
+            vec![ConnectionEvent::Touch(Xi2TouchEvent {
+                kind: Xi2TouchKind::Begin,
+                sequence: 9,
+                device_id: 5,
+                source_id: 7,
+                touch_id: 0x99,
+                event: XI2_WINDOW,
+                event_x: -65_536,
+                event_y: 0,
+                mods_effective: 0,
+            })]
+        );
+        assert_eq!(conn.pending_events_len(), 0);
+    }
+
+    #[test]
+    fn public_poll_events_filters_touch_without_leaking_it_as_unknown() {
+        let (mut conn, mut peer) = enabled_conn_pair();
+        let (head, extra) = test_touch_packet(
+            XI2_OPCODE,
+            Xi2TouchKind::Begin,
+            4,
+            5,
+            7,
+            0x33,
+            XI2_WINDOW,
+            0,
+            0,
+            0,
+        );
+        let motion = motion_packet(XI2_WINDOW, 21, 6, 7);
+        peer.write_all(&head).expect("touch head");
+        peer.write_all(&extra).expect("touch extra");
+        peer.write_all(&motion).expect("motion");
+        peer.flush().expect("flush");
+
+        let (events, errors) = conn.poll_events(0).expect("poll_events");
+        assert!(errors.is_empty());
+        assert_eq!(
+            events,
+            vec![motion_event(XI2_WINDOW, 21, 6, 7)],
+            "公开 poll_events 只交付 X11Event，不得把触控伪造成 Unknown 核心事件"
+        );
+        assert_eq!(conn.pending_events_len(), 0);
+    }
+
+    #[test]
+    fn enable_xinput2_touch_negotiates_version_2_2_and_selects_window() {
+        let (mut conn, mut peer) = conn_pair();
+        let extension_reply = reply_head(1, |head| {
+            head[8] = 1;
+            head[9] = XI2_OPCODE;
+        });
+        let version_reply = reply_head(2, |head| {
+            head[8..10].copy_from_slice(&2u16.to_le_bytes());
+            head[10..12].copy_from_slice(&2u16.to_le_bytes());
+        });
+        // send 顺序：QueryExtension(1) → XIQueryVersion(2) → XISelectEvents(3)
+        // → sync 的 GetInputFocus(4)。sync 只接受序列号 4 的响应。
+        let focus_reply = reply_head(4, |head| {
+            head[8] = 0;
+            head[9] = 0;
+            head[10] = 0;
+            head[11] = 0;
+        });
+        peer.write_all(&extension_reply).expect("extension reply");
+        peer.write_all(&version_reply).expect("version reply");
+        peer.write_all(&focus_reply).expect("focus reply");
+        peer.flush().expect("flush");
+
+        let enabled = conn
+            .enable_xinput2_touch(XI2_WINDOW)
+            .expect("XI2 negotiation should succeed");
+        assert!(enabled, "XInput 2.2 应成功启用触控");
+        assert_eq!(conn.xinput2_opcode, Some(XI2_OPCODE));
+        assert_eq!(conn.sequence(), 4);
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&crate::encode::encode_query_extension(b"XInputExtension"));
+        expected.extend_from_slice(&crate::xinput2::encode_query_version(XI2_OPCODE, 2, 2));
+        expected.extend_from_slice(&crate::xinput2::encode_select_touch(XI2_OPCODE, XI2_WINDOW));
+        expected.extend_from_slice(&crate::encode::encode_get_input_focus());
+
+        peer.set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("set read timeout");
+        let mut actual = vec![0u8; expected.len()];
+        peer.read_exact(&mut actual).expect("read client requests");
+        assert_eq!(
+            actual, expected,
+            "客户端必须按序发送 QueryExtension、XIQueryVersion(2,2)、XISelectEvents(窗口) 与同步请求"
+        );
+    }
+
+    #[test]
+    fn enable_xinput2_touch_returns_false_when_extension_is_absent() {
+        let (mut conn, mut peer) = conn_pair();
+        let extension_reply = reply_head(1, |_| {});
+        peer.write_all(&extension_reply).expect("extension reply");
+        peer.flush().expect("flush");
+
+        let enabled = conn
+            .enable_xinput2_touch(XI2_WINDOW)
+            .expect("absent extension is not an error");
+        assert!(!enabled, "服务器无 XInputExtension 时应降级");
+        assert_eq!(conn.xinput2_opcode, None, "降级不得留下半启用状态");
+        assert_eq!(conn.sequence(), 1, "不得继续发送 XIQueryVersion");
+    }
+
+    #[test]
+    fn enable_xinput2_touch_returns_false_when_server_xi_version_is_too_old() {
+        let (mut conn, mut peer) = conn_pair();
+        let extension_reply = reply_head(1, |head| {
+            head[8] = 1;
+            head[9] = XI2_OPCODE;
+        });
+        let version_reply = reply_head(2, |head| {
+            head[8..10].copy_from_slice(&2u16.to_le_bytes());
+            head[10..12].copy_from_slice(&1u16.to_le_bytes());
+        });
+        peer.write_all(&extension_reply).expect("extension reply");
+        peer.write_all(&version_reply).expect("version reply");
+        peer.flush().expect("flush");
+
+        let enabled = conn
+            .enable_xinput2_touch(XI2_WINDOW)
+            .expect("old version is a graceful fallback");
+        assert!(!enabled, "XI 2.1 不支持触控事件语义，应降级");
+        assert_eq!(conn.xinput2_opcode, None);
+        assert_eq!(conn.sequence(), 2, "版本过低时不得发送 XISelectEvents");
+    }
+
+    #[test]
+    fn enable_xinput2_touch_rolls_back_and_drops_touch_when_select_fails() {
+        let (mut conn, mut peer) = conn_pair();
+        let extension_reply = reply_head(1, |head| {
+            head[8] = 1;
+            head[9] = XI2_OPCODE;
+        });
+        let version_reply = reply_head(2, |head| {
+            head[8..12].copy_from_slice(&0x0002_0002u32.to_le_bytes());
+        });
+        let motion = motion_packet(XI2_WINDOW, 40, 7, 8);
+        // XISelectEvents 请求序列号是 3；服务器报 BadValue 错误包。
+        let mut select_error = [0u8; 32];
+        select_error[0] = 0;
+        select_error[1] = 2;
+        select_error[2..4].copy_from_slice(&3u16.to_le_bytes());
+        let (touch_head, touch_extra) = test_touch_packet(
+            XI2_OPCODE,
+            Xi2TouchKind::Begin,
+            41,
+            5,
+            7,
+            0x55,
+            XI2_WINDOW,
+            0,
+            0,
+            0,
+        );
+        let focus_reply = reply_head(4, |head| {
+            head[8..12].copy_from_slice(&0u32.to_le_bytes());
+        });
+
+        // 顺序：两条协商响应 → 一个普通事件 → 选择错误 → 一个触控 → sync 响应。
+        peer.write_all(&extension_reply).expect("extension reply");
+        peer.write_all(&version_reply).expect("version reply");
+        peer.write_all(&motion).expect("motion");
+        peer.write_all(&select_error).expect("select error");
+        peer.write_all(&touch_head).expect("touch head");
+        peer.write_all(&touch_extra).expect("touch extra");
+        peer.write_all(&focus_reply).expect("focus reply");
+        peer.flush().expect("flush");
+
+        let error = conn
+            .enable_xinput2_touch(XI2_WINDOW)
+            .expect_err("XISelectEvents 被服务器拒绝时必须失败");
+        assert!(
+            error.contains("XISelectEvents"),
+            "错误应指明失败的请求：{error}"
+        );
+        assert_eq!(conn.xinput2_opcode, None, "协商失败必须回滚 opcode");
+        assert_eq!(conn.sequence(), 4);
+        assert_eq!(
+            conn.pending_events_len(),
+            1,
+            "失败回滚只清理触控，普通 X11 事件仍须保留"
+        );
+
+        let (events, errors) = conn.poll_input_events(0).expect("poll after rollback");
+        assert!(errors.is_empty());
+        assert_eq!(
+            events,
+            vec![ConnectionEvent::Core(motion_event(XI2_WINDOW, 40, 7, 8))],
+            "回滚后不得交付暂存的触控事件，且不得破坏普通事件的顺序"
+        );
+    }
+}
+
+/// XKB 扩展查询：请求线格式、降级语义、畸形回复与真实 X server 一致性。
+#[cfg(test)]
+mod xkb_connection_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    const OPCODE: u8 = 0x60;
+    const MIN_KEYCODE: u8 = 38;
+    const XKB_EVENT_BASE: u8 = 0x55;
+
+    fn conn_pair() -> (Connection, UnixStream) {
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        (Connection::from_stream(ours), theirs)
+    }
+
+    fn reply_head(fill: impl FnOnce(&mut [u8; 32])) -> [u8; 32] {
+        let mut head = [0u8; 32];
+        head[0] = 1;
+        fill(&mut head);
+        head
+    }
+
+    fn extension_present_reply() -> [u8; 32] {
+        reply_head(|head| {
+            head[8] = 1;
+            head[9] = OPCODE;
+            head[10] = XKB_EVENT_BASE;
+        })
+    }
+
+    fn get_input_focus_reply(seq: u16) -> [u8; 32] {
+        reply_head(|head| {
+            head[2..4].copy_from_slice(&seq.to_le_bytes());
+        })
+    }
+
+    fn use_extension_reply(supported: bool, major: u16, minor: u16) -> [u8; 32] {
+        reply_head(|head| {
+            head[1] = u8::from(supported);
+            head[8..10].copy_from_slice(&major.to_le_bytes());
+            head[10..12].copy_from_slice(&minor.to_le_bytes());
+        })
+    }
+
+    fn two_group_map_reply() -> ([u8; 32], Vec<u8>) {
+        // ALPHABETIC type：Shift 与 Lock 都选 level 2；Shift+Lock 无匹配则 level 1。
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&[
+            0x03, 0x03, 0, 0, // mask, realMods, virtualMods
+            2, 2, 0, 0, // numLevels, nMapEntries, preserve, pad
+        ]);
+        for (mask, level) in [(0x01u8, 1u8), (0x02, 1)] {
+            payload.extend_from_slice(&[1, mask, level, mask, 0, 0, 0, 0]);
+        }
+        payload.extend_from_slice(&[
+            0, 0, 0, 0,    // ktIndex[4]
+            0x02, // groupInfo: 2 groups, wrap
+            2,    // width
+            4, 0, // nSyms
+        ]);
+        for keysym in [0x61u32, 0x41, 0x7A, 0x5A] {
+            payload.extend_from_slice(&keysym.to_le_bytes());
+        }
+
+        let units = 2 + payload.len() / 4;
+        let mut head = reply_head(|head| {
+            head[4..8].copy_from_slice(&(units as u32).to_le_bytes());
+            head[10] = MIN_KEYCODE;
+            head[11] = MIN_KEYCODE;
+            head[12..14].copy_from_slice(&3u16.to_le_bytes());
+            head[14] = 0;
+            head[15] = 1;
+            head[16] = 1;
+            head[17] = MIN_KEYCODE;
+            head[18..20].copy_from_slice(&4u16.to_le_bytes());
+            head[20] = 1;
+        });
+        // 保持测试头字段可读：避免未使用赋值警告。
+        head[1] = 3;
+        let mut extra = vec![0u8; 8];
+        extra.extend_from_slice(&payload);
+        (head, extra)
+    }
+
+    fn read_requests(peer: &mut UnixStream, expected: &[u8]) {
+        peer.set_read_timeout(Some(Duration::from_millis(500)))
+            .expect("set read timeout");
+        let mut actual = vec![0u8; expected.len()];
+        peer.read_exact(&mut actual).expect("read client requests");
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn get_xkb_keymap_negotiates_and_parses_wire_reply() {
+        let (mut conn, mut peer) = conn_pair();
+        let (map_head, map_extra) = two_group_map_reply();
+        peer.write_all(&extension_present_reply())
+            .expect("extension reply");
+        peer.write_all(&use_extension_reply(true, 1, 0))
+            .expect("use extension reply");
+        peer.write_all(&get_input_focus_reply(4))
+            .expect("select events sync reply");
+        peer.write_all(&map_head).expect("map head");
+        peer.write_all(&map_extra).expect("map extra");
+        peer.flush().expect("flush");
+
+        let map = conn
+            .get_xkb_keymap()
+            .expect("XKB query should succeed")
+            .expect("XKB extension should be present");
+        assert_eq!(conn.sequence(), 5);
+        assert_eq!(conn.xkb_event_base, Some(XKB_EVENT_BASE));
+        assert!(map.contains_keycode(MIN_KEYCODE));
+        assert_eq!(map.keysym_for_state(MIN_KEYCODE, 0), Some(0x61));
+        assert_eq!(map.keysym_for_state(MIN_KEYCODE, 0x01), Some(0x41));
+        assert_eq!(map.keysym_for_state(MIN_KEYCODE, 0x02), Some(0x41));
+        assert_eq!(map.keysym_for_state(MIN_KEYCODE, 0x03), Some(0x61));
+        assert_eq!(map.keysym_for_state(MIN_KEYCODE, 1 << 13), Some(0x7A));
+        assert_eq!(
+            map.keysym_for_state(MIN_KEYCODE, (1 << 13) | 0x01),
+            Some(0x5A)
+        );
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&crate::encode::encode_query_extension(b"XKEYBOARD"));
+        expected.extend_from_slice(&crate::xkb::encode_use_extension(OPCODE, 1, 0));
+        expected.extend_from_slice(&crate::xkb::encode_select_events(OPCODE));
+        expected.extend_from_slice(&crate::encode::encode_get_input_focus());
+        expected.extend_from_slice(&crate::xkb::encode_get_map(OPCODE));
+        read_requests(&mut peer, &expected);
+    }
+
+    #[test]
+    fn get_xkb_keymap_returns_none_when_extension_is_absent() {
+        let (mut conn, mut peer) = conn_pair();
+        peer.write_all(&reply_head(|_| {}))
+            .expect("extension absent reply");
+        peer.flush().expect("flush");
+
+        let map = conn
+            .get_xkb_keymap()
+            .expect("absent extension is a graceful fallback");
+        assert!(map.is_none());
+        assert_eq!(conn.sequence(), 1);
+        read_requests(
+            &mut peer,
+            &crate::encode::encode_query_extension(b"XKEYBOARD"),
+        );
+    }
+
+    #[test]
+    fn get_xkb_keymap_returns_none_when_version_is_unsupported() {
+        let (mut conn, mut peer) = conn_pair();
+        peer.write_all(&extension_present_reply())
+            .expect("extension reply");
+        peer.write_all(&use_extension_reply(false, 1, 0))
+            .expect("unsupported reply");
+        peer.flush().expect("flush");
+
+        let map = conn
+            .get_xkb_keymap()
+            .expect("unsupported version is a graceful fallback");
+        assert!(map.is_none());
+        assert_eq!(conn.sequence(), 2);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&crate::encode::encode_query_extension(b"XKEYBOARD"));
+        expected.extend_from_slice(&crate::xkb::encode_use_extension(OPCODE, 1, 0));
+        read_requests(&mut peer, &expected);
+    }
+
+    #[test]
+    fn get_xkb_keymap_reports_malformed_reply_and_preserves_queued_event() {
+        let (mut conn, mut peer) = conn_pair();
+        peer.write_all(&extension_present_reply())
+            .expect("extension reply");
+        peer.write_all(&use_extension_reply(true, 1, 0))
+            .expect("use extension reply");
+        peer.write_all(&get_input_focus_reply(4))
+            .expect("select events sync reply");
+
+        let mut mapping_notify = [0u8; 32];
+        mapping_notify[0] = 34;
+        mapping_notify[4] = 1;
+        mapping_notify[5] = 8;
+        mapping_notify[6] = 248;
+        peer.write_all(&mapping_notify)
+            .expect("interleaved MappingNotify");
+
+        let malformed = reply_head(|head| {
+            head[4..8].copy_from_slice(&2u32.to_le_bytes());
+            head[10] = 8;
+            head[11] = 8;
+            head[12..14].copy_from_slice(&3u16.to_le_bytes());
+            head[15] = 1;
+            head[16] = 1;
+            head[17] = 8;
+            head[20] = 1;
+        });
+        peer.write_all(&malformed).expect("malformed map head");
+        peer.write_all(&[0u8; 8])
+            .expect("fixed tail without payload");
+        peer.flush().expect("flush");
+
+        let error = conn
+            .get_xkb_keymap()
+            .expect_err("truncated XkbGetMap payload must fail");
+        assert!(error.contains("截断"), "错误应说明负载截断：{error}");
+        assert_eq!(conn.sequence(), 5);
+        assert_eq!(conn.xkb_event_base, Some(XKB_EVENT_BASE));
+        assert_eq!(
+            conn.pending_events_len(),
+            1,
+            "同步读取 XKB 回复期间到达的普通事件必须保留"
+        );
+        let (events, errors) = conn.poll_events(0).expect("queued event");
+        assert!(errors.is_empty());
+        assert_eq!(
+            events,
+            vec![crate::decode::X11Event::MappingNotify {
+                request: 1,
+                first_keycode: 8,
+                count: 248,
+            }]
+        );
+    }
+
+    #[test]
+    fn get_xkb_keymap_returns_none_when_event_base_is_zero() {
+        let (mut conn, mut peer) = conn_pair();
+        peer.write_all(&reply_head(|head| {
+            head[8] = 1;
+            head[9] = OPCODE;
+            // head[10] = 0：扩展存在但 first-event 无效，必须 fail closed。
+        }))
+        .expect("extension reply");
+        peer.flush().expect("flush");
+
+        let map = conn
+            .get_xkb_keymap()
+            .expect("invalid event base is a graceful fallback");
+        assert!(map.is_none());
+        assert_eq!(conn.sequence(), 1, "不得继续发送 UseExtension / GetMap");
+        assert_eq!(conn.xkb_event_base, None);
+        read_requests(
+            &mut peer,
+            &crate::encode::encode_query_extension(b"XKEYBOARD"),
+        );
+    }
+
+    #[test]
+    fn get_xkb_keymap_fails_when_select_events_is_rejected() {
+        let (mut conn, mut peer) = conn_pair();
+        peer.write_all(&extension_present_reply())
+            .expect("extension reply");
+        peer.write_all(&use_extension_reply(true, 1, 0))
+            .expect("use extension reply");
+        let mut error = [0u8; 32];
+        error[0] = 0; // error packet
+        error[1] = 3; // 任意 X 错误码；测试只验证订阅失败语义
+        error[2..4].copy_from_slice(&3u16.to_le_bytes()); // SelectEvents 的序列号
+        peer.write_all(&error).expect("select events error");
+        peer.write_all(&get_input_focus_reply(4))
+            .expect("sync reply");
+        peer.flush().expect("flush");
+
+        let error = conn
+            .get_xkb_keymap()
+            .expect_err("rejected XkbSelectEvents must fail closed");
+        assert!(
+            error.contains("XkbSelectEvents"),
+            "错误应指明订阅失败：{error}"
+        );
+        assert_eq!(conn.sequence(), 4, "订阅失败后不得再发送 XkbGetMap");
+        assert_eq!(conn.xkb_event_base, None, "失败必须回滚事件基址");
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&crate::encode::encode_query_extension(b"XKEYBOARD"));
+        expected.extend_from_slice(&crate::xkb::encode_use_extension(OPCODE, 1, 0));
+        expected.extend_from_slice(&crate::xkb::encode_select_events(OPCODE));
+        expected.extend_from_slice(&crate::encode::encode_get_input_focus());
+        read_requests(&mut peer, &expected);
+    }
+
+    #[test]
+    fn xkb_keyboard_notify_is_forwarded_as_mapping_notify() {
+        let (mut conn, mut peer) = conn_pair();
+        let (map_head, map_extra) = two_group_map_reply();
+        peer.write_all(&extension_present_reply())
+            .expect("extension reply");
+        peer.write_all(&use_extension_reply(true, 1, 0))
+            .expect("use extension reply");
+        peer.write_all(&get_input_focus_reply(4))
+            .expect("select events sync reply");
+        peer.write_all(&map_head).expect("map head");
+        peer.write_all(&map_extra).expect("map extra");
+        peer.flush().expect("flush");
+        conn.get_xkb_keymap()
+            .expect("XKB query should succeed")
+            .expect("XKB extension should be present");
+
+        let mut map_notify = [0u8; 32];
+        map_notify[0] = XKB_EVENT_BASE;
+        map_notify[1] = 1; // XkbMapNotify
+        map_notify[10..12].copy_from_slice(&(1u16 << 1).to_le_bytes()); // KeySymsMask
+        map_notify[12] = MIN_KEYCODE;
+        map_notify[13] = MIN_KEYCODE + 1;
+        map_notify[16] = MIN_KEYCODE;
+        map_notify[17] = 2;
+
+        let mut new_keyboard = [0u8; 32];
+        new_keyboard[0] = XKB_EVENT_BASE;
+        new_keyboard[1] = 0; // XkbNewKeyboardNotify
+        new_keyboard[10] = MIN_KEYCODE;
+        new_keyboard[11] = MIN_KEYCODE + 1;
+        new_keyboard[16..18].copy_from_slice(&0x05u16.to_le_bytes()); // Keycodes | DeviceID
+
+        let mut modifier_notify = [0u8; 32];
+        modifier_notify[0] = XKB_EVENT_BASE;
+        modifier_notify[1] = 1; // XkbMapNotify
+        modifier_notify[10..12].copy_from_slice(&(1u16 << 2).to_le_bytes()); // ModifierMapMask
+        modifier_notify[12] = MIN_KEYCODE;
+        modifier_notify[13] = MIN_KEYCODE + 1;
+
+        let mut unknown = [0u8; 32];
+        unknown[0] = XKB_EVENT_BASE;
+        unknown[1] = 2; // XkbStateNotify：未订阅，不得伪装成 core 事件
+
+        peer.write_all(&map_notify).expect("map notify");
+        peer.write_all(&new_keyboard).expect("new keyboard notify");
+        peer.write_all(&modifier_notify).expect("modifier notify");
+        peer.write_all(&unknown).expect("unknown xkb event");
+        peer.flush().expect("flush");
+
+        let (events, errors) = conn.poll_events(0).expect("poll XKB events");
+        assert!(errors.is_empty());
+        assert_eq!(
+            events,
+            vec![
+                crate::decode::X11Event::MappingNotify {
+                    request: 1,
+                    first_keycode: MIN_KEYCODE,
+                    count: 2,
+                },
+                crate::decode::X11Event::MappingNotify {
+                    request: 1,
+                    first_keycode: MIN_KEYCODE,
+                    count: 2,
+                },
+                crate::decode::X11Event::MappingNotify {
+                    request: 0,
+                    first_keycode: 0,
+                    count: 0,
+                },
+            ],
+            "XKB MapNotify / NewKeyboardNotify 必须归一化为 MappingNotify，未知事件丢弃"
+        );
+    }
+
+    #[test]
+    fn xkb_map_notify_during_select_sync_is_preserved() {
+        let (mut conn, mut peer) = conn_pair();
+        let (map_head, map_extra) = two_group_map_reply();
+        peer.write_all(&extension_present_reply())
+            .expect("extension reply");
+        peer.write_all(&use_extension_reply(true, 1, 0))
+            .expect("use extension reply");
+        let mut map_notify = [0u8; 32];
+        map_notify[0] = XKB_EVENT_BASE;
+        map_notify[1] = 1;
+        map_notify[10..12].copy_from_slice(&(1u16 << 1).to_le_bytes());
+        map_notify[12] = MIN_KEYCODE;
+        map_notify[13] = MIN_KEYCODE;
+        map_notify[16] = MIN_KEYCODE;
+        map_notify[17] = 1;
+        peer.write_all(&map_notify)
+            .expect("interleaved xkb map notify");
+        peer.write_all(&get_input_focus_reply(4))
+            .expect("select events sync reply");
+        peer.write_all(&map_head).expect("map head");
+        peer.write_all(&map_extra).expect("map extra");
+        peer.flush().expect("flush");
+
+        let map = conn
+            .get_xkb_keymap()
+            .expect("XKB query should succeed")
+            .expect("XKB extension should be present");
+        assert_eq!(map.keysym_for_state(MIN_KEYCODE, 1 << 13), Some(0x7A));
+        assert_eq!(conn.sequence(), 5);
+
+        let (events, errors) = conn.poll_events(0).expect("poll queued XKB event");
+        assert!(errors.is_empty());
+        assert_eq!(
+            events,
+            vec![crate::decode::X11Event::MappingNotify {
+                request: 1,
+                first_keycode: MIN_KEYCODE,
+                count: 1,
+            }],
+            "sync 等待回复期间到达的 XKB 事件必须保留"
+        );
+    }
+
+    #[test]
+    fn live_xkb_map_matches_core_group_zero_symbols_when_supported() {
+        let Ok(display) = std::env::var("DISPLAY") else {
+            return;
+        };
+        if display.is_empty() {
+            return;
+        }
+        let mut conn = Connection::connect(&display).expect("connect to display");
+        let info = conn.info().clone();
+        let count = info
+            .max_keycode
+            .saturating_sub(info.min_keycode)
+            .saturating_add(1);
+        let core = conn
+            .get_keyboard_mapping(info.min_keycode, count)
+            .expect("core keyboard mapping");
+        let xkb = conn
+            .get_xkb_keymap()
+            .expect("live XKB reply must parse without malformed data");
+        let Some(map) = xkb else {
+            return;
+        };
+
+        let mut checked = 0usize;
+        for keycode in info.min_keycode..=info.max_keycode {
+            if !map.contains_keycode(keycode) {
+                continue;
+            }
+            let Some(keysym) = map.keysym_for_state(keycode, 0) else {
+                continue;
+            };
+            if keysym == 0 {
+                continue;
+            }
+            assert_eq!(
+                core.keysym_for_level(keycode, false, false),
+                Some(keysym),
+                "keycode {keycode} 的 XKB group1 level1 应与 core mapping 第 0 列一致"
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "真实 XKB map 至少要解析出一个基础键");
+    }
+
+    /// 真实 X server 上的布局切换端到端检查（需要显式提供隔离的 X display）。
+    ///
+    /// 默认跳过；设置 `Y901_XKB_LIVE_DISPLAY=:NN`（指向专用、可丢弃的 Xvfb，
+    /// 建议带 `-noreset`）后运行。测试会调用 `setxkbmap` 修改该 display 的
+    /// 键盘布局，因此绝不能用它指向真实桌面。
+    #[test]
+    fn live_xkb_group_switch_emits_mapping_notify_and_exposes_group_one() {
+        let Ok(display) = std::env::var("Y901_XKB_LIVE_DISPLAY") else {
+            return;
+        };
+        if display.is_empty() {
+            return;
+        }
+        let mut conn = Connection::connect(&display).expect("connect to isolated X display");
+        conn.get_xkb_keymap()
+            .expect("initial live XKB map")
+            .expect("isolated X display must have XKB");
+        let _ = conn.poll_events(0).expect("drain pre-switch events");
+
+        let status = std::process::Command::new("setxkbmap")
+            .args(["-display", &display, "-layout", "us,de"])
+            .status()
+            .expect("run setxkbmap");
+        assert!(status.success(), "setxkbmap 切换布局失败");
+
+        let mut saw_mapping_notify = false;
+        for _ in 0..40 {
+            let (events, errors) = conn.poll_events(50).expect("poll live XKB events");
+            assert!(errors.is_empty(), "布局切换产生 X 错误：{errors:?}");
+            if events
+                .iter()
+                .any(|event| matches!(event, crate::decode::X11Event::MappingNotify { .. }))
+            {
+                saw_mapping_notify = true;
+                break;
+            }
+        }
+        assert!(
+            saw_mapping_notify,
+            "XkbSelectEvents 已订阅，布局切换必须收到 MappingNotify"
+        );
+
+        let map = conn
+            .get_xkb_keymap()
+            .expect("refresh live XKB map")
+            .expect("XKB remains present after switch");
+        assert_eq!(map.keysym_for_state(38, 0), Some(0x61), "group0 = a");
+        assert_eq!(
+            map.keysym_for_state(38, 1 << 13),
+            Some(0x61),
+            "group1 基础字符 = a"
+        );
+        assert_eq!(
+            map.keysym_for_state(38, (1 << 13) | 0x80),
+            Some(0xE6),
+            "group1 AltGr = æ"
+        );
+        assert_eq!(
+            map.keysym_for_state(38, (1 << 13) | 0x81),
+            Some(0xC6),
+            "group1 Shift+AltGr = Æ"
+        );
     }
 }

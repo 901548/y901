@@ -4,7 +4,7 @@
 //! 圆圈内是否有实心点、按钮文案），而**尺寸与位置**完全一致。
 //! 把几何放在这里，两边就不会各自漂移。
 
-use y901_ui::Rect;
+use y901_ui::{Color, Pos, Rect, RenderCtx, TextStyle, TypographyStyle};
 
 /// 图标占位直径。
 pub(crate) const ICON_D: f32 = 48.0;
@@ -34,6 +34,65 @@ pub(crate) fn action_rect(rect: Rect, scale: f32) -> Rect {
         w,
         ACTION_H * scale,
     )
+}
+
+/// 画一行水平居中的文字（`EmptyState` / `ErrorState` 共用）。
+///
+/// `typography` 为 `Some` 时走 styled 度量与绘制（颜色仍取 `color`）；
+/// `None` 时保持 legacy `TextStyle` 路径与居中几何。
+pub(crate) fn paint_centered_line(
+    ctx: &mut dyn RenderCtx,
+    center_x: f32,
+    y: f32,
+    text: &str,
+    color: Color,
+    typography: Option<&TypographyStyle>,
+) {
+    if let Some(typography) = typography {
+        let style = crate::style::typography_text_style(typography, color);
+        let tw = ctx.measure_text_styled(text, typography).w;
+        ctx.draw_text_styled(Pos::new(center_x - tw * 0.5, y), text, &style, typography);
+    } else {
+        let style = TextStyle::fg(color);
+        let tw = ctx.measure_text(text, &style).w;
+        ctx.draw_text(Pos::new(center_x - tw * 0.5, y), text, &style);
+    }
+}
+
+/// 画操作按钮里的居中标签（`EmptyState` / `ErrorState` 共用）。
+///
+/// `rect` 是按钮矩形；行高来自 styled 或 legacy 度量，两者都垂直居中于
+/// `ACTION_H * scale`。
+pub(crate) fn paint_action_label(
+    ctx: &mut dyn RenderCtx,
+    rect: Rect,
+    scale: f32,
+    text: &str,
+    color: Color,
+    typography: Option<&TypographyStyle>,
+) {
+    let (style, text_w, line_h) = match typography {
+        Some(typography) => {
+            let style = crate::style::typography_text_style(typography, color);
+            let text_w = ctx.measure_text_styled(text, typography).w;
+            (style, text_w, ctx.line_height_styled(typography))
+        }
+        None => {
+            let style = TextStyle::fg(color);
+            let text_w = ctx.measure_text(text, &style).w;
+            (style, text_w, ctx.line_height(&style))
+        }
+    };
+    let x = rect.x + (rect.w - text_w) * 0.5;
+    let y = rect.y + (ACTION_H * scale - line_h) * 0.5;
+    match typography {
+        Some(typography) => {
+            ctx.draw_text_styled(Pos::new(x, y), text, &style, typography);
+        }
+        None => {
+            ctx.draw_text(Pos::new(x, y), text, &style);
+        }
+    }
 }
 
 #[cfg(test)]

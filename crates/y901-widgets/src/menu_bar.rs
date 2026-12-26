@@ -20,10 +20,11 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use y901_ui::theme::ThemeTokens;
 use y901_ui::widget::FlexItem;
 use y901_ui::{
     Constraints, EventCtx, EventPhase, EventResult, Key, PopupKind, Pos, Rect, RenderCtx, Role,
-    Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    Semantics, Size, State, TextMetrics, TextStyle, TypographyStyle, UiEvent, Widget,
 };
 
 use crate::overlay::Menu;
@@ -52,8 +53,22 @@ impl MenuEntry {
 
 /// 菜单栏高度（逻辑像素）。
 const BAR_H: f32 = 28.0;
-/// 标题左右内边距。
-const TITLE_PAD: f32 = 12.0;
+
+fn normalized_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+fn token_metric(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
 
 /// 水平菜单栏。
 pub struct MenuBar {
@@ -77,6 +92,17 @@ pub struct MenuBar {
     /// 也会被误当成点击。右键/中键则完全不应进入菜单打开路径。
     pressed_title: Option<usize>,
     scale: f32,
+    title_pad: f32,
+    /// 与 `entries` 等长的菜单标题禁用表。
+    disabled_menus: Vec<bool>,
+    /// 每个菜单各自的项目禁用表。
+    disabled_items: Vec<Vec<bool>>,
+    /// 框架焦点是否落在菜单栏上。
+    focused: bool,
+    /// 当前焦点是否来自键盘/程序化来源（`:focus-visible`）。
+    focus_visible: bool,
+    /// 可选的完整 Typography 样式；`None` 保持旧的 `TextStyle` 路径。
+    typography: Option<TypographyStyle>,
 }
 
 impl MenuBar {
@@ -94,6 +120,12 @@ impl MenuBar {
             opened_state: None,
             pressed_title: None,
             scale: 1.0,
+            title_pad: ThemeTokens::DEFAULT.control.padding_x,
+            disabled_menus: Vec::new(),
+            disabled_items: Vec::new(),
+            focused: false,
+            focus_visible: false,
+            typography: None,
         }
     }
 
@@ -109,13 +141,61 @@ impl MenuBar {
 
     /// 追加一个菜单。
     pub fn menu(mut self, entry: MenuEntry) -> Self {
+        self.disabled_items.push(vec![false; entry.items.len()]);
+        self.disabled_menus.push(false);
         self.entries.push(entry);
+        self
+    }
+
+    /// 在构建阶段禁用/启用某个菜单标题（越界忽略）。
+    pub fn menu_disabled(mut self, index: usize, disabled: bool) -> Self {
+        if let Some(flag) = self.disabled_menus.get_mut(index) {
+            *flag = disabled;
+            if disabled {
+                if self.hovered == Some(index) {
+                    self.hovered = None;
+                }
+                if self.pressed_title == Some(index) {
+                    self.pressed_title = None;
+                }
+                if self.active == Some(index) {
+                    self.active = None;
+                }
+            }
+        }
+        self
+    }
+
+    /// 在构建阶段禁用/启用某个菜单中的项目（越界忽略）。
+    pub fn menu_item_disabled(
+        mut self,
+        menu_index: usize,
+        item_index: usize,
+        disabled: bool,
+    ) -> Self {
+        if let Some(flag) = self
+            .disabled_items
+            .get_mut(menu_index)
+            .and_then(|items| items.get_mut(item_index))
+        {
+            *flag = disabled;
+        }
         self
     }
 
     /// 设置 flex 约束。
     pub fn flex_item(mut self, item: FlexItem) -> Self {
         self.item = item;
+        self
+    }
+
+    /// 设置完整 Typography 样式（family / weight / style / fallback / language / 行高）。
+    ///
+    /// 菜单标题文字走 styled 度量/绘制 hook；标题矩形的固定宽度估算与栏高保持
+    /// 既有几何，文字颜色仍来自控件主题状态。与 `TextLabel::typography` 采用
+    /// 同一 opt-in 契约。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
         self
     }
 
@@ -177,7 +257,7 @@ impl MenuBar {
                     | 0xF900..=0xFAFF | 0xFE30..=0xFE6F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6)
             })
             .count() as f32;
-        (chars + wide) * 7.0 * self.scale + TITLE_PAD * 2.0 * self.scale
+        (chars + wide) * 7.0 * self.scale + self.title_pad * 2.0 * self.scale
     }
 
     fn title_at(&self, pos: Pos) -> Option<usize> {
@@ -187,6 +267,51 @@ impl MenuBar {
         self.title_rects()
             .iter()
             .position(|r| pos.x >= r.x && pos.x < r.right())
+    }
+
+    fn menu_enabled(&self, index: usize) -> bool {
+        let Some(entry) = self.entries.get(index) else {
+            return false;
+        };
+        if self.disabled_menus.get(index).copied().unwrap_or(false) || entry.items.is_empty() {
+            return false;
+        }
+        self.disabled_items
+            .get(index)
+            .is_none_or(|items| items.iter().any(|disabled| !disabled))
+    }
+
+    fn visible_title_indices(&self) -> Vec<usize> {
+        self.title_rects()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, rect)| (!rect.intersect(self.rect).is_empty()).then_some(index))
+            .collect()
+    }
+
+    fn first_enabled_title(&self) -> Option<usize> {
+        self.visible_title_indices()
+            .into_iter()
+            .find(|index| self.menu_enabled(*index))
+    }
+
+    fn step_enabled_title(&self, from: usize, forward: bool) -> Option<usize> {
+        let visible = self.visible_title_indices();
+        if forward {
+            visible
+                .into_iter()
+                .find(|index| *index > from && self.menu_enabled(*index))
+        } else {
+            visible
+                .into_iter()
+                .rev()
+                .find(|index| *index < from && self.menu_enabled(*index))
+        }
+    }
+
+    fn visible_title_index(&self, index: usize) -> Option<usize> {
+        let rect = self.title_rects().get(index).copied()?;
+        (!rect.intersect(self.rect).is_empty()).then_some(index)
     }
 
     fn popup_id(&self, index: usize) -> String {
@@ -223,9 +348,15 @@ impl MenuBar {
     ///
     /// 返回 `true` 表示菜单栏视觉状态需要重绘。
     fn open_menu(&mut self, ctx: &mut EventCtx, index: usize) -> bool {
+        if !self.menu_enabled(index) {
+            return false;
+        }
         let Some(entry) = self.entries.get(index) else {
             return false;
         };
+        if entry.items.is_empty() {
+            return false;
+        }
         if self.opened == Some(index) && self.opened_is_alive() {
             self.active = Some(index);
             return false;
@@ -234,6 +365,18 @@ impl MenuBar {
         let items = entry.items.clone();
         let action = entry.action.clone();
         let title = entry.title.clone();
+        let typography = self.typography.clone();
+        let disabled_items = self
+            .disabled_items
+            .get(index)
+            .map(|flags| {
+                flags
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(item, disabled)| disabled.then_some(item))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let anchor = self.title_rects().get(index).copied().unwrap_or(self.rect);
         // `UiTree` 按 id 拒绝重复 popup。若不先关闭旧菜单，切换标题会留下
         // 旧浮层；重复打开同一标题则新 watcher 会被丢弃并在 drop 时写成
@@ -248,9 +391,13 @@ impl MenuBar {
                 // 作为浮层内容时必须先 open()，否则 render/event 都以它为门直接忽略。
                 let mut menu = Menu::new(menu_id)
                     .items(items)
+                    .disabled_items(disabled_items)
                     .action(action)
                     .label(title)
                     .watch_open(watch);
+                if let Some(typography) = typography {
+                    menu = menu.typography(typography);
+                }
                 menu.open();
                 Box::new(menu)
             }),
@@ -271,8 +418,15 @@ impl Widget for MenuBar {
     /// **键盘可达**：菜单栏在 `event` 里实现 ←/→/Enter 与 `Focus(true)` 初始化，
     /// 但 `set_focus` 只接受 `focusable` 节点 —— 不声明就整段逻辑不可达。
     fn focusable(&self) -> bool {
-        true
+        (0..self.entries.len()).any(|index| self.menu_enabled(index))
     }
+
+    fn is_disabled(&self) -> bool {
+        // 菜单栏没有独立的 disabled 开关；当所有菜单都不可用时，它没有任何
+        // 可观察动作。树级门控必须与 `semantics().disabled` 保持一致。
+        !self.focusable()
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -290,26 +444,36 @@ impl Widget for MenuBar {
         self.rect
     }
 
+    /// opt-in Typography 下的墨迹溢出（脏区外扩用）；未设置时保持默认 `None`。
+    fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        let typography = self.typography.as_ref()?;
+        Some(crate::style::typography_ink_overflow(metrics, typography))
+    }
+
     fn measure(
         &mut self,
         m: &dyn TextMetrics,
         c: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        self.scale = m.scale();
+        self.scale = normalized_scale(m.scale());
+        self.title_pad = token_metric(m.theme_tokens().control.padding_x);
         c.constrain(Size::new(c.max.w, BAR_H * self.scale))
     }
 
     fn arrange(
         &mut self,
         rect: Rect,
-        _m: &dyn TextMetrics,
+        m: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
+        self.scale = normalized_scale(m.scale());
+        self.title_pad = token_metric(m.theme_tokens().control.padding_x);
         self.rect = rect;
     }
 
     fn pointer_capture_lost(&mut self) {
+        self.hovered = None;
         self.pressed_title = None;
     }
 
@@ -317,11 +481,17 @@ impl Widget for MenuBar {
         if ctx.phase == EventPhase::Capture {
             return EventResult::Ignored;
         }
+        if !self.focusable() && matches!(event, UiEvent::Focus(true)) {
+            ctx.veto_focus();
+            return EventResult::Handled;
+        }
         let reconciled = self.reconcile_opened();
         let result = match event {
             UiEvent::MouseMove { pos } => {
                 let was = self.hovered;
-                self.hovered = self.title_at(*pos);
+                self.hovered = self
+                    .title_at(*pos)
+                    .filter(|index| self.menu_enabled(*index));
                 if was != self.hovered {
                     EventResult::Redraw
                 } else {
@@ -329,7 +499,12 @@ impl Widget for MenuBar {
                 }
             }
             UiEvent::MouseLeave => {
-                if self.hovered.take().is_some() {
+                let had_hover = self.hovered.take().is_some();
+                let had_press = self.pressed_title.take().is_some();
+                if had_press {
+                    ctx.release_pointer_capture();
+                }
+                if had_hover || had_press {
                     EventResult::Redraw
                 } else {
                     EventResult::Ignored
@@ -337,12 +512,12 @@ impl Widget for MenuBar {
             }
             UiEvent::MouseDown { pos, button, .. } => {
                 if *button != y901_ui::MouseButton::Left {
-                    if self.pressed_title.take().is_some() {
-                        ctx.release_pointer_capture();
-                    }
                     return EventResult::Ignored;
                 }
-                if let Some(index) = self.title_at(*pos) {
+                if let Some(index) = self
+                    .title_at(*pos)
+                    .filter(|index| self.menu_enabled(*index))
+                {
                     ctx.request_focus(self.id.clone());
                     self.pressed_title = Some(index);
                     ctx.set_pointer_capture(self.id.clone());
@@ -360,16 +535,15 @@ impl Widget for MenuBar {
             }
             UiEvent::MouseUp { pos, button, .. } => {
                 if *button != y901_ui::MouseButton::Left {
-                    if self.pressed_title.take().is_some() {
-                        ctx.release_pointer_capture();
-                    }
                     return EventResult::Ignored;
                 }
                 let pressed = self.pressed_title.take();
                 if pressed.is_some() {
                     ctx.release_pointer_capture();
                 }
-                if let Some(index) = pressed.filter(|index| self.title_at(*pos) == Some(*index)) {
+                if let Some(index) = pressed.filter(|index| {
+                    self.menu_enabled(*index) && self.title_at(*pos) == Some(*index)
+                }) {
                     ctx.request_focus(self.id.clone());
                     if self.open_menu(ctx, index) {
                         EventResult::Redraw
@@ -384,6 +558,10 @@ impl Widget for MenuBar {
                 }
             }
             UiEvent::Focus(true) => {
+                let visibility_changed =
+                    !self.focused || self.focus_visible != ctx.is_focus_visible();
+                self.focused = true;
+                self.focus_visible = ctx.is_focus_visible();
                 if self.opened.is_some() {
                     if self.opened_is_alive() {
                         // 浮层还活着时不要在这里发关闭请求：切换到另一个菜单
@@ -391,7 +569,11 @@ impl Widget for MenuBar {
                         // 让 active 与 opened 对齐；若外部强行把焦点留在菜单栏
                         // 并继续按键，下面的键盘分支会先收起浮层再处理按键。
                         self.active = self.opened;
-                        EventResult::Ignored
+                        if visibility_changed {
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Ignored
+                        }
                     } else {
                         // 浮层已关闭，焦点被框架还给菜单栏：清"按下"态，
                         // 但保留 active，让键盘用户继续从原标题左右移动。
@@ -399,14 +581,27 @@ impl Widget for MenuBar {
                         self.opened_state = None;
                         EventResult::Redraw
                     }
-                } else if self.active.is_none() {
-                    self.active = Some(0);
+                } else if self.active.is_some_and(|index| {
+                    !self.menu_enabled(index) || self.visible_title_index(index).is_none()
+                }) || self.active.is_none()
+                {
+                    let changed = self.active != self.first_enabled_title();
+                    self.active = self.first_enabled_title();
+                    if changed || visibility_changed {
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Ignored
+                    }
+                } else if visibility_changed {
                     EventResult::Redraw
                 } else {
                     EventResult::Ignored
                 }
             }
             UiEvent::Focus(false) => {
+                let visibility_changed = self.focused || self.focus_visible;
+                self.focused = false;
+                self.focus_visible = false;
                 // 打开菜单时焦点会移入浮层。此时不能清 `active`/`opened`，
                 // 否则菜单栏的按下态与当前标题会立即丢失。
                 if self.pressed_title.take().is_some() {
@@ -414,6 +609,8 @@ impl Widget for MenuBar {
                 }
                 if self.opened.is_none() {
                     self.active = None;
+                    EventResult::Redraw
+                } else if visibility_changed {
                     EventResult::Redraw
                 } else {
                     EventResult::Ignored
@@ -430,14 +627,18 @@ impl Widget for MenuBar {
                 if n == 0 {
                     return EventResult::Ignored;
                 }
-                let cur = self.active.unwrap_or(0);
+                let cur = self
+                    .active
+                    .filter(|index| self.menu_enabled(*index))
+                    .or_else(|| self.first_enabled_title())
+                    .unwrap_or(0);
                 match key {
                     Key::Left => {
-                        self.active = Some(cur.saturating_sub(1));
+                        self.active = Some(self.step_enabled_title(cur, false).unwrap_or(cur));
                         EventResult::Redraw
                     }
                     Key::Right => {
-                        self.active = Some((cur + 1).min(n - 1));
+                        self.active = Some(self.step_enabled_title(cur, true).unwrap_or(cur));
                         EventResult::Redraw
                     }
                     Key::Enter | Key::Down => {
@@ -445,8 +646,12 @@ impl Widget for MenuBar {
                         if repeat {
                             return EventResult::Handled;
                         }
-                        self.open_menu(ctx, cur);
-                        EventResult::Redraw
+                        self.active = Some(cur);
+                        if self.open_menu(ctx, cur) {
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Handled
+                        }
                     }
                     Key::Escape => {
                         self.close_opened_popup(ctx);
@@ -480,49 +685,89 @@ impl Widget for MenuBar {
         if self.rect.w <= 0.0 || self.rect.h <= 0.0 {
             return;
         }
-        let (bg, fg, muted, hi_bg) = {
+        let (bg, fg, muted, disabled_fg, hi_bg, hi_fg, pressed_bg, pressed_fg) = {
             let theme = ctx.theme();
+            let hovered = theme.style(Role::LIST_ITEM, State::Hovered);
+            let pressed = theme.style(Role::LIST_ITEM, State::Pressed);
             (
                 theme.style(Role::PANEL, State::Normal).bg,
                 theme.style(Role::TEXT, State::Normal).fg,
                 theme.muted_text_color(),
-                theme.style(Role::LIST_ITEM, State::Hovered).bg,
+                theme.style(Role::TEXT, State::Disabled).fg,
+                hovered.bg,
+                hovered.fg,
+                pressed.bg,
+                pressed.fg,
             )
         };
         ctx.fill_rect(self.rect, bg);
-        let text_style = TextStyle::fg(fg);
-        let line_h = ctx.line_height(&text_style);
+        let ring_radius = ctx.theme().tokens().radius.sm.max(0.0) * self.scale;
+        ctx.push_clip(self.rect);
         for (i, r) in self.title_rects().into_iter().enumerate() {
             let Some(entry) = self.entries.get(i) else {
                 continue;
             };
+            let visible = r.intersect(self.rect);
+            if visible.is_empty() {
+                continue;
+            }
+            let enabled = self.menu_enabled(i);
             let is_open = self.opened == Some(i);
             let is_hover = self.hovered == Some(i);
+            let is_pressed = self.pressed_title == Some(i);
             let is_active = self.active == Some(i);
-            if is_open || is_hover {
-                ctx.fill_rect(r, hi_bg);
-            }
-            let style = if is_active {
-                TextStyle::fg(fg)
+            ctx.push_clip(visible);
+            let highlight = if enabled && is_pressed {
+                ctx.fill_rect(visible, pressed_bg);
+                Some(pressed_fg)
+            } else if enabled && (is_open || is_hover) {
+                ctx.fill_rect(visible, hi_bg);
+                Some(hi_fg)
             } else {
-                TextStyle::fg(muted)
+                None
             };
-            let ty = r.y + (r.h - line_h) * 0.5;
-            ctx.draw_text(
-                Pos::new(r.x + TITLE_PAD * self.scale, ty),
-                &entry.title,
-                &style,
-            );
+            let fg_override = if !enabled {
+                disabled_fg
+            } else {
+                highlight.unwrap_or(if is_active { fg } else { muted })
+            };
+            let style = match &self.typography {
+                Some(typography) => crate::style::typography_text_style(typography, fg_override),
+                None => TextStyle::fg(fg_override),
+            };
+            let line_h = match &self.typography {
+                Some(typography) => ctx.line_height_styled(typography),
+                None => ctx.line_height(&style),
+            };
+            let ty = visible.y + (visible.h - line_h) * 0.5;
+            let origin = Pos::new(visible.x + self.title_pad * self.scale, ty);
+            match &self.typography {
+                Some(typography) => {
+                    ctx.draw_text_styled(origin, &entry.title, &style, typography);
+                }
+                None => {
+                    ctx.draw_text(origin, &entry.title, &style);
+                }
+            }
+            if enabled && is_active && self.focused && self.focus_visible {
+                crate::style::paint_focus_ring(ctx, visible, ring_radius);
+            }
+            ctx.pop_clip();
         }
+        ctx.pop_clip();
     }
 
     fn semantics(&self) -> Semantics {
         let mut s = Semantics::default()
             .exposed(true)
             .label(self.label.clone())
+            .disabled(!self.focusable())
             .prop("menus", self.entries.len().to_string())
             .state("active", self.active.map(|i| i as u32).unwrap_or(u32::MAX));
-        if let Some(i) = self.active_index() {
+        if let Some(i) = self
+            .active_index()
+            .filter(|index| self.visible_title_index(*index).is_some() && self.menu_enabled(*index))
+        {
             s = s.active_descendant(format!("{}#item{i}", self.id));
         }
         for (i, e) in self.entries.iter().enumerate() {
@@ -536,38 +781,49 @@ impl Widget for MenuBar {
         self.title_rects()
             .into_iter()
             .enumerate()
-            .map(|(i, rect)| {
+            .filter_map(|(i, rect)| {
+                let visible = rect.intersect(self.rect);
+                if visible.is_empty() {
+                    return None;
+                }
+                let enabled = self.menu_enabled(i);
                 let mut sem = y901_ui::Semantics::default()
                     .exposed(true)
                     .label(self.entries[i].title.clone())
-                    .action("open")
-                    .has_popup(PopupKind::Menu)
-                    .prop("index", i.to_string());
+                    .prop("index", i.to_string())
+                    .disabled(!enabled);
+                if enabled {
+                    sem = sem.action("open").has_popup(PopupKind::Menu);
+                }
                 if active == Some(i) {
                     sem = sem.state("active", true);
                 }
                 if self.opened == Some(i) {
                     sem = sem.expanded(true).controls(self.popup_id(i));
                 }
-                y901_ui::NodeInfo {
+                Some(y901_ui::NodeInfo {
                     id: format!("{}#item{i}", self.id),
                     role: y901_ui::Role::MENU_ITEM,
-                    rect,
+                    rect: visible,
                     focused: false,
                     semantics: sem,
                     active_descendant: None,
                     children: Vec::new(),
-                }
+                })
             })
             .collect()
     }
 
     fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
-        self.virtual_title(target).map(|_| self.id.clone())
+        let index = self.virtual_title(target)?;
+        self.visible_title_index(index).map(|_| self.id.clone())
     }
 
     fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
         let index = self.virtual_title(target)?;
+        if self.visible_title_index(index).is_none() || !self.menu_enabled(index) {
+            return None;
+        }
         match event {
             UiEvent::Action { name, .. } if name == "click" => Some(UiEvent::Action {
                 name: "open".to_string(),
@@ -581,11 +837,12 @@ impl Widget for MenuBar {
 impl MenuBar {
     /// 解析合成标题 id（`<id>#item<index>`）。
     fn virtual_title(&self, target: &str) -> Option<usize> {
-        target
+        let index = target
             .strip_prefix(self.id.as_str())?
             .strip_prefix("#item")?
             .parse()
-            .ok()
+            .ok()?;
+        (index < self.entries.len()).then_some(index)
     }
 }
 
@@ -593,7 +850,7 @@ impl MenuBar {
 mod tests {
     use super::*;
     use y901_ui::layout::LayoutCache;
-    use y901_ui::UiTree;
+    use y901_ui::{Color, MouseButton, PointerCapture, Theme, UiTree};
 
     struct Metrics;
     impl TextMetrics for Metrics {
@@ -627,6 +884,87 @@ mod tests {
             &mut cache,
         );
         b.arrange(Rect::new(0.0, 0.0, 400.0, BAR_H), &Metrics, &mut cache);
+    }
+
+    struct ScaleMetrics(f32);
+    impl TextMetrics for ScaleMetrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 7.0, 14.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            14.0
+        }
+
+        fn scale(&self) -> f32 {
+            self.0
+        }
+    }
+
+    struct PaintRec {
+        theme: Theme,
+        fills: Vec<(Rect, Color)>,
+        strokes: Vec<(Rect, Color, f32)>,
+        texts: Vec<(String, Color)>,
+        text_origins: Vec<(Pos, String)>,
+    }
+
+    impl Default for PaintRec {
+        fn default() -> Self {
+            Self {
+                theme: Theme::DARK,
+                fills: Vec::new(),
+                strokes: Vec::new(),
+                texts: Vec::new(),
+                text_origins: Vec::new(),
+            }
+        }
+    }
+
+    impl TextMetrics for PaintRec {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 7.0, 14.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            14.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+
+        fn theme_tokens(&self) -> ThemeTokens {
+            *self.theme.tokens()
+        }
+    }
+
+    impl RenderCtx for PaintRec {
+        fn size(&self) -> Size {
+            Size::new(400.0, 40.0)
+        }
+
+        fn fill_rect(&mut self, rect: Rect, color: Color) {
+            self.fills.push((rect, color));
+        }
+
+        fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
+            self.strokes.push((rect, color, width));
+        }
+
+        fn draw_text(&mut self, origin: Pos, text: &str, style: &TextStyle) -> f32 {
+            self.text_origins.push((origin, text.to_string()));
+            self.texts.push((text.to_string(), style.fg));
+            text.chars().count() as f32 * 7.0
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+
+        fn theme(&self) -> &Theme {
+            &self.theme
+        }
     }
 
     #[test]
@@ -688,6 +1026,44 @@ mod tests {
     }
 
     #[test]
+    fn typography_menu_bar_forwards_style_to_popup_menu() {
+        use crate::typography_test_support::{probe_typography, StyledProbe};
+
+        let typography = probe_typography();
+        let mut tree = UiTree::new(Box::new(bar().typography(typography.clone())));
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        let r = tree.rect_of("bar").expect("bar 已布局");
+        let pos = Pos::new(r.x + 10.0, r.y + 10.0);
+        let _ = tree.dispatch(&UiEvent::MouseDown {
+            pos,
+            button: MouseButton::Left,
+            modifiers: Default::default(),
+        });
+        let _ = tree.dispatch(&UiEvent::MouseUp {
+            pos,
+            button: MouseButton::Left,
+            modifiers: Default::default(),
+        });
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+
+        let popup = tree
+            .popup_as_mut::<Menu>("bar.menu0")
+            .expect("菜单栏浮层应为 Menu");
+        let mut probe = StyledProbe::default();
+        popup.render(&mut probe);
+        assert_eq!(probe.legacy_draws.get(), 0);
+        let calls = probe.styled_calls.borrow();
+        assert_eq!(
+            calls
+                .iter()
+                .map(|call| call.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["New", "Open"]
+        );
+        assert!(calls.iter().all(|call| call.typography == typography));
+    }
+
+    #[test]
     fn only_left_press_and_release_on_the_same_title_opens_a_menu() {
         let mut tree = UiTree::new(Box::new(bar()));
         tree.layout(Size::new(400.0, 300.0), &Metrics);
@@ -724,8 +1100,6 @@ mod tests {
 
     #[test]
     fn menubar_press_captures_pointer_and_release_or_cancel_resolves() {
-        use y901_ui::{MouseButton, PointerCapture};
-
         let mut b = bar();
         arrange(&mut b);
         let r = b.title_rects()[0];
@@ -797,6 +1171,264 @@ mod tests {
         );
         assert_eq!(up_ctx.pointer_capture, Some(PointerCapture::Release));
         assert_eq!(up_ctx.popup_requests.len(), 1, "同标题释放应请求菜单浮层");
+    }
+
+    #[test]
+    fn non_left_buttons_do_not_cancel_active_left_press() {
+        let mut b = bar();
+        arrange(&mut b);
+        let rect = b.title_rects()[0];
+        let pos = Pos::new(rect.x + 4.0, rect.y + 4.0);
+
+        let mut down_ctx = EventCtx::new(None, Size::new(400.0, 40.0));
+        assert_eq!(
+            b.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                },
+            ),
+            EventResult::Handled
+        );
+        assert_eq!(b.pressed_title, Some(0));
+        assert_eq!(
+            down_ctx.pointer_capture,
+            Some(PointerCapture::Capture("bar".to_string()))
+        );
+
+        for button in [MouseButton::Right, MouseButton::Middle] {
+            let mut ctx = EventCtx::new(None, Size::new(400.0, 40.0));
+            assert_eq!(
+                b.event(
+                    &mut ctx,
+                    &UiEvent::MouseDown {
+                        pos,
+                        button,
+                        modifiers: Default::default(),
+                    },
+                ),
+                EventResult::Ignored
+            );
+            assert!(ctx.pointer_capture.is_none());
+            assert_eq!(b.pressed_title, Some(0));
+
+            let mut ctx = EventCtx::new(None, Size::new(400.0, 40.0));
+            assert_eq!(
+                b.event(
+                    &mut ctx,
+                    &UiEvent::MouseUp {
+                        pos,
+                        button,
+                        modifiers: Default::default(),
+                    },
+                ),
+                EventResult::Ignored
+            );
+            assert!(ctx.pointer_capture.is_none());
+            assert_eq!(b.pressed_title, Some(0));
+        }
+
+        let mut up_ctx = EventCtx::new(None, Size::new(400.0, 40.0));
+        assert_eq!(
+            b.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                },
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(up_ctx.popup_requests.len(), 1);
+    }
+
+    #[test]
+    fn mouse_leave_and_capture_loss_cancel_hover_and_press() {
+        let mut b = bar();
+        arrange(&mut b);
+        let rect = b.title_rects()[0];
+        let pos = Pos::new(rect.x + 4.0, rect.y + 4.0);
+
+        let mut hover_ctx = EventCtx::new(None, Size::new(400.0, 40.0));
+        assert_eq!(
+            b.event(&mut hover_ctx, &UiEvent::MouseMove { pos }),
+            EventResult::Redraw
+        );
+        assert_eq!(b.hovered, Some(0));
+        let mut leave_ctx = EventCtx::new(None, Size::new(400.0, 40.0));
+        assert_eq!(
+            b.event(&mut leave_ctx, &UiEvent::MouseLeave),
+            EventResult::Redraw
+        );
+        assert!(b.hovered.is_none());
+        assert!(leave_ctx.pointer_capture.is_none());
+
+        let mut down_ctx = EventCtx::new(None, Size::new(400.0, 40.0));
+        let _ = b.event(
+            &mut down_ctx,
+            &UiEvent::MouseDown {
+                pos,
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        b.pointer_capture_lost();
+        assert!(b.hovered.is_none());
+        assert!(b.pressed_title.is_none());
+        let mut up_ctx = EventCtx::new(None, Size::new(400.0, 40.0));
+        assert_eq!(
+            b.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert!(up_ctx.popup_requests.is_empty());
+
+        let mut down_ctx = EventCtx::new(None, Size::new(400.0, 40.0));
+        let _ = b.event(
+            &mut down_ctx,
+            &UiEvent::MouseDown {
+                pos,
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        let mut leave_ctx = EventCtx::new(None, Size::new(400.0, 40.0));
+        assert_eq!(
+            b.event(&mut leave_ctx, &UiEvent::MouseLeave),
+            EventResult::Redraw
+        );
+        assert_eq!(leave_ctx.pointer_capture, Some(PointerCapture::Release));
+        assert!(b.pressed_title.is_none());
+    }
+
+    #[test]
+    fn empty_menu_bar_is_not_focusable_and_rejects_empty_entries() {
+        let mut empty = MenuBar::new("empty");
+        arrange(&mut empty);
+        assert!(!empty.focusable());
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 40.0));
+        assert_eq!(
+            empty.event(&mut ctx, &UiEvent::Focus(true)),
+            EventResult::Handled
+        );
+        assert!(ctx.focus_vetoed);
+        assert!(empty.active_index().is_none());
+
+        let mut no_items = MenuBar::new("bar").menu(MenuEntry::new("Empty", Vec::new(), "empty"));
+        arrange(&mut no_items);
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 40.0));
+        assert_eq!(
+            no_items.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "open".to_string(),
+                    args: y901_ui::Json::obj().set("index", 0),
+                },
+            ),
+            EventResult::Handled
+        );
+        assert!(ctx.popup_requests.is_empty());
+        let child = &no_items.a11y_virtual_children()[0];
+        assert!(child.semantics.actions.is_empty());
+        assert!(child.semantics.has_popup.is_none());
+    }
+
+    #[test]
+    fn pressed_title_renders_pressed_background_and_foreground() {
+        let mut b = bar();
+        arrange(&mut b);
+        let rect = b.title_rects()[0];
+        let pos = Pos::new(rect.x + 4.0, rect.y + 4.0);
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 40.0));
+        let _ = b.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos,
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        let pressed = Theme::DARK.style(Role::LIST_ITEM, State::Pressed);
+        let mut recorder = PaintRec::default();
+        b.render(&mut recorder);
+        assert!(
+            recorder
+                .fills
+                .iter()
+                .any(|(fill, color)| *fill == rect && *color == pressed.bg),
+            "按下标题必须绘制 LIST_ITEM Pressed 背景"
+        );
+        assert_eq!(
+            recorder
+                .texts
+                .iter()
+                .find(|(text, _)| text == "File")
+                .map(|(_, color)| *color),
+            Some(pressed.fg)
+        );
+    }
+
+    #[test]
+    fn menu_bar_title_geometry_and_render_consume_padding_token() {
+        let mut tokens = ThemeTokens::DEFAULT;
+        tokens.control.padding_x = 20.0;
+        let theme = Theme::DARK.with_tokens(tokens);
+        let metrics = PaintRec {
+            theme,
+            ..PaintRec::default()
+        };
+        let mut b = bar();
+        let mut cache = LayoutCache::new();
+        b.measure(
+            &metrics,
+            Constraints::loose(Size::new(400.0, 40.0)),
+            &mut cache,
+        );
+        b.arrange(Rect::new(0.0, 0.0, 400.0, BAR_H), &metrics, &mut cache);
+        let rects = b.title_rects();
+        assert_eq!(rects[0].w, 4.0 * 7.0 + tokens.control.padding_x * 2.0);
+        assert_eq!(rects[1].x, rects[0].right());
+
+        let mut recorder = PaintRec {
+            theme,
+            ..PaintRec::default()
+        };
+        b.render(&mut recorder);
+        assert!(recorder.text_origins.iter().any(|(origin, text)| {
+            text == "File" && (origin.x - (rects[0].x + tokens.control.padding_x)).abs() < 0.001
+        }));
+    }
+
+    #[test]
+    fn non_finite_scale_falls_back_to_unit_scale() {
+        let mut b = bar();
+        let mut cache = LayoutCache::new();
+        let measured = b.measure(
+            &ScaleMetrics(f32::NAN),
+            Constraints::loose(Size::new(400.0, 40.0)),
+            &mut cache,
+        );
+        assert_eq!(measured.h, BAR_H);
+        assert_eq!(b.scale, 1.0);
+        b.arrange(
+            Rect::new(0.0, 0.0, 400.0, BAR_H),
+            &ScaleMetrics(f32::INFINITY),
+            &mut cache,
+        );
+        assert_eq!(b.scale, 1.0);
+        assert!(b
+            .title_rects()
+            .iter()
+            .all(|rect| rect.w.is_finite() && rect.w > 0.0));
     }
 
     #[test]
@@ -1000,5 +1632,219 @@ mod tests {
             Some(0),
             "关闭后应保留 active，清掉 opened"
         );
+    }
+
+    #[test]
+    fn disabled_menus_and_items_cannot_open_or_expose_actions() {
+        let mut tree = UiTree::new(Box::new(
+            MenuBar::new("bar")
+                .menu(MenuEntry::new(
+                    "File",
+                    vec!["New".into(), "Open".into()],
+                    "file",
+                ))
+                .menu(MenuEntry::new("Edit", vec!["Undo".into()], "edit"))
+                .menu(MenuEntry::new("View", vec!["Zoom".into()], "view"))
+                .menu_disabled(1, true)
+                .menu_item_disabled(0, 1, true),
+        ));
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        let children = tree
+            .node_as_mut::<MenuBar>("bar")
+            .expect("menu bar")
+            .a11y_virtual_children();
+        assert_eq!(children.len(), 3);
+        assert!(children[0]
+            .semantics
+            .actions
+            .iter()
+            .any(|action| action.name == "open"));
+        assert!(children[1].semantics.disabled);
+        assert!(children[1].semantics.actions.is_empty());
+        assert!(children[1].semantics.has_popup.is_none());
+
+        assert_eq!(
+            tree.dispatch_to(
+                "bar",
+                &UiEvent::Action {
+                    name: "open".to_string(),
+                    args: y901_ui::Json::obj().set("index", 1),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert!(!tree.has_popup(), "disabled menu must not open");
+
+        let _ = tree.dispatch_to(
+            "bar",
+            &UiEvent::Action {
+                name: "open".to_string(),
+                args: y901_ui::Json::obj().set("index", 0),
+            },
+        );
+        assert!(tree.has_popup());
+        let menu = tree.popup_as_mut::<Menu>("bar.menu0").expect("menu");
+        assert!(!menu.is_item_disabled(0));
+        assert!(menu.is_item_disabled(1));
+
+        let mut all_disabled = MenuBar::new("none")
+            .menu(MenuEntry::new("Only", vec!["Item".into()], "only"))
+            .menu_disabled(0, true);
+        arrange(&mut all_disabled);
+        assert!(!all_disabled.focusable());
+        assert!(
+            all_disabled.is_disabled(),
+            "树级 disabled 必须与语义/焦点一致"
+        );
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 40.0));
+        assert_eq!(
+            all_disabled.event(&mut ctx, &UiEvent::Focus(true)),
+            EventResult::Handled
+        );
+        assert!(ctx.focus_vetoed);
+    }
+
+    #[test]
+    fn focus_ring_tracks_focus_visibility_source() {
+        let mut bar = bar();
+        arrange(&mut bar);
+        let focus_color = Theme::DARK.tokens().focus_ring.color;
+
+        let mut pointer_ctx = EventCtx::new(None, Size::new(400.0, 40.0));
+        pointer_ctx.focus_visible = false;
+        assert_eq!(
+            bar.event(&mut pointer_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert!(bar.focused && !bar.focus_visible);
+        let mut recorder = PaintRec::default();
+        bar.render(&mut recorder);
+        assert!(
+            recorder
+                .fills
+                .iter()
+                .all(|(_, color)| *color != focus_color)
+                && recorder
+                    .strokes
+                    .iter()
+                    .all(|(_, color, _)| *color != focus_color)
+        );
+
+        let mut keyboard_ctx = EventCtx::new(None, Size::new(400.0, 40.0));
+        keyboard_ctx.focus_visible = true;
+        assert_eq!(
+            bar.event(&mut keyboard_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw,
+            "同一焦点状态仅 focus-visible 变化也必须重绘"
+        );
+        assert!(bar.focused && bar.focus_visible);
+        let mut recorder = PaintRec::default();
+        bar.render(&mut recorder);
+        assert!(
+            recorder
+                .fills
+                .iter()
+                .any(|(_, color)| *color == focus_color)
+                || recorder
+                    .strokes
+                    .iter()
+                    .any(|(_, color, _)| *color == focus_color)
+        );
+    }
+
+    #[test]
+    fn overflow_titles_are_not_painted_or_exposed_to_accessibility() {
+        let mut bar = bar();
+        let mut cache = LayoutCache::new();
+        bar.measure(
+            &Metrics,
+            Constraints::loose(Size::new(50.0, 40.0)),
+            &mut cache,
+        );
+        bar.arrange(Rect::new(0.0, 0.0, 50.0, BAR_H), &Metrics, &mut cache);
+
+        let children = bar.a11y_virtual_children();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].semantics.label, "File");
+        assert!(bar.title_rects()[1].x >= bar.rect.right());
+        assert_eq!(bar.a11y_virtual_parent("bar#item1"), None);
+        assert_eq!(
+            bar.a11y_virtual_event(
+                "bar#item1",
+                &UiEvent::Action {
+                    name: "click".to_string(),
+                    args: y901_ui::Json::obj(),
+                }
+            ),
+            None
+        );
+        assert_eq!(bar.a11y_virtual_parent("bar#item99"), None);
+
+        let mut recorder = PaintRec::default();
+        bar.render(&mut recorder);
+        assert!(recorder.texts.iter().any(|(text, _)| text == "File"));
+        assert!(recorder
+            .texts
+            .iter()
+            .all(|(text, _)| text != "Edit" && text != "View"));
+    }
+
+    #[test]
+    fn typography_menu_bar_uses_styled_measure_and_render_hooks() {
+        use crate::typography_test_support::{probe_typography, StyledProbe, STYLED_HEIGHT};
+
+        let typography = probe_typography();
+        let mut bar = bar().typography(typography.clone());
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = bar.measure(
+            &probe,
+            Constraints::loose(Size::new(400.0, 40.0)),
+            &mut cache,
+        );
+        assert_eq!(size.h, BAR_H, "菜单栏高度保持既有 28px 几何");
+        assert_eq!(bar.ink_overflow(&probe), Some(6.0));
+        bar.arrange(Rect::new(0.0, 0.0, 400.0, BAR_H), &probe, &mut cache);
+
+        let mut render_probe = StyledProbe::default();
+        bar.render(&mut render_probe);
+        assert_eq!(render_probe.legacy_draws.get(), 0);
+        let calls = render_probe.styled_calls.borrow();
+        let texts: Vec<&str> = calls.iter().map(|call| call.text.as_str()).collect();
+        assert_eq!(texts, vec!["File", "Edit", "View"]);
+        let pad = ThemeTokens::DEFAULT.control.padding_x;
+        let expected_y = (BAR_H - STYLED_HEIGHT) * 0.5;
+        for call in calls.iter() {
+            assert_eq!(call.typography, typography);
+            assert_eq!(call.style.size, Some(18.0));
+            assert!(call.style.italic);
+            assert!(!call.style.bold);
+            assert!((call.origin.y - expected_y).abs() < 1e-4);
+        }
+        assert!((calls[0].origin.x - pad).abs() < 1e-4);
+        let file_w = 4.0 * 7.0 + pad * 2.0;
+        assert!((calls[1].origin.x - (file_w + pad)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn legacy_menu_bar_without_typography_never_uses_styled_hooks() {
+        use crate::typography_test_support::StyledProbe;
+
+        let mut bar = bar();
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        bar.measure(
+            &probe,
+            Constraints::loose(Size::new(400.0, 40.0)),
+            &mut cache,
+        );
+        assert_eq!(bar.ink_overflow(&probe), None);
+        assert_eq!(probe.measure_styled_calls.get(), 0);
+        assert_eq!(probe.line_height_styled_calls.get(), 0);
+        bar.arrange(Rect::new(0.0, 0.0, 400.0, BAR_H), &probe, &mut cache);
+        let mut render_probe = StyledProbe::default();
+        bar.render(&mut render_probe);
+        assert!(render_probe.styled_calls.borrow().is_empty());
+        assert_eq!(render_probe.legacy_draws.get(), 3);
     }
 }

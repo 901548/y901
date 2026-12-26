@@ -1,9 +1,11 @@
 use super::*;
 use crate::runtime::{Host, LifecycleEvent, SessionEndInfo, Waker};
 use crate::ui::layout::LayoutCache;
+use crate::ui::theme::ThemeTokens;
 use crate::ui::{
-    Color, Command, Constraints, EventCtx, EventResult, Json, Key, Modifiers, MouseButton, Pos,
-    Rect, RenderCtx, Size, TextMetrics, TextStyle, UiEvent, Widget,
+    Color, Command, Constraints, EventCtx, EventResult, FontStyle, FontWeight, Json, Key,
+    LiveRegion, Modifiers, MouseButton, Pos, Rect, RenderCtx, Role, Semantics, Size, TextAlign,
+    TextDirection, TextMetrics, TextStyle, TypographyStyle, UiEvent, Widget, WrapMode,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -11,8 +13,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use y901_widgets::{
-    ComboBox, ListView, NumberInput, ScrollView, Table, TableColumn, TextArea, TextInput,
-    TextLabel, TreeItem, TreeView,
+    AlertKind, BadgeKind, ComboBox, FormField, ListView, NumberInput, ScrollView, SearchField,
+    StatusBarItem, Table, TableColumn, TextArea, TextInput, TextLabel, TreeItem, TreeView,
 };
 
 struct Metrics;
@@ -84,6 +86,179 @@ fn render_widget(mut widget: Box<dyn Widget>, probe: &mut RenderProbe) {
     widget.render(probe);
 }
 
+#[derive(Clone, Debug)]
+struct StyledPaint {
+    origin: Pos,
+    text: String,
+    style: TextStyle,
+    typography: TypographyStyle,
+    direction: Option<TextDirection>,
+    baseline_offset: Option<f32>,
+}
+
+struct ElementProbe {
+    size: Size,
+    styled: Vec<StyledPaint>,
+    legacy: Vec<String>,
+    fills: Vec<Rect>,
+}
+
+impl ElementProbe {
+    fn new(width: f32, height: f32) -> Self {
+        Self {
+            size: Size::new(width, height),
+            styled: Vec::new(),
+            legacy: Vec::new(),
+            fills: Vec::new(),
+        }
+    }
+}
+
+impl TextMetrics for ElementProbe {
+    fn measure_text(&self, text: &str, style: &TextStyle) -> Size {
+        let height = style.size.unwrap_or(16.0);
+        Size::new(text.chars().count() as f32 * 10.0, height)
+    }
+
+    fn line_height(&self, style: &TextStyle) -> f32 {
+        style.size.unwrap_or(16.0)
+    }
+
+    fn scale(&self) -> f32 {
+        1.0
+    }
+
+    fn styled_metrics_supported(&self) -> bool {
+        true
+    }
+
+    fn measure_text_styled(&self, text: &str, _style: &TypographyStyle) -> Size {
+        Size::new(text.chars().count() as f32 * 7.0, 20.0)
+    }
+
+    fn line_height_styled(&self, _style: &TypographyStyle) -> f32 {
+        20.0
+    }
+
+    fn baseline_offset_styled(&self, _style: &TypographyStyle) -> f32 {
+        16.0
+    }
+
+    fn ink_bounds_styled(&self, _style: &TypographyStyle) -> (f32, f32) {
+        (0.0, 20.0)
+    }
+}
+
+impl RenderCtx for ElementProbe {
+    fn size(&self) -> Size {
+        self.size
+    }
+
+    fn fill_rect(&mut self, rect: Rect, _color: Color) {
+        self.fills.push(rect);
+    }
+
+    fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+    fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+        self.legacy.push(text.to_owned());
+        text.chars().count() as f32 * 10.0
+    }
+
+    fn draw_text_styled(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        typography: &TypographyStyle,
+    ) -> f32 {
+        self.styled.push(StyledPaint {
+            origin,
+            text: text.to_owned(),
+            style: *style,
+            typography: typography.clone(),
+            direction: None,
+            baseline_offset: None,
+        });
+        text.chars().count() as f32 * 7.0
+    }
+
+    fn draw_text_directional_styled(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        typography: &TypographyStyle,
+        direction: TextDirection,
+    ) -> f32 {
+        self.styled.push(StyledPaint {
+            origin,
+            text: text.to_owned(),
+            style: *style,
+            typography: typography.clone(),
+            direction: Some(direction),
+            baseline_offset: None,
+        });
+        text.chars().count() as f32 * 7.0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_line_styled(
+        &mut self,
+        origin: Pos,
+        baseline_offset: f32,
+        text: &str,
+        style: &TextStyle,
+        typography: &TypographyStyle,
+        _runs: &[y901_ui::TextRun],
+        direction: TextDirection,
+    ) -> f32 {
+        self.styled.push(StyledPaint {
+            origin,
+            text: text.to_owned(),
+            style: *style,
+            typography: typography.clone(),
+            direction: Some(direction),
+            baseline_offset: Some(baseline_offset),
+        });
+        text.chars().count() as f32 * 7.0
+    }
+
+    fn push_clip(&mut self, _rect: Rect) {}
+
+    fn pop_clip(&mut self) {}
+}
+
+fn render_element_with_probe(mut widget: Box<dyn Widget>, probe: &mut ElementProbe) {
+    let mut cache = LayoutCache::new();
+    let size = widget.measure(probe, Constraints::tight(probe.size), &mut cache);
+    widget.arrange(Rect::from_size(size), probe, &mut cache);
+    widget.render(probe);
+}
+
+fn semantics_prop<'a>(semantics: &'a Semantics, key: &str) -> Option<&'a str> {
+    semantics
+        .props
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
+}
+
+fn semantics_has_action(semantics: &Semantics, action: &str) -> bool {
+    semantics
+        .actions
+        .iter()
+        .any(|candidate| candidate.name == action)
+}
+
+fn styled_texts(probe: &ElementProbe) -> Vec<&str> {
+    probe
+        .styled
+        .iter()
+        .map(|paint| paint.text.as_str())
+        .collect()
+}
+
 struct InitFollowUp {
     status: &'static str,
 }
@@ -150,6 +325,17 @@ impl App for InitCycle {
 #[should_panic(expected = "init 消息超过 64 轮")]
 fn init_message_cycle_panics_after_round_limit() {
     let _ = AppHost::new(InitCycle);
+}
+
+#[test]
+fn init_message_cycle_returns_structured_error_from_try_new() {
+    let error = match AppHost::try_new(InitCycle) {
+        Ok(_) => panic!("init 自触发循环必须失败"),
+        Err(error) => error,
+    };
+
+    assert_eq!(error, AppError::InitMessageLimitExceeded { max_rounds: 64 });
+    assert!(error.to_string().contains("init 消息超过 64 轮"));
 }
 
 struct Counter {
@@ -236,6 +422,21 @@ fn duplicate_explicit_ids_panic_during_app_host_new() {
     let _ = AppHost::new(DuplicateIdsApp);
 }
 
+#[test]
+fn duplicate_explicit_ids_return_structured_error_from_try_new() {
+    let error = match AppHost::try_new(DuplicateIdsApp) {
+        Ok(_) => panic!("重复有效 ID 必须失败"),
+        Err(error) => error,
+    };
+
+    assert_eq!(
+        error,
+        AppError::DuplicateElementIds {
+            ids: vec!["duplicate".to_string()],
+        }
+    );
+}
+
 struct DuplicateOnRebuild {
     duplicate: bool,
 }
@@ -266,27 +467,130 @@ impl App for DuplicateOnRebuild {
 }
 
 #[test]
-#[should_panic(expected = "y901::app 要求树内唯一 id")]
-fn duplicate_explicit_ids_panic_after_rebuild() {
+fn duplicate_rebuild_reports_error_without_replacing_existing_tree() {
     let (mut host, mut tree) = AppHost::new(DuplicateOnRebuild { duplicate: false });
     assert!(host.command(&mut tree, Command::app("dup", Json::obj())));
     host.idle(&mut tree);
+
+    assert_eq!(
+        host.take_error(),
+        Some(AppError::DuplicateElementIds {
+            ids: vec!["rebuilt.duplicate".to_string()],
+        })
+    );
+    assert_eq!(host.take_error(), None, "take_error 必须消费错误");
+    assert!(tree.find("dup").is_some(), "失败重建不得替换旧树");
+    assert!(
+        tree.find("rebuilt.duplicate").is_none(),
+        "重复 ID 的新树不得部分挂载"
+    );
+}
+
+struct DuplicateCommandApp;
+
+impl App for DuplicateCommandApp {
+    type Msg = ();
+
+    fn update(&mut self, _msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {}
+
+    fn view(&self) -> Element<Self::Msg> {
+        column(vec![
+            number_input(1.0, |_| ()).id("quantity").on_submit(|_| ()),
+            button("shadow submit", || ()).id("quantity:submit"),
+        ])
+    }
+}
+
+struct DuplicateFallbackApp;
+
+impl App for DuplicateFallbackApp {
+    type Msg = ();
+
+    fn update(&mut self, _msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {}
+
+    fn view(&self) -> Element<Self::Msg> {
+        column(vec![
+            Element::custom_with_commands(|id| Box::new(Flex::row(id)), |_, _| Option::<()>::None)
+                .id("fallback.a"),
+            Element::custom_with_commands(|id| Box::new(Flex::row(id)), |_, _| Option::<()>::None)
+                .id("fallback.b"),
+        ])
+    }
+}
+
+#[test]
+fn duplicate_command_names_keep_first_registration_and_record_error() {
+    let mut registry = CommandRegistry::<u8>::default();
+    registry.register("same".to_string(), |_| Some(1));
+    registry.register("same".to_string(), |_| Some(2));
+
+    assert_eq!(
+        registry.dispatch(&Command::app("same", Json::obj())),
+        Some(1),
+        "冲突登记不得覆盖已注册的命令处理器"
+    );
+    assert_eq!(
+        registry.take_error(),
+        Some(AppError::DuplicateCommand {
+            name: "same".to_string(),
+        })
+    );
+    assert_eq!(registry.take_error(), None, "错误只报告一次");
+}
+
+#[test]
+fn duplicate_custom_command_fallbacks_keep_first_and_record_error() {
+    let mut registry = CommandRegistry::<u8>::default();
+    registry.register_fallback(Box::new(|_, _| Some(1)));
+    registry.register_fallback(Box::new(|_, _| Some(2)));
+
+    assert_eq!(
+        registry.dispatch(&Command::app("custom", Json::obj())),
+        Some(1),
+        "冲突登记不得覆盖已注册的回退处理器"
+    );
+    assert_eq!(
+        registry.take_error(),
+        Some(AppError::DuplicateCustomCommandFallback)
+    );
+    assert_eq!(registry.take_error(), None, "错误只报告一次");
+}
+
+#[test]
+fn duplicate_command_app_returns_structured_error_from_try_new() {
+    let error = match AppHost::try_new(DuplicateCommandApp) {
+        Ok(_) => panic!("重复命令名必须失败"),
+        Err(error) => error,
+    };
+
+    assert_eq!(
+        error,
+        AppError::DuplicateCommand {
+            name: "quantity:submit".to_string(),
+        }
+    );
+}
+
+#[test]
+fn duplicate_fallback_app_returns_structured_error_from_try_new() {
+    let error = match AppHost::try_new(DuplicateFallbackApp) {
+        Ok(_) => panic!("重复 custom 回退必须失败"),
+        Err(error) => error,
+    };
+
+    assert_eq!(error, AppError::DuplicateCustomCommandFallback);
 }
 
 #[test]
 #[should_panic(expected = "y901::app 命令名重复")]
-fn duplicate_command_names_fail_fast() {
-    let mut registry = CommandRegistry::<()>::default();
-    registry.register("same".to_string(), |_| None);
-    registry.register("same".to_string(), |_| None);
+fn duplicate_command_names_still_panic_through_compat_new() {
+    let _ = AppHost::new(DuplicateCommandApp);
 }
 
 #[test]
 #[should_panic(expected = "y901::app 只允许一个 custom 命令回退处理器")]
-fn duplicate_custom_command_fallbacks_fail_fast() {
-    let mut registry = CommandRegistry::<()>::default();
-    registry.register_fallback(Box::new(|_, _| None));
-    registry.register_fallback(Box::new(|_, _| None));
+fn duplicate_custom_command_fallbacks_still_panic_through_compat_new() {
+    let _ = AppHost::new(DuplicateFallbackApp);
 }
 
 struct Editor {
@@ -961,15 +1265,32 @@ fn keyed_reorder_preserves_pointer_capture_identity() {
 }
 
 #[test]
-fn duplicate_rebuild_fails_before_replacing_existing_tree() {
+fn failed_rebuild_keeps_old_registry_and_recovers_after_view_is_fixed() {
     let (mut host, mut tree) = AppHost::new(DuplicateOnRebuild { duplicate: false });
     assert!(tree.find("dup").is_some());
     assert!(host.command(&mut tree, Command::app("dup", Json::obj())));
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        host.idle(&mut tree);
-    }));
-    assert!(outcome.is_err(), "重复 id 必须 fail fast");
+    host.idle(&mut tree);
+    assert_eq!(
+        host.take_error(),
+        Some(AppError::DuplicateElementIds {
+            ids: vec!["rebuilt.duplicate".to_string()],
+        }),
+        "重复 id 必须以结构化错误报告，而不是 panic"
+    );
     assert!(tree.find("dup").is_some(), "重建前预检失败不得卸载旧树");
+    assert!(tree.find("rebuilt.duplicate").is_none());
+    assert!(
+        host.registry
+            .dispatch(&Command::app("dup", Json::obj()))
+            .is_some(),
+        "失败重建必须保留旧命令表"
+    );
+
+    host.app.duplicate = false;
+    host.cx.request_redraw();
+    host.idle(&mut tree);
+    assert_eq!(host.take_error(), None, "修复后的重建不得残留错误");
+    assert!(tree.find("dup").is_some());
     assert!(tree.find("rebuilt.duplicate").is_none());
 }
 
@@ -1762,6 +2083,18 @@ fn plain_app_host_has_no_session_window_context() {
 
     assert!(host.cx.window_id().is_none());
     assert!(host.cx.session().is_none());
+}
+
+#[test]
+fn app_host_try_new_has_expected_api() {
+    type TryNewResult = Result<(AppHost<ScrollApp>, UiTree), AppError>;
+
+    let _: fn(ScrollApp) -> TryNewResult = AppHost::<ScrollApp>::try_new;
+    let _: fn(
+        y901_runtime::session::WindowId,
+        y901_runtime::session::SessionHandle,
+        ScrollApp,
+    ) -> TryNewResult = AppHost::<ScrollApp>::try_new_in_session;
 }
 
 fn assert_run_app_session_signatures<A, F, R>()
@@ -2563,6 +2896,37 @@ fn number_input_forwards_range_step_decimals_and_dispatches_finite_values() {
             "缺失、非数字、非有限或非对象载荷必须被拒绝"
         );
     }
+}
+
+#[test]
+fn number_input_decimal_separator_reaches_widget_and_ignores_invalid() {
+    let mut registry = CommandRegistry::<NumberInputTestMsg>::default();
+    let mut widget = number_input(1.23456, NumberInputTestMsg::Changed)
+        .id("quantity")
+        .decimals(2)
+        .decimal_separator(',')
+        .into_widget("app", None, &mut registry);
+    let input = widget
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<NumberInput>())
+        .expect("widget should be NumberInput");
+    assert_eq!(input.semantics().value, "1,23");
+
+    let mut registry = CommandRegistry::<NumberInputTestMsg>::default();
+    let mut widget = number_input(1.23456, NumberInputTestMsg::Changed)
+        .id("quantity")
+        .decimals(2)
+        .decimal_separator('x')
+        .into_widget("app", None, &mut registry);
+    let input = widget
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<NumberInput>())
+        .expect("widget should be NumberInput");
+    assert_eq!(
+        input.semantics().value,
+        "1.23",
+        "invalid separator must leave the ASCII default unchanged"
+    );
 }
 
 #[test]
@@ -3637,5 +4001,1052 @@ fn app_host_forwards_window_events_to_app_hook() {
         redraws.get(),
         rebuilds_before,
         "idle 只重建界面，不得重放窗口事件"
+    );
+}
+
+fn element_test_typography() -> TypographyStyle {
+    TypographyStyle::new("DejaVu Sans")
+        .with_weight(FontWeight::BOLD)
+        .with_style(FontStyle::Italic)
+        .with_size(18.0)
+}
+
+#[test]
+fn element_typography_and_text_layout_attributes_reach_label_render() {
+    let style = element_test_typography();
+    let mut registry = CommandRegistry::<()>::default();
+    let widget = text("aaaaa bb ccccccccc")
+        .typography(style.clone())
+        .wrap(true)
+        .wrap_mode(WrapMode::Word)
+        .max_lines(2)
+        .ellipsis(true)
+        .text_align(TextAlign::Right)
+        .text_direction(TextDirection::Ltr)
+        .into_widget("app", None, &mut registry);
+    let mut probe = ElementProbe::new(40.0, 40.0);
+
+    render_element_with_probe(widget, &mut probe);
+
+    assert!(
+        probe.legacy.is_empty(),
+        "styled label must not use legacy draw"
+    );
+    let lines = probe
+        .styled
+        .iter()
+        .map(|paint| paint.text.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        lines,
+        vec!["aaaaa", "bb…"],
+        "wrap + max_lines + ellipsis must shape the final displayed lines"
+    );
+    for paint in &probe.styled {
+        assert_eq!(paint.typography, style);
+        assert_eq!(paint.direction, Some(TextDirection::Ltr));
+        assert_eq!(paint.style.size, Some(18.0));
+        assert!(paint.style.bold);
+        assert!(paint.style.italic);
+        assert!(
+            paint
+                .baseline_offset
+                .is_some_and(|offset| offset.is_finite() && offset > 0.0),
+            "styled line baseline must be carried into draw"
+        );
+    }
+    assert_eq!(probe.styled[0].origin.x, 5.0, "right-aligned first line");
+    assert_eq!(probe.styled[1].origin.x, 19.0, "right-aligned last line");
+    assert!(
+        probe.styled[1].origin.y > probe.styled[0].origin.y,
+        "second displayed line must advance vertically"
+    );
+}
+
+#[test]
+fn element_typography_reaches_every_supported_widget_render() {
+    let style = element_test_typography();
+    let cases: Vec<(&str, Element<()>)> = vec![
+        ("text", text("styled")),
+        ("button", button("styled", || ())),
+        ("text_input", text_input("styled", |_| ())),
+        ("search_field", search_field("styled", |_| ())),
+        ("text_area", text_area("styled", |_| ())),
+        ("checkbox", checkbox("styled", false, |_| ())),
+        (
+            "radio_group",
+            radio_group(vec!["styled".to_string()], Some(0), |_| ()),
+        ),
+        ("progress", progress(0.5).show_text(true)),
+        ("number_input", number_input(3.5, |_| ())),
+        (
+            "select",
+            select(vec!["styled".to_string()], Some(0), |_| ()),
+        ),
+        ("tabs", tabs(vec!["styled".to_string()], 0, |_| ())),
+        ("tree", tree(vec![TreeItem::leaf("styled")], |_| ())),
+        (
+            "table",
+            table(
+                vec![TableColumn::flex("Name")],
+                vec![vec!["styled".to_string()]],
+                |_| (),
+            ),
+        ),
+        ("badge", badge("styled")),
+        ("alert", alert(AlertKind::Info, "styled")),
+        ("empty_state", empty_state("styled")),
+        ("error_state", error_state("styled")),
+        ("form_field", form_field("styled", text_input("", |_| ()))),
+        ("status_bar", status_bar(["styled"], ["right"])),
+    ];
+
+    for (name, element) in cases {
+        let mut registry = CommandRegistry::<()>::default();
+        let widget = element
+            .typography(style.clone())
+            .into_widget("app", None, &mut registry);
+        let mut probe = ElementProbe::new(320.0, 120.0);
+
+        render_element_with_probe(widget, &mut probe);
+
+        assert!(
+            !probe.styled.is_empty(),
+            "{name} must render through styled typography hooks"
+        );
+        assert!(
+            probe.styled.iter().all(|paint| paint.typography == style),
+            "{name} must receive the exact element TypographyStyle"
+        );
+    }
+}
+
+#[test]
+fn element_typography_reaches_list_view_row_geometry() {
+    let style = element_test_typography();
+    let mut registry = CommandRegistry::<()>::default();
+    let row_style = style.clone();
+    let widget = list_view(
+        2,
+        20.0,
+        |_| (),
+        move |index, rect, ctx| {
+            let paint_style = TextStyle::fg(Color::WHITE);
+            ctx.draw_text_styled(
+                Pos::new(rect.x + 4.0, rect.y),
+                &format!("row {index}"),
+                &paint_style,
+                &row_style,
+            );
+        },
+    )
+    .typography(style.clone())
+    .into_widget("app", None, &mut registry);
+
+    let mut probe = ElementProbe::new(320.0, 120.0);
+    render_element_with_probe(widget, &mut probe);
+
+    assert_eq!(probe.styled.len(), 2);
+    assert!(probe.styled.iter().all(|paint| paint.typography == style));
+    assert_eq!(probe.styled[0].text, "row 0");
+    assert_eq!(probe.styled[1].text, "row 1");
+    assert_eq!(probe.styled[0].origin.y, 0.0);
+    assert_eq!(
+        probe.styled[1].origin.y, 24.0,
+        "Element::typography 必须把 ListView 行高抬到 styled 行高 + 4px 余量"
+    );
+}
+
+#[test]
+fn element_placeholder_and_typography_reach_input_render() {
+    let style = element_test_typography();
+    let mut registry = CommandRegistry::<()>::default();
+    let input = text_input("", |_| ())
+        .placeholder("Search docs")
+        .typography(style.clone())
+        .into_widget("app", None, &mut registry);
+    let mut input_probe = ElementProbe::new(240.0, 40.0);
+
+    render_element_with_probe(input, &mut input_probe);
+
+    assert!(input_probe.legacy.is_empty());
+    assert_eq!(input_probe.styled.len(), 1);
+    assert_eq!(input_probe.styled[0].text, "Search docs");
+    assert_eq!(input_probe.styled[0].typography, style);
+
+    let mut registry = CommandRegistry::<()>::default();
+    let area = text_area("", |_| ())
+        .placeholder("Write notes")
+        .typography(style.clone())
+        .rows(3)
+        .into_widget("app", None, &mut registry);
+    let mut area_probe = ElementProbe::new(240.0, 80.0);
+
+    render_element_with_probe(area, &mut area_probe);
+
+    assert!(area_probe.legacy.is_empty());
+    assert_eq!(area_probe.styled.len(), 1);
+    assert_eq!(area_probe.styled[0].text, "Write notes");
+    assert_eq!(area_probe.styled[0].typography, style);
+
+    let mut registry = CommandRegistry::<()>::default();
+    let combo = select(vec!["Beijing".to_string()], None, |_| ())
+        .placeholder("Select city")
+        .typography(style.clone())
+        .into_widget("app", None, &mut registry);
+    let mut combo_probe = ElementProbe::new(240.0, 60.0);
+
+    render_element_with_probe(combo, &mut combo_probe);
+
+    assert!(combo_probe.legacy.is_empty());
+    assert_eq!(combo_probe.styled.len(), 1);
+    assert_eq!(combo_probe.styled[0].text, "Select city");
+    assert_eq!(combo_probe.styled[0].typography, style);
+}
+
+#[test]
+fn element_text_area_forwards_rows_and_wrap_mode() {
+    let style = element_test_typography();
+    let tokens = ThemeTokens::DEFAULT.control;
+
+    let mut registry = CommandRegistry::<()>::default();
+    let mut widget = text_area("", |_| ())
+        .typography(style.clone())
+        .rows(3)
+        .into_widget("app", None, &mut registry);
+    let probe = ElementProbe::new(240.0, 200.0);
+    let mut cache = LayoutCache::new();
+    let size = widget.measure(
+        &probe,
+        Constraints::loose(Size::new(240.0, 200.0)),
+        &mut cache,
+    );
+    assert_eq!(
+        size.h,
+        3.0 * 20.0 + 2.0 * tokens.padding_y,
+        "rows(3) must use the styled line height and theme vertical padding"
+    );
+
+    let outer_width = 5.0 * 7.0 + 2.0 * tokens.padding_x;
+    let visual_lines = |mode: WrapMode| -> usize {
+        let mut registry = CommandRegistry::<()>::default();
+        let mut widget = text_area("aaaaa bbbbb", |_| ())
+            .typography(style.clone())
+            .wrap(true)
+            .wrap_mode(mode)
+            .rows(4)
+            .into_widget("app", None, &mut registry);
+        let probe = ElementProbe::new(outer_width, 200.0);
+        let mut cache = LayoutCache::new();
+        let size = widget.measure(
+            &probe,
+            Constraints::loose(Size::new(outer_width, 200.0)),
+            &mut cache,
+        );
+        widget.arrange(Rect::from_size(size), &probe, &mut cache);
+        widget
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<TextArea>())
+            .expect("element should build TextArea")
+            .visual_line_count()
+    };
+
+    assert_eq!(
+        visual_lines(WrapMode::NoWrap),
+        1,
+        "NoWrap must keep the whole paragraph on one visual line"
+    );
+    assert_eq!(
+        visual_lines(WrapMode::Character),
+        3,
+        "character wrap must break at grapheme boundaries inside the width"
+    );
+}
+
+#[test]
+fn element_forwards_disabled_and_scroll_attributes() {
+    let mut registry = CommandRegistry::<()>::default();
+    let mut table_widget = table(
+        vec![TableColumn::flex("name")],
+        vec![vec!["row".to_string()]],
+        |_| (),
+    )
+    .disabled(true)
+    .into_widget("app", None, &mut registry);
+    assert!(table_widget
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<Table>())
+        .expect("table widget")
+        .is_disabled());
+
+    let mut registry = CommandRegistry::<()>::default();
+    let mut tree_widget = tree(vec![TreeItem::leaf("root")], |_| ())
+        .disabled(true)
+        .into_widget("app", None, &mut registry);
+    assert!(tree_widget
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<TreeView>())
+        .expect("tree widget")
+        .is_disabled());
+
+    let mut registry = CommandRegistry::<()>::default();
+    let probe = ElementProbe::new(200.0, 60.0);
+    let mut list_widget = list_view(10, 20.0, |_| (), |_, _, _| {})
+        .disabled(true)
+        .stick_to_bottom(true)
+        .into_widget("app", None, &mut registry);
+    let mut cache = LayoutCache::new();
+    let size = list_widget.measure(
+        &probe,
+        Constraints::tight(Size::new(200.0, 60.0)),
+        &mut cache,
+    );
+    list_widget.arrange(Rect::from_size(size), &probe, &mut cache);
+    let list = list_widget
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<ListView>())
+        .expect("list widget");
+    assert!(list.is_disabled());
+    assert_eq!(
+        list.offset(),
+        140.0,
+        "stick_to_bottom must follow content end"
+    );
+    assert!(list.is_at_bottom());
+
+    let mut registry = CommandRegistry::<()>::default();
+    let mut scroll_widget = scroll(column(vec![text("row")]))
+        .disabled(true)
+        .horizontal_scroll(true)
+        .stick_to_bottom(true)
+        .into_widget("app", None, &mut registry);
+    let scroll = scroll_widget
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<ScrollView>())
+        .expect("scroll widget");
+    assert!(scroll.is_disabled());
+    assert!(scroll.is_horizontal_scroll());
+}
+
+struct SearchApp {
+    query: String,
+}
+
+enum SearchMsg {
+    Query(String),
+}
+
+impl App for SearchApp {
+    type Msg = SearchMsg;
+
+    fn update(&mut self, msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {
+        match msg {
+            SearchMsg::Query(query) => self.query = query,
+        }
+    }
+
+    fn view(&self) -> Element<Self::Msg> {
+        search_field(self.query.clone(), |query| {
+            SearchMsg::Query(query.to_string())
+        })
+        .id("search")
+        .placeholder("Search")
+    }
+}
+
+#[test]
+fn search_field_factory_builds_search_role_and_routes_edits() {
+    let (mut host, mut tree) = AppHost::new(SearchApp {
+        query: "initial".to_string(),
+    });
+
+    let mut observed = None;
+    assert!(tree.with_node_mut("search", &mut |widget| {
+        let field = widget
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<SearchField>())
+            .expect("node should be SearchField");
+        observed = Some((field.role(), field.text().to_string()));
+    }));
+    assert_eq!(observed, Some((Role::SEARCH_INPUT, "initial".to_string())));
+
+    assert!(host.command(
+        &mut tree,
+        Command::app("search", Json::obj().set("text", "updated"))
+    ));
+    host.idle(&mut tree);
+    assert_eq!(host.app.query, "updated");
+    let mut updated = None;
+    assert!(tree.with_node_mut("search", &mut |widget| {
+        updated = Some(
+            widget
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<SearchField>())
+                .expect("node should remain SearchField")
+                .text()
+                .to_string(),
+        );
+    }));
+    assert_eq!(updated.as_deref(), Some("updated"));
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FactoryMsg {
+    Dismissed,
+    Created,
+    Retried,
+    Edited(String),
+}
+
+#[test]
+fn badge_factories_forward_kind_label_typography_and_paint() {
+    let style = element_test_typography();
+    let flex = FlexItem::fill();
+    let mut registry = CommandRegistry::<FactoryMsg>::default();
+    let widget = badge("beta")
+        .id("badge.beta")
+        .badge_kind(BadgeKind::Accent)
+        .label("Beta channel")
+        .typography(style.clone())
+        .flex(flex)
+        .into_widget("app", None, &mut registry);
+
+    assert_eq!(widget.id(), "badge.beta");
+    assert_eq!(widget.role(), Role::TEXT);
+    assert_eq!(widget.flex(), flex);
+    let semantics = widget.semantics();
+    assert!(semantics.exposed_to_ai);
+    assert_eq!(semantics.label, "Beta channel");
+    assert_eq!(semantics_prop(&semantics, "kind"), Some("accent"));
+    assert_eq!(
+        registry.dispatch(&Command::app("badge.beta", Json::Null)),
+        None,
+        "badge 是只读展示控件，不得注册命令"
+    );
+
+    let mut probe = ElementProbe::new(140.0, 32.0);
+    render_element_with_probe(widget, &mut probe);
+    assert!(probe.legacy.is_empty());
+    assert_eq!(styled_texts(&probe), vec!["beta"]);
+    assert_eq!(probe.styled[0].typography, style);
+    assert!(!probe.fills.is_empty(), "badge 必须有可见底色绘制");
+
+    let mut registry = CommandRegistry::<FactoryMsg>::default();
+    let dot = badge_dot()
+        .id("badge.unread")
+        .badge_kind(BadgeKind::Error)
+        .label("Unread alerts")
+        .flex(flex)
+        .into_widget("app", None, &mut registry);
+    let dot_semantics = dot.semantics();
+    assert!(dot_semantics.exposed_to_ai);
+    assert_eq!(dot_semantics.label, "Unread alerts");
+    assert_eq!(semantics_prop(&dot_semantics, "kind"), Some("error"));
+    let mut dot_probe = ElementProbe::new(40.0, 32.0);
+    render_element_with_probe(dot, &mut dot_probe);
+    assert!(dot_probe.styled.is_empty());
+    assert!(dot_probe.legacy.is_empty());
+    assert!(
+        !dot_probe.fills.is_empty(),
+        "纯圆点徽标必须绘制圆点，而不是空白节点"
+    );
+
+    let mut registry = CommandRegistry::<FactoryMsg>::default();
+    let unnamed_dot = badge_dot::<FactoryMsg>().into_widget("app", None, &mut registry);
+    assert!(
+        !unnamed_dot.semantics().exposed_to_ai,
+        "无文字且无标签的纯圆点不得暴露为匿名语义节点"
+    );
+}
+
+#[test]
+fn alert_factory_forwards_description_dismiss_and_disabled_semantics() {
+    let style = element_test_typography();
+    let flex = FlexItem::fill();
+    let mut registry = CommandRegistry::<FactoryMsg>::default();
+    let widget = alert(AlertKind::Warning, "Disk almost full")
+        .id("notice.disk")
+        .description("Free up space before exporting.")
+        .on_dismiss(|| FactoryMsg::Dismissed)
+        .typography(style.clone())
+        .flex(flex)
+        .into_widget("app", None, &mut registry);
+
+    assert_eq!(widget.id(), "notice.disk");
+    assert_eq!(widget.role(), Role::ALERT);
+    assert_eq!(widget.flex(), flex);
+    let semantics = widget.semantics();
+    assert_eq!(semantics.label, "Disk almost full");
+    assert_eq!(semantics.description, "Free up space before exporting.");
+    assert_eq!(semantics_prop(&semantics, "kind"), Some("warning"));
+    assert_eq!(semantics.live, LiveRegion::Assertive);
+    assert!(!semantics.disabled);
+    assert!(semantics_has_action(&semantics, "dismiss"));
+    assert_eq!(
+        registry.dispatch(&Command::app("notice.disk", Json::Null)),
+        Some(FactoryMsg::Dismissed)
+    );
+    assert_eq!(
+        registry.dispatch(&Command::app("notice.other", Json::Null)),
+        None
+    );
+
+    let mut probe = ElementProbe::new(320.0, 64.0);
+    render_element_with_probe(widget, &mut probe);
+    assert_eq!(
+        styled_texts(&probe),
+        vec!["Disk almost full", "Free up space before exporting."]
+    );
+    assert!(probe.styled.iter().all(|paint| paint.typography == style));
+    assert_eq!(
+        probe.legacy,
+        vec!["×"],
+        "关闭按钮继续使用既有 legacy 字形路径"
+    );
+    assert!(!probe.fills.is_empty());
+
+    let mut registry = CommandRegistry::<FactoryMsg>::default();
+    let disabled = alert(AlertKind::Error, "Export failed")
+        .id("notice.disabled")
+        .description("Retry after fixing the input.")
+        .on_dismiss(|| FactoryMsg::Dismissed)
+        .disabled(true)
+        .into_widget("app", None, &mut registry);
+    let disabled_semantics = disabled.semantics();
+    assert!(disabled_semantics.disabled);
+    assert!(!semantics_has_action(&disabled_semantics, "dismiss"));
+}
+
+#[test]
+fn empty_state_factory_forwards_action_description_and_disabled_semantics() {
+    let style = element_test_typography();
+    let flex = FlexItem::fill();
+    let mut registry = CommandRegistry::<FactoryMsg>::default();
+    let widget = empty_state("No documents")
+        .id("empty.docs")
+        .description("Create your first document.")
+        .action("Create", || FactoryMsg::Created)
+        .typography(style.clone())
+        .flex(flex)
+        .into_widget("app", None, &mut registry);
+
+    assert_eq!(widget.id(), "empty.docs");
+    assert_eq!(widget.role(), Role::PANEL);
+    assert_eq!(widget.flex(), flex);
+    let semantics = widget.semantics();
+    assert_eq!(semantics.label, "No documents");
+    assert_eq!(
+        semantics_prop(&semantics, "description"),
+        Some("Create your first document.")
+    );
+    assert!(!semantics.disabled);
+    assert!(semantics_has_action(&semantics, "action"));
+    assert_eq!(
+        registry.dispatch(&Command::app("empty.docs", Json::Null)),
+        Some(FactoryMsg::Created)
+    );
+    assert_eq!(
+        registry.dispatch(&Command::app("empty.other", Json::Null)),
+        None
+    );
+
+    let mut probe = ElementProbe::new(320.0, 200.0);
+    render_element_with_probe(widget, &mut probe);
+    assert_eq!(
+        styled_texts(&probe),
+        vec!["No documents", "Create your first document.", "Create",]
+    );
+    assert!(probe.styled.iter().all(|paint| paint.typography == style));
+    assert!(probe.legacy.is_empty());
+    assert!(!probe.fills.is_empty());
+
+    let mut registry = CommandRegistry::<FactoryMsg>::default();
+    let disabled = empty_state("No results")
+        .id("empty.disabled")
+        .description("Try another query.")
+        .action("Create", || FactoryMsg::Created)
+        .disabled(true)
+        .into_widget("app", None, &mut registry);
+    let disabled_semantics = disabled.semantics();
+    assert!(disabled_semantics.disabled);
+    assert!(!semantics_has_action(&disabled_semantics, "action"));
+}
+
+#[test]
+fn error_state_factory_forwards_retry_description_and_disabled_semantics() {
+    let style = element_test_typography();
+    let mut registry = CommandRegistry::<FactoryMsg>::default();
+    let widget = error_state("Could not load")
+        .id("error.load")
+        .description("The server returned 500.")
+        .action("Retry", || FactoryMsg::Retried)
+        .typography(style.clone())
+        .into_widget("app", None, &mut registry);
+
+    assert_eq!(widget.id(), "error.load");
+    assert_eq!(widget.role(), Role::PANEL);
+    let semantics = widget.semantics();
+    assert_eq!(semantics.label, "Could not load");
+    assert_eq!(semantics.description, "The server returned 500.");
+    assert_eq!(semantics_prop(&semantics, "kind"), Some("error"));
+    assert_eq!(semantics.live, LiveRegion::Assertive);
+    assert!(!semantics.disabled);
+    assert!(semantics_has_action(&semantics, "retry"));
+    assert_eq!(
+        registry.dispatch(&Command::app("error.load", Json::Null)),
+        Some(FactoryMsg::Retried)
+    );
+    assert_eq!(
+        registry.dispatch(&Command::app("error.other", Json::Null)),
+        None
+    );
+
+    let mut probe = ElementProbe::new(320.0, 200.0);
+    render_element_with_probe(widget, &mut probe);
+    assert_eq!(
+        styled_texts(&probe),
+        vec!["Could not load", "The server returned 500.", "Retry",]
+    );
+    assert!(probe.styled.iter().all(|paint| paint.typography == style));
+    assert!(probe.legacy.is_empty());
+    assert!(!probe.fills.is_empty());
+
+    let mut registry = CommandRegistry::<FactoryMsg>::default();
+    let disabled = error_state("Permission denied")
+        .id("error.disabled")
+        .description("Ask an administrator for access.")
+        .action("Retry", || FactoryMsg::Retried)
+        .disabled(true)
+        .into_widget("app", None, &mut registry);
+    let disabled_semantics = disabled.semantics();
+    assert!(disabled_semantics.disabled);
+    assert!(!semantics_has_action(&disabled_semantics, "retry"));
+}
+
+#[test]
+fn form_field_factory_projects_label_validation_and_child_identity() {
+    let style = element_test_typography();
+    let flex = FlexItem::fill();
+    let mut registry = CommandRegistry::<FactoryMsg>::default();
+    let mut widget = form_field(
+        "Initial",
+        text_input("old", |text| FactoryMsg::Edited(text.to_string())),
+    )
+    .id("form.email")
+    .label("Email")
+    .help_text("Use your work address.")
+    .error("Enter a valid email.")
+    .required(true)
+    .typography(style.clone())
+    .flex(flex)
+    .into_widget("app", None, &mut registry);
+
+    assert_eq!(widget.id(), "form.email");
+    assert_eq!(widget.role(), Role::FORM_FIELD);
+    assert_eq!(widget.flex(), flex);
+    let semantics = widget.semantics();
+    assert_eq!(semantics.label, "Email");
+    assert_eq!(semantics.required, Some(true));
+    assert_eq!(semantics.invalid, Some(true));
+    assert_eq!(
+        semantics.description,
+        "Use your work address.\nEnter a valid email."
+    );
+    assert_eq!(semantics_prop(&semantics, "required"), Some("true"));
+    assert_eq!(semantics_prop(&semantics, "invalid"), Some("true"));
+    assert_eq!(
+        semantics_prop(&semantics, "help"),
+        Some("Use your work address.")
+    );
+    assert_eq!(
+        semantics_prop(&semantics, "error"),
+        Some("Enter a valid email.")
+    );
+
+    {
+        let form = widget
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<FormField>())
+            .expect("element should build FormField");
+        assert_eq!(form.focus_target(), Some("form.email/0"));
+        assert_eq!(form.children().len(), 1);
+        assert_eq!(form.children()[0].id(), "form.email/0");
+        let child_semantics = form.children()[0].semantics();
+        assert!(child_semantics.label.is_empty());
+        let decorated = form.decorate_child_semantics("form.email/0", child_semantics);
+        assert_eq!(decorated.label, "Email");
+        assert_eq!(decorated.required, Some(true));
+        assert_eq!(decorated.invalid, Some(true));
+        assert_eq!(
+            decorated.description,
+            "Use your work address.\nEnter a valid email."
+        );
+    }
+
+    assert_eq!(
+        registry.dispatch(&Command::app(
+            "form.email/0",
+            Json::obj().set("text", "alice@example.com")
+        )),
+        Some(FactoryMsg::Edited("alice@example.com".to_string()))
+    );
+    assert_eq!(
+        registry.dispatch(&Command::app(
+            "form.email",
+            Json::obj().set("text", "alice@example.com")
+        )),
+        None,
+        "字段包装自身不得冒领子控件命令"
+    );
+
+    let mut probe = ElementProbe::new(240.0, 200.0);
+    render_element_with_probe(widget, &mut probe);
+    assert_eq!(
+        styled_texts(&probe),
+        vec![
+            "Email",
+            "*",
+            "Use your work address.",
+            "Enter a valid email.",
+        ]
+    );
+    assert!(probe.styled.iter().all(|paint| paint.typography == style));
+}
+
+#[test]
+fn form_field_invalid_override_hides_error_but_keeps_error_text() {
+    let style = element_test_typography();
+    let mut registry = CommandRegistry::<FactoryMsg>::default();
+    let mut widget = form_field(
+        "Email",
+        text_input("", |text| FactoryMsg::Edited(text.to_string())),
+    )
+    .id("form.hidden")
+    .help_text("Use your work address.")
+    .error("Hidden server error")
+    .invalid(false)
+    .typography(style.clone())
+    .into_widget("app", None, &mut registry);
+
+    let semantics = widget.semantics();
+    assert_eq!(semantics.invalid, Some(false));
+    assert_eq!(semantics.description, "Use your work address.");
+    assert_eq!(semantics_prop(&semantics, "error"), None);
+    {
+        let form = widget
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<FormField>())
+            .expect("element should build FormField");
+        assert!(!form.is_invalid());
+        assert_eq!(form.error_text(), Some("Hidden server error"));
+    }
+
+    let mut probe = ElementProbe::new(240.0, 200.0);
+    render_element_with_probe(widget, &mut probe);
+    assert!(
+        probe.legacy.is_empty(),
+        "隐藏错误但仍有帮助文字时不得走 legacy 路径"
+    );
+    let texts = styled_texts(&probe);
+    assert_eq!(texts, vec!["Email", "Use your work address."]);
+    assert!(!texts.contains(&"Hidden server error"));
+    assert!(probe.styled.iter().all(|paint| paint.typography == style));
+}
+
+#[test]
+fn status_bar_factory_forwards_items_separators_and_virtual_semantics() {
+    let style = element_test_typography();
+    let flex = FlexItem::fill();
+    let mut registry = CommandRegistry::<FactoryMsg>::default();
+    let widget = status_bar(
+        vec![
+            StatusBarItem::new("Ready"),
+            StatusBarItem::new("Syncing").disabled(true),
+        ],
+        vec![
+            StatusBarItem::new("UTF-8"),
+            StatusBarItem::new("Ln 1").disabled(true),
+        ],
+    )
+    .id("status")
+    .label("Workspace status")
+    .separators(false)
+    .typography(style.clone())
+    .flex(flex)
+    .into_widget("app", None, &mut registry);
+
+    assert_eq!(widget.id(), "status");
+    assert_eq!(widget.role(), Role::STATUS);
+    assert_eq!(widget.flex(), flex);
+    let semantics = widget.semantics();
+    assert_eq!(semantics.label, "Workspace status");
+    assert_eq!(semantics.value, "Ready | Syncing | UTF-8 | Ln 1");
+    assert_eq!(semantics.live, LiveRegion::Polite);
+    assert!(!semantics.disabled);
+    assert_eq!(semantics_prop(&semantics, "left_count"), Some("2"));
+    assert_eq!(semantics_prop(&semantics, "right_count"), Some("2"));
+    let groups = widget.a11y_virtual_children();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].role, Role::GROUP);
+    assert_eq!(groups[0].semantics.label, "Workspace status left");
+    assert_eq!(groups[1].semantics.label, "Workspace status right");
+    assert_eq!(
+        groups[0]
+            .children
+            .iter()
+            .map(|item| item.semantics.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Ready", "Syncing"]
+    );
+    assert!(!groups[0].children[0].semantics.disabled);
+    assert!(groups[0].children[1].semantics.disabled);
+    assert_eq!(
+        groups[1]
+            .children
+            .iter()
+            .map(|item| item.semantics.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["UTF-8", "Ln 1"]
+    );
+    assert!(!groups[1].children[0].semantics.disabled);
+    assert!(groups[1].children[1].semantics.disabled);
+    assert_eq!(
+        registry.dispatch(&Command::app("status", Json::Null)),
+        None,
+        "status_bar 是只读状态控件，不得注册命令"
+    );
+
+    let mut probe = ElementProbe::new(480.0, 32.0);
+    render_element_with_probe(widget, &mut probe);
+    assert!(probe.legacy.is_empty());
+    assert_eq!(
+        styled_texts(&probe),
+        vec!["Ready", "Syncing", "UTF-8", "Ln 1"]
+    );
+    assert!(probe.styled.iter().all(|paint| paint.typography == style));
+    assert_eq!(probe.fills.len(), 2, "关闭分隔符时只应绘制底板与顶部基线");
+
+    let mut registry = CommandRegistry::<FactoryMsg>::default();
+    let separated = status_bar(["Ready", "Syncing"], ["UTF-8", "Ln 1"])
+        .id("status.separated")
+        .typography(style.clone())
+        .into_widget("app", None, &mut registry);
+    let mut separated_probe = ElementProbe::new(480.0, 32.0);
+    render_element_with_probe(separated, &mut separated_probe);
+    assert_eq!(
+        styled_texts(&separated_probe),
+        vec!["Ready", "Syncing", "UTF-8", "Ln 1"]
+    );
+    assert_eq!(
+        separated_probe.fills.len(),
+        4,
+        "默认分隔符应在左右各有两项时各绘制一条分隔线"
+    );
+
+    let mut registry = CommandRegistry::<FactoryMsg>::default();
+    let disabled = status_bar(["Ready"], ["v1"])
+        .id("status.disabled")
+        .disabled(true)
+        .into_widget("app", None, &mut registry);
+    let disabled_semantics = disabled.semantics();
+    assert!(disabled_semantics.disabled);
+    assert!(disabled.a11y_virtual_children().iter().all(|group| {
+        group.semantics.disabled && group.children.iter().all(|item| item.semantics.disabled)
+    }));
+}
+
+#[derive(Default)]
+struct FeedbackFactoryApp {
+    dismissed: bool,
+    created: bool,
+    retried: bool,
+    query: String,
+}
+
+impl App for FeedbackFactoryApp {
+    type Msg = FactoryMsg;
+
+    fn update(&mut self, msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {
+        match msg {
+            FactoryMsg::Dismissed => self.dismissed = true,
+            FactoryMsg::Created => self.created = true,
+            FactoryMsg::Retried => self.retried = true,
+            FactoryMsg::Edited(query) => self.query = query,
+        }
+    }
+
+    fn view(&self) -> Element<Self::Msg> {
+        column(vec![
+            alert(
+                AlertKind::Info,
+                if self.dismissed {
+                    "Notice dismissed"
+                } else {
+                    "Notice"
+                },
+            )
+            .id("feedback.alert")
+            .on_dismiss(|| FactoryMsg::Dismissed),
+            empty_state(if self.created { "Created" } else { "No items" })
+                .id("feedback.empty")
+                .action("Create", || FactoryMsg::Created),
+            error_state(if self.retried { "Recovered" } else { "Failed" })
+                .id("feedback.error")
+                .action("Retry", || FactoryMsg::Retried),
+            form_field(
+                "Query",
+                search_field(self.query.clone(), |text| {
+                    FactoryMsg::Edited(text.to_string())
+                }),
+            )
+            .id("feedback.form")
+            .help_text("Type a query"),
+            status_bar(["Ready"], ["v0.16"]).id("feedback.status"),
+        ])
+    }
+}
+
+fn take_single_null_app_command(tree: &mut UiTree, expected_id: &str) -> Command {
+    let mut commands = tree.drain_commands();
+    assert_eq!(
+        commands.len(),
+        1,
+        "{expected_id} 动作必须恰好发出一个应用命令"
+    );
+    let command = commands.remove(0);
+    assert_eq!(command, Command::app(expected_id, Json::Null));
+    command
+}
+
+#[test]
+fn feedback_factories_route_actions_and_child_commands_through_app_host() {
+    let (mut host, mut tree) = AppHost::new(FeedbackFactoryApp::default());
+    let initial = tree.snapshot();
+    assert_eq!(
+        initial
+            .find("feedback.alert")
+            .expect("alert node")
+            .semantics
+            .label,
+        "Notice"
+    );
+    assert_eq!(
+        initial
+            .find("feedback.form/0")
+            .expect("form child node")
+            .semantics
+            .label,
+        "Query",
+        "FormField 必须把字段标签投影到默认子控件语义"
+    );
+
+    assert!(tree
+        .dispatch_to(
+            "feedback.alert",
+            &UiEvent::Action {
+                name: "dismiss".to_string(),
+                args: Json::obj(),
+            },
+        )
+        .is_handled());
+    let dismiss = take_single_null_app_command(&mut tree, "feedback.alert");
+    assert!(host.command(&mut tree, dismiss));
+    host.idle(&mut tree);
+    assert!(host.app.dismissed);
+    assert_eq!(
+        tree.snapshot()
+            .find("feedback.alert")
+            .expect("rebuilt alert node")
+            .semantics
+            .label,
+        "Notice dismissed"
+    );
+
+    assert!(tree
+        .dispatch_to(
+            "feedback.empty",
+            &UiEvent::Action {
+                name: "action".to_string(),
+                args: Json::obj(),
+            },
+        )
+        .is_handled());
+    let create = take_single_null_app_command(&mut tree, "feedback.empty");
+    assert!(host.command(&mut tree, create));
+    host.idle(&mut tree);
+    assert!(host.app.created);
+    assert_eq!(
+        tree.snapshot()
+            .find("feedback.empty")
+            .expect("rebuilt empty-state node")
+            .semantics
+            .label,
+        "Created"
+    );
+
+    assert!(tree
+        .dispatch_to(
+            "feedback.error",
+            &UiEvent::Action {
+                name: "retry".to_string(),
+                args: Json::obj(),
+            },
+        )
+        .is_handled());
+    let retry = take_single_null_app_command(&mut tree, "feedback.error");
+    assert!(host.command(&mut tree, retry));
+    host.idle(&mut tree);
+    assert!(host.app.retried);
+    assert_eq!(
+        tree.snapshot()
+            .find("feedback.error")
+            .expect("rebuilt error-state node")
+            .semantics
+            .label,
+        "Recovered"
+    );
+
+    assert!(tree
+        .dispatch_to(
+            "feedback.form/0",
+            &UiEvent::Action {
+                name: "set_text".to_string(),
+                args: Json::obj().set("text", "rust gui"),
+            },
+        )
+        .is_handled());
+    let mut commands = tree.drain_commands();
+    assert_eq!(
+        commands.len(),
+        1,
+        "FormField 子输入框的编辑必须通过默认子 ID 发出一个命令"
+    );
+    let command = commands.remove(0);
+    match &command {
+        Command::App { name, args } => {
+            assert_eq!(name, "feedback.form/0");
+            assert_eq!(args.get("text").and_then(Json::as_str), Some("rust gui"));
+        }
+        other => panic!("期望应用命令，实际为 {other:?}"),
+    }
+    assert!(host.command(&mut tree, command));
+    host.idle(&mut tree);
+    assert_eq!(host.app.query, "rust gui");
+    let rebuilt = tree.snapshot();
+    assert_eq!(
+        rebuilt
+            .find("feedback.form/0")
+            .expect("rebuilt form child")
+            .semantics
+            .value,
+        "rust gui"
+    );
+    assert_eq!(
+        rebuilt
+            .find("feedback.form/0")
+            .expect("rebuilt form child")
+            .semantics
+            .label,
+        "Query"
     );
 }

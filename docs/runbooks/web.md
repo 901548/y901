@@ -56,19 +56,31 @@ $env:CARGO_TARGET_DIR = "<独立 target 目录>"
 
 | Bundle | 硬预算 |
 |---|---:|
-| `www/pkg` | 1.5 MiB |
-| `www/pkg-a11y` | 1.75 MiB |
-| `www/pkg-shaping` | 2.25 MiB |
-| `www/pkg-webgl` | 1.5 MiB |
+| `www/pkg` | 1.75 MiB |
+| `www/pkg-a11y` | 2.1 MiB |
+| `www/pkg-shaping` | 2.5 MiB |
+| `www/pkg-webgl` | 1.9 MiB |
 
-预算由 rustc 1.92、`opt-level=z`、去除 `name`/`producers` 段后测得，保留约
-20–30% 回归余量；实测基线见 [PERFORMANCE.md](../PERFORMANCE.md)。
+预算由 rustc 1.92、`opt-level=z`、`LTO=fat`、`codegen-units=1`、去除
+`name`/`producers` 段后测得，保留约 15–20% 回归余量；实测基线见
+[PERFORMANCE.md](../PERFORMANCE.md)。
 
 ## 运行
 
 ```bash
 python -m http.server 8000 --directory www
 ```
+
+`www/debug.html` 会请求 `/fonts/default.ttf`。该文件被 `.gitignore` 排除，
+手工运行前可从仓库固定 fixture 复制一份本地忽略副本（不要提交）：
+
+```powershell
+New-Item -ItemType Directory -Force www/fonts | Out-Null
+Copy-Item crates/y901-render/testdata/fonts/DejaVuSans.ttf www/fonts/default.ttf
+```
+
+`scripts/web-smoke.mjs` 会自动把同一 fixture 映射到 `/fonts/default.ttf`，无需
+手工复制。
 
 入口：
 
@@ -131,14 +143,50 @@ node scripts/web-smoke.mjs --page a11y-form
 `--page` 选择 `debug`/`a11y-form`，`--a11y-pkg-dir` 覆盖 a11y bundle 路径，
 `--out-dir` 改变截图目录；无浏览器环境可加 `--allow-missing-chrome` 明确
 记为 SKIP。WebGL2 冒烟使用 SwiftShader 软件 GL；真实硬件 GPU/驱动、上下文
-丢失恢复、IME、真实输入、跨浏览器或读屏器仍为 **NOT VERIFIED**。
+丢失恢复、真实系统 IME、物理输入、跨浏览器或读屏器仍为 **NOT VERIFIED**。
+
+### 浏览器交互冒烟（`--interaction`）
+
+在上述 dev bundle 基础上加 `--interaction` 可运行 CDP 交互验收；相应 bundle
+必须带 `-DevTools`：
+
+```powershell
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools
+node scripts/web-smoke.mjs --interaction
+
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools -WebGl
+node scripts/web-smoke.mjs `
+  --pkg-dir www/pkg-webgl --expect-backend webgl2 --interaction
+
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools -A11y
+node scripts/web-smoke.mjs --page a11y-form --interaction
+```
+
+交互模式覆盖：
+
+- 鼠标点击命中、语义树焦点与隐藏输入代理焦点；`Tab`/`Shift+Tab`；真实文本
+  插入；`Ctrl+C`/`Ctrl+V` 剪贴板往返；`Ctrl+S` 命令派发。
+- `DPR=2` 视口变更后的 canvas backing store、renderer、tree viewport、`Resize` /
+  `ScaleChanged` 计数与缩放后命中测试。
+- 按下指针后的 window blur 指针取消（精确一次 `PointerCancel`、不伪造
+  `MouseUp`、迟到 release 被忽略、focus 恢复代理）及 `visibilitychange`
+  suspend/resume 生命周期。
+- A11y 表单的邮箱输入在 TextInput 探针、隐藏 ARIA 镜像和 Chrome AXTree 中同步；
+  敏感密码隐藏代理切换为 `type=password` 且 DOM/AXTree 持续脱敏；window paste
+  桥接更新工作区剪贴板缓存。
+
+未捕获异常、控制台 error 或 `[y901]` 警告会使交互冒烟失败。普通 `-A11y`
+（不带 `-DevTools`）仍应先运行 `node scripts/web-smoke.mjs --page a11y-form`，
+确认页面不会因静态导入 DevTools 专属探针而启动失败。
 
 ## 验证边界
 
-- CI 覆盖 wasm32 workspace 编译、feature 组合编译、feature graph 和 release bundle
-  体积/导出门禁。
-- 浏览器 smoke 是本地/可用环境脚本，尚未加入 CI；真实硬件 GPU/驱动、
-  上下文丢失恢复、IME、真实输入、跨浏览器与真实读屏器仍为 **NOT VERIFIED**，
-  不能用编译成功或 Chrome AXTree 自动化替代。
+- PR CI 覆盖 wasm32 workspace 编译、feature 组合编译、feature graph 和 release
+  bundle 体积/导出门禁。
+- 真实平台自动化冒烟（Windows UIA、Linux Xvfb AT-SPI、Web Canvas 2D/WebGL2/ARIA
+  AXTree/交互）已接入 `.github/workflows/platform-smoke.yml`（每周定时 + 手动
+  触发），本地也可直接运行上述脚本；该工作流尚未在 GitHub 托管 runner 上实际
+  执行。真实硬件 GPU/驱动、上下文丢失恢复、真实系统 IME、物理输入、跨浏览器
+  与真实读屏器仍为 **NOT VERIFIED**，不能用编译成功或 Chrome 自动化替代。
 - Web 后端仍是 T3 演示与触达层级，不作为生产环境承诺。功能细节与限制见
   [WASM.md](../WASM.md) 与 [PLATFORMS.md](../PLATFORMS.md)。

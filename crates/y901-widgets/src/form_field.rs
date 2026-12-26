@@ -32,7 +32,7 @@ use y901_ui::layout::{flex_arrange_with, flex_measure_into, LayoutCache};
 use y901_ui::widget::FlexItem;
 use y901_ui::{
     Axis, Constraints, Edges, EventCtx, EventResult, Pos, Rect, RenderCtx, Role, Semantics, Size,
-    State, TextMetrics, TextStyle, UiEvent, Widget,
+    State, TextMetrics, TextStyle, TypographyStyle, UiEvent, Widget,
 };
 
 /// 标签与输入控件之间的间距（DIP）。
@@ -77,6 +77,8 @@ pub struct FormField {
     scale: f32,
     /// 内容/语义版本：文本或校验状态变化时 +1。
     version: u64,
+    /// 可选的完整 Typography 样式；`None` 保持旧的 `TextStyle` 路径。
+    typography: Option<TypographyStyle>,
 }
 
 impl FormField {
@@ -104,6 +106,7 @@ impl FormField {
             measured_content_h: 0.0,
             scale: 1.0,
             version: 0,
+            typography: None,
         }
     }
 
@@ -119,6 +122,15 @@ impl FormField {
         self
     }
 
+    /// 设置完整 Typography 样式（family / weight / style / fallback / language / 行高）。
+    ///
+    /// 未设置时保持旧的 [`TextStyle`] 路径。设置后，字段标签、必填星号、帮助与
+    /// 错误文字的折行测量、行高与绘制都绑定到该样式；子控件自己的文字不受影响。
+    /// 与 `TextLabel::typography` 采用同一 opt-in 契约。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
+        self
+    }
     /// 当前是否必填。
     pub fn is_required(&self) -> bool {
         self.required
@@ -276,20 +288,46 @@ impl FormField {
         self.invalid && self.error.as_deref().is_some_and(|text| !text.is_empty())
     }
 
-    /// 文字行高（所有字段文字共用一个字号）。
-    fn line_height(metrics: &dyn TextMetrics) -> f32 {
-        metrics.line_height(&TextStyle::default())
+    /// 文字行高（所有字段文字共用一个字号）：opt-in Typography 走 styled 度量。
+    fn line_height(&self, metrics: &dyn TextMetrics) -> f32 {
+        match &self.typography {
+            Some(typography) => metrics.line_height_styled(typography),
+            None => metrics.line_height(&TextStyle::default()),
+        }
     }
 
-    /// 标签样式（加粗；颜色在 render 里按主题填充）。
-    fn label_style() -> TextStyle {
+    /// legacy 标签样式（加粗；颜色在 render 里按主题填充）。
+    fn legacy_label_style() -> TextStyle {
         TextStyle::default().bold()
+    }
+
+    /// 对照 `TextMetrics::measure_with` 的 styled 版本：按 `width` 折行后返回
+    /// 最宽行宽与 `行数 × styled 行高`。
+    fn styled_extent(
+        metrics: &dyn TextMetrics,
+        typography: &TypographyStyle,
+        text: &str,
+        width: f32,
+    ) -> Size {
+        let lines = y901_ui::wrap(text, width, |line| {
+            metrics.measure_text_styled(line, typography).w
+        });
+        let w = lines
+            .iter()
+            .map(|line| metrics.measure_text_styled(&line.text, typography).w)
+            .fold(0.0f32, f32::max);
+        let line_h = metrics.line_height_styled(typography).max(0.0);
+        Size::new(w, line_h * lines.len() as f32)
     }
 
     /// 必填星号占用的宽度（含与标签的间距）。
     fn star_reserve(&self, metrics: &dyn TextMetrics, scale: f32) -> f32 {
         if self.required && !self.label.is_empty() {
-            metrics.measure_text("*", &Self::label_style()).w + STAR_GAP * scale
+            let star_w = match &self.typography {
+                Some(typography) => metrics.measure_text_styled("*", typography).w,
+                None => metrics.measure_text("*", &Self::legacy_label_style()).w,
+            };
+            star_w + STAR_GAP * scale
         } else {
             0.0
         }
@@ -299,11 +337,21 @@ impl FormField {
     fn header_height(&self, metrics: &dyn TextMetrics, width: f32, scale: f32) -> f32 {
         if !self.label.is_empty() {
             let avail = (width - self.star_reserve(metrics, scale)).max(0.0);
-            metrics
-                .measure_with(&self.label, &Self::label_style(), avail)
-                .h
+            match &self.typography {
+                Some(typography) => {
+                    let lines = y901_ui::wrap(&self.label, avail, |line| {
+                        metrics.measure_text_styled(line, typography).w
+                    });
+                    lines.len() as f32 * metrics.line_height_styled(typography).max(0.0)
+                }
+                None => {
+                    metrics
+                        .measure_with(&self.label, &Self::legacy_label_style(), avail)
+                        .h
+                }
+            }
         } else if self.required {
-            Self::line_height(metrics)
+            self.line_height(metrics)
         } else {
             0.0
         }
@@ -313,20 +361,21 @@ impl FormField {
     fn help_height(&self, metrics: &dyn TextMetrics, width: f32) -> f32 {
         self.help_text
             .as_deref()
-            .map(|text| metrics.measure_with(text, &TextStyle::default(), width).h)
+            .map(|text| match &self.typography {
+                Some(typography) => Self::styled_extent(metrics, typography, text, width).h,
+                None => metrics.measure_with(text, &TextStyle::default(), width).h,
+            })
             .unwrap_or(0.0)
     }
 
     /// 错误文字高度（只在无效且文案非空时占位）。
     fn error_height(&self, metrics: &dyn TextMetrics, width: f32) -> f32 {
         if self.shows_error() {
-            metrics
-                .measure_with(
-                    self.error.as_deref().unwrap_or(""),
-                    &TextStyle::default(),
-                    width,
-                )
-                .h
+            let text = self.error.as_deref().unwrap_or("");
+            match &self.typography {
+                Some(typography) => Self::styled_extent(metrics, typography, text, width).h,
+                None => metrics.measure_with(text, &TextStyle::default(), width).h,
+            }
         } else {
             0.0
         }
@@ -464,17 +513,30 @@ impl FormField {
         text: &str,
         style: &TextStyle,
         line_h: f32,
+        typography: Option<&TypographyStyle>,
     ) {
         if rect.w <= 0.0 || rect.h <= 0.0 {
             return;
         }
-        let lines = y901_ui::wrap(text, rect.w, |line| ctx.measure_text(line, style).w);
+        let lines = match typography {
+            Some(typography) => y901_ui::wrap(text, rect.w, |line| {
+                ctx.measure_text_styled(line, typography).w
+            }),
+            None => y901_ui::wrap(text, rect.w, |line| ctx.measure_text(line, style).w),
+        };
         let mut y = rect.y;
         for line in lines {
             if y + line_h > rect.bottom() + 0.01 {
                 break;
             }
-            ctx.draw_text(Pos::new(rect.x, y), &line.text, style);
+            match typography {
+                Some(typography) => {
+                    ctx.draw_text_styled(Pos::new(rect.x, y), &line.text, style, typography);
+                }
+                None => {
+                    ctx.draw_text(Pos::new(rect.x, y), &line.text, style);
+                }
+            }
             y += line_h;
         }
     }
@@ -530,6 +592,9 @@ impl Widget for FormField {
     }
 
     fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        if let Some(typography) = &self.typography {
+            return Some(crate::style::typography_ink_overflow(metrics, typography));
+        }
         Some(y901_ui::ink_margin_for(metrics, &TextStyle::default()))
     }
 
@@ -558,33 +623,39 @@ impl Widget for FormField {
 
         let label_width = if self.label.is_empty() {
             if self.required {
-                metrics.measure_text("*", &Self::label_style()).w
+                match &self.typography {
+                    Some(typography) => metrics.measure_text_styled("*", typography).w,
+                    None => metrics.measure_text("*", &Self::legacy_label_style()).w,
+                }
             } else {
                 0.0
             }
         } else {
-            metrics
-                .measure_with(
-                    &self.label,
-                    &Self::label_style(),
-                    (width - self.star_reserve(metrics, parts.scale)).max(0.0),
-                )
-                .w
-                + self.star_reserve(metrics, parts.scale)
+            let avail = (width - self.star_reserve(metrics, parts.scale)).max(0.0);
+            let label_w = match &self.typography {
+                Some(typography) => Self::styled_extent(metrics, typography, &self.label, avail).w,
+                None => {
+                    metrics
+                        .measure_with(&self.label, &Self::legacy_label_style(), avail)
+                        .w
+                }
+            };
+            label_w + self.star_reserve(metrics, parts.scale)
         };
         let help_width = self
             .help_text
             .as_deref()
-            .map(|text| metrics.measure_with(text, &TextStyle::default(), width).w)
+            .map(|text| match &self.typography {
+                Some(typography) => Self::styled_extent(metrics, typography, text, width).w,
+                None => metrics.measure_with(text, &TextStyle::default(), width).w,
+            })
             .unwrap_or(0.0);
         let error_width = if self.shows_error() {
-            metrics
-                .measure_with(
-                    self.error.as_deref().unwrap_or(""),
-                    &TextStyle::default(),
-                    width,
-                )
-                .w
+            let text = self.error.as_deref().unwrap_or("");
+            match &self.typography {
+                Some(typography) => Self::styled_extent(metrics, typography, text, width).w,
+                None => metrics.measure_with(text, &TextStyle::default(), width).w,
+            }
         } else {
             0.0
         };
@@ -710,11 +781,20 @@ impl Widget for FormField {
                 theme.error_color(),
             )
         };
-        let line_h = Self::line_height(ctx);
+        let line_h = self.line_height(ctx);
         let label_fg = if self.invalid { error_fg } else { normal_fg };
-        let label_style = TextStyle::fg(label_fg).bold();
-        let helper_style = TextStyle::fg(muted);
-        let error_style = TextStyle::fg(error_fg);
+        let (label_style, helper_style, error_style) = match &self.typography {
+            Some(typography) => (
+                crate::style::typography_text_style(typography, label_fg),
+                crate::style::typography_text_style(typography, muted),
+                crate::style::typography_text_style(typography, error_fg),
+            ),
+            None => (
+                TextStyle::fg(label_fg).bold(),
+                TextStyle::fg(muted),
+                TextStyle::fg(error_fg),
+            ),
+        };
 
         if !self.label.is_empty() {
             let reserve = self.star_reserve(ctx, self.scale);
@@ -725,31 +805,59 @@ impl Widget for FormField {
                 label_w,
                 self.label_rect.h,
             );
-            Self::draw_wrapped(ctx, label_rect, &self.label, &label_style, line_h);
+            Self::draw_wrapped(
+                ctx,
+                label_rect,
+                &self.label,
+                &label_style,
+                line_h,
+                self.typography.as_ref(),
+            );
         }
         if self.required {
             let (star_x, star_y) = if self.label.is_empty() {
                 (self.label_rect.x, self.label_rect.y)
             } else {
-                let lines = y901_ui::wrap(
-                    &self.label,
-                    (self.label_rect.w - self.star_reserve(ctx, self.scale)).max(0.0),
-                    |line| ctx.measure_text(line, &label_style).w,
-                );
+                let avail = (self.label_rect.w - self.star_reserve(ctx, self.scale)).max(0.0);
+                let lines = match &self.typography {
+                    Some(typography) => y901_ui::wrap(&self.label, avail, |line| {
+                        ctx.measure_text_styled(line, typography).w
+                    }),
+                    None => y901_ui::wrap(&self.label, avail, |line| {
+                        ctx.measure_text(line, &label_style).w
+                    }),
+                };
                 let first_w = lines
                     .first()
-                    .map(|line| ctx.measure_text(&line.text, &label_style).w)
+                    .map(|line| match &self.typography {
+                        Some(typography) => ctx.measure_text_styled(&line.text, typography).w,
+                        None => ctx.measure_text(&line.text, &label_style).w,
+                    })
                     .unwrap_or(0.0);
                 (
                     self.label_rect.x + first_w + STAR_GAP * self.scale,
                     self.label_rect.y,
                 )
             };
-            ctx.draw_text(Pos::new(star_x, star_y), "*", &error_style);
+            match &self.typography {
+                Some(typography) => {
+                    ctx.draw_text_styled(Pos::new(star_x, star_y), "*", &error_style, typography);
+                }
+                None => {
+                    ctx.draw_text(Pos::new(star_x, star_y), "*", &error_style);
+                }
+            }
         }
 
         if let Some(help) = self.help_text.as_deref() {
-            Self::draw_wrapped(ctx, self.help_rect, help, &helper_style, line_h);
+            Self::draw_wrapped(
+                ctx,
+                self.help_rect,
+                help,
+                &helper_style,
+                line_h,
+                self.typography.as_ref(),
+            );
         }
         if self.shows_error() {
             Self::draw_wrapped(
@@ -758,6 +866,7 @@ impl Widget for FormField {
                 self.error.as_deref().unwrap_or(""),
                 &error_style,
                 line_h,
+                self.typography.as_ref(),
             );
         }
     }
@@ -826,6 +935,13 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::rc::Rc;
+    use std::time::Duration;
+    use web_time::Instant;
+
+    use y901_ui::layout::Flex;
+    use y901_ui::{Json, UiTree};
+
+    use crate::typography_test_support::{probe_typography, StyledProbe, STYLED_HEIGHT};
 
     struct FixedMetrics;
 
@@ -887,6 +1003,63 @@ mod tests {
         }
     }
 
+    struct FocusLeaf {
+        id: &'static str,
+        focusable: Rc<Cell<bool>>,
+        rect: Rect,
+    }
+
+    impl FocusLeaf {
+        fn new(id: &'static str, focusable: Rc<Cell<bool>>) -> Self {
+            Self {
+                id,
+                focusable,
+                rect: Rect::ZERO,
+            }
+        }
+    }
+
+    impl Widget for FocusLeaf {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn role(&self) -> Role {
+            Role::TEXT_INPUT
+        }
+
+        fn focusable(&self) -> bool {
+            self.focusable.get()
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(80.0, 10.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, _event: &UiEvent) -> EventResult {
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default().exposed(true)
+        }
+    }
+
     #[test]
     fn intrinsic_query_preserves_child_snapshot_for_arrange() {
         let measured = Rc::new(Cell::new(0));
@@ -914,5 +1087,264 @@ mod tests {
             "FormField 的查询不得覆盖正式 measured_content_h"
         );
         assert_eq!(measured.get(), 2, "arrange 不得触发额外 measure");
+    }
+
+    #[test]
+    fn typography_form_field_uses_styled_measure_and_render_hooks() {
+        let typography = probe_typography();
+        let measured = Rc::new(Cell::new(0));
+        let mut field = FormField::new("form.styled")
+            .label("Email")
+            .required(true)
+            .help_text("Used for login")
+            .invalid(true)
+            .error("Invalid address")
+            .typography(typography.clone())
+            .child(CountingLeaf {
+                measured: measured.clone(),
+                rect: Rect::ZERO,
+            });
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = field.measure(
+            &probe,
+            Constraints::loose(Size::new(300.0, 1000.0)),
+            &mut cache,
+        );
+        assert_eq!(size.w, 300.0);
+        assert_eq!(
+            size.h,
+            (STYLED_HEIGHT
+                + LABEL_GAP
+                + FOOTER_GAP
+                + STYLED_HEIGHT
+                + STYLED_HEIGHT
+                + FOOTER_ITEM_GAP)
+                + 10.0,
+            "字段高度必须由 styled 行高与折行结果推导"
+        );
+        assert!(probe.measure_styled_calls.get() > 0);
+        assert_eq!(field.ink_overflow(&probe), Some(6.0));
+
+        field.arrange(Rect::new(0.0, 0.0, size.w, size.h), &probe, &mut cache);
+        let mut probe = probe;
+        field.render(&mut probe);
+        assert_eq!(probe.legacy_draws.get(), 0);
+        let calls = probe.styled_calls.borrow();
+        assert_eq!(calls.len(), 4);
+        let texts: Vec<&str> = calls.iter().map(|call| call.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["Email", "*", "Used for login", "Invalid address"]
+        );
+        for call in calls.iter() {
+            assert_eq!(call.typography, typography);
+            assert_eq!(call.style.size, Some(18.0));
+            assert!(call.style.italic);
+            assert!(!call.style.bold, "styled 标签字重必须来自 typography");
+        }
+        assert_eq!(calls[0].origin, Pos::new(0.0, 0.0));
+        assert_eq!(calls[1].origin, Pos::new(5.0 * 7.0 + STAR_GAP, 0.0));
+        assert_eq!(
+            calls[2].origin,
+            Pos::new(0.0, STYLED_HEIGHT + LABEL_GAP + 10.0 + FOOTER_GAP)
+        );
+        assert_eq!(
+            calls[3].origin,
+            Pos::new(
+                0.0,
+                STYLED_HEIGHT + LABEL_GAP + 10.0 + FOOTER_GAP + STYLED_HEIGHT + FOOTER_ITEM_GAP
+            )
+        );
+    }
+
+    #[test]
+    fn legacy_form_field_without_typography_never_uses_styled_hooks() {
+        let measured = Rc::new(Cell::new(0));
+        let mut field = FormField::new("form.legacy")
+            .label("Email")
+            .required(true)
+            .help_text("Used for login")
+            .invalid(true)
+            .error("Invalid address")
+            .child(CountingLeaf {
+                measured,
+                rect: Rect::ZERO,
+            });
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = field.measure(
+            &probe,
+            Constraints::loose(Size::new(300.0, 1000.0)),
+            &mut cache,
+        );
+        assert_eq!(
+            size.h,
+            (16.0 + LABEL_GAP + FOOTER_GAP + 16.0 + 16.0 + FOOTER_ITEM_GAP) + 10.0
+        );
+        assert_eq!(probe.measure_styled_calls.get(), 0);
+        assert_eq!(probe.line_height_styled_calls.get(), 0);
+        assert_eq!(field.ink_overflow(&probe), Some(2.0));
+
+        field.arrange(Rect::new(0.0, 0.0, size.w, size.h), &probe, &mut cache);
+        let mut probe = probe;
+        field.render(&mut probe);
+        assert_eq!(probe.legacy_draws.get(), 4);
+        assert!(probe.styled_calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn form_field_decoration_updates_child_revision_snapshot_and_subscription() {
+        let mut tree = UiTree::new(Box::new(
+            FormField::new("form.field")
+                .label("Email")
+                .required(true)
+                .child(FocusLeaf::new("form.input", Rc::new(Cell::new(true)))),
+        ));
+        tree.layout(Size::new(400.0, 300.0), &FixedMetrics);
+        assert!(tree.subscribe("form.input", Duration::ZERO));
+        let before = tree.effective_revision("form.input");
+
+        {
+            let field = tree
+                .node_as_mut::<FormField>("form.field")
+                .expect("FormField node");
+            field.set_label("Work email");
+            field.set_help_text("Use company address");
+            field.set_error("Required");
+        }
+        tree.mark_layout_dirty("form.field");
+        tree.layout(Size::new(400.0, 300.0), &FixedMetrics);
+
+        let snapshot = tree.snapshot();
+        let input = snapshot
+            .find("form.input")
+            .expect("decorated child in semantic snapshot");
+        assert_eq!(input.semantics.label, "Work email");
+        assert_eq!(input.semantics.required, Some(true));
+        assert_eq!(input.semantics.invalid, Some(true));
+        assert_eq!(input.semantics.description, "Use company address\nRequired");
+        assert_eq!(
+            tree.effective_revision("form.input"),
+            before + 1,
+            "装饰语义变化必须推进目标子控件的有效 revision"
+        );
+
+        let events = tree.poll_subscriptions(Instant::now());
+        assert_eq!(events.len(), 1, "目标子控件应收到一条 state_changed");
+        let event = &events[0];
+        assert_eq!(
+            event.get("event").and_then(Json::as_str),
+            Some("state_changed")
+        );
+        assert_eq!(event.get("id").and_then(Json::as_str), Some("form.input"));
+        let patch = event.get("patch").expect("state_changed patch");
+        assert_eq!(
+            patch.get("label").and_then(Json::as_str),
+            Some("Work email")
+        );
+        assert_eq!(
+            patch.get("description").and_then(Json::as_str),
+            Some("Use company address\nRequired")
+        );
+        assert_eq!(patch.get("invalid").and_then(Json::as_bool), Some(true));
+
+        let stable = tree.effective_revision("form.input");
+        tree.layout(Size::new(400.0, 300.0), &FixedMetrics);
+        assert_eq!(tree.effective_revision("form.input"), stable);
+        assert!(
+            tree.poll_subscriptions(Instant::now()).is_empty(),
+            "语义未继续变化时不得重复推送"
+        );
+    }
+
+    #[test]
+    fn form_field_target_switch_moves_decoration_and_revisions() {
+        let first_focusable = Rc::new(Cell::new(true));
+        let branch = Flex::column("form.branch")
+            .push(Box::new(FocusLeaf::new(
+                "form.first",
+                Rc::clone(&first_focusable),
+            )))
+            .push(Box::new(FocusLeaf::new(
+                "form.second",
+                Rc::new(Cell::new(true)),
+            )));
+        let mut tree = UiTree::new(Box::new(
+            FormField::new("form.field")
+                .label("Email")
+                .child_boxed(Box::new(branch)),
+        ));
+        tree.layout(Size::new(400.0, 300.0), &FixedMetrics);
+
+        let baseline = tree.snapshot();
+        assert_eq!(
+            baseline
+                .find("form.first")
+                .expect("first target")
+                .semantics
+                .label,
+            "Email"
+        );
+        assert!(baseline
+            .find("form.second")
+            .expect("second target")
+            .semantics
+            .label
+            .is_empty());
+        assert!(tree.subscribe("form.first", Duration::ZERO));
+        assert!(tree.subscribe("form.second", Duration::ZERO));
+        let before_first = tree.effective_revision("form.first");
+        let before_second = tree.effective_revision("form.second");
+
+        first_focusable.set(false);
+        tree.node_as_mut::<FormField>("form.field")
+            .expect("FormField node")
+            .set_error("Needs a value");
+        tree.mark_layout_dirty("form.field");
+        tree.layout(Size::new(400.0, 300.0), &FixedMetrics);
+
+        assert_eq!(tree.effective_revision("form.first"), before_first + 1);
+        assert_eq!(tree.effective_revision("form.second"), before_second + 1);
+        let snapshot = tree.snapshot();
+        let first = snapshot.find("form.first").expect("first node");
+        let second = snapshot.find("form.second").expect("second node");
+        assert!(
+            first.semantics.label.is_empty(),
+            "旧目标必须移除 FormField 装饰"
+        );
+        assert_eq!(second.semantics.label, "Email");
+        assert_eq!(second.semantics.invalid, Some(true));
+        assert_eq!(second.semantics.description, "Needs a value");
+
+        let events = tree.poll_subscriptions(Instant::now());
+        assert_eq!(events.len(), 2, "新旧目标各应收到一次状态变化");
+        let first_patch = events
+            .iter()
+            .find(|event| event.get("id").and_then(Json::as_str) == Some("form.first"))
+            .and_then(|event| event.get("patch"))
+            .expect("first patch");
+        assert_eq!(
+            first_patch.get("label").and_then(Json::as_str),
+            Some(""),
+            "旧目标应推送 label 被清空的差分"
+        );
+        let second_patch = events
+            .iter()
+            .find(|event| event.get("id").and_then(Json::as_str) == Some("form.second"))
+            .and_then(|event| event.get("patch"))
+            .expect("second patch");
+        assert_eq!(
+            second_patch.get("label").and_then(Json::as_str),
+            Some("Email")
+        );
+        assert_eq!(
+            second_patch.get("invalid").and_then(Json::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            second_patch.get("description").and_then(Json::as_str),
+            Some("Needs a value")
+        );
     }
 }

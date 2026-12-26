@@ -6,9 +6,10 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use y901_ui::theme::ThemeTokens;
 use y901_ui::{
     Command, Constraints, Edges, EventCtx, EventResult, FlexItem, Json, Pos, Rect, RenderCtx, Role,
-    Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    Semantics, Size, State, TextMetrics, TextStyle, TypographyStyle, UiEvent, Widget,
 };
 
 /// 菜单项高度（逻辑像素 × DPI 缩放）。
@@ -23,67 +24,51 @@ fn pad(scale: f32) -> f32 {
     6.0 * scale
 }
 
-// ===================== Dialog 布局尺寸（随 DPI 缩放）=====================
-//
-// 下面四个对应 `Dialog::arrange` 里原本的两个 `GAP` 与按钮尺寸。
-// **两个 `GAP` 是不同名意义**（一个纵向一个横向），故分开命名。
-// `Dialog` 的几何 API（`panel_rect` 等）都是 `pub`，但**它们返回的是已安排好的 `Rect`**，
-// 不需要 scale 参数 —— 所以**不加缓存**，布局里直接用 `m.scale()`。
-
-/// Dialog 正文区子节点的**纵向**间距。
-fn body_gap(scale: f32) -> f32 {
-    8.0 * scale
+fn normalized_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
 }
 
-/// Dialog 按钮条的**横向**间距。
-fn btn_gap(scale: f32) -> f32 {
-    8.0 * scale
+fn non_negative_metric(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
 }
 
-/// Dialog 按钮宽度。
-fn btn_w(scale: f32) -> f32 {
-    88.0 * scale
+// ===================== Dialog 布局尺寸（ThemeTokens × DPI）=====================
+
+fn body_gap(tokens: ThemeTokens, scale: f32) -> f32 {
+    non_negative_metric(tokens.spacing.sm) * scale
 }
 
-/// Dialog 按钮高度（与 `btn_w` 同比例，避免"变宽不变高"）。
-fn btn_h(scale: f32) -> f32 {
-    28.0 * scale
+fn btn_gap(tokens: ThemeTokens, scale: f32) -> f32 {
+    non_negative_metric(tokens.control.gap) * scale
 }
 
-/// Dialog **正文区顶部偏移**（= 标题区占的高度）。
-///
-/// 命名依据：`arrange` 里它被用于 `inner.y + 28.0` 与 `inner.h - 28.0 - bar_h`，
-/// 即"从内边距顶部让出标题区"——**不是按钮高度**（按钮高是 `btn_h`）。
-fn header_h(scale: f32) -> f32 {
-    28.0 * scale
+fn btn_w(tokens: ThemeTokens, scale: f32) -> f32 {
+    (non_negative_metric(tokens.control.height) * 2.0 + non_negative_metric(tokens.spacing.xl))
+        * scale
 }
 
-/// Dialog 按钮条**距面板底部**的边距。
-fn footer_gap(scale: f32) -> f32 {
-    16.0 * scale
+fn btn_h(tokens: ThemeTokens, scale: f32) -> f32 {
+    non_negative_metric(tokens.control.height) * scale
 }
 
-/// Dialog 面板**相对父区域的最小留白**（屏幕边不贴边）。
-///
-/// 原式是 `panel_size.w.min(rect.w - 40.0)` —— **是尺寸上限的扣除量**，
-/// 不是 `inset`（不会把面板往内挤，只是不让它超过 `rect.w - 40`）。
-/// 125% DPI 下若不随 scale，面板会相对变大、贴近屏幕边。
-fn dialog_margin(scale: f32) -> f32 {
-    40.0 * scale
+fn header_h(tokens: ThemeTokens, scale: f32) -> f32 {
+    non_negative_metric(tokens.control.height) * scale
 }
 
-/// Dialog 面板**内边距**（`panel.inset(Edges::all(..))`）。
-fn dialog_padding(scale: f32) -> f32 {
-    16.0 * scale
+fn dialog_margin(tokens: ThemeTokens, scale: f32) -> f32 {
+    (non_negative_metric(tokens.spacing.xl) + non_negative_metric(tokens.spacing.lg)) * scale
 }
 
-/// Dialog **底部为按钮条预留的高度**（>0 表示有按钮）。
-///
-/// **与 `btn_h` 的关系（不合并）**：`btn_h` = 按钮自身高度（28）；
-/// 本值 = 预留区（36）= 按钮高 + 上下留白，是**“给正文区让多少空间”的布局量**。
-/// 两者相差 8px 且**语义不同**，若合并会失去“预留区可比按钮高”这一选项，所以**保持独立**。
-fn bar_reserve(scale: f32) -> f32 {
-    36.0 * scale
+fn dialog_padding(tokens: ThemeTokens, scale: f32) -> f32 {
+    non_negative_metric(tokens.spacing.lg) * scale
 }
 
 /// 选中回调类型。
@@ -121,6 +106,16 @@ pub struct Menu {
     on_select: Option<SelectCallback>,
     /// 打开态共享单元：宿主（如 MenuBar）据此在浮层关闭后清理视觉状态。
     open_state: Option<Rc<Cell<bool>>>,
+    /// 当前焦点是否落在菜单上。
+    focused: bool,
+    /// 当前焦点是否来自键盘/程序化来源（`:focus-visible`）。
+    focus_visible: bool,
+    /// `arrange` 计算出的可见行数；`None` 表示测试/手工布局使用全部项目。
+    visible_rows: Option<usize>,
+    /// 当前滚动窗口的首个项目下标。
+    scroll_top: usize,
+    /// 可选的完整 Typography 样式；`None` 保持旧的 `TextStyle` 路径。
+    typography: Option<TypographyStyle>,
 }
 
 impl Menu {
@@ -154,6 +149,11 @@ impl Menu {
             item: FlexItem::default(),
             on_select: None,
             open_state: None,
+            focused: false,
+            focus_visible: false,
+            visible_rows: None,
+            scroll_top: 0,
+            typography: None,
         }
     }
 
@@ -172,7 +172,18 @@ impl Menu {
         self.disabled.resize(self.items.len(), false);
         self.hover = None;
         self.pressed = None;
+        self.scroll_top = 0;
         self.highlighted = self.highlighted.min(self.items.len().saturating_sub(1));
+        self
+    }
+
+    /// 设置完整 Typography 样式（family / weight / style / fallback / language / 行高）。
+    ///
+    /// 菜单项文字走 styled 度量/绘制 hook；面板宽度与 `26px × DPI` 行高保持既有
+    /// 命中几何，文字颜色仍来自主题状态（含禁用态）。与 `TextLabel::typography`
+    /// 采用同一 opt-in 契约。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
         self
     }
 
@@ -192,6 +203,7 @@ impl Menu {
         if self.is_item_disabled(self.highlighted) {
             self.highlighted = self.first_enabled();
         }
+        self.ensure_highlight_visible();
         self
     }
 
@@ -215,6 +227,7 @@ impl Menu {
                 self.highlighted = self.first_enabled();
             }
         }
+        self.ensure_highlight_visible();
         true
     }
 
@@ -227,6 +240,51 @@ impl Menu {
         (0..self.items.len())
             .find(|index| !self.is_item_disabled(*index))
             .unwrap_or(0)
+    }
+
+    fn has_enabled_item(&self) -> bool {
+        self.items
+            .iter()
+            .enumerate()
+            .any(|(index, _)| !self.is_item_disabled(index))
+    }
+
+    fn visible_rows_or_all(&self) -> usize {
+        self.visible_rows
+            .unwrap_or(self.items.len())
+            .min(self.items.len())
+    }
+
+    fn visible_range(&self) -> std::ops::Range<usize> {
+        let rows = self.visible_rows_or_all();
+        if rows == 0 {
+            return 0..0;
+        }
+        let max_top = self.items.len().saturating_sub(rows);
+        let start = self.scroll_top.min(max_top);
+        start..start + rows
+    }
+
+    fn is_item_visible(&self, index: usize) -> bool {
+        self.visible_range().contains(&index)
+    }
+
+    fn ensure_highlight_visible(&mut self) {
+        let Some(rows) = self.visible_rows else {
+            return;
+        };
+        if rows == 0 || self.items.is_empty() {
+            self.scroll_top = 0;
+            return;
+        }
+        let rows = rows.min(self.items.len());
+        let highlight = self.highlighted.min(self.items.len() - 1);
+        if highlight < self.scroll_top {
+            self.scroll_top = highlight;
+        } else if highlight >= self.scroll_top.saturating_add(rows) {
+            self.scroll_top = highlight + 1 - rows;
+        }
+        self.scroll_top = self.scroll_top.min(self.items.len().saturating_sub(rows));
     }
 
     /// 从 `from` 起按 `delta` 环形寻找下一个可用项；全禁用返回 `None`。
@@ -270,7 +328,7 @@ impl Menu {
     /// 对外可见的理由：鼠标点选是菜单的主要交互，
     /// 使用方与测试需要知道"点哪里能命中第 i 项"，不应去猜。
     pub fn item_rect_at(&self, i: usize) -> Option<Rect> {
-        if i >= self.items.len() {
+        if i >= self.items.len() || (self.visible_rows.is_some() && !self.is_item_visible(i)) {
             return None;
         }
         // **这里只能读缓存**：`&self` 公开方法拿不到 `ctx`，也拿不到 `metrics`。
@@ -304,6 +362,8 @@ impl Menu {
     pub fn open(&mut self) {
         self.open = true;
         self.highlighted = self.first_enabled();
+        self.scroll_top = 0;
+        self.ensure_highlight_visible();
         self.hover = None;
         self.pressed = None;
         if let Some(state) = self.open_state.as_ref() {
@@ -350,9 +410,10 @@ impl Menu {
     /// **不存缓存字段** —— 它会引入"何时写、何时读、何时过期"的隐式状态。
     fn item_rect(&self, index: usize, scale: f32) -> Rect {
         let h = item_h(scale);
+        let row = index.saturating_sub(self.scroll_top);
         Rect::new(
             self.panel.x,
-            self.panel.y + pad(scale) + index as f32 * h,
+            self.panel.y + pad(scale) + row as f32 * h,
             self.panel.w,
             h,
         )
@@ -378,11 +439,23 @@ impl Widget for Menu {
     }
 
     fn focusable(&self) -> bool {
-        true
+        self.open && self.has_enabled_item()
+    }
+
+    fn is_disabled(&self) -> bool {
+        // 与 `semantics().disabled` 保持同一口径：关闭态或没有任何可用项时，
+        // 菜单对用户没有可观察动作。树级门控必须与语义状态一致。
+        !self.open || !self.has_enabled_item()
     }
 
     fn flex(&self) -> FlexItem {
         self.item
+    }
+
+    /// opt-in Typography 下的墨迹溢出（脏区外扩用）；未设置时保持默认 `None`。
+    fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        let typography = self.typography.as_ref()?;
+        Some(crate::style::typography_ink_overflow(metrics, typography))
     }
 
     fn measure(
@@ -402,11 +475,16 @@ impl Widget for Menu {
     ) {
         self.rect = rect;
         // 面板尺寸随 DPI 缩放：arrange 自己有 `metrics`，直接用 `m.scale()`。
-        let scale = m.scale();
+        let scale = normalized_scale(m.scale());
         // **唯一写入点**：供 `item_rect_at`（公开 `&self` API）使用。
         self.cached_scale = scale;
         let w = (220.0 * scale).min((rect.w - 16.0 * scale).max(0.0));
-        let h = pad(scale) * 2.0 + self.items.len() as f32 * item_h(scale);
+        let row_h = item_h(scale).max(1.0);
+        let available_rows = (((rect.h - pad(scale) * 2.0).max(0.0)) / row_h).floor() as usize;
+        let rows = available_rows.min(self.items.len());
+        self.visible_rows = Some(rows);
+        self.ensure_highlight_visible();
+        let h = pad(scale) * 2.0 + rows as f32 * row_h;
         // 用统一的弹层摆放：下方放不下向上翻转，右侧放不下向左平移，
         // 且不会超出父区域（命中矩形与绘制矩形都派生自 `panel`，天然同步）。
         let anchor = Rect::new(rect.x + 16.0, rect.y + 16.0, 0.0, 0.0);
@@ -423,6 +501,7 @@ impl Widget for Menu {
 
     fn pointer_capture_lost(&mut self) {
         self.pressed = None;
+        self.hover = None;
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
@@ -430,6 +509,26 @@ impl Widget for Menu {
             return EventResult::Ignored;
         }
         match event {
+            UiEvent::Focus(focused) => {
+                if *focused && !self.focusable() {
+                    ctx.veto_focus();
+                    return EventResult::Handled;
+                }
+                let visible = *focused && ctx.is_focus_visible();
+                let changed = self.focused != *focused || self.focus_visible != visible;
+                self.focused = *focused;
+                self.focus_visible = visible;
+                if *focused {
+                    self.ensure_highlight_visible();
+                } else {
+                    self.pressed = None;
+                }
+                if changed {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
+            }
             // 语义动作：外部工具不需要坐标，直接选第 index 项
             UiEvent::Action { name, args } if name == "select" => {
                 let Some(index) = args.get("index").and_then(|v| v.as_f64()) else {
@@ -453,7 +552,7 @@ impl Widget for Menu {
             UiEvent::MouseMove { pos } => {
                 // 命中与绘制都用 `ctx.scale()`（同一 trait 方法，同一后端实例）。
                 let scale = ctx.scale();
-                let hover = (0..self.items.len()).find(|i| {
+                let hover = self.visible_range().find(|i| {
                     !self.is_item_disabled(*i) && self.item_rect(*i, scale).contains(*pos)
                 });
                 if hover != self.hover {
@@ -464,8 +563,12 @@ impl Widget for Menu {
                 }
             }
             UiEvent::MouseLeave => {
-                self.pressed = None;
-                if self.hover.take().is_some() {
+                let had_press = self.pressed.take().is_some();
+                let had_hover = self.hover.take().is_some();
+                if had_press {
+                    ctx.release_pointer_capture();
+                }
+                if had_hover || had_press {
                     EventResult::Redraw
                 } else {
                     EventResult::Ignored
@@ -474,8 +577,9 @@ impl Widget for Menu {
             UiEvent::MouseDown { pos, button, .. } => {
                 let scale = ctx.scale();
                 if *button == y901_ui::MouseButton::Left {
-                    if let Some(i) =
-                        (0..self.items.len()).find(|i| self.item_rect(*i, scale).contains(*pos))
+                    if let Some(i) = self
+                        .visible_range()
+                        .find(|i| self.item_rect(*i, scale).contains(*pos))
                     {
                         if self.is_item_disabled(i) {
                             // 禁用项吞掉按下，但菜单保持打开（桌面菜单惯例）。
@@ -494,22 +598,23 @@ impl Widget for Menu {
                 ctx.stop_propagation();
                 EventResult::Relayout
             }
-            UiEvent::MouseUp { pos, button, .. } => {
+            UiEvent::MouseUp {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } => {
                 let Some(i) = self.pressed.take() else {
                     return EventResult::Ignored;
                 };
                 ctx.release_pointer_capture();
                 let scale = ctx.scale();
-                if *button == y901_ui::MouseButton::Left
-                    && !self.is_item_disabled(i)
-                    && self.item_rect(i, scale).contains(*pos)
-                {
+                if !self.is_item_disabled(i) && self.item_rect(i, scale).contains(*pos) {
                     self.commit_selection(ctx, i);
                     ctx.stop_propagation();
                     return EventResult::Relayout;
                 }
                 // 拖出目标后松手：取消选择，菜单保持打开。
-                self.hover = (0..self.items.len()).find(|index| {
+                self.hover = self.visible_range().find(|index| {
                     !self.is_item_disabled(*index) && self.item_rect(*index, scale).contains(*pos)
                 });
                 EventResult::Redraw
@@ -533,12 +638,14 @@ impl Widget for Menu {
                         self.highlighted = self
                             .step_enabled(self.highlighted, 1)
                             .unwrap_or(self.highlighted);
+                        self.ensure_highlight_visible();
                         EventResult::Redraw
                     }
                     y901_ui::Key::Up => {
                         self.highlighted = self
                             .step_enabled(self.highlighted, -1)
                             .unwrap_or(self.highlighted);
+                        self.ensure_highlight_visible();
                         EventResult::Redraw
                     }
                     y901_ui::Key::Enter => {
@@ -564,17 +671,29 @@ impl Widget for Menu {
         if !self.open {
             return;
         }
+        let scale = normalized_scale(ctx.scale());
+        let tokens = *ctx.theme().tokens();
+        let radius = non_negative_metric(tokens.radius.md) * scale;
+        let border_width = non_negative_metric(tokens.border.width) * scale;
+        let ring_radius = radius;
         // 半透明遮罩：视觉上把注意力收到菜单上
         ctx.fill_rect(self.rect, y901_ui::Color::rgba(0.0, 0.0, 0.0, 0.25));
 
         let panel_style = ctx.theme().style(Role("panel"), State::Normal);
-        ctx.fill_rect(self.panel, panel_style.bg);
-        ctx.stroke_rect(self.panel, y901_ui::Color::rgba(0.35, 0.38, 0.45, 1.0), 1.0);
+        let border_color = ctx.theme().divider_color();
+        ctx.fill_round_rect(self.panel, panel_style.bg, radius);
+        if border_width > 0.0 {
+            ctx.stroke_round_rect(self.panel, border_color, border_width, radius);
+        }
+        ctx.push_clip(self.panel);
 
         let muted = ctx.theme().muted_text_color();
         let disabled_style = ctx.theme().style(Role::LIST_ITEM, State::Disabled);
-        for (i, label) in self.items.iter().enumerate() {
-            let r = self.item_rect(i, ctx.scale());
+        for i in self.visible_range() {
+            let Some(label) = self.items.get(i) else {
+                continue;
+            };
+            let r = self.item_rect(i, scale);
             let disabled = self.is_item_disabled(i);
             if !disabled
                 && (self.hover == Some(i) || self.pressed == Some(i) || self.highlighted == i)
@@ -591,29 +710,45 @@ impl Widget for Menu {
             } else {
                 ctx.theme().style(Role::LIST_ITEM, State::Normal).fg
             };
-            let style = TextStyle::fg(fg);
-            let line_h = ctx.line_height(&style);
-            ctx.draw_text(
-                Pos::new(
-                    r.x + 10.0 * ctx.scale(),
-                    r.y + ((r.h - line_h) * 0.5).max(0.0),
-                ),
-                label,
-                &style,
-            );
+            let style = match &self.typography {
+                Some(typography) => crate::style::typography_text_style(typography, fg),
+                None => TextStyle::fg(fg),
+            };
+            let line_h = match &self.typography {
+                Some(typography) => ctx.line_height_styled(typography),
+                None => ctx.line_height(&style),
+            };
+            let origin = Pos::new(r.x + 10.0 * scale, r.y + ((r.h - line_h) * 0.5).max(0.0));
+            match &self.typography {
+                Some(typography) => {
+                    ctx.draw_text_styled(origin, label, &style, typography);
+                }
+                None => {
+                    ctx.draw_text(origin, label, &style);
+                }
+            }
+            if !disabled && i == self.highlighted && self.focused && self.focus_visible {
+                crate::style::paint_focus_ring(ctx, r, ring_radius);
+            }
         }
+        ctx.pop_clip();
     }
 
     fn semantics(&self) -> Semantics {
         let mut sem = Semantics::default()
             .exposed(true)
             .label(self.a11y_label.clone())
-            .action_spec_named("select", y901_ui::InputKind::Number, "index")
+            .disabled(!self.open || !self.has_enabled_item())
             .state("open", self.open)
             .state("items", self.items.len() as u32);
+        if self.open && self.has_enabled_item() {
+            sem = sem.action_spec_named("select", y901_ui::InputKind::Number, "index");
+        }
         if let (true, Some(last)) = (self.open, self.items.len().checked_sub(1)) {
             let active = self.highlighted.min(last);
-            sem = sem.active_descendant(format!("{}#item{}", self.id, active));
+            if self.is_item_visible(active) && !self.is_item_disabled(active) {
+                sem = sem.active_descendant(format!("{}#item{}", self.id, active));
+            }
         }
         sem
     }
@@ -622,7 +757,7 @@ impl Widget for Menu {
         if !self.open {
             return Vec::new();
         }
-        (0..self.items.len())
+        self.visible_range()
             .map(|i| {
                 let mut sem = y901_ui::Semantics::default()
                     .exposed(true)
@@ -653,7 +788,8 @@ impl Widget for Menu {
         if !self.open {
             return None;
         }
-        self.virtual_item(target).map(|_| self.id.clone())
+        let index = self.virtual_item(target)?;
+        self.is_item_visible(index).then(|| self.id.clone())
     }
 
     fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
@@ -661,7 +797,7 @@ impl Widget for Menu {
             return None;
         }
         let index = self.virtual_item(target)?;
-        if self.is_item_disabled(index) {
+        if !self.is_item_visible(index) || self.is_item_disabled(index) {
             return None;
         }
         match event {
@@ -685,11 +821,12 @@ impl Drop for Menu {
 impl Menu {
     /// 解析合成菜单项 id（`<id>#item<index>`）。
     fn virtual_item(&self, target: &str) -> Option<usize> {
-        target
+        let index = target
             .strip_prefix(self.id.as_str())?
             .strip_prefix("#item")?
             .parse()
-            .ok()
+            .ok()?;
+        (index < self.items.len()).then_some(index)
     }
 }
 
@@ -726,6 +863,12 @@ pub struct Dialog {
     button_style: Option<crate::style::WidgetStyle>,
     /// 是否画全屏遮罩（`false` 时可作为普通弹窗挂在 popup 层）。
     scrim: bool,
+    /// 是否持有键盘焦点（由 `UiEvent::Focus` 镜像）。
+    focused: bool,
+    /// 焦点环是否可见（`:focus-visible`）。
+    focus_visible: bool,
+    /// 可选的完整 Typography 样式；`None` 保持旧的 `TextStyle` 路径。
+    typography: Option<TypographyStyle>,
 }
 
 impl Dialog {
@@ -753,6 +896,9 @@ impl Dialog {
             panel_style: None,
             button_style: None,
             scrim: true,
+            focused: false,
+            focus_visible: false,
+            typography: None,
         }
     }
 
@@ -769,6 +915,10 @@ impl Dialog {
     /// 返回：无。副作用：无（框架在下一次布局时执行 `enforce_modal_focus`，
     /// 自动把焦点移到第一个可聚焦子节点）。
     pub fn open(&mut self) {
+        if !self.open {
+            self.focused = false;
+            self.focus_visible = false;
+        }
         self.open = true;
         self.hover_button = None;
         self.pressed_button = None;
@@ -844,6 +994,9 @@ impl Dialog {
             return;
         };
         let action = action.clone();
+        if self.pressed_button.take().is_some() {
+            ctx.release_pointer_capture();
+        }
         ctx.emit_app(action, Json::obj());
         ctx.request_close_popup(self.id.clone());
         self.close();
@@ -974,6 +1127,16 @@ impl Dialog {
         self
     }
 
+    /// 设置完整 Typography 样式（family / weight / style / fallback / language / 行高）。
+    ///
+    /// 标题与底部按钮文字走 styled 度量/绘制 hook；标题栏和按钮行在 styled 行高
+    /// 超过主题控件高度时随之增高，不改变未设置时的既有几何。文字颜色仍来自
+    /// 主题状态。与 `TextLabel::typography` 采用同一 opt-in 契约。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
+        self
+    }
+
     /// 关闭全屏遮罩（当它作为 `open_modal_popup` 的内容时，
     /// 遮罩已由浯层层统一绘制，再画一层会叠加变黑）。
     pub fn set_scrim(&mut self, on: bool) -> bool {
@@ -987,11 +1150,15 @@ impl Dialog {
     /// 直接设置开启状态（不重置高亮）；用于由宿主控制弹层生命周期。
     pub fn set_open(&mut self, open: bool) {
         if open && !self.open {
+            self.focused = false;
+            self.focus_visible = false;
             self.reset_active_button();
         }
         if !open {
             self.hover_button = None;
             self.pressed_button = None;
+            self.focused = false;
+            self.focus_visible = false;
         }
         self.open = open;
     }
@@ -1020,6 +1187,8 @@ impl Dialog {
         self.open = false;
         self.hover_button = None;
         self.pressed_button = None;
+        self.focused = false;
+        self.focus_visible = false;
     }
 
     /// 是否已打开（关闭时不绘制、不命中、不进索引）。
@@ -1060,6 +1229,12 @@ impl Widget for Dialog {
         self.item
     }
 
+    /// opt-in Typography 下的墨迹溢出（脏区外扩用）；未设置时保持默认 `None`。
+    fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        let typography = self.typography.as_ref()?;
+        Some(crate::style::typography_ink_overflow(metrics, typography))
+    }
+
     fn children(&self) -> &[Box<dyn Widget>] {
         &self.children
     }
@@ -1090,9 +1265,21 @@ impl Widget for Dialog {
         cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
-        let margin = dialog_margin(m.scale());
-        let w = self.panel_size.w.min(rect.w - margin);
-        let h = self.panel_size.h.min(rect.h - margin);
+        let scale = normalized_scale(m.scale());
+        let tokens = m.theme_tokens();
+        let margin = dialog_margin(tokens, scale);
+        let available_w = if rect.w.is_finite() {
+            (rect.w - margin).max(0.0)
+        } else {
+            0.0
+        };
+        let available_h = if rect.h.is_finite() {
+            (rect.h - margin).max(0.0)
+        } else {
+            0.0
+        };
+        let w = self.panel_size.w.max(0.0).min(available_w);
+        let h = self.panel_size.h.max(0.0).min(available_h);
         self.panel = Rect::new(
             rect.x + (rect.w - w) * 0.5,
             rect.y + (rect.h - h) * 0.5,
@@ -1100,14 +1287,20 @@ impl Widget for Dialog {
             h,
         );
 
-        let inner = self.panel.inset(Edges::all(dialog_padding(m.scale())));
-        // 底部预留按钮条（36px），body 相应缩短
-        let bar_h = if self.buttons.is_empty() {
-            0.0
-        } else {
-            bar_reserve(m.scale())
+        let inner = self.panel.inset(Edges::all(dialog_padding(tokens, scale)));
+        let (button_rects, bar_h) = self.layout_button_rects(inner, tokens, scale, m);
+        let header = match &self.typography {
+            Some(typography) => {
+                let line_h = m.line_height_styled(typography);
+                let line_h = if line_h.is_finite() {
+                    line_h.max(0.0)
+                } else {
+                    0.0
+                };
+                header_h(tokens, scale).max(line_h)
+            }
+            None => header_h(tokens, scale),
         };
-        let header = header_h(m.scale());
         let body = Rect::new(
             inner.x,
             inner.y + header,
@@ -1121,7 +1314,7 @@ impl Widget for Dialog {
         // 现在按顺序排：每个子节点先测高，再给剩余高度，累加间距；
         // 剩余高度不足时给 0（不 panic、不越过 body 底部）。
         {
-            let gap = body_gap(m.scale());
+            let gap = body_gap(tokens, scale);
             let mut y = body.y;
             for child in self.children.iter_mut() {
                 let remaining = (body.bottom() - y).max(0.0);
@@ -1133,22 +1326,7 @@ impl Widget for Dialog {
             }
         }
 
-        // 按钮条：右对齐排布，等宽 88px，间距 8px
-        self.button_rects.clear();
-        if !self.buttons.is_empty() {
-            let scale = m.scale();
-            let bw = btn_w(scale);
-            let bh = btn_h(scale);
-            let gap = btn_gap(scale);
-            let n = self.buttons.len() as f32;
-            let total = n * bw + (n - 1.0) * gap;
-            let mut x = inner.x + (inner.w - total).max(0.0);
-            let y = self.panel.bottom() - footer_gap(scale) - bh;
-            for _ in 0..self.buttons.len() {
-                self.button_rects.push(Rect::new(x, y, bw, bh));
-                x += bw + gap;
-            }
-        }
+        self.button_rects = button_rects;
     }
 
     fn rect(&self) -> Rect {
@@ -1161,12 +1339,34 @@ impl Widget for Dialog {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        if matches!(event, UiEvent::Focus(false)) {
+            let changed = self.focused || self.focus_visible || self.pressed_button.is_some();
+            self.focused = false;
+            self.focus_visible = false;
+            if self.pressed_button.take().is_some() {
+                ctx.release_pointer_capture();
+            }
+            return if changed {
+                EventResult::Redraw
+            } else {
+                EventResult::Ignored
+            };
+        }
         if !self.open {
+            if matches!(event, UiEvent::Focus(true)) {
+                self.focused = false;
+                self.focus_visible = false;
+                ctx.veto_focus();
+                return EventResult::Handled;
+            }
             return EventResult::Ignored;
         }
         match event {
             // 语义动作：外部工具直接关闭对话框
             UiEvent::Action { name, .. } if name == "close" => {
+                if self.pressed_button.take().is_some() {
+                    ctx.release_pointer_capture();
+                }
                 ctx.request_close_popup(self.id.clone());
                 self.close();
                 // is_open 变化必须触发重建：索引/脏区都基于"打开时"的快照，
@@ -1175,14 +1375,21 @@ impl Widget for Dialog {
             }
             // 语义动作：外部工具按索引激活按钮
             UiEvent::Action { name, args } if name == "select" => {
-                let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
-                if index < 0.0 || index as usize >= self.buttons.len() {
+                let Some(index) = args.get("index").and_then(Json::as_f64) else {
+                    return EventResult::Ignored;
+                };
+                if !index.is_finite()
+                    || index.fract() != 0.0
+                    || index < 0.0
+                    || index >= self.buttons.len() as f64
+                {
                     return EventResult::Ignored;
                 }
-                if self.is_button_disabled(index as usize) {
+                let index = index as usize;
+                if self.is_button_disabled(index) {
                     return EventResult::Ignored;
                 }
-                self.activate_button(ctx, index as usize);
+                self.activate_button(ctx, index);
                 EventResult::Relayout
             }
             // 按钮命中优先于"吞掉外部点击"
@@ -1197,6 +1404,8 @@ impl Widget for Dialog {
                         return EventResult::Handled;
                     }
                     if *button == y901_ui::MouseButton::Left {
+                        ctx.request_focus(self.id.clone());
+                        self.focus_visible = false;
                         self.active_button = Some(index);
                         self.pressed_button = Some(index);
                         self.hover_button = Some(index);
@@ -1212,7 +1421,11 @@ impl Widget for Dialog {
                 ctx.stop_propagation();
                 EventResult::Handled
             }
-            UiEvent::MouseUp { pos, button, .. } => {
+            UiEvent::MouseUp {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } => {
                 if ctx.phase == y901_ui::EventPhase::Capture {
                     return EventResult::Ignored;
                 }
@@ -1220,8 +1433,7 @@ impl Widget for Dialog {
                     return EventResult::Ignored;
                 };
                 ctx.release_pointer_capture();
-                if *button == y901_ui::MouseButton::Left
-                    && !self.is_button_disabled(index)
+                if !self.is_button_disabled(index)
                     && self
                         .button_rects
                         .get(index)
@@ -1257,7 +1469,12 @@ impl Widget for Dialog {
                 EventResult::Handled
             }
             UiEvent::MouseLeave => {
-                if self.hover_button.take().is_some() {
+                let had_hover = self.hover_button.take().is_some();
+                let had_press = self.pressed_button.take().is_some();
+                if had_press {
+                    ctx.release_pointer_capture();
+                }
+                if had_hover || had_press {
                     EventResult::Redraw
                 } else {
                     EventResult::Ignored
@@ -1273,6 +1490,9 @@ impl Widget for Dialog {
             }
             UiEvent::Key { key, .. } | UiEvent::KeyRepeat { key, .. } => match key {
                 y901_ui::Key::Escape => {
+                    if self.pressed_button.take().is_some() {
+                        ctx.release_pointer_capture();
+                    }
                     ctx.request_close_popup(self.id.clone());
                     self.close();
                     EventResult::Relayout
@@ -1307,6 +1527,16 @@ impl Widget for Dialog {
                 }
                 _ => EventResult::Ignored,
             },
+            UiEvent::Focus(focused) => {
+                let visible = *focused && ctx.is_focus_visible();
+                if self.focused == *focused && self.focus_visible == visible {
+                    EventResult::Ignored
+                } else {
+                    self.focused = *focused;
+                    self.focus_visible = visible;
+                    EventResult::Redraw
+                }
+            }
             _ => EventResult::Ignored,
         }
     }
@@ -1315,27 +1545,70 @@ impl Widget for Dialog {
         if !self.open {
             return;
         }
+        let tokens = *ctx.theme().tokens();
+        let scale = normalized_scale(ctx.scale());
         if self.scrim {
             ctx.fill_rect(self.rect, y901_ui::Color::rgba(0.0, 0.0, 0.0, 0.55));
         }
         let panel_style = ctx.theme().style(Role("panel"), State::Normal);
+        let panel_radius = non_negative_metric(tokens.radius.lg) * scale;
         match self.panel_style {
-            Some(style) if style.has_bg() => {
-                style.paint_bg(ctx, self.panel);
+            Some(style) => {
+                if style.has_bg() {
+                    style.paint_bg(ctx, self.panel);
+                } else if style.radius.max(0.0) > 0.0 {
+                    ctx.fill_round_rect(self.panel, panel_style.bg, style.radius.max(0.0));
+                } else {
+                    ctx.fill_rect(self.panel, panel_style.bg);
+                }
                 style.paint_border(ctx, self.panel);
             }
-            _ => {
-                ctx.fill_rect(self.panel, panel_style.bg);
-                ctx.stroke_rect(self.panel, y901_ui::Color::rgba(0.40, 0.44, 0.52, 1.0), 1.0);
+            None => {
+                ctx.fill_round_rect(self.panel, panel_style.bg, panel_radius);
+                let border = if panel_style.border.a > 0.0 {
+                    panel_style.border
+                } else {
+                    ctx.theme().divider_color()
+                };
+                let border_width = non_negative_metric(tokens.border.width) * scale;
+                if border_width > 0.0 {
+                    ctx.stroke_round_rect(self.panel, border, border_width, panel_radius);
+                }
             }
         }
-        let scale = ctx.scale();
-        let title_style = TextStyle::fg(panel_style.fg);
-        ctx.draw_text(
-            Pos::new(self.panel.x + 16.0 * scale, self.panel.y + 10.0 * scale),
-            &self.title,
-            &title_style,
+        let padding = dialog_padding(tokens, scale);
+        let title_style = match &self.typography {
+            Some(typography) => crate::style::typography_text_style(typography, panel_style.fg),
+            None => TextStyle::fg(panel_style.fg),
+        };
+        let line_h = match &self.typography {
+            Some(typography) => ctx.line_height_styled(typography),
+            None => ctx.line_height(&title_style),
+        };
+        let header = match &self.typography {
+            Some(_) => header_h(tokens, scale).max(line_h),
+            None => header_h(tokens, scale),
+        };
+        let title_clip = Rect::new(
+            self.panel.x + padding,
+            self.panel.y + padding,
+            (self.panel.w - padding * 2.0).max(0.0),
+            header.max(line_h),
         );
+        ctx.push_clip(title_clip);
+        let title_origin = Pos::new(
+            title_clip.x,
+            title_clip.y + ((header - line_h) * 0.5).max(0.0),
+        );
+        match &self.typography {
+            Some(typography) => {
+                ctx.draw_text_styled(title_origin, &self.title, &title_style, typography);
+            }
+            None => {
+                ctx.draw_text(title_origin, &self.title, &title_style);
+            }
+        }
+        ctx.pop_clip();
 
         // 底部按钮条：颜色全部来自主题
         for (i, (label, _)) in self.buttons.iter().enumerate() {
@@ -1358,27 +1631,69 @@ impl Widget for Dialog {
                 State::Normal
             };
             let style = ctx.theme().style(Role::BUTTON, state);
+            let radius = self
+                .button_style
+                .map(|style| style.radius.max(0.0))
+                .unwrap_or_else(|| non_negative_metric(tokens.radius.md) * scale);
+            if disabled {
+                ctx.push_opacity(tokens.disabled_alpha());
+            }
             if let Some(button_style) = self.button_style {
                 if button_style.has_bg() {
                     button_style.paint_bg(ctx, *r);
-                    button_style.paint_border(ctx, *r);
+                } else if radius > 0.0 {
+                    ctx.fill_round_rect(*r, style.bg, radius);
                 } else {
                     ctx.fill_rect(*r, style.bg);
                 }
+                button_style.paint_border(ctx, *r);
+            } else if radius > 0.0 {
+                ctx.fill_round_rect(*r, style.bg, radius);
             } else {
                 ctx.fill_rect(*r, style.bg);
             }
-            if active {
-                ctx.stroke_rect(*r, style.fg, 2.0);
+            if self.button_style.is_none()
+                && style.border.a > 0.0
+                && non_negative_metric(tokens.border.width) > 0.0
+            {
+                ctx.stroke_round_rect(
+                    *r,
+                    style.border,
+                    non_negative_metric(tokens.border.width) * scale,
+                    radius,
+                );
             }
-            let text_style = TextStyle::fg(style.fg);
-            let w = ctx.measure_text(label, &text_style).w;
-            let line_h = ctx.line_height(&text_style);
-            ctx.draw_text(
-                Pos::new(r.x + (r.w - w) * 0.5, r.y + ((r.h - line_h) * 0.5).max(0.0)),
-                label,
-                &text_style,
-            );
+            if active && self.focused && self.focus_visible {
+                crate::style::paint_focus_ring(ctx, *r, radius);
+            }
+            let (text_style, w, line_h) = match &self.typography {
+                Some(typography) => {
+                    let text_style = crate::style::typography_text_style(typography, style.fg);
+                    let w = ctx.measure_text_styled(label, typography).w;
+                    let line_h = ctx.line_height_styled(typography);
+                    (text_style, w, line_h)
+                }
+                None => {
+                    let text_style = TextStyle::fg(style.fg);
+                    let w = ctx.measure_text(label, &text_style).w;
+                    let line_h = ctx.line_height(&text_style);
+                    (text_style, w, line_h)
+                }
+            };
+            let origin = Pos::new(r.x + (r.w - w) * 0.5, r.y + ((r.h - line_h) * 0.5).max(0.0));
+            ctx.push_clip(*r);
+            match &self.typography {
+                Some(typography) => {
+                    ctx.draw_text_styled(origin, label, &text_style, typography);
+                }
+                None => {
+                    ctx.draw_text(origin, label, &text_style);
+                }
+            }
+            ctx.pop_clip();
+            if disabled {
+                ctx.pop_opacity();
+            }
         }
     }
 
@@ -1386,19 +1701,27 @@ impl Widget for Dialog {
         let mut sem = Semantics::default()
             .exposed(true)
             .label(self.title.clone())
-            .action("close")
             .state("open", self.open)
             .modal(self.open)
             .prop("buttons", self.buttons.len().to_string());
-        if let Some(index) = self.active_button {
-            sem = sem
-                .active_descendant(format!("{}#button{index}", self.id))
-                .action_spec_named("select", y901_ui::InputKind::Number, "index");
+        if self.open {
+            sem = sem.action("close");
+            if let Some(index) = self
+                .active_button
+                .filter(|index| !self.is_button_disabled(*index))
+            {
+                sem = sem
+                    .active_descendant(format!("{}#button{index}", self.id))
+                    .action_spec_named("select", y901_ui::InputKind::Number, "index");
+            }
         }
         sem
     }
 
     fn a11y_virtual_children(&self) -> Vec<y901_ui::NodeInfo> {
+        if !self.open {
+            return Vec::new();
+        }
         self.buttons
             .iter()
             .enumerate()
@@ -1429,12 +1752,20 @@ impl Widget for Dialog {
     }
 
     fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
-        self.virtual_button(target).map(|_| self.id.clone())
+        if !self.open {
+            return None;
+        }
+        self.virtual_button(target)
+            .filter(|index| *index < self.buttons.len())
+            .map(|_| self.id.clone())
     }
 
     fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
+        if !self.open {
+            return None;
+        }
         let index = self.virtual_button(target)?;
-        if self.is_button_disabled(index) {
+        if index >= self.buttons.len() || self.is_button_disabled(index) {
             return None;
         }
         match event {
@@ -1448,6 +1779,101 @@ impl Widget for Dialog {
 }
 
 impl Dialog {
+    fn layout_button_rects(
+        &self,
+        inner: Rect,
+        tokens: ThemeTokens,
+        scale: f32,
+        metrics: &dyn TextMetrics,
+    ) -> (Vec<Rect>, f32) {
+        if self.buttons.is_empty() {
+            return (Vec::new(), 0.0);
+        }
+        let available = if inner.w.is_finite() {
+            inner.w.max(0.0)
+        } else {
+            0.0
+        };
+        let styled_line_h = match &self.typography {
+            Some(typography) => {
+                let line_h = metrics.line_height_styled(typography);
+                if line_h.is_finite() {
+                    line_h.max(0.0)
+                } else {
+                    0.0
+                }
+            }
+            None => 0.0,
+        };
+        let legacy_text_style = TextStyle::default();
+        let max_label_width = self
+            .buttons
+            .iter()
+            .map(|(label, _)| match &self.typography {
+                Some(typography) => metrics.measure_text_styled(label, typography).w,
+                None => metrics.measure_text(label, &legacy_text_style).w,
+            })
+            .filter(|width| width.is_finite())
+            .fold(0.0f32, f32::max);
+        let min_width =
+            max_label_width + 2.0 * non_negative_metric(tokens.control.padding_x) * scale;
+        let natural_width = btn_w(tokens, scale).max(min_width);
+        let gap = btn_gap(tokens, scale);
+        let count = self.buttons.len();
+        let mut chosen = None;
+        for row_count in 1..=count {
+            let per_row = count.div_ceil(row_count);
+            let candidate = (available - (per_row - 1) as f32 * gap) / per_row as f32;
+            if candidate >= min_width && candidate >= 0.0 {
+                chosen = Some(natural_width.min(candidate));
+                break;
+            }
+        }
+        let width = chosen.unwrap_or_else(|| natural_width.min(available));
+        let mut rows: Vec<(Vec<usize>, f32)> = Vec::new();
+        for index in 0..count {
+            let fits_current = rows
+                .last()
+                .is_some_and(|(_, row_width)| *row_width + gap + width <= available + 0.001);
+            if fits_current {
+                let (indices, row_width) = rows.last_mut().expect("row exists");
+                indices.push(index);
+                *row_width += gap + width;
+            } else {
+                rows.push((vec![index], width));
+            }
+        }
+
+        let row_count = rows.len();
+        let header = header_h(tokens, scale).max(styled_line_h);
+        let max_bar_height = (inner.h - header).max(0.0);
+        let styled_min_height = if self.typography.is_some() {
+            styled_line_h + 2.0 * non_negative_metric(tokens.control.padding_y) * scale
+        } else {
+            0.0
+        };
+        let mut row_height = btn_h(tokens, scale).max(styled_min_height);
+        let mut row_gap = gap;
+        let desired_height = row_count as f32 * (row_height + row_gap);
+        if desired_height > max_bar_height && desired_height > 0.0 {
+            let factor = max_bar_height / desired_height;
+            row_height *= factor;
+            row_gap *= factor;
+        }
+        let row_pitch = row_height + row_gap;
+        let reserve = row_count as f32 * row_pitch;
+        let mut rects = vec![Rect::ZERO; count];
+        for (row_index, (indices, row_width)) in rows.iter().enumerate() {
+            let mut x = inner.right() - *row_width;
+            let y = inner.bottom() - row_height - (row_count - 1 - row_index) as f32 * row_pitch;
+            for index in indices {
+                rects[*index] = Rect::new(x, y, width, row_height);
+                x += width + gap;
+            }
+        }
+        (rects, reserve)
+    }
+
     /// 解析合成按钮 id（`<id>#button<index>`）。
     fn virtual_button(&self, target: &str) -> Option<usize> {
         target
@@ -1467,8 +1893,8 @@ pub fn menu_command(menu: &str, open: bool) -> Command {
 mod tests {
     use super::*;
     use y901_ui::layout::LayoutCache;
-    use y901_ui::Modifiers;
-    use y901_ui::PointerCapture;
+    use y901_ui::theme::{BorderTokens, ControlMetrics, FocusRing, RadiusTokens, SpacingTokens};
+    use y901_ui::{Color, Modifiers, PointerCapture, Theme};
 
     struct Metrics(f32);
 
@@ -1483,6 +1909,210 @@ mod tests {
 
         fn scale(&self) -> f32 {
             self.0
+        }
+    }
+
+    struct ThemedMetrics {
+        scale: f32,
+        tokens: ThemeTokens,
+    }
+
+    impl TextMetrics for ThemedMetrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 7.0, 14.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            14.0
+        }
+
+        fn scale(&self) -> f32 {
+            self.scale
+        }
+
+        fn theme_tokens(&self) -> ThemeTokens {
+            self.tokens
+        }
+    }
+
+    struct Probe {
+        id: &'static str,
+        rect: Rc<Cell<Rect>>,
+    }
+
+    impl Probe {
+        fn new(id: &'static str) -> (Self, Rc<Cell<Rect>>) {
+            let rect = Rc::new(Cell::new(Rect::ZERO));
+            (
+                Self {
+                    id,
+                    rect: Rc::clone(&rect),
+                },
+                rect,
+            )
+        }
+    }
+
+    impl Widget for Probe {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            Size::new(
+                if constraints.max.w.is_finite() {
+                    constraints.max.w.max(0.0)
+                } else {
+                    0.0
+                },
+                if constraints.max.h.is_finite() {
+                    constraints.max.h.max(0.0)
+                } else {
+                    0.0
+                },
+            )
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect.set(rect);
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect.get()
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    type GradientRecord = (Rect, Color, Color, (f32, f32), f32);
+
+    struct PaintRecorder {
+        theme: Theme,
+        fills: Vec<(Rect, Color)>,
+        round_fills: Vec<(Rect, Color, f32)>,
+        gradients: Vec<GradientRecord>,
+        strokes: Vec<(Rect, Color, f32, f32)>,
+        texts: Vec<(String, Pos, Color)>,
+        opacity_pushes: Vec<f32>,
+    }
+
+    impl PaintRecorder {
+        fn new(theme: Theme) -> Self {
+            Self {
+                theme,
+                fills: Vec::new(),
+                round_fills: Vec::new(),
+                gradients: Vec::new(),
+                strokes: Vec::new(),
+                texts: Vec::new(),
+                opacity_pushes: Vec::new(),
+            }
+        }
+    }
+
+    impl TextMetrics for PaintRecorder {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 7.0, 14.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            14.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    impl RenderCtx for PaintRecorder {
+        fn size(&self) -> Size {
+            Size::new(800.0, 600.0)
+        }
+
+        fn fill_rect(&mut self, rect: Rect, color: Color) {
+            self.fills.push((rect, color));
+        }
+
+        fn fill_round_rect(&mut self, rect: Rect, color: Color, radius: f32) {
+            self.round_fills.push((rect, color, radius));
+        }
+
+        fn fill_gradient_round_rect(
+            &mut self,
+            rect: Rect,
+            from: Color,
+            to: Color,
+            dir: (f32, f32),
+            radius: f32,
+        ) {
+            self.gradients.push((rect, from, to, dir, radius));
+        }
+
+        fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
+            self.strokes.push((rect, color, width, 0.0));
+        }
+
+        fn stroke_round_rect(&mut self, rect: Rect, color: Color, width: f32, radius: f32) {
+            self.strokes.push((rect, color, width, radius));
+        }
+
+        fn draw_text(&mut self, origin: Pos, text: &str, style: &TextStyle) -> f32 {
+            self.texts.push((text.to_string(), origin, style.fg));
+            text.chars().count() as f32 * 7.0
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+
+        fn push_opacity(&mut self, opacity: f32) {
+            self.opacity_pushes.push(opacity);
+        }
+
+        fn pop_opacity(&mut self) {}
+
+        fn theme(&self) -> &Theme {
+            &self.theme
+        }
+    }
+
+    fn custom_tokens() -> ThemeTokens {
+        ThemeTokens {
+            spacing: SpacingTokens {
+                xs: 5.0,
+                sm: 10.0,
+                md: 14.0,
+                lg: 20.0,
+                xl: 30.0,
+            },
+            radius: RadiusTokens {
+                sm: 3.0,
+                md: 7.0,
+                lg: 12.0,
+            },
+            border: BorderTokens {
+                width: 3.0,
+                emphasis: 5.0,
+            },
+            control: ControlMetrics {
+                height: 40.0,
+                padding_x: 14.0,
+                padding_y: 8.0,
+                gap: 10.0,
+                icon_size: 18.0,
+            },
+            focus_ring: FocusRing {
+                width: 4.0,
+                offset: 2.0,
+                color: Color::rgba(1.0, 0.2, 0.8, 1.0),
+            },
+            disabled_opacity: 0.35,
+            ..ThemeTokens::DEFAULT
         }
     }
 
@@ -1561,6 +2191,43 @@ mod tests {
             ctx.commands.is_empty(),
             "非左键只能关闭菜单，不得执行菜单项命令"
         );
+    }
+
+    #[test]
+    fn menu_non_left_release_does_not_cancel_left_press() {
+        let selected = Rc::new(Cell::new(None));
+        let observed = Rc::clone(&selected);
+        let mut menu = event_menu().on_select(move |index, _label| observed.set(Some(index)));
+        let item = menu.item_rect(1, 1.0);
+        let pos = center(item);
+
+        let mut down_ctx = EventCtx::new(None, Size::new(220.0, 100.0));
+        assert_eq!(
+            menu.event(&mut down_ctx, &mouse_down(pos, y901_ui::MouseButton::Left)),
+            EventResult::Redraw
+        );
+        assert_eq!(menu.pressed, Some(1));
+
+        let mut right_ctx = EventCtx::new(None, Size::new(220.0, 100.0));
+        assert_eq!(
+            menu.event(&mut right_ctx, &mouse_up(pos, y901_ui::MouseButton::Right)),
+            EventResult::Ignored
+        );
+        assert_eq!(menu.pressed, Some(1), "非左键抬起不得取消左键按压");
+        assert!(menu.is_open(), "非左键抬起不得关闭已按下的菜单");
+        assert_eq!(selected.get(), None, "非左键抬起不得提交菜单项");
+        assert!(right_ctx.commands.is_empty());
+        assert!(right_ctx.pointer_capture.is_none());
+
+        let mut up_ctx = EventCtx::new(None, Size::new(220.0, 100.0));
+        assert_eq!(
+            menu.event(&mut up_ctx, &mouse_up(pos, y901_ui::MouseButton::Left)),
+            EventResult::Relayout
+        );
+        assert_eq!(menu.pressed, None);
+        assert!(!menu.is_open());
+        assert_eq!(selected.get(), Some(1));
+        assert_eq!(up_ctx.pointer_capture, Some(PointerCapture::Release));
     }
 
     #[test]
@@ -1972,12 +2639,715 @@ mod tests {
         let dialog = arranged_dialog(1.5);
         assert_eq!(dialog.button_rects.len(), 2);
         assert!((dialog.button_rects[0].w - 132.0).abs() < 0.01);
-        assert!((dialog.button_rects[0].h - 42.0).abs() < 0.01);
+        assert!((dialog.button_rects[0].h - 48.0).abs() < 0.01);
         assert!(
             (dialog.button_rects[1].x - (dialog.button_rects[0].x + 132.0 + 12.0)).abs() < 0.01
         );
         let inner_right = dialog.panel.right() - 24.0;
         let last = dialog.button_rects[1];
         assert!((last.right() - inner_right).abs() < 0.01);
+    }
+
+    #[test]
+    fn dialog_layout_consumes_theme_tokens() {
+        let tokens = custom_tokens();
+        let metrics = ThemedMetrics { scale: 1.0, tokens };
+        let mut dialog =
+            Dialog::new("dialog", "Confirm").buttons(vec![("Cancel", "cancel"), ("OK", "ok")]);
+        let mut cache = LayoutCache::new();
+        dialog.arrange(Rect::new(0.0, 0.0, 800.0, 600.0), &metrics, &mut cache);
+        dialog.open();
+
+        let inner = dialog.panel.inset(Edges::all(tokens.spacing.lg));
+        let rects = &dialog.button_rects;
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0].w, 110.0, "按钮宽度必须来自控件与间距令牌");
+        assert_eq!(rects[0].h, tokens.control.height);
+        assert_eq!(rects[1].x, rects[0].right() + tokens.control.gap);
+        assert_eq!(rects[1].right(), inner.right());
+        assert_eq!(rects[0].bottom(), rects[1].bottom());
+    }
+
+    #[test]
+    fn dialog_narrow_panel_wraps_buttons_and_preserves_body() {
+        let (probe, probe_rect) = Probe::new("probe");
+        let mut dialog = Dialog::new("dialog", "Confirm")
+            .buttons(vec![
+                ("One", "one"),
+                ("Two", "two"),
+                ("Three", "three"),
+                ("Four", "four"),
+            ])
+            .push(Box::new(probe));
+        dialog.set_size(200.0, 220.0);
+        let mut cache = LayoutCache::new();
+        dialog.arrange(Rect::new(0.0, 0.0, 800.0, 600.0), &Metrics(1.0), &mut cache);
+        dialog.open();
+
+        let tokens = ThemeTokens::DEFAULT;
+        let inner = dialog.panel.inset(Edges::all(tokens.spacing.lg));
+        let rects = &dialog.button_rects;
+        assert_eq!(dialog.panel.w, 200.0);
+        assert_eq!(rects.len(), 4);
+        assert_eq!(rects[0].w, 80.0, "窄面板应缩窄按钮避免溢出");
+        assert_eq!(rects[0].h, 32.0);
+        assert_eq!(rects[0].y, rects[1].y);
+        assert_eq!(rects[2].y, rects[3].y);
+        assert_eq!(rects[2].y, rects[1].bottom() + tokens.control.gap);
+        for rect in rects {
+            assert!(rect.x >= inner.x - 0.01);
+            assert!(rect.right() <= inner.right() + 0.01);
+            assert!(rect.y >= inner.y);
+            assert!(rect.bottom() <= inner.bottom() + 0.01);
+        }
+        assert_eq!(rects.last().expect("last button").bottom(), inner.bottom());
+
+        let body = probe_rect.get();
+        assert!(body.h > 0.0, "按钮换行后正文仍应保留可用高度");
+        assert_eq!(body.right(), inner.right());
+        assert_eq!(
+            body.bottom() + tokens.control.gap,
+            rects[0].y,
+            "正文与最上方按钮行之间必须保留一致间距"
+        );
+    }
+
+    #[test]
+    fn dialog_tiny_viewport_keeps_geometry_finite_and_non_negative() {
+        let mut dialog =
+            Dialog::new("dialog", "Confirm").buttons(vec![("Cancel", "cancel"), ("OK", "ok")]);
+        let mut cache = LayoutCache::new();
+        dialog.arrange(Rect::new(0.0, 0.0, 10.0, 10.0), &Metrics(1.0), &mut cache);
+        dialog.open();
+        assert!(dialog.panel.w >= 0.0 && dialog.panel.h >= 0.0);
+        assert!(dialog.panel.x.is_finite() && dialog.panel.y.is_finite());
+        for rect in &dialog.button_rects {
+            assert!(rect.x.is_finite() && rect.y.is_finite());
+            assert!(rect.w.is_finite() && rect.w >= 0.0);
+            assert!(rect.h.is_finite() && rect.h >= 0.0);
+        }
+    }
+
+    #[test]
+    fn dialog_select_action_requires_finite_integer_indices() {
+        for value in [
+            Json::Num(f64::NAN),
+            Json::Num(f64::INFINITY),
+            Json::Num(-1.0),
+            Json::Num(0.5),
+            Json::Num(2.0),
+            Json::Str("1".to_string()),
+        ] {
+            let mut dialog = arranged_dialog(1.0);
+            let mut ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+            assert_eq!(
+                dialog.event(
+                    &mut ctx,
+                    &UiEvent::Action {
+                        name: "select".to_string(),
+                        args: Json::obj().set("index", value),
+                    }
+                ),
+                EventResult::Ignored
+            );
+            assert!(dialog.is_open());
+            assert!(ctx.commands.is_empty());
+            assert!(ctx.pointer_capture.is_none());
+        }
+    }
+
+    #[test]
+    fn dialog_render_consumes_tokens_and_only_shows_focus_visible_ring() {
+        let tokens = custom_tokens();
+        let theme = Theme::DARK.with_tokens(tokens);
+        let mut dialog = arranged_dialog(1.0);
+        let active = dialog.button_rects[dialog.active_button.expect("active button")];
+
+        let mut rec = PaintRecorder::new(theme);
+        dialog.render(&mut rec);
+        let panel_bg = theme.style(Role("panel"), State::Normal).bg;
+        assert!(rec
+            .round_fills
+            .iter()
+            .any(|(rect, color, radius)| *rect == dialog.panel
+                && *color == panel_bg
+                && *radius == tokens.radius.lg));
+        assert!(rec.strokes.iter().any(|(rect, color, width, radius)| {
+            *rect == dialog.panel
+                && *color == theme.divider_color()
+                && *width == tokens.border.width
+                && *radius == tokens.radius.lg
+        }));
+        let active_bg = theme.style(Role::BUTTON, State::Focused).bg;
+        assert!(rec
+            .round_fills
+            .iter()
+            .any(|(rect, color, radius)| *rect == active
+                && *color == active_bg
+                && *radius == tokens.radius.md));
+        assert!(!rec
+            .strokes
+            .iter()
+            .any(|(_, color, _, _)| *color == tokens.focus_ring.color));
+
+        let mut pointer = EventCtx::new(None, Size::new(800.0, 600.0));
+        pointer.focus_visible = false;
+        assert_eq!(
+            dialog.event(&mut pointer, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert!(dialog.focused && !dialog.focus_visible);
+        let mut rec = PaintRecorder::new(theme);
+        dialog.render(&mut rec);
+        assert!(
+            !rec.strokes
+                .iter()
+                .any(|(_, color, _, _)| *color == tokens.focus_ring.color),
+            "指针聚焦不得画焦点环"
+        );
+
+        let mut blur = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dialog.event(&mut blur, &UiEvent::Focus(false)),
+            EventResult::Redraw
+        );
+        let mut keyboard = EventCtx::new(None, Size::new(800.0, 600.0));
+        keyboard.focus_visible = true;
+        assert_eq!(
+            dialog.event(&mut keyboard, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        let mut rec = PaintRecorder::new(theme);
+        dialog.render(&mut rec);
+        let ring = tokens.focus_ring;
+        let expected_ring_rect = Rect::new(
+            active.x + ring.offset,
+            active.y + ring.offset,
+            active.w - ring.offset * 2.0,
+            active.h - ring.offset * 2.0,
+        );
+        assert!(rec.strokes.iter().any(|(rect, color, width, radius)| {
+            *rect == expected_ring_rect
+                && *color == ring.color
+                && *width == ring.width
+                && *radius == (tokens.radius.md - ring.offset).max(0.0)
+        }));
+
+        assert!(dialog.set_button_disabled(0, true));
+        let mut rec = PaintRecorder::new(theme);
+        dialog.render(&mut rec);
+        assert!(rec.opacity_pushes.contains(&tokens.disabled_alpha()));
+    }
+
+    #[test]
+    fn dialog_style_rounds_and_borders_panel_and_buttons() {
+        let from = Color::rgba(0.1, 0.2, 0.3, 1.0);
+        let to = Color::rgba(0.4, 0.5, 0.6, 1.0);
+        let mut dialog = Dialog::new("dialog", "Confirm")
+            .buttons(vec![("OK", "ok")])
+            .button_style(
+                crate::style::WidgetStyle::default()
+                    .radius(6.0)
+                    .border(Color::rgba(1.0, 0.8, 0.1, 1.0), 3.0),
+            );
+        dialog.set_panel_style(Some(
+            crate::style::WidgetStyle::default()
+                .gradient(from, to, (1.0, 0.0))
+                .radius(9.0)
+                .border(Color::WHITE, 2.0),
+        ));
+        let mut cache = LayoutCache::new();
+        dialog.arrange(Rect::new(0.0, 0.0, 800.0, 600.0), &Metrics(1.0), &mut cache);
+        dialog.open();
+        let button = dialog.button_rects[0];
+        let theme = Theme::DARK;
+        let mut rec = PaintRecorder::new(theme);
+        dialog.render(&mut rec);
+
+        assert!(rec
+            .gradients
+            .iter()
+            .any(|(rect, actual_from, actual_to, dir, radius)| {
+                *rect == dialog.panel
+                    && *actual_from == from
+                    && *actual_to == to
+                    && *dir == (1.0, 0.0)
+                    && *radius == 9.0
+            }));
+        assert!(rec
+            .strokes
+            .contains(&(dialog.panel, Color::WHITE, 2.0, 9.0)));
+        let button_bg = theme.style(Role::BUTTON, State::Focused).bg;
+        assert!(rec
+            .round_fills
+            .iter()
+            .any(|(rect, color, radius)| *rect == button && *color == button_bg && *radius == 6.0));
+        assert!(rec
+            .strokes
+            .contains(&(button, Color::rgba(1.0, 0.8, 0.1, 1.0), 3.0, 6.0)));
+    }
+
+    #[test]
+    fn dialog_focus_and_pointer_capture_lifecycle_is_closed() {
+        let mut closed = Dialog::new("dialog", "Confirm").buttons(vec![("OK", "ok")]);
+        let mut closed_ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            closed.event(&mut closed_ctx, &UiEvent::Focus(true)),
+            EventResult::Handled
+        );
+        assert!(closed_ctx.focus_vetoed);
+        assert!(closed.semantics().actions.is_empty());
+        assert!(closed.a11y_virtual_children().is_empty());
+        assert!(closed.a11y_virtual_parent("dialog#button0").is_none());
+        assert!(closed
+            .a11y_virtual_event(
+                "dialog#button0",
+                &UiEvent::Action {
+                    name: "click".to_string(),
+                    args: Json::Null,
+                }
+            )
+            .is_none());
+
+        let mut dialog = arranged_dialog(1.0);
+        let pos = center(dialog.button_rects[0]);
+        let mut down = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dialog.event(&mut down, &mouse_down(pos, y901_ui::MouseButton::Left)),
+            EventResult::Redraw
+        );
+        assert_eq!(down.focus_request.as_deref(), Some("dialog"));
+        assert_eq!(
+            down.pointer_capture,
+            Some(PointerCapture::Capture("dialog".to_string()))
+        );
+        assert_eq!(dialog.pressed_button, Some(0));
+
+        let mut leave = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dialog.event(&mut leave, &UiEvent::MouseLeave),
+            EventResult::Redraw
+        );
+        assert_eq!(dialog.pressed_button, None);
+        assert_eq!(dialog.hover_button, None);
+        assert_eq!(leave.pointer_capture, Some(PointerCapture::Release));
+        let mut orphan_up = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dialog.event(&mut orphan_up, &mouse_up(pos, y901_ui::MouseButton::Left)),
+            EventResult::Ignored
+        );
+        assert!(orphan_up.commands.is_empty());
+        assert!(dialog.is_open());
+
+        let mut down = EventCtx::new(None, Size::new(800.0, 600.0));
+        dialog.event(&mut down, &mouse_down(pos, y901_ui::MouseButton::Left));
+        let mut right_up = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dialog.event(&mut right_up, &mouse_up(pos, y901_ui::MouseButton::Right)),
+            EventResult::Ignored
+        );
+        assert_eq!(dialog.pressed_button, Some(0));
+        let mut left_up = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            dialog.event(&mut left_up, &mouse_up(pos, y901_ui::MouseButton::Left)),
+            EventResult::Relayout
+        );
+        assert!(!dialog.is_open());
+        assert_eq!(left_up.pointer_capture, Some(PointerCapture::Release));
+
+        let mut captured_lost = arranged_dialog(1.0);
+        let pos = center(captured_lost.button_rects[0]);
+        let mut down = EventCtx::new(None, Size::new(800.0, 600.0));
+        captured_lost.event(&mut down, &mouse_down(pos, y901_ui::MouseButton::Left));
+        captured_lost.pointer_capture_lost();
+        assert_eq!(captured_lost.pressed_button, None);
+        assert_eq!(captured_lost.hover_button, None);
+        let mut up = EventCtx::new(None, Size::new(800.0, 600.0));
+        assert_eq!(
+            captured_lost.event(&mut up, &mouse_up(pos, y901_ui::MouseButton::Left)),
+            EventResult::Ignored
+        );
+        assert!(captured_lost.is_open());
+    }
+
+    #[test]
+    fn all_disabled_menu_is_unfocusable_and_exposes_no_select_actions() {
+        assert!(
+            Menu::new("closed")
+                .items(vec!["A".to_string()])
+                .is_disabled(),
+            "关闭态菜单没有可观察动作，is_disabled 必须与语义一致"
+        );
+        let mut menu = Menu::new("menu")
+            .items(vec!["A".to_string(), "B".to_string()])
+            .disabled_items([0, 1]);
+        menu.open();
+        assert!(!menu.focusable());
+        assert!(menu.is_disabled());
+        let semantics = menu.semantics();
+        assert!(semantics.disabled);
+        assert!(semantics.active_descendant.is_none());
+        assert!(!semantics
+            .actions
+            .iter()
+            .any(|action| action.name == "select"));
+
+        let mut ctx = EventCtx::new(None, Size::new(220.0, 100.0));
+        assert_eq!(
+            menu.event(&mut ctx, &UiEvent::Focus(true)),
+            EventResult::Handled
+        );
+        assert!(ctx.focus_vetoed);
+
+        assert!(menu
+            .a11y_virtual_children()
+            .iter()
+            .all(|child| child.semantics.disabled && child.semantics.actions.is_empty()));
+        let click = UiEvent::Action {
+            name: "click".to_string(),
+            args: Json::Null,
+        };
+        assert!(menu.a11y_virtual_event("menu#item0", &click).is_none());
+        assert!(menu.a11y_virtual_parent("menu#item99").is_none());
+        assert!(menu.a11y_virtual_event("menu#item99", &click).is_none());
+    }
+
+    #[test]
+    fn menu_focus_ring_tracks_visibility_and_mouse_leave_releases_capture() {
+        let mut menu = event_menu();
+        let focus_color = Theme::DARK.tokens().focus_ring.color;
+
+        let mut pointer_ctx = EventCtx::new(None, Size::new(220.0, 100.0));
+        pointer_ctx.focus_visible = false;
+        assert_eq!(
+            menu.event(&mut pointer_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert!(menu.focused && !menu.focus_visible);
+        let mut recorder = PaintRecorder::new(Theme::DARK);
+        menu.render(&mut recorder);
+        assert!(recorder
+            .strokes
+            .iter()
+            .all(|(_, color, _, _)| *color != focus_color));
+
+        let mut keyboard_ctx = EventCtx::new(None, Size::new(220.0, 100.0));
+        keyboard_ctx.focus_visible = true;
+        assert_eq!(
+            menu.event(&mut keyboard_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert!(menu.focused && menu.focus_visible);
+        let mut recorder = PaintRecorder::new(Theme::DARK);
+        menu.render(&mut recorder);
+        assert!(recorder
+            .strokes
+            .iter()
+            .any(|(_, color, _, _)| *color == focus_color));
+
+        let rect = menu.item_rect(0, 1.0);
+        let mut down_ctx = EventCtx::new(None, Size::new(220.0, 100.0));
+        assert_eq!(
+            menu.event(
+                &mut down_ctx,
+                &mouse_down(center(rect), y901_ui::MouseButton::Left)
+            ),
+            EventResult::Redraw
+        );
+        assert!(down_ctx.pointer_capture.is_some());
+        let mut leave_ctx = EventCtx::new(None, Size::new(220.0, 100.0));
+        assert_eq!(
+            menu.event(&mut leave_ctx, &UiEvent::MouseLeave),
+            EventResult::Redraw
+        );
+        assert_eq!(menu.pressed, None);
+        assert_eq!(menu.hover, None);
+        assert_eq!(leave_ctx.pointer_capture, Some(PointerCapture::Release));
+        assert!(menu.is_open());
+    }
+
+    #[test]
+    fn short_menu_panel_scrolls_highlight_and_only_exposes_visible_rows() {
+        let mut menu = Menu::new("menu").items((0..8).map(|index| index.to_string()).collect());
+        menu.open();
+        let mut cache = LayoutCache::new();
+        menu.arrange(Rect::new(0.0, 0.0, 220.0, 70.0), &Metrics(1.0), &mut cache);
+        assert_eq!(menu.visible_rows, Some(2));
+        assert!(menu.panel.h <= 70.0);
+        assert!(menu.item_rect_at(0).is_some());
+        assert!(menu.item_rect_at(2).is_none());
+
+        for _ in 0..3 {
+            let mut ctx = EventCtx::new(None, Size::new(220.0, 70.0));
+            assert_eq!(
+                menu.event(
+                    &mut ctx,
+                    &UiEvent::Key {
+                        key: y901_ui::Key::Down,
+                        modifiers: Modifiers::default(),
+                    }
+                ),
+                EventResult::Redraw
+            );
+        }
+        assert_eq!(menu.highlighted(), 3);
+        assert_eq!(menu.scroll_top, 2);
+        let children = menu.a11y_virtual_children();
+        assert_eq!(
+            children
+                .iter()
+                .map(|child| child.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["menu#item2", "menu#item3"]
+        );
+        assert!(menu.item_rect_at(1).is_none());
+        let visible = menu.item_rect_at(3).expect("highlighted row visible");
+
+        let mut down_ctx = EventCtx::new(None, Size::new(220.0, 70.0));
+        assert_eq!(
+            menu.event(
+                &mut down_ctx,
+                &mouse_down(center(visible), y901_ui::MouseButton::Left)
+            ),
+            EventResult::Redraw
+        );
+        let mut up_ctx = EventCtx::new(None, Size::new(220.0, 70.0));
+        assert_eq!(
+            menu.event(
+                &mut up_ctx,
+                &mouse_up(center(visible), y901_ui::MouseButton::Left)
+            ),
+            EventResult::Relayout
+        );
+        assert!(!menu.is_open());
+        let commands = app_command_names(&up_ctx);
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].1.get("index").and_then(Json::as_f64), Some(3.0));
+    }
+
+    #[test]
+    fn typography_menu_uses_styled_measure_and_render_hooks() {
+        use crate::typography_test_support::{probe_typography, StyledProbe, STYLED_HEIGHT};
+
+        let typography = probe_typography();
+        let mut menu = Menu::new("styled.menu")
+            .items(vec!["Alpha".to_string(), "Beta".to_string()])
+            .typography(typography.clone());
+        let mut probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        menu.arrange(Rect::new(0.0, 0.0, 320.0, 200.0), &probe, &mut cache);
+        menu.open();
+
+        assert_eq!(
+            menu.panel_rect(),
+            Rect::new(16.0, 16.0, 220.0, 64.0),
+            "opt-in Typography 不改变既有菜单面板与行高几何"
+        );
+        let row0 = menu.item_rect_at(0).expect("row 0 visible");
+        let row1 = menu.item_rect_at(1).expect("row 1 visible");
+        assert_eq!(row0, Rect::new(16.0, 22.0, 220.0, 26.0));
+        assert_eq!(row1, Rect::new(16.0, 48.0, 220.0, 26.0));
+        assert_eq!(menu.ink_overflow(&probe), Some(6.0));
+
+        menu.render(&mut probe);
+        assert_eq!(probe.legacy_draws.get(), 0);
+        let calls = probe.styled_calls.borrow();
+        assert_eq!(
+            calls
+                .iter()
+                .map(|call| call.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Alpha", "Beta"]
+        );
+        for (call, row) in calls.iter().zip([row0, row1]) {
+            assert_eq!(call.typography, typography);
+            assert_eq!(call.style.size, Some(18.0));
+            assert!(call.style.italic);
+            assert!(!call.style.bold);
+            assert!((call.origin.x - 26.0).abs() < 1e-4);
+            let expected_y = row.y + (row.h - STYLED_HEIGHT) * 0.5;
+            assert!((call.origin.y - expected_y).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn legacy_menu_without_typography_never_uses_styled_hooks() {
+        use crate::typography_test_support::StyledProbe;
+
+        let mut menu =
+            Menu::new("legacy.menu").items(vec!["Alpha".to_string(), "Beta".to_string()]);
+        let mut probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        menu.arrange(Rect::new(0.0, 0.0, 320.0, 200.0), &probe, &mut cache);
+        menu.open();
+        assert_eq!(menu.ink_overflow(&probe), None);
+
+        menu.render(&mut probe);
+        assert_eq!(probe.legacy_draws.get(), 2);
+        assert!(probe.styled_calls.borrow().is_empty());
+        assert_eq!(probe.measure_styled_calls.get(), 0);
+        assert_eq!(probe.line_height_styled_calls.get(), 0);
+        assert_eq!(probe.ink_bounds_styled_calls.get(), 0);
+    }
+
+    #[test]
+    fn typography_dialog_uses_styled_measure_and_render_hooks() {
+        use crate::typography_test_support::{probe_typography, StyledProbe};
+
+        let typography = probe_typography();
+        let mut dialog = Dialog::new("styled.dialog", "Confirm")
+            .buttons(vec![("Cancel", "cancel"), ("OK", "ok")])
+            .typography(typography.clone());
+        let mut probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let measured = dialog.measure(
+            &probe,
+            Constraints::loose(Size::new(800.0, 600.0)),
+            &mut cache,
+        );
+        assert_eq!(measured, Size::new(800.0, 600.0));
+        dialog.arrange(Rect::new(0.0, 0.0, 800.0, 600.0), &probe, &mut cache);
+        dialog.open();
+
+        assert_eq!(dialog.panel_rect(), Rect::new(190.0, 190.0, 420.0, 220.0));
+        assert_eq!(
+            dialog.button_rects,
+            vec![
+                Rect::new(410.0, 362.0, 88.0, 32.0),
+                Rect::new(506.0, 362.0, 88.0, 32.0),
+            ]
+        );
+        assert!(probe.measure_styled_calls.get() >= 2);
+        assert_eq!(dialog.ink_overflow(&probe), Some(6.0));
+
+        dialog.render(&mut probe);
+        assert_eq!(probe.legacy_draws.get(), 0);
+        let calls = probe.styled_calls.borrow();
+        assert_eq!(
+            calls
+                .iter()
+                .map(|call| call.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Confirm", "Cancel", "OK"]
+        );
+        for call in calls.iter() {
+            assert_eq!(call.typography, typography);
+            assert_eq!(call.style.size, Some(18.0));
+            assert!(call.style.italic);
+            assert!(!call.style.bold);
+        }
+        assert!((calls[0].origin.x - 206.0).abs() < 1e-4);
+        assert!((calls[0].origin.y - 212.0).abs() < 1e-4);
+        assert!((calls[1].origin.x - 433.0).abs() < 1e-4);
+        assert!((calls[1].origin.y - 368.0).abs() < 1e-4);
+        assert!((calls[2].origin.x - 543.0).abs() < 1e-4);
+        assert!((calls[2].origin.y - 368.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn legacy_dialog_without_typography_never_uses_styled_hooks() {
+        use crate::typography_test_support::StyledProbe;
+
+        let mut dialog = Dialog::new("legacy.dialog", "Confirm")
+            .buttons(vec![("Cancel", "cancel"), ("OK", "ok")]);
+        let mut probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        dialog.arrange(Rect::new(0.0, 0.0, 800.0, 600.0), &probe, &mut cache);
+        dialog.open();
+        assert_eq!(dialog.ink_overflow(&probe), None);
+
+        dialog.render(&mut probe);
+        assert_eq!(probe.legacy_draws.get(), 3);
+        assert!(probe.styled_calls.borrow().is_empty());
+        assert_eq!(probe.measure_styled_calls.get(), 0);
+        assert_eq!(probe.line_height_styled_calls.get(), 0);
+        assert_eq!(probe.ink_bounds_styled_calls.get(), 0);
+    }
+
+    #[test]
+    fn typography_dialog_grows_header_and_button_rows_to_fit_styled_line_height() {
+        use crate::typography_test_support::probe_typography;
+
+        struct TallStyledMetrics;
+
+        impl TextMetrics for TallStyledMetrics {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 7.0, 14.0)
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                14.0
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+
+            fn styled_metrics_supported(&self) -> bool {
+                true
+            }
+
+            fn measure_text_styled(&self, text: &str, _style: &TypographyStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 9.0, 48.0)
+            }
+
+            fn line_height_styled(&self, _style: &TypographyStyle) -> f32 {
+                48.0
+            }
+        }
+
+        let (child, child_rect) = Probe::new("child");
+        let mut dialog = Dialog::new("styled.dialog", "Confirm")
+            .buttons(vec![("Cancel", "cancel"), ("OK", "ok")])
+            .typography(probe_typography())
+            .push(Box::new(child));
+        let mut cache = LayoutCache::new();
+        dialog.arrange(
+            Rect::new(0.0, 0.0, 800.0, 600.0),
+            &TallStyledMetrics,
+            &mut cache,
+        );
+
+        assert_eq!(
+            child_rect.get(),
+            Rect::new(206.0, 254.0, 388.0, 72.0),
+            "标题栏增高到 styled 行高 48 后，正文从 inner.y + 48 开始"
+        );
+        assert_eq!(dialog.button_rects.len(), 2);
+        assert_eq!(
+            dialog.button_rects[0],
+            Rect::new(410.0, 334.0, 88.0, 60.0),
+            "按钮行高至少容纳 styled 行高 48 与上下内边距 12"
+        );
+        assert_eq!(dialog.button_rects[1], Rect::new(506.0, 334.0, 88.0, 60.0));
+        assert!(
+            child_rect.get().bottom() < dialog.button_rects[0].y,
+            "正文与按钮条不得重叠"
+        );
+    }
+
+    #[test]
+    fn menu_border_follows_theme_divider_color() {
+        for theme in [Theme::DARK, Theme::LIGHT, Theme::HIGH_CONTRAST] {
+            let mut menu = event_menu();
+            let mut rec = PaintRecorder::new(theme);
+            menu.render(&mut rec);
+            let expected = theme.divider_color();
+            assert!(
+                rec.strokes.iter().any(|(rect, color, width, _)| {
+                    *rect == menu.panel
+                        && *color == expected
+                        && (*width - theme.tokens().border.width).abs() < 0.001
+                }),
+                "菜单面板边框必须使用主题 divider 色与边框宽度：{:?}",
+                rec.strokes
+            );
+            assert!(
+                rec.strokes.iter().all(|(_, color, _, _)| {
+                    *color != Color::rgba(0.35, 0.38, 0.45, 1.0) || expected == *color
+                }),
+                "不得回退旧的硬编码菜单边框色"
+            );
+        }
     }
 }

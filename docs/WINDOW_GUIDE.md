@@ -1,6 +1,6 @@
 # 窗口与会话指南
 
-> 事实基线：workspace `0.15.0` 为**已发布**（crates.io `0.15.0`）；`y901::app` 是实验性 v1。平台能力与验证边界见
+> 事实基线：crates.io 最新已发布版本为 `0.15.0`；当前工作树是未发布的 `0.16.0` 候选；`y901::app` 是实验性 v1。平台能力与验证边界见
 > [PLATFORMS.md](PLATFORMS.md) 与 [STATUS.md](STATUS.md)。
 
 本文说明窗口参数、单/多窗口入口、会话生命周期、DPI、全屏、弹层与关闭语义。运行时
@@ -183,8 +183,8 @@
    先 `Host::event` 再 `tree.dispatch`，每条事件后调用 `window.after_event`；
 3. 处理命令（有限轮次，当前最多 8 轮）→ `Host::idle` → 动画推进 → 再处理命令；
 4. 检查强制关闭、`SessionEnd`、`take_exit_request` 与 `on_close_request`；
-5. 需要时 `window.relayout`；
-6. 消费主题请求并 `window.set_theme`，成功后全树失效；
+5. 消费主题请求并 `window.set_theme`，成功后全树失效并在本帧布局前请求重排；
+6. 需要时 `window.relayout`（使用切题后的新 `ThemeTokens`）；
 7. `window.after_frame`；
 8. `window.render`；
 9. `window.after_present`；
@@ -215,9 +215,10 @@ Linux 原生 Wayland（opt-in 实验性，`y901/wayland`）支持单窗口、`ru
 原生弹层、系统主题协议、文件对话框或原生通知。键盘解析 compositor 下发的 XKB
 keymap（私有纯 Rust 实现，含多 group 与 dead-key/Compose），German Weston 冒烟
 通过，但完整 IME、非 Latin 布局与真实桌面多布局切换未验收；剪贴板仅支持 UTF-8
-文本且路由到当前获得键盘焦点的窗口；指针光标通过客户端侧 `wl_pointer.set_cursor`
-提供 Xcursor 主题搜索与六种内置形状（真实桌面主题视觉、高 DPI/fractional 渲染与
-`wp_cursor_shape_v1` 未验证）。
+文本且路由到当前获得键盘焦点的窗口；指针光标机会式使用 compositor 的
+`wp_cursor_shape_v1`，协议缺失时回退客户端侧 `wl_pointer.set_cursor` 的 Xcursor
+主题搜索与六种内置形状（支持该协议的真实 compositor 路径、真实桌面主题视觉与
+高 DPI/fractional 渲染未验证）。
 
 ## 7. 常见限制
 
@@ -232,9 +233,11 @@ keymap（私有纯 Rust 实现，含多 group 与 dead-key/Compose），German W
 - 系统主题实时跟随是 opt-in：`Options::theme_mode(ThemeMode::System)`；X11 依赖
   1 秒 XSettings 轮询与桌面设置管理器，环境变量 `Y901_SYSTEM_THEME` /
   `GTK_THEME` 会固定主题、不随桌面变化。
-- X11 完整 XKB group 切换与真实驱动下的 GPU 恢复验收未完成；原生 Wayland 实验性
-  后端仍有完整 IME/非 Latin 与真实桌面多布局切换/无障碍等缺口，剪贴板仅支持
-  UTF-8 文本，指针光标仅验证六种内置形状及表面缓存，macOS 后端未实现。
+- X11 真实桌面/硬件 XKB 多 group 布局切换与真实驱动下的 GPU 恢复验收未完成；
+  原生 Wayland 实验性后端仍有完整 IME/非 Latin 与真实桌面多布局切换/无障碍等
+  缺口，剪贴板仅支持 UTF-8 文本，指针光标在 Weston 9 上仅验证客户端回退路径的
+  六种内置形状及表面缓存（`wp_cursor_shape_v1` 真实 compositor 路径未验收），macOS
+  后端未实现。
 - 所有真实硬件/GPU/输入法/读屏器验收状态见 [PLATFORMS.md](PLATFORMS.md)；本轮未做
   的项目均为 **NOT VERIFIED**。
 

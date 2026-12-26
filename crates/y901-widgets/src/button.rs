@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use y901_ui::{
     Color, Command, Constraints, EventCtx, EventResult, FlexItem, Json, LaidOutText, Pos, Rect,
-    RenderCtx, Role, Semantics, Size, State, TextLayoutCache, TextMetrics, TextStyle, UiEvent,
-    Widget,
+    RenderCtx, Role, Semantics, Size, State, TextLayoutCache, TextMetrics, TextStyle,
+    TypographyStyle, UiEvent, Widget,
 };
 
 /// 可点击按钮。点击不直接改状态，而是发一条应用命令——组件互不认识。
@@ -34,6 +34,8 @@ pub struct Button {
     focus_visible: bool,
     /// 外部注入的样式（`None` = 走主题）。按值持有，零分配。
     style: Option<crate::style::WidgetStyle>,
+    /// 可选的完整 Typography 样式；`None` 保持旧的 `TextStyle` 路径。
+    typography: Option<TypographyStyle>,
     /// 单条文本排版快照：measure / min-content / render 共用。
     layout_cache: TextLayoutCache,
 }
@@ -61,6 +63,7 @@ impl Button {
             focused: false,
             focus_visible: false,
             style: None,
+            typography: None,
             layout_cache: TextLayoutCache::new(),
         }
     }
@@ -118,6 +121,17 @@ impl Button {
         self
     }
 
+    /// 设置完整 Typography 样式（font family / weight / style / fallback /
+    /// language / 行高）。
+    ///
+    /// 未设置时保持旧的 [`TextStyle`] 路径。设置后，度量、shaping 与绘制都绑定
+    /// 到该样式；文字颜色仍来自按钮主题状态。与 `TextLabel::typography` 采用
+    /// 同一 opt-in 契约。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
+        self
+    }
+
     /// 运行时更换样式（`None` = 恢复主题）。
     pub fn set_style(&mut self, style: Option<crate::style::WidgetStyle>) -> bool {
         if self.style == style {
@@ -127,16 +141,34 @@ impl Button {
         true
     }
 
-    /// 按钮文字只做单行排版（不自动折行；显式 `\n` 仍保留）。
-    fn layout(&mut self, metrics: &dyn TextMetrics) -> Arc<LaidOutText> {
-        let style = TextStyle::fg(Color::WHITE);
-        self.layout_cache
-            .layout_shared(metrics, &self.label, &style, 0.0)
+    /// 颜色、背景与装饰仍由主题状态决定；字号、字重与斜体由 typography 决定，
+    /// 与 `TextLabel` 的 styled 路径保持同一口径。
+    fn styled_text_style(&self, typography: &TypographyStyle, fg: Color) -> TextStyle {
+        crate::style::typography_text_style(typography, fg)
     }
 
-    fn padded_size(layout: &LaidOutText, scale: f32) -> Size {
-        // 左右各 12px、上下各 4px 内边距。
-        Size::new(layout.size.w + 24.0 * scale, layout.size.h + 8.0 * scale)
+    /// 按钮文字只做单行排版（不自动折行；显式 `\n` 仍保留）。
+    fn layout(&mut self, metrics: &dyn TextMetrics) -> Arc<LaidOutText> {
+        match self.typography.clone() {
+            Some(typography) => {
+                self.layout_cache
+                    .layout_shared_typography(metrics, &self.label, &typography, 0.0)
+            }
+            None => {
+                let style = TextStyle::fg(Color::WHITE);
+                self.layout_cache
+                    .layout_shared(metrics, &self.label, &style, 0.0)
+            }
+        }
+    }
+
+    fn padded_size(layout: &LaidOutText, scale: f32, tokens: y901_ui::theme::ThemeTokens) -> Size {
+        let pad_x = tokens.control.padding_x.max(0.0);
+        let pad_y = tokens.spacing.xs.max(0.0);
+        Size::new(
+            layout.size.w + pad_x * 2.0 * scale,
+            layout.size.h + pad_y * 2.0 * scale,
+        )
     }
 }
 
@@ -165,6 +197,13 @@ impl Widget for Button {
         }
     }
 
+    /// opt-in Typography 下的墨迹溢出（脏区外扩用），与 `TextLabel`/`TextInput`
+    /// 使用同一公式；未设置时保持默认 `None`。
+    fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        let typography = self.typography.as_ref()?;
+        Some(crate::style::typography_ink_overflow(metrics, typography))
+    }
+
     /// 向下转型：`Host` 运行时调 `set_selected` 的唯一路径
     /// （`UiTree` 不暴露具体类型，只能 `find_mut(id).as_any_mut()`）。
     fn cache_key(&self) -> Option<u64> {
@@ -186,7 +225,11 @@ impl Widget for Button {
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
         let layout = self.layout(metrics);
-        c.constrain(Self::padded_size(&layout, metrics.scale()))
+        c.constrain(Self::padded_size(
+            &layout,
+            metrics.scale(),
+            metrics.theme_tokens(),
+        ))
     }
 
     fn min_content_size(
@@ -194,7 +237,11 @@ impl Widget for Button {
         metrics: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        Self::padded_size(&self.layout(metrics), metrics.scale())
+        Self::padded_size(
+            &self.layout(metrics),
+            metrics.scale(),
+            metrics.theme_tokens(),
+        )
     }
 
     fn max_content_size(
@@ -202,7 +249,11 @@ impl Widget for Button {
         metrics: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        Self::padded_size(&self.layout(metrics), metrics.scale())
+        Self::padded_size(
+            &self.layout(metrics),
+            metrics.scale(),
+            metrics.theme_tokens(),
+        )
     }
 
     fn arrange(
@@ -280,7 +331,11 @@ impl Widget for Button {
                 ctx.set_pointer_capture(self.id.clone());
                 EventResult::Redraw
             }
-            UiEvent::MouseUp { pos, button, .. } => {
+            UiEvent::MouseUp {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } => {
                 let was_pressed = self.pressed;
                 self.pressed = false;
                 if !was_pressed {
@@ -289,7 +344,7 @@ impl Widget for Button {
                 ctx.release_pointer_capture();
                 let inside = self.inside(*pos);
                 self.hovered = inside;
-                if *button == y901_ui::MouseButton::Left && inside {
+                if inside {
                     // 只发意图，不关心谁处理、处理什么
                     ctx.emit_app(self.command.clone(), self.args.clone());
                     EventResult::Redraw
@@ -338,23 +393,56 @@ impl Widget for Button {
             State::Normal
         };
         let s = ctx.theme().style(Role::BUTTON, state);
-        // 外部样式优先：有注入就用注入的，否则回到主题。
-        match self.style {
-            Some(style) if style.has_bg() => {
+        let tokens = *ctx.theme().tokens();
+        let scale = ctx.scale().max(0.0);
+        let radius = tokens.radius.md.max(0.0) * scale;
+        if self.disabled {
+            ctx.push_opacity(tokens.disabled_alpha());
+        }
+        let focus_visible = self.focused && self.focus_visible && !self.disabled;
+        // 外部样式优先：背景/圆角/描边由注入样式接管，缺失的焦点环仍回退主题。
+        if let Some(style) = self.style {
+            let style_radius = if style.radius.is_finite() {
+                style.radius.max(0.0)
+            } else {
+                radius
+            };
+            if style.has_bg() {
                 style.paint_bg(ctx, self.rect);
-                style.paint_border(ctx, self.rect);
-                style.paint_focus(ctx, self.rect, self.focused && self.focus_visible);
-            }
-            _ => {
+            } else if style_radius > 0.0 {
+                ctx.fill_round_rect(self.rect, s.bg, style_radius);
+            } else {
                 ctx.fill_rect(self.rect, s.bg);
-                // 主题路径下的键盘焦点：宽度/颜色来自主题焦点环令牌。
-                if self.focused && self.focus_visible && state == State::Focused {
-                    crate::style::paint_focus_ring(ctx, self.rect, 0.0);
+            }
+            style.paint_border(ctx, self.rect);
+            if focus_visible {
+                if style.focus_border.is_some() {
+                    style.paint_focus(ctx, self.rect, true);
+                } else {
+                    crate::style::paint_focus_ring(ctx, self.rect, style_radius);
                 }
+            }
+        } else {
+            ctx.fill_round_rect(self.rect, s.bg, radius);
+            if s.border.a > 0.0 {
+                ctx.stroke_round_rect(
+                    self.rect,
+                    s.border,
+                    tokens.border.width.max(0.0) * scale,
+                    radius,
+                );
+            }
+            // 主题路径下的键盘焦点：宽度/颜色来自主题焦点环令牌。
+            if self.focused && self.focus_visible {
+                crate::style::paint_focus_ring(ctx, self.rect, radius);
             }
         }
 
-        let style = TextStyle::fg(s.fg);
+        let typography = self.typography.clone();
+        let style = match &typography {
+            Some(typography) => self.styled_text_style(typography, s.fg),
+            None => TextStyle::fg(s.fg),
+        };
         let layout = self.layout(ctx);
         let y = self.rect.y + (self.rect.h - layout.size.h) * 0.5;
         for line in &layout.lines {
@@ -366,7 +454,31 @@ impl Widget for Button {
                 continue;
             }
             let x = self.rect.x + (self.rect.w - line.width) * 0.5;
-            ctx.draw_text_runs(Pos::new(x, y + line.top), line_text, &style, &line.runs);
+            match &typography {
+                Some(typography) => {
+                    let offset = line.baseline - line.top;
+                    let baseline_offset = if offset.is_finite() {
+                        offset.max(0.0)
+                    } else {
+                        0.0
+                    };
+                    ctx.draw_text_line_styled(
+                        Pos::new(x, y + line.top),
+                        baseline_offset,
+                        line_text,
+                        &style,
+                        typography,
+                        &line.runs,
+                        line.direction,
+                    );
+                }
+                None => {
+                    ctx.draw_text_runs(Pos::new(x, y + line.top), line_text, &style, &line.runs);
+                }
+            }
+        }
+        if self.disabled {
+            ctx.pop_opacity();
         }
     }
 
@@ -398,7 +510,11 @@ pub fn app_command(name: &str) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use y901_ui::{ShapedLineLayout, TextCaret, TextDirection};
+    use std::cell::{Cell, RefCell};
+    use y901_ui::{
+        FontLanguage, FontMetrics, FontStyle, FontWeight, ShapedLineLayout, TextCaret,
+        TextDirection, TextRun, Theme,
+    };
 
     /// `measure_text` 故意给出错误的单元格宽度，只有 shaped advance 才对。
     struct ShapedMetrics;
@@ -556,6 +672,10 @@ mod tests {
                 self.strokes += 1;
             }
 
+            fn stroke_round_rect(&mut self, _rect: Rect, _color: Color, _width: f32, _radius: f32) {
+                self.strokes += 1;
+            }
+
             fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
                 text.chars().count() as f32 * 7.0
             }
@@ -608,6 +728,156 @@ mod tests {
         assert_eq!(rec.strokes, 0, "失焦后焦点环必须消失");
     }
 
+    type RecordedGradient = (Rect, Color, Color, (f32, f32), f32);
+
+    struct StyleRecorder {
+        theme: Theme,
+        fills: Vec<(Rect, Color, f32)>,
+        strokes: Vec<(Rect, Color, f32, f32)>,
+        gradients: Vec<RecordedGradient>,
+    }
+
+    impl StyleRecorder {
+        fn new() -> Self {
+            Self {
+                theme: Theme::DARK,
+                fills: Vec::new(),
+                strokes: Vec::new(),
+                gradients: Vec::new(),
+            }
+        }
+    }
+
+    impl TextMetrics for StyleRecorder {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 7.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    impl RenderCtx for StyleRecorder {
+        fn size(&self) -> Size {
+            Size::new(200.0, 80.0)
+        }
+
+        fn fill_rect(&mut self, rect: Rect, color: Color) {
+            self.fills.push((rect, color, 0.0));
+        }
+
+        fn fill_round_rect(&mut self, rect: Rect, color: Color, radius: f32) {
+            self.fills.push((rect, color, radius));
+        }
+
+        fn fill_gradient_round_rect(
+            &mut self,
+            rect: Rect,
+            from: Color,
+            to: Color,
+            dir: (f32, f32),
+            radius: f32,
+        ) {
+            self.gradients.push((rect, from, to, dir, radius));
+        }
+
+        fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
+            self.strokes.push((rect, color, width, 0.0));
+        }
+
+        fn stroke_round_rect(&mut self, rect: Rect, color: Color, width: f32, radius: f32) {
+            self.strokes.push((rect, color, width, radius));
+        }
+
+        fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+            text.chars().count() as f32 * 7.0
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+        fn pop_clip(&mut self) {}
+
+        fn theme(&self) -> &Theme {
+            &self.theme
+        }
+    }
+
+    #[test]
+    fn widget_style_radius_and_border_apply_without_background_override() {
+        let mut button = Button::new("save", "Save").style(
+            crate::style::WidgetStyle::default()
+                .radius(9.0)
+                .border(Color::WHITE, 2.0),
+        );
+        button.rect = Rect::new(4.0, 6.0, 96.0, 32.0);
+        let mut event_ctx = EventCtx::new(None, Size::new(200.0, 80.0));
+        event_ctx.focus_visible = true;
+        assert_eq!(
+            button.event(&mut event_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+
+        let mut recorder = StyleRecorder::new();
+        button.render(&mut recorder);
+        let themed = recorder.theme.style(Role::BUTTON, State::Focused).bg;
+        assert!(recorder.fills.iter().any(|(rect, color, radius)| {
+            *rect == button.rect && *color == themed && *radius == 9.0
+        }));
+        assert!(recorder
+            .strokes
+            .contains(&(button.rect, Color::WHITE, 2.0, 9.0)));
+        let ring = recorder.theme.tokens().focus_ring;
+        let ring_rect = Rect::new(
+            button.rect.x + ring.offset,
+            button.rect.y + ring.offset,
+            button.rect.w - ring.offset * 2.0,
+            button.rect.h - ring.offset * 2.0,
+        );
+        assert!(recorder.strokes.iter().any(|(rect, color, width, radius)| {
+            *rect == ring_rect
+                && *color == ring.color
+                && *width == ring.width
+                && (*radius - (9.0 - ring.offset)).abs() < 0.001
+        }));
+    }
+
+    #[test]
+    fn widget_style_gradient_and_custom_focus_border_render_directly() {
+        let from = Color::rgba(0.1, 0.3, 0.7, 1.0);
+        let to = Color::rgba(0.7, 0.2, 0.4, 1.0);
+        let focus = Color::rgba(1.0, 0.9, 0.2, 1.0);
+        let mut button = Button::new("save", "Save").style(
+            crate::style::WidgetStyle::default()
+                .gradient(from, to, (1.0, 0.0))
+                .radius(5.0)
+                .focus_border(focus, 3.0),
+        );
+        button.rect = Rect::new(0.0, 0.0, 80.0, 28.0);
+        let mut event_ctx = EventCtx::new(None, Size::new(200.0, 80.0));
+        event_ctx.focus_visible = true;
+        button.event(&mut event_ctx, &UiEvent::Focus(true));
+
+        let mut recorder = StyleRecorder::new();
+        button.render(&mut recorder);
+        assert_eq!(
+            recorder.gradients,
+            vec![(button.rect, from, to, (1.0, 0.0), 5.0)]
+        );
+        assert!(recorder.strokes.contains(&(button.rect, focus, 3.0, 5.0)));
+        let ring = recorder.theme.tokens().focus_ring;
+        assert!(
+            recorder
+                .strokes
+                .iter()
+                .all(|(_, color, _, _)| *color != ring.color),
+            "自定义焦点描边必须替代主题焦点环，而不是叠加两层"
+        );
+    }
+
     #[test]
     fn button_uses_pointer_capture_and_commits_on_release_inside() {
         let mut button = Button::new("save", "Save");
@@ -634,6 +904,22 @@ mod tests {
             Some(y901_ui::PointerCapture::Capture("save".to_string()))
         );
         assert!(down_ctx.commands.is_empty(), "按下不得提前发命令");
+
+        let mut wrong_ctx = EventCtx::new(None, Size::new(300.0, 300.0));
+        assert_eq!(
+            button.event(
+                &mut wrong_ctx,
+                &UiEvent::MouseUp {
+                    pos: inside,
+                    button: y901_ui::MouseButton::Right,
+                    modifiers: Default::default(),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert!(button.pressed, "非左键抬起不得取消左键按下状态");
+        assert!(wrong_ctx.commands.is_empty(), "非左键抬起不得提交按钮命令");
+        assert!(wrong_ctx.pointer_capture.is_none());
 
         let mut move_out_ctx = EventCtx::new(None, Size::new(300.0, 300.0));
         assert_eq!(
@@ -778,5 +1064,244 @@ mod tests {
         );
         assert_eq!(ctx.pointer_capture, None);
         assert!(ctx.commands.is_empty());
+    }
+
+    const STYLED_PROBE_ADVANCE: f32 = 7.0;
+    const STYLED_PROBE_HEIGHT: f32 = 20.0;
+    const STYLED_PROBE_BASELINE: f32 = 12.0;
+
+    #[derive(Clone, Debug)]
+    struct StyledDrawCall {
+        text: String,
+        style: TextStyle,
+        typography: TypographyStyle,
+        baseline_offset: f32,
+        via_line: bool,
+    }
+
+    #[derive(Default)]
+    struct StyledProbe {
+        measure_styled_calls: Cell<usize>,
+        line_height_styled_calls: Cell<usize>,
+        ink_bounds_styled_calls: Cell<usize>,
+        legacy_draws: Cell<usize>,
+        styled_calls: RefCell<Vec<StyledDrawCall>>,
+    }
+
+    impl TextMetrics for StyledProbe {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 10.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+
+        fn font_metrics(&self, _style: &TextStyle) -> FontMetrics {
+            FontMetrics::new(8.0, 4.0, 0.0, 16.0, 0)
+        }
+
+        fn styled_metrics_supported(&self) -> bool {
+            true
+        }
+
+        fn measure_text_styled(&self, text: &str, _style: &TypographyStyle) -> Size {
+            self.measure_styled_calls
+                .set(self.measure_styled_calls.get() + 1);
+            Size::new(
+                text.chars().count() as f32 * STYLED_PROBE_ADVANCE,
+                STYLED_PROBE_HEIGHT,
+            )
+        }
+
+        fn line_height_styled(&self, _style: &TypographyStyle) -> f32 {
+            self.line_height_styled_calls
+                .set(self.line_height_styled_calls.get() + 1);
+            STYLED_PROBE_HEIGHT
+        }
+
+        fn baseline_offset_styled(&self, _style: &TypographyStyle) -> f32 {
+            STYLED_PROBE_BASELINE
+        }
+
+        fn ink_bounds_styled(&self, _style: &TypographyStyle) -> (f32, f32) {
+            self.ink_bounds_styled_calls
+                .set(self.ink_bounds_styled_calls.get() + 1);
+            (0.0, 26.0)
+        }
+
+        fn font_metrics_styled(&self, _style: &TypographyStyle) -> FontMetrics {
+            FontMetrics::new(12.0, 4.0, 4.0, 20.0, 1000)
+        }
+
+        fn line_font_metrics_directional_styled(
+            &self,
+            _text: &str,
+            _style: &TypographyStyle,
+            _direction: TextDirection,
+        ) -> FontMetrics {
+            FontMetrics::new(12.0, 4.0, 4.0, 20.0, 1000)
+        }
+
+        fn line_font_metrics_with_runs_styled(
+            &self,
+            _text: &str,
+            _style: &TypographyStyle,
+            _runs: &[TextRun],
+        ) -> FontMetrics {
+            FontMetrics::new(12.0, 4.0, 4.0, 20.0, 1000)
+        }
+    }
+
+    impl RenderCtx for StyledProbe {
+        fn size(&self) -> Size {
+            Size::new(300.0, 120.0)
+        }
+
+        fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+        fn draw_text(&mut self, _pos: Pos, text: &str, _style: &TextStyle) -> f32 {
+            self.legacy_draws.set(self.legacy_draws.get() + 1);
+            text.chars().count() as f32 * 10.0
+        }
+
+        fn draw_text_styled(
+            &mut self,
+            _origin: Pos,
+            text: &str,
+            style: &TextStyle,
+            typography: &TypographyStyle,
+        ) -> f32 {
+            self.styled_calls.borrow_mut().push(StyledDrawCall {
+                text: text.to_owned(),
+                style: *style,
+                typography: typography.clone(),
+                baseline_offset: 0.0,
+                via_line: false,
+            });
+            text.chars().count() as f32 * STYLED_PROBE_ADVANCE
+        }
+
+        fn draw_text_directional_styled(
+            &mut self,
+            _origin: Pos,
+            text: &str,
+            style: &TextStyle,
+            typography: &TypographyStyle,
+            _direction: TextDirection,
+        ) -> f32 {
+            self.draw_text_styled(_origin, text, style, typography)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn draw_text_line_styled(
+            &mut self,
+            _origin: Pos,
+            baseline_offset: f32,
+            text: &str,
+            style: &TextStyle,
+            typography: &TypographyStyle,
+            _runs: &[TextRun],
+            _direction: TextDirection,
+        ) -> f32 {
+            self.styled_calls.borrow_mut().push(StyledDrawCall {
+                text: text.to_owned(),
+                style: *style,
+                typography: typography.clone(),
+                baseline_offset,
+                via_line: true,
+            });
+            text.chars().count() as f32 * STYLED_PROBE_ADVANCE
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+    }
+
+    fn styled_probe_typography() -> TypographyStyle {
+        TypographyStyle::new("DejaVu Sans")
+            .with_weight(FontWeight::NORMAL)
+            .with_style(FontStyle::Italic)
+            .with_size(18.0)
+            .with_language(FontLanguage::parse("tr").expect("Turkish language tag"))
+    }
+
+    #[test]
+    fn typography_button_uses_styled_measure_and_render_hooks() {
+        let typography = styled_probe_typography();
+        let mut button = Button::new("styled.button", "Save").typography(typography.clone());
+        let probe = StyledProbe::default();
+        let mut cache = y901_ui::layout::LayoutCache::new();
+        let size = button.measure(
+            &probe,
+            Constraints::loose(Size::new(1000.0, 1000.0)),
+            &mut cache,
+        );
+        let tokens = y901_ui::theme::ThemeTokens::DEFAULT;
+        assert_eq!(
+            size.h,
+            STYLED_PROBE_HEIGHT + tokens.spacing.xs * 2.0,
+            "styled 按钮高度必须来自 line_height_styled"
+        );
+        assert_eq!(
+            size.w,
+            4.0 * STYLED_PROBE_ADVANCE + tokens.control.padding_x * 2.0,
+            "styled 按钮宽度必须来自 measure_text_styled"
+        );
+        assert!(probe.measure_styled_calls.get() > 0);
+        assert!(probe.line_height_styled_calls.get() > 0);
+        assert_eq!(button.ink_overflow(&probe), Some(6.0));
+        assert!(probe.ink_bounds_styled_calls.get() > 0);
+
+        button.arrange(Rect::new(0.0, 0.0, size.w, size.h), &probe, &mut cache);
+        let mut probe = probe;
+        button.render(&mut probe);
+        assert_eq!(
+            probe.legacy_draws.get(),
+            0,
+            "styled 按钮不得调用 legacy 文本绘制"
+        );
+        let calls = probe.styled_calls.borrow();
+        let call = calls
+            .iter()
+            .find(|call| call.text == "Save" && call.typography == typography)
+            .expect("按钮文字必须带完整 TypographyStyle 走 styled 绘制");
+        assert_eq!(call.style.size, Some(18.0));
+        assert!(call.style.italic);
+        assert!(!call.style.bold);
+        assert!(call.via_line);
+        assert_eq!(call.baseline_offset, STYLED_PROBE_BASELINE);
+    }
+
+    #[test]
+    fn legacy_button_without_typography_never_uses_styled_hooks() {
+        let mut button = Button::new("legacy.button", "Save");
+        let probe = StyledProbe::default();
+        let mut cache = y901_ui::layout::LayoutCache::new();
+        let size = button.measure(
+            &probe,
+            Constraints::loose(Size::new(1000.0, 1000.0)),
+            &mut cache,
+        );
+        assert_eq!(size.h, 16.0 + 8.0);
+        assert_eq!(probe.measure_styled_calls.get(), 0);
+        assert_eq!(probe.line_height_styled_calls.get(), 0);
+        assert_eq!(button.ink_overflow(&probe), None);
+
+        button.arrange(Rect::new(0.0, 0.0, size.w, size.h), &probe, &mut cache);
+        let mut probe = probe;
+        button.render(&mut probe);
+        assert!(probe.legacy_draws.get() > 0);
+        assert!(
+            probe.styled_calls.borrow().is_empty(),
+            "未 opt-in typography 的按钮不得进入 styled 绘制"
+        );
     }
 }

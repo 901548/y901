@@ -1,8 +1,10 @@
 //! StatusBar：只读状态栏，左侧与右侧项目由使用方提供。
 
+use y901_ui::theme::ThemeTokens;
 use y901_ui::{
-    Constraints, EventCtx, EventResult, FlexItem, LiveRegion, NodeInfo, Pos, Rect, RenderCtx, Role,
-    Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    Constraints, EventCtx, EventResult, FlexItem, FontGeneration, LiveRegion, NodeInfo, Pos, Rect,
+    RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, TypographyStyle, UiEvent,
+    Widget,
 };
 
 /// 状态栏项目所在的一侧。
@@ -67,11 +69,24 @@ impl From<&String> for StatusBarItem {
     }
 }
 
-const PAD_X: f32 = 8.0;
-const PAD_Y: f32 = 4.0;
 const ITEM_GAP: f32 = 3.0;
-const SEPARATOR_W: f32 = 1.0;
 const EPSILON: f32 = 0.01;
+
+fn normalized_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+fn normalized_metric(metric: f32) -> f32 {
+    if metric.is_finite() && metric >= 0.0 {
+        metric
+    } else {
+        0.0
+    }
+}
 
 /// 只读状态栏。
 pub struct StatusBar {
@@ -88,6 +103,12 @@ pub struct StatusBar {
     right_layout: Vec<PlacedItem>,
     left_separators: Vec<Rect>,
     right_separators: Vec<Rect>,
+    /// 可选的完整 Typography 样式；`None` 保持旧的 `TextStyle` 路径。
+    typography: Option<TypographyStyle>,
+    /// 最近一次项目布局消费的度量身份；render-only 缩放/换字体/换令牌时据此重建。
+    layout_scale: f32,
+    layout_generation: Option<FontGeneration>,
+    layout_tokens: ThemeTokens,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -113,6 +134,10 @@ impl StatusBar {
             right_layout: Vec::new(),
             left_separators: Vec::new(),
             right_separators: Vec::new(),
+            typography: None,
+            layout_scale: 1.0,
+            layout_generation: None,
+            layout_tokens: ThemeTokens::DEFAULT,
         }
     }
 
@@ -161,12 +186,14 @@ impl StatusBar {
     /// 直接追加一个左侧项目。
     pub fn push_left(&mut self, item: impl Into<StatusBarItem>) -> &mut Self {
         self.left.push(item.into());
+        self.layout_generation = None;
         self
     }
 
     /// 直接追加一个右侧项目。
     pub fn push_right(&mut self, item: impl Into<StatusBarItem>) -> &mut Self {
         self.right.push(item.into());
+        self.layout_generation = None;
         self
     }
 
@@ -201,6 +228,7 @@ impl StatusBar {
     /// 是否绘制项目之间的分隔符。
     pub fn separators(mut self, enabled: bool) -> Self {
         self.separators = enabled;
+        self.layout_generation = None;
         self
     }
 
@@ -213,6 +241,17 @@ impl StatusBar {
     /// 注入背景/描边样式；文字颜色仍由主题提供。
     pub fn style(mut self, style: crate::style::WidgetStyle) -> Self {
         self.style = Some(style);
+        self
+    }
+
+    /// 设置完整 Typography 样式（family / weight / style / fallback / language / 行高）。
+    ///
+    /// 未设置时保持旧的 [`TextStyle`] 路径。设置后，项目宽度、状态栏高度与文字
+    /// 绘制都绑定到该样式；文字颜色仍来自主题状态。与 `TextLabel::typography`
+    /// 采用同一 opt-in 契约。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
+        self.layout_generation = None;
         self
     }
 
@@ -271,6 +310,7 @@ impl StatusBar {
             return false;
         }
         item.text = text;
+        self.layout_generation = None;
         true
     }
 
@@ -304,18 +344,38 @@ impl StatusBar {
         items: &[StatusBarItem],
         metrics: &dyn TextMetrics,
         style: &TextStyle,
+        typography: Option<&TypographyStyle>,
         scale: f32,
+        tokens: ThemeTokens,
     ) -> Vec<f32> {
+        let pad_x = normalized_metric(tokens.spacing.sm);
         items
             .iter()
-            .map(|item| metrics.measure_text(&item.text, style).w + 2.0 * PAD_X * scale)
+            .map(|item| {
+                let text_w = match typography {
+                    Some(typography) => metrics.measure_text_styled(&item.text, typography).w,
+                    None => metrics.measure_text(&item.text, style).w,
+                };
+                text_w + 2.0 * pad_x * scale
+            })
             .collect()
     }
 
-    fn side_width(widths: &[f32], scale: f32, separators: bool) -> f32 {
+    /// 行高：opt-in Typography 时走 styled 度量，否则保持旧路径。
+    fn line_height_with(&self, metrics: &dyn TextMetrics) -> f32 {
+        match &self.typography {
+            Some(typography) => metrics.line_height_styled(typography),
+            None => metrics.line_height(&TextStyle::default()),
+        }
+    }
+
+    fn side_width(widths: &[f32], scale: f32, separators: bool, separator_width: f32) -> f32 {
         let content: f32 = widths.iter().sum();
         if separators && widths.len() > 1 {
-            content + (widths.len() - 1) as f32 * (2.0 * ITEM_GAP + SEPARATOR_W) * scale
+            content
+                + (widths.len() - 1) as f32
+                    * (2.0 * ITEM_GAP + normalized_metric(separator_width))
+                    * scale
         } else {
             content + widths.len().saturating_sub(1) as f32 * ITEM_GAP * scale
         }
@@ -327,21 +387,16 @@ impl StatusBar {
         rect: Rect,
         scale: f32,
         separators: bool,
-    ) -> (Vec<PlacedItem>, Vec<Rect>) {
+        separator_width: f32,
+    ) -> Vec<PlacedItem> {
         let mut x = start;
         let mut placed = Vec::with_capacity(widths.len());
-        let mut lines = Vec::new();
+        let separator_width = normalized_metric(separator_width);
         for (index, width) in widths.iter().copied().enumerate() {
             if index > 0 {
                 x += ITEM_GAP * scale;
                 if separators {
-                    lines.push(Rect::new(
-                        x,
-                        rect.y + 4.0 * scale,
-                        SEPARATOR_W * scale,
-                        (rect.h - 8.0 * scale).max(0.0),
-                    ));
-                    x += (SEPARATOR_W + ITEM_GAP) * scale;
+                    x += (separator_width + ITEM_GAP) * scale;
                 }
             }
             let cell = Rect::new(x, rect.y, width, rect.h);
@@ -353,25 +408,73 @@ impl StatusBar {
             });
             x += width;
         }
-        (placed, lines)
+        placed
+    }
+
+    fn visible_separators(
+        placed: &[PlacedItem],
+        rect: Rect,
+        limit_right: f32,
+        scale: f32,
+        vertical_inset: f32,
+        separator_width: f32,
+        separators: bool,
+    ) -> Vec<Rect> {
+        if !separators {
+            return Vec::new();
+        }
+        let separator_width = normalized_metric(separator_width) * scale;
+        let vertical_inset = normalized_metric(vertical_inset) * scale;
+        placed
+            .windows(2)
+            .filter_map(|pair| {
+                let first = pair[0];
+                let second = pair[1];
+                if !first.visible || !second.visible {
+                    return None;
+                }
+                let separator = Rect::new(
+                    first.cell.right() + ITEM_GAP * scale,
+                    rect.y + vertical_inset,
+                    separator_width,
+                    (rect.h - 2.0 * vertical_inset).max(0.0),
+                );
+                (separator.x >= rect.x - EPSILON
+                    && separator.right() <= limit_right + EPSILON
+                    && separator.right() <= rect.right() + EPSILON)
+                    .then_some(separator)
+            })
+            .collect()
     }
 
     fn layout(&mut self, metrics: &dyn TextMetrics) {
-        let scale = metrics.scale();
+        let scale = normalized_scale(metrics.scale());
+        let tokens = metrics.theme_tokens();
+        let separator_width = normalized_metric(tokens.border.width);
+        let vertical_inset = normalized_metric(tokens.spacing.xs);
         let style = TextStyle::default();
-        let left_widths = Self::item_widths(&self.left, metrics, &style, scale);
-        let right_widths = Self::item_widths(&self.right, metrics, &style, scale);
-        let right_total = Self::side_width(&right_widths, scale, self.separators);
+        let typography = self.typography.as_ref();
+        let left_widths = Self::item_widths(&self.left, metrics, &style, typography, scale, tokens);
+        let right_widths =
+            Self::item_widths(&self.right, metrics, &style, typography, scale, tokens);
+        let right_total = Self::side_width(&right_widths, scale, self.separators, separator_width);
 
-        let (mut left_layout, left_separators) =
-            Self::place_side(&left_widths, self.rect.x, self.rect, scale, self.separators);
+        let mut left_layout = Self::place_side(
+            &left_widths,
+            self.rect.x,
+            self.rect,
+            scale,
+            self.separators,
+            separator_width,
+        );
         let right_start = self.rect.right() - right_total;
-        let (right_layout, right_separators) = Self::place_side(
+        let right_layout = Self::place_side(
             &right_widths,
             right_start,
             self.rect,
             scale,
             self.separators,
+            separator_width,
         );
 
         if !self.right.is_empty() {
@@ -384,16 +487,27 @@ impl StatusBar {
 
         self.left_layout = left_layout;
         self.right_layout = right_layout;
-        self.left_separators = left_separators
-            .into_iter()
-            .filter(|separator| separator.x >= self.rect.x && separator.right() <= right_start)
-            .collect();
-        self.right_separators = right_separators
-            .into_iter()
-            .filter(|separator| {
-                separator.x >= self.rect.x && separator.right() <= self.rect.right()
-            })
-            .collect();
+        self.left_separators = Self::visible_separators(
+            &self.left_layout,
+            self.rect,
+            right_start,
+            scale,
+            vertical_inset,
+            separator_width,
+            self.separators,
+        );
+        self.right_separators = Self::visible_separators(
+            &self.right_layout,
+            self.rect,
+            self.rect.right(),
+            scale,
+            vertical_inset,
+            separator_width,
+            self.separators,
+        );
+        self.layout_scale = scale;
+        self.layout_generation = Some(metrics.font_generation());
+        self.layout_tokens = tokens;
     }
 
     fn layout_for(&self, side: StatusBarSide) -> &[PlacedItem] {
@@ -529,18 +643,23 @@ impl Widget for StatusBar {
         constraints: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        let scale = metrics.scale();
+        let scale = normalized_scale(metrics.scale());
+        let tokens = metrics.theme_tokens();
+        let separator_width = normalized_metric(tokens.border.width);
         let style = TextStyle::default();
-        let left_widths = Self::item_widths(&self.left, metrics, &style, scale);
-        let right_widths = Self::item_widths(&self.right, metrics, &style, scale);
-        let content_w = Self::side_width(&left_widths, scale, self.separators)
-            + Self::side_width(&right_widths, scale, self.separators);
+        let typography = self.typography.as_ref();
+        let left_widths = Self::item_widths(&self.left, metrics, &style, typography, scale, tokens);
+        let right_widths =
+            Self::item_widths(&self.right, metrics, &style, typography, scale, tokens);
+        let content_w = Self::side_width(&left_widths, scale, self.separators, separator_width)
+            + Self::side_width(&right_widths, scale, self.separators, separator_width);
         let width = if constraints.max.w.is_finite() {
             constraints.max.w
         } else {
             content_w
         };
-        let height = metrics.line_height(&style) + 2.0 * PAD_Y * scale;
+        let pad_y = normalized_metric(tokens.spacing.xs);
+        let height = self.line_height_with(metrics) + 2.0 * pad_y * scale;
         constraints.constrain(Size::new(width.max(0.0), height.max(0.0)))
     }
 
@@ -558,6 +677,12 @@ impl Widget for StatusBar {
         self.rect
     }
 
+    /// opt-in Typography 下的墨迹溢出（脏区外扩用）；未设置时保持默认 `None`。
+    fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        let typography = self.typography.as_ref()?;
+        Some(crate::style::typography_ink_overflow(metrics, typography))
+    }
+
     fn event(&mut self, _ctx: &mut EventCtx, _event: &UiEvent) -> EventResult {
         EventResult::Ignored
     }
@@ -565,6 +690,17 @@ impl Widget for StatusBar {
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
         if self.rect.is_empty() {
             return;
+        }
+        let scale = normalized_scale(ctx.scale());
+        let tokens = ctx.theme_tokens();
+        if self.layout_scale != scale
+            || self.layout_tokens != tokens
+            || self.layout_generation != Some(ctx.font_generation())
+        {
+            {
+                let metrics: &dyn TextMetrics = &*ctx;
+                self.layout(metrics);
+            }
         }
         let state = if self.disabled {
             State::Disabled
@@ -575,6 +711,8 @@ impl Widget for StatusBar {
         if let Some(style) = self.style {
             if style.has_bg() {
                 style.paint_bg(ctx, self.rect);
+            } else if style.radius.is_finite() && style.radius > 0.0 {
+                ctx.fill_round_rect(self.rect, panel.bg, style.radius);
             } else {
                 ctx.fill_rect(self.rect, panel.bg);
             }
@@ -584,9 +722,14 @@ impl Widget for StatusBar {
         }
 
         let divider = ctx.theme().divider_color();
-        let scale = ctx.scale();
+        let separator_width = normalized_metric(tokens.border.width);
         ctx.fill_rect(
-            Rect::new(self.rect.x, self.rect.y, self.rect.w, scale.max(1.0)),
+            Rect::new(
+                self.rect.x,
+                self.rect.y,
+                self.rect.w,
+                (separator_width * scale).max(scale.max(1.0)),
+            ),
             divider,
         );
         ctx.push_clip(self.rect);
@@ -607,12 +750,25 @@ impl Widget for StatusBar {
                 } else {
                     ctx.theme().style(Role::TEXT, State::Normal).fg
                 };
-                let text_style = TextStyle::fg(text_color);
-                let text_w = ctx.measure_text(&item.text, &text_style).w;
-                let x = placed.cell.x + (placed.cell.w - text_w).max(0.0) * 0.5;
-                let y =
-                    placed.cell.y + (placed.cell.h - ctx.line_height(&text_style)).max(0.0) * 0.5;
-                ctx.draw_text(Pos::new(x, y), &item.text, &text_style);
+                match &self.typography {
+                    Some(typography) => {
+                        let text_style =
+                            crate::style::typography_text_style(typography, text_color);
+                        let text_w = ctx.measure_text_styled(&item.text, typography).w;
+                        let line_h = ctx.line_height_styled(typography);
+                        let x = placed.cell.x + (placed.cell.w - text_w).max(0.0) * 0.5;
+                        let y = placed.cell.y + (placed.cell.h - line_h).max(0.0) * 0.5;
+                        ctx.draw_text_styled(Pos::new(x, y), &item.text, &text_style, typography);
+                    }
+                    None => {
+                        let text_style = TextStyle::fg(text_color);
+                        let text_w = ctx.measure_text(&item.text, &text_style).w;
+                        let x = placed.cell.x + (placed.cell.w - text_w).max(0.0) * 0.5;
+                        let y = placed.cell.y
+                            + (placed.cell.h - ctx.line_height(&text_style)).max(0.0) * 0.5;
+                        ctx.draw_text(Pos::new(x, y), &item.text, &text_style);
+                    }
+                }
             }
         }
         ctx.pop_clip();
@@ -662,6 +818,12 @@ impl Widget for StatusBar {
 mod tests {
     use super::*;
     use y901_ui::layout::LayoutCache;
+    use y901_ui::theme::{BorderTokens, SpacingTokens, ThemeTokens};
+    use y901_ui::Color;
+
+    use crate::typography_test_support::{
+        probe_typography, StyledProbe, STYLED_ADVANCE, STYLED_HEIGHT,
+    };
 
     struct Metrics(f32);
 
@@ -676,6 +838,32 @@ mod tests {
 
         fn scale(&self) -> f32 {
             self.0
+        }
+    }
+
+    struct TokenMetrics {
+        scale: f32,
+        tokens: ThemeTokens,
+    }
+
+    impl TextMetrics for TokenMetrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(
+                text.chars().count() as f32 * 7.0 * self.scale,
+                14.0 * self.scale,
+            )
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0 * self.scale
+        }
+
+        fn scale(&self) -> f32 {
+            self.scale
+        }
+
+        fn theme_tokens(&self) -> ThemeTokens {
+            self.tokens
         }
     }
 
@@ -722,6 +910,87 @@ mod tests {
         let separator = status.left_separators[0];
         assert!(separator.x >= first.right());
         assert!(separator.right() <= second.x);
+    }
+
+    #[test]
+    fn partial_visibility_never_leaves_orphan_separators() {
+        let mut right = StatusBar::new("status").with_right_items(["A", "B", "C"]);
+        arrange(&mut right, 80.0, 24.0, 1.0);
+        assert!(right.item_rect(StatusBarSide::Right, 0).is_none());
+        let first_visible = right
+            .item_rect(StatusBarSide::Right, 1)
+            .expect("middle right item");
+        let last_visible = right
+            .item_rect(StatusBarSide::Right, 2)
+            .expect("last right item");
+        assert_eq!(right.right_separators.len(), 1);
+        let separator = right.right_separators[0];
+        assert!(separator.x >= first_visible.right());
+        assert!(separator.right() <= last_visible.x);
+
+        arrange(&mut right, 50.0, 24.0, 1.0);
+        assert!(right.item_rect(StatusBarSide::Right, 0).is_none());
+        assert!(right.item_rect(StatusBarSide::Right, 1).is_none());
+        assert!(right.item_rect(StatusBarSide::Right, 2).is_some());
+        assert!(
+            right.right_separators.is_empty(),
+            "只有一个可见项时不得保留指向隐藏项的孤立分隔符"
+        );
+
+        let mut left = StatusBar::new("status")
+            .left("A")
+            .left("B")
+            .left("C")
+            .right("R");
+        arrange(&mut left, 80.0, 24.0, 1.0);
+        let first = left
+            .item_rect(StatusBarSide::Left, 0)
+            .expect("first left item");
+        let second = left
+            .item_rect(StatusBarSide::Left, 1)
+            .expect("second left item");
+        assert!(left.item_rect(StatusBarSide::Left, 2).is_none());
+        assert_eq!(left.left_separators.len(), 1);
+        let separator = left.left_separators[0];
+        assert!(separator.x >= first.right());
+        assert!(separator.right() <= second.x);
+    }
+
+    #[test]
+    fn layout_consumes_theme_spacing_and_border_tokens() {
+        let tokens = ThemeTokens {
+            spacing: SpacingTokens {
+                xs: 6.0,
+                sm: 10.0,
+                ..SpacingTokens::DEFAULT
+            },
+            border: BorderTokens {
+                width: 2.0,
+                ..BorderTokens::DEFAULT
+            },
+            ..ThemeTokens::DEFAULT
+        };
+        let metrics = TokenMetrics { scale: 1.5, tokens };
+        let mut status = StatusBar::new("status").left("A").left("B").right("R");
+        let mut cache = LayoutCache::new();
+        let measured = status.measure(
+            &metrics,
+            Constraints::loose(Size::new(400.0, 200.0)),
+            &mut cache,
+        );
+        assert_eq!(measured.h, 16.0 * 1.5 + 2.0 * 6.0 * 1.5);
+        status.arrange(Rect::new(0.0, 0.0, 180.0, measured.h), &metrics, &mut cache);
+        let first = status
+            .item_rect(StatusBarSide::Left, 0)
+            .expect("first left item");
+        assert_eq!(first.w, 7.0 * 1.5 + 2.0 * 10.0 * 1.5);
+        let separator = status.left_separators[0];
+        assert_eq!(separator.w, 2.0 * 1.5);
+        assert_eq!(
+            separator.y,
+            6.0 * 1.5,
+            "分隔符上下内缩应使用 spacing.xs 令牌"
+        );
     }
 
     #[test]
@@ -916,5 +1185,259 @@ mod tests {
             status.a11y_virtual_parent("status#right-0").as_deref(),
             Some("status#right")
         );
+    }
+
+    #[test]
+    fn radius_only_style_keeps_rounded_background_consistent_with_border() {
+        struct PaintRec {
+            theme: y901_ui::Theme,
+            round_fills: Vec<(Rect, Color, f32)>,
+        }
+
+        impl TextMetrics for PaintRec {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 7.0, 14.0)
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        impl RenderCtx for PaintRec {
+            fn size(&self) -> Size {
+                Size::new(320.0, 24.0)
+            }
+
+            fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+            fn fill_round_rect(&mut self, rect: Rect, color: Color, radius: f32) {
+                self.round_fills.push((rect, color, radius));
+            }
+
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+            fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+                text.chars().count() as f32 * 7.0
+            }
+
+            fn push_clip(&mut self, _rect: Rect) {}
+
+            fn pop_clip(&mut self) {}
+
+            fn theme(&self) -> &y901_ui::Theme {
+                &self.theme
+            }
+        }
+
+        let style = crate::style::WidgetStyle::default().radius(6.0);
+        let mut status = StatusBar::new("status").left("Ready").style(style);
+        arrange(&mut status, 320.0, 24.0, 1.0);
+        let mut recorder = PaintRec {
+            theme: y901_ui::Theme::DARK,
+            round_fills: Vec::new(),
+        };
+        status.render(&mut recorder);
+        let panel = y901_ui::Theme::DARK.style(Role::PANEL, State::Normal).bg;
+        assert!(recorder.round_fills.iter().any(|(rect, color, radius)| {
+            *rect == status.rect && *color == panel && *radius == 6.0
+        }));
+    }
+
+    #[test]
+    fn typography_status_bar_uses_styled_measure_and_render_hooks() {
+        let typography = probe_typography();
+        let mut status = StatusBar::new("styled.status")
+            .left("Ready")
+            .right("v1")
+            .typography(typography.clone());
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = status.measure(
+            &probe,
+            Constraints::loose(Size::new(300.0, 100.0)),
+            &mut cache,
+        );
+        let tokens = ThemeTokens::DEFAULT;
+        let pad_x = tokens.spacing.sm;
+        assert_eq!(size.w, 300.0);
+        assert_eq!(
+            size.h,
+            STYLED_HEIGHT + 2.0 * tokens.spacing.xs,
+            "状态栏高度必须来自 styled 行高"
+        );
+        assert!(probe.measure_styled_calls.get() > 0);
+        assert!(probe.line_height_styled_calls.get() > 0);
+        assert_eq!(status.ink_overflow(&probe), Some(6.0));
+
+        status.arrange(Rect::new(0.0, 0.0, size.w, size.h), &probe, &mut cache);
+        let mut probe = probe;
+        status.render(&mut probe);
+        assert_eq!(probe.legacy_draws.get(), 0);
+        let calls = probe.styled_calls.borrow();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].text, "Ready");
+        assert_eq!(calls[1].text, "v1");
+        for call in calls.iter() {
+            assert_eq!(call.typography, typography);
+            assert_eq!(call.style.size, Some(18.0));
+            assert!(call.style.italic);
+            assert!(!call.style.bold);
+        }
+        let left_w = 5.0 * STYLED_ADVANCE + 2.0 * pad_x;
+        let right_w = 2.0 * STYLED_ADVANCE + 2.0 * pad_x;
+        assert_eq!(
+            calls[0].origin,
+            Pos::new(
+                (left_w - 5.0 * STYLED_ADVANCE) * 0.5,
+                (size.h - STYLED_HEIGHT) * 0.5
+            )
+        );
+        assert_eq!(
+            calls[1].origin,
+            Pos::new(
+                300.0 - right_w + (right_w - 2.0 * STYLED_ADVANCE) * 0.5,
+                (size.h - STYLED_HEIGHT) * 0.5
+            )
+        );
+    }
+
+    #[test]
+    fn render_only_metrics_changes_reflow_status_bar_without_rearrange() {
+        use crate::typography_test_support::{probe_typography, ReflowProbe};
+        use y901_ui::FontGeneration;
+
+        let tokens = ThemeTokens {
+            spacing: SpacingTokens {
+                xs: 6.0,
+                sm: 10.0,
+                ..SpacingTokens::DEFAULT
+            },
+            border: BorderTokens {
+                width: 2.0,
+                ..BorderTokens::DEFAULT
+            },
+            ..ThemeTokens::DEFAULT
+        };
+        let mut status = StatusBar::new("reflow.status")
+            .left("Ready")
+            .left("Edit")
+            .right("Ln 1")
+            .typography(probe_typography());
+        let base = ReflowProbe::new(1.0, FontGeneration::legacy(1), 20.0);
+        let mut cache = LayoutCache::new();
+        status.measure(
+            &base,
+            Constraints::loose(Size::new(400.0, 200.0)),
+            &mut cache,
+        );
+        status.arrange(Rect::new(0.0, 0.0, 400.0, 48.0), &base, &mut cache);
+
+        let generation = FontGeneration::legacy(2);
+        let mut scaled = ReflowProbe::new(2.0, generation, 48.0).with_tokens(tokens);
+        status.render(&mut scaled);
+
+        assert_eq!(status.layout_scale, 2.0);
+        assert_eq!(status.layout_generation, Some(generation));
+        assert_eq!(status.layout_tokens, tokens);
+        assert_eq!(
+            status.item_rect(StatusBarSide::Left, 0),
+            Some(Rect::new(0.0, 0.0, 120.0, 48.0))
+        );
+        assert_eq!(
+            status.item_rect(StatusBarSide::Left, 1),
+            Some(Rect::new(136.0, 0.0, 104.0, 48.0))
+        );
+        assert_eq!(
+            status.item_rect(StatusBarSide::Right, 0),
+            Some(Rect::new(296.0, 0.0, 104.0, 48.0))
+        );
+        assert_eq!(
+            status.left_separators,
+            vec![Rect::new(126.0, 12.0, 4.0, 24.0)]
+        );
+        assert!(status.right_separators.is_empty());
+        assert!(scaled.fills.contains(&Rect::new(126.0, 12.0, 4.0, 24.0)));
+        assert!(scaled.clips_balanced());
+        let origins: Vec<_> = scaled
+            .draws
+            .iter()
+            .map(|call| (call.text.as_str(), call.origin))
+            .collect();
+        assert_eq!(
+            origins,
+            vec![
+                ("Ready", Pos::new(20.0, 0.0)),
+                ("Edit", Pos::new(156.0, 0.0)),
+                ("Ln 1", Pos::new(316.0, 0.0)),
+            ]
+        );
+        assert!(scaled.draws.iter().all(|call| call.typography.is_some()));
+
+        let generation = FontGeneration::legacy(3);
+        let mut reflowed = ReflowProbe::new(2.0, generation, 40.0)
+            .with_tokens(tokens)
+            .with_styled_char_width(12.0);
+        status.render(&mut reflowed);
+
+        assert_eq!(status.layout_generation, Some(generation));
+        assert_eq!(status.layout_scale, 2.0);
+        assert_eq!(
+            status.item_rect(StatusBarSide::Left, 0),
+            Some(Rect::new(0.0, 0.0, 100.0, 48.0))
+        );
+        assert_eq!(
+            status.item_rect(StatusBarSide::Left, 1),
+            Some(Rect::new(116.0, 0.0, 88.0, 48.0))
+        );
+        assert_eq!(
+            status.item_rect(StatusBarSide::Right, 0),
+            Some(Rect::new(312.0, 0.0, 88.0, 48.0))
+        );
+        assert_eq!(
+            status.left_separators,
+            vec![Rect::new(106.0, 12.0, 4.0, 24.0)]
+        );
+        assert!(reflowed.fills.contains(&Rect::new(106.0, 12.0, 4.0, 24.0)));
+        let origins: Vec<_> = reflowed
+            .draws
+            .iter()
+            .map(|call| (call.text.as_str(), call.origin))
+            .collect();
+        assert_eq!(
+            origins,
+            vec![
+                ("Ready", Pos::new(20.0, 4.0)),
+                ("Edit", Pos::new(136.0, 4.0)),
+                ("Ln 1", Pos::new(332.0, 4.0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_status_bar_without_typography_never_uses_styled_hooks() {
+        let mut status = StatusBar::new("legacy.status").left("Ready").right("v1");
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = status.measure(
+            &probe,
+            Constraints::loose(Size::new(300.0, 100.0)),
+            &mut cache,
+        );
+        let tokens = ThemeTokens::DEFAULT;
+        assert_eq!(size.h, 16.0 + 2.0 * tokens.spacing.xs);
+        assert_eq!(probe.measure_styled_calls.get(), 0);
+        assert_eq!(probe.line_height_styled_calls.get(), 0);
+        assert_eq!(status.ink_overflow(&probe), None);
+
+        status.arrange(Rect::new(0.0, 0.0, size.w, size.h), &probe, &mut cache);
+        let mut probe = probe;
+        status.render(&mut probe);
+        assert_eq!(probe.legacy_draws.get(), 2);
+        assert!(probe.styled_calls.borrow().is_empty());
     }
 }

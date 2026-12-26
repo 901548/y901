@@ -5,10 +5,16 @@
 # 落进 patch 版本（v0.2.1），而该版发布说明写着“无破坏性变更”。
 #
 # 规则（自最近 tag 到 HEAD）：
-#   1. 出现 `type(scope)!:` 形式的提交时，workspace 版本必须相对最近 tag
-#      升 minor 或 major（patch 或未升级都算失败）；
-#   2. 没有 `!` 提交时不强制升版本（版本升级发生在发布准备的提交里，
-#      允许日常 PR 保持版本号不变）。
+#   1. 出现 `type(scope)!:` 形式的提交，或 commit body 含 `BREAKING CHANGE:` /
+#      `BREAKING-CHANGE:` 时，workspace 版本必须相对最近 tag 升 minor 或 major
+#      （patch 或未升级都算失败）；
+#   2. 若本机有 `cargo-semver-checks`，以严格 patch 兼容口径对最近 tag 运行真实
+#      公共 API diff。这样即使 0.x minor 升级会被工具按“重大版本变化”跳过全部
+#      lint，脚本仍能列出真实破坏项；再按 0.x 规则判断当前 bump 是否覆盖它们。
+#      发现破坏性 API 而版本未升到允许破坏的级别时，`-RequireApiDiff` 下失败；
+#      默认模式打印 WARNING（不把未验证/未升版的 API 兼容当成通过）；
+#   3. 没有破坏性提交标记且 API diff 兼容时不强制升版本（版本升级发生在
+#      发布准备的提交里，允许日常 PR 保持版本号不变）。
 #
 # 为什么规则 2 不要求“必须升版本”：版本号是发布时统一 bump 的，若每次 PR 都要求
 # 已经 bump，CI 会在发布后的所有 PR 上误报。真正要挡的是“破坏性变更落进 patch 版”。
@@ -16,11 +22,15 @@
 # 用法：
 #   pwsh -NoProfile -File scripts/check-semver-bump.ps1
 #   pwsh -NoProfile -File scripts/check-semver-bump.ps1 -Tag v0.2.5
+#   pwsh -NoProfile -File scripts/check-semver-bump.ps1 -RequireApiDiff
 param(
     [string]$Tag = '',
     # 首次发布且尚无 v* tag 时，必须显式选择 bootstrap；CI 用仓库变量
     # Y901_SEMVER_BOOTSTRAP=1 传入，日志可审计。
-    [switch]$Bootstrap
+    [switch]$Bootstrap,
+    # 发布门禁使用：要求真实 cargo-semver-checks 可用，且破坏性 API 必须由
+    # 符合 0.x/1.x 规则的版本提升覆盖；缺工具或 API 破坏未升版都会失败。
+    [switch]$RequireApiDiff
 )
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
@@ -85,22 +95,166 @@ elseif ($currentSem.Major -lt $tagSem.Major -or ($currentSem.Major -eq $tagSem.M
     Fail "workspace 版本 $current 比最近 tag $Tag 还旧（版本号不能回退）"
 }
 
-$subjects = @(git log "$Tag..HEAD" --format='%s' 2>$null)
-if ($LASTEXITCODE -ne 0) { Fail "git log $Tag..HEAD 失败" }
+$logLines = & git log "$Tag..HEAD" --format='%s%x1f%b%x1e' 2>$null
+$logExit = $LASTEXITCODE
+if ($logExit -ne 0) { Fail "git log $Tag..HEAD 失败" }
+$logRaw = @($logLines) -join "`n"
 
-# conventional commit 的破坏性标记：type(scope)!: / type!:
-$breaking = @($subjects | Where-Object { $_ -match '^[a-zA-Z]+(\([^)]*\))?!:' })
-
-if ($breaking.Count -eq 0) {
-    Write-Host "[semver] ok: $Tag -> $current（$bump，无破坏性提交；不强制日常 PR 升版本）"
-    exit 0
+# conventional commit 的破坏性标记：subject 的 `type(scope)!:` 或 body 的
+# `BREAKING CHANGE:` / `BREAKING-CHANGE:`（后者不依赖作者是否记得写 `!`）。
+$breaking = New-Object 'System.Collections.Generic.List[string]'
+foreach ($record in ($logRaw -split "`x1e")) {
+    if (-not $record.Trim()) { continue }
+    $parts = $record -split "`x1f", 2
+    $subject = $parts[0].Trim()
+    $body = if ($parts.Count -gt 1) { $parts[1] } else { '' }
+    $hasBang = $subject -match '^[a-zA-Z]+(\([^)]*\))?!:'
+    $hasBreakingFooter = $body -match '(?m)^BREAKING[ -]CHANGE:\s*\S'
+    if ($hasBang -or $hasBreakingFooter) {
+        [void]$breaking.Add($subject)
+    }
 }
 
-if ($bump -eq 'major' -or $bump -eq 'minor') {
-    Write-Host "[semver] ok: $Tag -> $current（$bump，含 $($breaking.Count) 个已声明的破坏性提交）"
-    exit 0
+$failureCount = 0
+$breakingAllowed = (($tagSem.Major -eq 0) -and ($bump -eq 'minor' -or $bump -eq 'major')) -or
+    (($tagSem.Major -ge 1) -and ($bump -eq 'major'))
+if ($breaking.Count -gt 0 -and -not $breakingAllowed) {
+    $failureCount++
+    Write-Host '[semver] FAIL: 找到破坏性提交标记：'
+    $breaking | ForEach-Object { Write-Host "  - $_" }
+    Write-Host "[semver] 当前版本只从 $tagVersion 到 $current（$bump）——应升 minor，或撤销/修正破坏性变更"
+}
+elseif ($breaking.Count -gt 0) {
+    Write-Host "[semver] ok: $Tag -> $current（$bump，含 $($breaking.Count) 个破坏性提交标记）"
+}
+else {
+    Write-Host "[semver] ok: $Tag -> $current（$bump，无破坏性提交标记）"
 }
 
-Write-Host '[semver] 找到带 ! 的提交：'
-$breaking | ForEach-Object { Write-Host "  - $_" }
-Fail "有 $($breaking.Count) 个破坏性提交，但版本只从 $tagVersion 到 $current（$bump）——应升 minor，或在提交里去掉 ! 并确认不是破坏性变更"
+# 真实公共 API diff：提交信息可能漏写 `!` 或谎报“无破坏性变更”，因此有工具
+# 时始终实际对比最近 tag；发布门禁用 -RequireApiDiff 强制。
+$semverChecks = Get-Command cargo-semver-checks -ErrorAction SilentlyContinue
+if (-not $semverChecks) {
+    if ($RequireApiDiff) {
+        $failureCount++
+        Write-Host '[semver] FAIL: -RequireApiDiff 需要 cargo-semver-checks，但 PATH 上找不到它'
+        Write-Host '[semver] 安装：cargo install --locked cargo-semver-checks --version 0.49.0'
+    }
+    else {
+        Write-Host '[semver] WARNING: cargo-semver-checks 未安装；真实 API diff 未验证（NOT VERIFIED）。Release Readiness 使用 -RequireApiDiff 强制。'
+    }
+}
+else {
+    $versionLine = (& $semverChecks.Source --version 2>$null | Out-String).Trim()
+    Write-Host "[semver] running API diff: $versionLine vs $Tag"
+
+    # 逐 crate 运行：`cargo semver-checks --workspace` 遇到基线标签中还不存在的
+    # 新 crate（如 0.15 之后的 y901-backend-wayland）会直接以工具错误退出，
+    # 从而把“新 crate”误报成 API 失败。这里先按当前 manifest 枚举 workspace
+    # crate，再检查该 crate 的 manifest 是否存在于基线标签。
+    $cratesRoot = Join-Path $root 'crates'
+    $crateManifests = @()
+    if (Test-Path -LiteralPath $cratesRoot) {
+        foreach ($dir in Get-ChildItem -LiteralPath $cratesRoot -Directory | Sort-Object Name) {
+            $manifestPath = Join-Path $dir.FullName 'Cargo.toml'
+            if (-not (Test-Path -LiteralPath $manifestPath)) { continue }
+            $manifestText = [System.IO.File]::ReadAllText($manifestPath)
+            $pkgSection = [regex]::Match($manifestText, '(?ms)^\[package\](.*?)(?:^\[|\z)')
+            if (-not $pkgSection.Success) { continue }
+            $crateName = [regex]::Match($pkgSection.Groups[1].Value, '(?m)^\s*name\s*=\s*"([^"]+)"').Groups[1].Value
+            if ($crateName) {
+                $crateManifests += [pscustomobject]@{
+                    Name = $crateName
+                    Rel = "crates/$($dir.Name)/Cargo.toml"
+                }
+            }
+        }
+    }
+
+    $apiBreaking = New-Object 'System.Collections.Generic.List[string]'
+    $apiToolErrors = New-Object 'System.Collections.Generic.List[string]'
+    $apiChecked = 0
+    $apiSkippedNew = 0
+    # 守卫声明为离线；cargo-semver-checks 在 facade/all-features 场景会嵌套
+    # 执行 `cargo update`，必须显式禁止继承环境后意外访问 crates.io。
+    # 强制 `--release-type patch`：在 0.15 -> 0.16 这种 0.x minor 升级上，
+    # 工具自动推导会把 0.16 当成允许任意破坏的 major change 并跳过全部 lint；
+    # patch 口径才会实际执行 223 项检查，随后由本脚本按项目 0.x 规则解释破坏项。
+    $previousCargoNetOffline = $env:CARGO_NET_OFFLINE
+    $env:CARGO_NET_OFFLINE = 'true'
+    foreach ($crate in $crateManifests) {
+        & git cat-file -e "${Tag}:$($crate.Rel)" 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "[semver] skip new crate $($crate.Name) (not present in $Tag)"
+            $apiSkippedNew++
+            continue
+        }
+        Write-Host "[semver] checking $($crate.Name) against $Tag"
+        & $semverChecks.Source -p $crate.Name --all-features --baseline-rev $Tag --release-type patch --color never
+        $crateExit = $LASTEXITCODE
+        $apiChecked++
+        if ($crateExit -eq 100) {
+            [void]$apiBreaking.Add($crate.Name)
+        }
+        elseif ($crateExit -ne 0) {
+            [void]$apiToolErrors.Add("$($crate.Name) (exit $crateExit)")
+        }
+    }
+    if ($null -eq $previousCargoNetOffline) {
+        Remove-Item Env:\CARGO_NET_OFFLINE -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:CARGO_NET_OFFLINE = $previousCargoNetOffline
+    }
+
+    # 基线里有、当前 workspace 已不存在的 crate 也必须报出来（删除公共 crate
+    # 属于破坏性变更；上面的逐 crate 循环不会自然看到它）。
+    $currentNames = @($crateManifests | ForEach-Object { $_.Name })
+    $baselineDirs = @(& git ls-tree -d --name-only $Tag crates 2>$null)
+    foreach ($entry in $baselineDirs) {
+        if (-not $entry) { continue }
+        $relManifest = "$entry/Cargo.toml"
+        $baseManifest = (& git show "${Tag}:$relManifest" 2>$null) -join "`n"
+        $baseSection = [regex]::Match($baseManifest, '(?ms)^\[package\](.*?)(?:^\[|\z)')
+        if (-not $baseSection.Success) { continue }
+        $baseName = [regex]::Match($baseSection.Groups[1].Value, '(?m)^\s*name\s*=\s*"([^"]+)"').Groups[1].Value
+        if ($baseName -and ($currentNames -notcontains $baseName)) {
+            Write-Host "[semver] removed crate detected: $baseName (present in $Tag, missing from workspace)"
+            [void]$apiBreaking.Add($baseName)
+        }
+    }
+
+    if ($apiToolErrors.Count -gt 0) {
+        $failureCount++
+        Write-Host "[semver] FAIL: cargo-semver-checks 工具错误：$($apiToolErrors -join ', ')"
+    }
+    if ($RequireApiDiff -and $apiChecked -eq 0) {
+        $failureCount++
+        Write-Host '[semver] FAIL: -RequireApiDiff 未实际检查任何既有 crate'
+    }
+
+    if ($apiBreaking.Count -eq 0 -and $apiToolErrors.Count -eq 0) {
+        Write-Host "[semver] ok: cargo-semver-checks checked $apiChecked crate(s), skipped $apiSkippedNew new crate(s); 未发现相对 $Tag 的破坏性 API 变更"
+    }
+    elseif ($apiBreaking.Count -gt 0 -and $breakingAllowed) {
+        Write-Host "[semver] ok: cargo-semver-checks 在 $apiChecked crate(s) 中确认破坏性 API 差异：$($apiBreaking -join ', ')"
+        Write-Host "[semver] ok: 这些差异由 $Tag -> $current 的 $bump 版本提升允许；发布前必须逐项记录在迁移说明中"
+    }
+    elseif ($apiBreaking.Count -gt 0 -and $bump -eq 'patch') {
+        $failureCount++
+        Write-Host "[semver] FAIL: cargo-semver-checks 报告的 API 破坏不能进入 patch 版本：$($apiBreaking -join ', ')"
+    }
+    elseif ($apiBreaking.Count -gt 0 -and $RequireApiDiff) {
+        $failureCount++
+        Write-Host "[semver] FAIL: cargo-semver-checks 报告真实 API 破坏，但版本仍为 $current（相对 $Tag 为 $bump）——发布前必须提升到允许破坏的版本：$($apiBreaking -join ', ')"
+    }
+    elseif ($apiBreaking.Count -gt 0) {
+        Write-Host "[semver] WARNING: cargo-semver-checks 报告相对 $Tag 的 API 破坏：$($apiBreaking -join ', ')；当前版本仍为 $current（$bump）。日常 PR 不强制 bump；发布前必须提升到允许破坏的版本或移除破坏性变更（本次未阻断）。"
+    }
+}
+
+if ($failureCount -gt 0) {
+    Fail "$failureCount 项 SemVer 检查未通过"
+}
+Write-Host '[semver] ok: 提交标记与可用的 API diff 检查通过'
+exit 0

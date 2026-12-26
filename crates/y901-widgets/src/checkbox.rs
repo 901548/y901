@@ -5,27 +5,10 @@
 
 use y901_ui::{
     Color, Command, Constraints, EventCtx, EventResult, FlexItem, Key, Modifiers, Pos, Rect,
-    RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, TypographyStyle, UiEvent,
+    Widget,
 };
 
-/// 方框边长（逻辑像素）。
-const BOX: f32 = 16.0;
-
-/// 复选框尺寸（逻辑像素 × DPI 缩放）。
-///
-/// **为何是函数**：框与文字并排，字在 125% 下从 16→20px，
-/// 而 16px 的框会变得比字小 —— 对齐关系被破坏。
-/// `Checkbox` 没有 `&self` 公开几何 API（`box_rect` 是私有）→ **不加缓存**。
-fn box_size(scale: f32) -> f32 {
-    BOX * scale
-}
-
-/// 框与文字的间距（逻辑像素 × DPI 缩放）。
-fn gap(scale: f32) -> f32 {
-    GAP * scale
-}
-/// 方框与文字的间距。
-const GAP: f32 = 8.0;
 /// 对勾两条线段的粗细。
 const CHECK_W: f32 = 2.0;
 
@@ -41,8 +24,11 @@ pub struct Checkbox {
     item: FlexItem,
     rect: Rect,
     focused: bool,
+    focus_visible: bool,
     hovered: bool,
     pressed: bool,
+    /// 可选的完整 Typography 样式；`None` 保持旧的 `TextStyle` 路径。
+    typography: Option<TypographyStyle>,
 }
 
 impl Checkbox {
@@ -58,8 +44,10 @@ impl Checkbox {
             item: FlexItem::default(),
             rect: Rect::ZERO,
             focused: false,
+            focus_visible: false,
             hovered: false,
             pressed: false,
+            typography: None,
         }
     }
 
@@ -92,6 +80,15 @@ impl Checkbox {
         self
     }
 
+    /// 设置完整 Typography 样式（family / weight / style / fallback / language / 行高）。
+    ///
+    /// 未设置时保持旧的 [`TextStyle`] 路径。设置后，标签度量与绘制都绑定到该样式；
+    /// 文字颜色仍来自主题状态。与 `TextLabel::typography` 采用同一 opt-in 契约。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
+        self
+    }
+
     /// 设置控件在父容器中的 flex 参数。
     ///
     /// 返回：自身。副作用：无（只在父容器测量时被读取）。
@@ -101,10 +98,15 @@ impl Checkbox {
     }
 
     /// 方框矩形（左侧，垂直居中）。
-    fn box_rect(&self, scale: f32) -> Rect {
-        let b = box_size(scale);
+    fn box_rect(&self, box_size: f32) -> Rect {
+        let b = box_size;
         let y = self.rect.y + (self.rect.h - b) * 0.5;
         Rect::new(self.rect.x, y, b.min(self.rect.w), b)
+    }
+
+    /// 颜色仍由主题状态决定；字号、字重与斜体由 typography 决定。
+    fn styled_text_style(&self, typography: &TypographyStyle, fg: Color) -> TextStyle {
+        crate::style::typography_text_style(typography, fg)
     }
 
     /// 切换选中状态并触发回调。
@@ -181,11 +183,30 @@ impl Widget for Checkbox {
         c: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        let style = TextStyle::default();
-        let tw = m.measure_text(&self.label, &style).w;
-        let b = box_size(m.scale());
-        let h = b.max(m.line_height(&style));
-        c.constrain(Size::new(b + gap(m.scale()) + tw, h))
+        let tokens = m.theme_tokens();
+        let (tw, line_height) = match &self.typography {
+            Some(typography) => (
+                m.measure_text_styled(&self.label, typography).w,
+                m.line_height_styled(typography),
+            ),
+            None => {
+                let style = TextStyle::default();
+                (m.measure_text(&self.label, &style).w, m.line_height(&style))
+            }
+        };
+        let b = tokens.control.icon_size.max(0.0) * m.scale();
+        let h = b.max(line_height);
+        c.constrain(Size::new(
+            b + tokens.control.gap.max(0.0) * m.scale() + tw,
+            h,
+        ))
+    }
+
+    /// opt-in Typography 下的墨迹溢出（脏区外扩用），与 `TextLabel` 等控件同一公式；
+    /// 未设置时保持默认 `None`。
+    fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        let typography = self.typography.as_ref()?;
+        Some(crate::style::typography_ink_overflow(metrics, typography))
     }
 
     fn arrange(
@@ -243,7 +264,11 @@ impl Widget for Checkbox {
                     EventResult::Ignored
                 }
             }
-            UiEvent::MouseUp { pos, button, .. } => {
+            UiEvent::MouseUp {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } => {
                 if !self.pressed {
                     return EventResult::Ignored;
                 }
@@ -251,14 +276,20 @@ impl Widget for Checkbox {
                 ctx.release_pointer_capture();
                 let inside = self.rect.contains(*pos);
                 self.hovered = inside;
-                if *button == y901_ui::MouseButton::Left && inside {
+                if inside {
                     self.toggle_from_input(ctx);
                 }
                 EventResult::Redraw
             }
             UiEvent::Focus(focused) => {
-                self.focused = *focused;
-                EventResult::Redraw
+                let visible = *focused && ctx.is_focus_visible();
+                if self.focused == *focused && self.focus_visible == visible {
+                    EventResult::Ignored
+                } else {
+                    self.focused = *focused;
+                    self.focus_visible = visible;
+                    EventResult::Redraw
+                }
             }
             UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
                 if *modifiers != Modifiers::default() {
@@ -300,30 +331,53 @@ impl Widget for Checkbox {
             State::Normal
         };
         let normal = ctx.theme().style(Role::BUTTON, state);
+        let tokens = *ctx.theme().tokens();
+        let scale = ctx.scale().max(0.0);
         let border = if !self.disabled && self.focused {
             ctx.theme().style(Role::BUTTON, State::Focused).fg
-        } else {
+        } else if normal.border.a > 0.0 {
             normal.border
+        } else {
+            normal.fg
         };
-        let boxr = self.box_rect(ctx.scale());
+        let box_size = tokens.control.icon_size.max(0.0) * scale;
+        let boxr = self.box_rect(box_size);
+        let radius = tokens.radius.sm.max(0.0) * scale;
+        let border_width = tokens.border.emphasis.max(0.0) * scale;
+        if self.disabled {
+            ctx.push_opacity(tokens.disabled_alpha());
+        }
 
         // 方框：先填底，再描边（描边用四条 fill_rect，避免依赖 stroke_round_rect 的实现细节）
-        ctx.fill_round_rect(boxr, normal.bg, 2.0);
-        let w = 2.0_f32.min(boxr.w * 0.5);
+        ctx.fill_round_rect(boxr, normal.bg, radius);
+        let w = border_width.min(boxr.w * 0.5).min(boxr.h * 0.5);
         ctx.fill_rect(Rect::new(boxr.x, boxr.y, boxr.w, w), border);
         ctx.fill_rect(Rect::new(boxr.x, boxr.bottom() - w, boxr.w, w), border);
         ctx.fill_rect(Rect::new(boxr.x, boxr.y, w, boxr.h), border);
         ctx.fill_rect(Rect::new(boxr.right() - w, boxr.y, w, boxr.h), border);
+        if self.focused && self.focus_visible && !self.disabled {
+            crate::style::paint_focus_ring(ctx, boxr, radius);
+        }
 
         if self.checked {
             Self::draw_check(ctx, boxr, normal.fg);
         }
 
         // 标签
-        let style = TextStyle::fg(normal.fg);
-        let text_x = boxr.right() + gap(ctx.scale());
-        let text_y = self.rect.y + (self.rect.h - ctx.line_height(&style)) * 0.5;
-        ctx.draw_text(Pos::new(text_x, text_y), &self.label, &style);
+        let text_x = boxr.right() + tokens.control.gap.max(0.0) * scale;
+        if let Some(typography) = &self.typography {
+            let style = self.styled_text_style(typography, normal.fg);
+            let line_h = ctx.line_height_styled(typography);
+            let text_y = self.rect.y + (self.rect.h - line_h) * 0.5;
+            ctx.draw_text_styled(Pos::new(text_x, text_y), &self.label, &style, typography);
+        } else {
+            let style = TextStyle::fg(normal.fg);
+            let text_y = self.rect.y + (self.rect.h - ctx.line_height(&style)) * 0.5;
+            ctx.draw_text(Pos::new(text_x, text_y), &self.label, &style);
+        }
+        if self.disabled {
+            ctx.pop_opacity();
+        }
     }
 
     fn semantics(&self) -> Semantics {
@@ -344,6 +398,10 @@ mod tests {
     use y901_render::soft::SoftBackend;
     use y901_render::MyFontEngine;
     use y901_ui::layout::LayoutCache;
+
+    use crate::typography_test_support::{
+        probe_typography, StyledProbe, STYLED_ADVANCE, STYLED_HEIGHT,
+    };
 
     const W: u32 = 200;
     const H: u32 = 40;
@@ -401,6 +459,66 @@ mod tests {
         let ink = ink_inside_box(&s, boxr);
         eprintln!("[checkbox] 未选中方框内亮像素 = {ink}");
         assert_eq!(ink, 0, "未选中时框内不应有对勾");
+    }
+
+    #[test]
+    fn non_left_release_does_not_cancel_active_left_press() {
+        let mut cb = Checkbox::new("c", "x", false);
+        cb.rect = Rect::new(0.0, 0.0, 100.0, 24.0);
+        let inside = Pos::new(20.0, 12.0);
+
+        let mut down_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            cb.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: inside,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(cb.pressed);
+        assert_eq!(
+            down_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture("c".to_string()))
+        );
+
+        let mut right_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            cb.event(
+                &mut right_ctx,
+                &UiEvent::MouseUp {
+                    pos: inside,
+                    button: y901_ui::MouseButton::Right,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(cb.pressed, "非左键抬起不得取消左键按压");
+        assert!(!cb.checked(), "非左键抬起不得提交切换");
+        assert!(right_ctx.pointer_capture.is_none());
+
+        let mut up_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            cb.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: inside,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(!cb.pressed);
+        assert!(cb.checked(), "随后的左键抬起仍必须提交切换");
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
     }
 
     #[test]
@@ -681,5 +799,80 @@ mod tests {
         assert!(ctx.commands.is_empty());
         assert!(cb.is_disabled());
         assert!(cb.semantics().disabled);
+    }
+
+    #[test]
+    fn typography_checkbox_uses_styled_measure_and_render_hooks() {
+        let typography = probe_typography();
+        let mut checkbox =
+            Checkbox::new("styled.checkbox", "Save", false).typography(typography.clone());
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = checkbox.measure(
+            &probe,
+            Constraints::loose(Size::new(1000.0, 1000.0)),
+            &mut cache,
+        );
+        let tokens = y901_ui::theme::ThemeTokens::DEFAULT;
+        let box_size = tokens.control.icon_size.max(0.0);
+        assert_eq!(
+            size.h,
+            box_size.max(STYLED_HEIGHT),
+            "styled 复选框高度必须来自 line_height_styled"
+        );
+        assert_eq!(
+            size.w,
+            box_size + tokens.control.gap.max(0.0) + 4.0 * STYLED_ADVANCE,
+            "styled 复选框宽度必须来自 measure_text_styled"
+        );
+        assert!(probe.measure_styled_calls.get() > 0);
+        assert!(probe.line_height_styled_calls.get() > 0);
+        assert_eq!(checkbox.ink_overflow(&probe), Some(6.0));
+        assert!(probe.ink_bounds_styled_calls.get() > 0);
+
+        checkbox.arrange(Rect::new(0.0, 0.0, size.w, size.h), &probe, &mut cache);
+        let mut probe = probe;
+        checkbox.render(&mut probe);
+        assert_eq!(
+            probe.legacy_draws.get(),
+            0,
+            "styled 复选框不得调用 legacy 文本绘制"
+        );
+        let calls = probe.styled_calls.borrow();
+        let call = calls
+            .iter()
+            .find(|call| call.text == "Save" && call.typography == typography)
+            .expect("复选框标签必须带完整 TypographyStyle 走 styled 绘制");
+        assert_eq!(call.style.size, Some(18.0));
+        assert!(call.style.italic);
+        assert!(!call.style.bold);
+    }
+
+    #[test]
+    fn legacy_checkbox_without_typography_never_uses_styled_hooks() {
+        let mut checkbox = Checkbox::new("legacy.checkbox", "Save", false);
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = checkbox.measure(
+            &probe,
+            Constraints::loose(Size::new(1000.0, 1000.0)),
+            &mut cache,
+        );
+        let tokens = y901_ui::theme::ThemeTokens::DEFAULT;
+        let box_size = tokens.control.icon_size.max(0.0);
+        assert_eq!(size.h, box_size.max(16.0));
+        assert_eq!(size.w, box_size + tokens.control.gap.max(0.0) + 4.0 * 10.0);
+        assert_eq!(probe.measure_styled_calls.get(), 0);
+        assert_eq!(probe.line_height_styled_calls.get(), 0);
+        assert_eq!(checkbox.ink_overflow(&probe), None);
+
+        checkbox.arrange(Rect::new(0.0, 0.0, size.w, size.h), &probe, &mut cache);
+        let mut probe = probe;
+        checkbox.render(&mut probe);
+        assert!(probe.legacy_draws.get() > 0);
+        assert!(
+            probe.styled_calls.borrow().is_empty(),
+            "未 opt-in typography 的复选框不得进入 styled 绘制"
+        );
     }
 }

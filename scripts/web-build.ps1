@@ -13,8 +13,8 @@
   自动发现也只会选择版本精确匹配的候选。
 
   体积门禁：只有 `-Profile release` 执行 release bundle hard budget：
-  www/pkg ≤ 1.5 MiB、www/pkg-a11y ≤ 1.75 MiB、www/pkg-shaping ≤ 2.25 MiB、
-  www/pkg-webgl ≤ 1.5 MiB。超限硬失败；`-DevTools` 不得与 `-Profile release`
+  www/pkg ≤ 1.75 MiB、www/pkg-a11y ≤ 2.1 MiB、www/pkg-shaping ≤ 2.5 MiB、
+  www/pkg-webgl ≤ 1.9 MiB。超限硬失败；`-DevTools` 不得与 `-Profile release`
   组合，避免调试导出混入发布产物。
   默认 `dev` 仅用于本地调试；它会报告实际大小并明确打印
   `SKIP_RELEASE_BUDGET` 警告，不能作为发布证据。
@@ -66,12 +66,14 @@ if ($Profile -eq 'release' -and $DevTools) {
     throw "不能用 -Profile release 搭配 -DevTools：调试导出只能存在于 dev/测试构建中。"
 }
 
-# 实测值（Rust 1.92 / opt-level=z / 去除 name+producers 段）与 20-30% 回归余量。
+# 2026-12-26 实测值（Rust 1.92 / opt-level=z / LTO=fat / codegen-units=1 /
+# 去除 name+producers 段）与约 15-20% 回归余量。0.16 相比 0.15 的代码与
+# feature 面增长已通过 LTO 部分收敛；预算按当前实测基线重新设定，不删除门禁。
 $releaseSizeBudgets = [ordered]@{
-    'www/pkg'        = 1.5 * 1MB
-    'www/pkg-a11y'   = 1.75 * 1MB
-    'www/pkg-shaping' = 2.25 * 1MB
-    'www/pkg-webgl'  = 1.5 * 1MB
+    'www/pkg'        = 1.75 * 1MB
+    'www/pkg-a11y'   = 2.1 * 1MB
+    'www/pkg-shaping' = 2.5 * 1MB
+    'www/pkg-webgl'  = 1.9 * 1MB
 }
 
 # Browser bundles compete on download size, not native release throughput.
@@ -79,6 +81,12 @@ $releaseSizeBudgets = [ordered]@{
 # release build size-oriented. An explicit caller override still wins.
 if ([string]::IsNullOrWhiteSpace($env:CARGO_PROFILE_RELEASE_OPT_LEVEL)) {
     $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = 'z'
+}
+if ([string]::IsNullOrWhiteSpace($env:CARGO_PROFILE_RELEASE_LTO)) {
+    $env:CARGO_PROFILE_RELEASE_LTO = 'fat'
+}
+if ([string]::IsNullOrWhiteSpace($env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS)) {
+    $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
 }
 
 $cargoOffline = if ($Online -or $env:Y901_ONLINE -eq '1') { @() } else { @('--offline') }

@@ -136,9 +136,10 @@ pub const PX_PER_DELTA_UNIT: f32 = 1.2;
 
 /// HiDPI 安全版滚轮换算：画布高度是**设备像素**，视口页高是 **CSS 像素**。
 ///
-/// 只乘一次 `dpr`：先按 CSS 页高把 `deltaMode=2` 换成一页的 CSS 像素，
-/// 再统一转成框架的设备像素 delta。旧实现把设备像素页高传给换算函数、
-/// 之后又乘 `dpr`，在 Retina 屏上一页滚成两页。
+/// 返回框架滚轮单位（与 Win32 `WHEEL_DELTA` 同量级）。这里只负责把设备像素
+/// 画布高度还原成 CSS 页高，**不再乘 `dpr`**：`ScrollView` 等控件会按
+/// `Metrics::scale()` 应用一次 DPI 缩放。旧实现把 delta 先乘 `dpr`，控件又
+/// 乘一遍，Retina 屏上滚轮速度被放大 `dpr²` 倍。
 pub fn wheel_delta_from_dom_device(
     delta_y: f64,
     delta_mode: u32,
@@ -155,7 +156,7 @@ pub fn wheel_delta_from_dom_device(
     } else {
         1.0
     };
-    wheel_delta_from_dom(delta_y, delta_mode, page_px) * scale
+    wheel_delta_from_dom(delta_y, delta_mode, page_px)
 }
 
 /// **DOM 像素坐标 → UI 树坐标**的 Y 转换（仅 Y）。
@@ -803,17 +804,26 @@ mod tests {
     }
 
     #[test]
-    fn page_mode_converts_css_page_height_before_applying_dpr() {
-        // 设备像素高 1800 / dpr 2 = CSS 页高 900；向上翻一页应是 900×1.2×2。
-        let expect = VIEWPORT_PX * PX_PER_DELTA_UNIT * 2.0;
+    fn page_mode_uses_css_page_height_and_does_not_reapply_dpr() {
+        // 设备像素高 1800 / dpr 2 = CSS 页高 900；向上翻一页只折算 900×1.2，
+        // DPI 缩放由控件按 Metrics::scale() 应用一次，这里不得再乘 dpr。
+        let expect = VIEWPORT_PX * PX_PER_DELTA_UNIT;
         assert!(approx(
             wheel_delta_from_dom_device(-1.0, 2, 1800.0, 2.0),
             expect
         ));
-        // 像素模式只乘一次 dpr。
+        assert!(approx(
+            wheel_delta_from_dom_device(-1.0, 2, 1800.0, 2.0),
+            wheel_delta_from_dom(-1.0, 2, VIEWPORT_PX)
+        ));
+        // 像素模式与 dpr 无关：-100px → +120 框架单位。
         assert!(approx(
             wheel_delta_from_dom_device(-100.0, 0, 1800.0, 2.0),
-            240.0
+            120.0
+        ));
+        assert!(approx(
+            wheel_delta_from_dom_device(-100.0, 0, 900.0, 1.0),
+            120.0
         ));
     }
 

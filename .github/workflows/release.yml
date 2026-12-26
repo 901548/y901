@@ -34,6 +34,9 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.92.0"
+          targets: wasm32-unknown-unknown
+      - name: Install cargo-semver-checks 0.49.0
+        run: cargo install --locked cargo-semver-checks --version 0.49.0
       - name: Validate tag, version and release documents
         shell: pwsh
         run: |
@@ -73,10 +76,19 @@ jobs:
             Write-Host "[release] annotated tag $tag points at HEAD"
           }
 
+          $versionParts = $version.Split('.')
+          if ($versionParts.Count -lt 2) {
+            throw "Workspace version '$version' is not X.Y[.Z]"
+          }
+          $releaseSeries = "$($versionParts[0]).$($versionParts[1])"
+          $releaseNotes = "docs/RELEASE_NOTES_v$version.md"
+          $migration = "docs/MIGRATION_$releaseSeries.md"
+          Write-Host "[release] required notes: $releaseNotes, migration: $migration"
+
           $required = @(
             'CHANGELOG.md',
-            'docs/RELEASE_NOTES_v0.15.0.md',
-            'docs/MIGRATION_0.15.md',
+            $releaseNotes,
+            $migration,
             'docs/RELEASE_CHECKLIST.md',
             'docs/STATUS.md',
             'docs/PLATFORMS.md',
@@ -90,11 +102,12 @@ jobs:
           }
 
           pwsh -NoProfile -File scripts/check-version-consistency.ps1
-          pwsh -NoProfile -File scripts/check-semver-bump.ps1
+          pwsh -NoProfile -File scripts/check-semver-bump.ps1 -RequireApiDiff
           pwsh -NoProfile -File scripts/check-architecture.ps1
+          pwsh -NoProfile -File scripts/check-doc-consistency.ps1
           # A clean runner has no populated registry index, so the offline
           # `cargo tree` in this gate cannot resolve. Fetch metadata online.
-          pwsh -NoProfile -File scripts/check-feature-graph.ps1 -Online
+          pwsh -NoProfile -File scripts/check-feature-graph.ps1 -Online -RequireWasm
           pwsh -NoProfile -File scripts/check-doc-links.ps1
 
   deny:

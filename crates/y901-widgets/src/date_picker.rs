@@ -3,21 +3,21 @@
 //! 主控件是 [`Role::COMBOBOX`]，展开后由框架 popup 承载私有的日历网格。
 //! popup 与主控件只通过 [`Rc<Cell<Option<Date>>>`] 与打开标志同步；关闭
 //! popup 后由框架归还焦点，主控件在 `Focus(true)` / `Tick` / `MouseUp`
-//! 时吸收结果。组件不自行切换焦点，也不假设字符字体里存在箭头或日历符号。
+//! 时吸收结果。字段按压遵循 `MouseDown -> 捕获 -> 同目标 MouseUp` 生命周期，
+//! `MouseLeave` 与 `pointer_capture_lost` 会取消未完成的打开意图。组件不自行
+//! 切换焦点，也不假设字符字体里存在箭头或日历符号。
 
 use std::cell::Cell;
 use std::fmt;
 use std::rc::Rc;
 
+use y901_ui::theme::ThemeTokens;
 use y901_ui::widget::FlexItem;
 use y901_ui::{
     Color, Constraints, EventCtx, EventResult, Key, PopupKind, Pos, Rect, RenderCtx, Role,
-    Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    Semantics, Size, State, TextMetrics, TextStyle, TypographyStyle, UiEvent, Widget,
 };
 
-const FIELD_H: f32 = 32.0;
-const FIELD_PAD: f32 = 10.0;
-const ICON_SIZE: f32 = 16.0;
 const POPUP_LOGICAL_W: f32 = 280.0;
 const POPUP_LOGICAL_H: f32 = 250.0;
 const POPUP_PAD: f32 = 8.0;
@@ -188,6 +188,60 @@ fn civil_from_days(days: i64) -> Option<Date> {
     Date::new(year as i32, month as u32, day as u32)
 }
 
+/// 日期选择器的本地化显示文案与无障碍标签。
+///
+/// 默认值保持既有中文文案（`"2024年02月"`、`"一".."日"`、`"上个月"`/`"下个月"`），
+/// 因此未调用 [`DatePicker::text`] 时行为与旧版本一致。这里只提供显式文案覆盖，
+/// 不做 locale 自动检测、翻译或日历规则切换。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatePickerText {
+    /// 上一月导航按钮的无障碍标签。
+    pub previous_month: String,
+    /// 下一月导航按钮的无障碍标签。
+    pub next_month: String,
+    /// 周一至周日的 7 个列标题（索引 0 = 周一，6 = 周日）。
+    pub weekdays: [String; 7],
+    /// 1 月至 12 月的名称（索引 0 = 一月），供 `{month_name}` 占位符使用。
+    pub months: [String; 12],
+    /// 日历月份标题模板；支持 `{year}`（四位年份）、`{month}`（两位月份）与
+    /// `{month_name}`（`months` 中的名称）。其他文本与未知占位符按字面保留。
+    pub month_title_format: String,
+    /// 未显式设置 `DatePicker::label` 时，日历无障碍名称使用的前缀。
+    /// 空字符串表示只报告月份标题，不添加前缀。
+    pub calendar_label: String,
+}
+
+impl Default for DatePickerText {
+    fn default() -> Self {
+        Self {
+            previous_month: "上个月".to_string(),
+            next_month: "下个月".to_string(),
+            weekdays: ["一", "二", "三", "四", "五", "六", "日"].map(|day| day.to_string()),
+            months: [
+                "1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月",
+                "12月",
+            ]
+            .map(|month| month.to_string()),
+            month_title_format: "{year}年{month}月".to_string(),
+            calendar_label: "日期选择".to_string(),
+        }
+    }
+}
+
+impl DatePickerText {
+    fn month_title(&self, year: i32, month: u32) -> String {
+        let month_name = month
+            .checked_sub(1)
+            .and_then(|index| self.months.get(index as usize))
+            .map(String::as_str)
+            .unwrap_or("");
+        self.month_title_format
+            .replace("{year}", &format!("{year:04}"))
+            .replace("{month_name}", month_name)
+            .replace("{month}", &format!("{month:02}"))
+    }
+}
+
 /// 日期选择器。
 ///
 /// # 写入语义
@@ -223,8 +277,18 @@ pub struct DatePicker {
     last_rejected: Option<Date>,
     rect: Rect,
     focused: bool,
+    /// 最近一次 `Focus(true)` 是否来自 `:focus-visible` 来源。
+    ///
+    /// 只在键盘/程序化聚焦时为真，用于决定是否绘制主题焦点环；指针聚焦不画。
+    focus_visible: bool,
+    pressed: bool,
     item: FlexItem,
     scale: f32,
+    tokens: ThemeTokens,
+    /// 可选的完整 Typography 样式；`None` 保持旧的 `TextStyle` 路径。
+    typography: Option<TypographyStyle>,
+    /// 弹出日历使用的本地化文案。
+    text: DatePickerText,
 }
 
 impl DatePicker {
@@ -249,14 +313,38 @@ impl DatePicker {
             last_rejected: None,
             rect: Rect::ZERO,
             focused: false,
+            focus_visible: false,
+            pressed: false,
             item: FlexItem::default(),
             scale: 1.0,
+            tokens: ThemeTokens::DEFAULT,
+            typography: None,
+            text: DatePickerText::default(),
         }
     }
 
     /// 设置无障碍名称。
     pub fn label(mut self, text: impl Into<String>) -> Self {
         self.label = text.into();
+        self
+    }
+
+    /// 设置完整 Typography 样式（family / weight / style / fallback / language / 行高）。
+    ///
+    /// 字段显示值与弹出日历的月份标题、星期行、日期数字都会走 styled 度量/绘制
+    /// hook；字段高度与日历网格几何保持不变，文字颜色仍来自控件主题状态。
+    /// 与 `TextLabel::typography` 采用同一 opt-in 契约。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
+        self
+    }
+
+    /// 设置弹出日历的本地化显示文案与无障碍标签。
+    ///
+    /// 未调用时保持默认中文文案。该设置只影响月份标题、星期列标题与导航标签，
+    /// 不改变 `Date` 的 ISO `YYYY-MM-DD` 值、日历网格顺序或键盘行为。
+    pub fn text(mut self, text: DatePickerText) -> Self {
+        self.text = text;
         self
     }
 
@@ -424,11 +512,12 @@ impl DatePicker {
     }
 
     fn box_rect(&self) -> Rect {
+        let height = self.tokens.control.height.max(0.0) * normalized_scale(self.scale);
         Rect::new(
             self.rect.x,
             self.rect.y,
             self.rect.w,
-            (FIELD_H * normalized_scale(self.scale)).min(self.rect.h),
+            height.min(self.rect.h),
         )
     }
 
@@ -535,6 +624,11 @@ impl DatePicker {
             width: POPUP_LOGICAL_W * scale,
             rect: Rect::ZERO,
             scale,
+            focused: false,
+            focus_visible: false,
+            pressed: None,
+            typography: self.typography.clone(),
+            text: self.text.clone(),
         };
         self.open.set(true);
         ctx.request_popup(Box::new(move || Box::new(calendar)), self.box_rect());
@@ -576,7 +670,7 @@ impl Widget for DatePicker {
     }
 
     fn focusable(&self) -> bool {
-        true
+        !self.disabled
     }
 
     fn is_disabled(&self) -> bool {
@@ -590,20 +684,32 @@ impl Widget for DatePicker {
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
         self.scale = normalized_scale(metrics.scale());
-        constraints.constrain(Size::new(constraints.max.w, FIELD_H * self.scale))
+        self.tokens = metrics.theme_tokens();
+        constraints.constrain(Size::new(
+            constraints.max.w,
+            self.tokens.control.height.max(0.0) * self.scale,
+        ))
     }
 
     fn arrange(
         &mut self,
         rect: Rect,
-        _metrics: &dyn TextMetrics,
+        metrics: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
+        self.scale = normalized_scale(metrics.scale());
+        self.tokens = metrics.theme_tokens();
     }
 
     fn rect(&self) -> Rect {
         self.rect
+    }
+
+    /// opt-in Typography 下的墨迹溢出（脏区外扩用）；未设置时保持默认 `None`。
+    fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        let typography = self.typography.as_ref()?;
+        Some(crate::style::typography_ink_overflow(metrics, typography))
     }
 
     fn flex(&self) -> FlexItem {
@@ -620,8 +726,13 @@ impl Widget for DatePicker {
         }
 
         if matches!(event, UiEvent::Focus(false)) {
-            let changed = self.focused;
+            let changed = self.focused || self.pressed;
+            if self.pressed {
+                ctx.release_pointer_capture();
+            }
             self.focused = false;
+            self.focus_visible = false;
+            self.pressed = false;
             return if changed {
                 EventResult::Redraw
             } else {
@@ -632,6 +743,8 @@ impl Widget for DatePicker {
         if self.disabled {
             if matches!(event, UiEvent::Focus(true)) {
                 self.focused = false;
+                self.focus_visible = false;
+                self.pressed = false;
                 ctx.veto_focus();
                 return EventResult::Handled;
             }
@@ -640,6 +753,7 @@ impl Widget for DatePicker {
 
         if matches!(event, UiEvent::Focus(true)) {
             self.focused = true;
+            self.focus_visible = ctx.is_focus_visible();
         }
         let mut changed = false;
         if matches!(
@@ -661,16 +775,41 @@ impl Widget for DatePicker {
                 self.focused = true;
                 EventResult::Handled
             }
-            UiEvent::MouseUp {
+            UiEvent::MouseDown {
                 pos,
                 button: y901_ui::MouseButton::Left,
                 ..
             } if self.box_rect().contains(*pos) => {
                 ctx.request_focus(self.id.clone());
-                if self.request_open_now(ctx) {
+                ctx.set_pointer_capture(self.id.clone());
+                self.pressed = true;
+                EventResult::Redraw
+            }
+            UiEvent::MouseUp {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } if self.pressed => {
+                self.pressed = false;
+                ctx.release_pointer_capture();
+                if self.box_rect().contains(*pos) {
+                    ctx.request_focus(self.id.clone());
+                    if self.request_open_now(ctx) {
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Handled
+                    }
+                } else {
+                    EventResult::Redraw
+                }
+            }
+            UiEvent::MouseLeave => {
+                if self.pressed {
+                    self.pressed = false;
+                    ctx.release_pointer_capture();
                     EventResult::Redraw
                 } else {
-                    EventResult::Handled
+                    EventResult::Ignored
                 }
             }
             UiEvent::Key { key, .. } | UiEvent::KeyRepeat { key, .. } => {
@@ -723,15 +862,27 @@ impl Widget for DatePicker {
         }
     }
 
+    fn pointer_capture_lost(&mut self) {
+        self.pressed = false;
+    }
+
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
         if self.rect.w <= 0.0 || self.rect.h <= 0.0 {
             return;
         }
+        {
+            let metrics: &dyn TextMetrics = &*ctx;
+            self.scale = normalized_scale(metrics.scale());
+            self.tokens = metrics.theme_tokens();
+        }
         let scale = normalized_scale(self.scale);
+        let tokens = self.tokens;
         let (background, border, text, muted, error, focused_border) = {
             let theme = ctx.theme();
             let state = if self.disabled {
                 State::Disabled
+            } else if self.pressed {
+                State::Pressed
             } else if self.focused {
                 State::Focused
             } else {
@@ -748,7 +899,8 @@ impl Widget for DatePicker {
             )
         };
         let field = self.box_rect();
-        let radius = 5.0 * scale;
+        let radius = tokens.radius.md * scale;
+        let border_width = tokens.border.width * scale;
         let border_color = if self.is_invalid() {
             error
         } else if self.focused && !self.disabled {
@@ -756,8 +908,14 @@ impl Widget for DatePicker {
         } else {
             border
         };
+        if self.disabled {
+            ctx.push_opacity(tokens.disabled_alpha());
+        }
         ctx.fill_round_rect(field, background, radius);
-        ctx.stroke_round_rect(field, border_color, 1.0 * scale, radius);
+        ctx.stroke_round_rect(field, border_color, border_width, radius);
+        if self.focused && self.focus_visible && !self.disabled {
+            crate::style::paint_focus_ring(ctx, field, radius);
+        }
 
         let text_value = if self.value.is_some() {
             self.value_text()
@@ -769,49 +927,73 @@ impl Widget for DatePicker {
         } else {
             text
         };
-        let style = TextStyle::fg(text_color);
-        let line_height = ctx.line_height(&style);
+        let typography = self.typography.clone();
+        let style = match typography.as_ref() {
+            Some(typography) => crate::style::typography_text_style(typography, text_color),
+            None => TextStyle::fg(text_color),
+        };
+        let line_height = match typography.as_ref() {
+            Some(typography) => ctx.line_height_styled(typography),
+            None => ctx.line_height(&style),
+        };
         let top = field.y + (field.h - line_height) * 0.5;
-        let icon_reserve = (ICON_SIZE + 18.0) * scale;
-        let text_width = (field.w - FIELD_PAD * scale * 2.0 - icon_reserve).max(0.0);
-        ctx.push_clip(Rect::new(
-            field.x + FIELD_PAD * scale,
-            field.y,
-            text_width,
-            field.h,
-        ));
-        ctx.draw_text(
-            Pos::new(field.x + FIELD_PAD * scale, top),
-            &text_value,
-            &style,
-        );
+        let pad = tokens.control.padding_x * scale;
+        let icon_size = tokens.control.icon_size * scale;
+        let content_left = (field.x + pad).min(field.right());
+        let content_right = (field.right() - pad).max(content_left);
+        let content_width = content_right - content_left;
+        let show_icon = icon_size > 0.0 && content_width >= icon_size;
+        let icon_reserve = if show_icon {
+            icon_size + tokens.spacing.lg * scale
+        } else {
+            0.0
+        };
+        let text_width = (content_width - icon_reserve).max(0.0);
+        ctx.push_clip(Rect::new(content_left, field.y, text_width, field.h));
+        match typography.as_ref() {
+            Some(typography) => {
+                ctx.draw_text_styled(Pos::new(content_left, top), &text_value, &style, typography);
+            }
+            None => {
+                ctx.draw_text(Pos::new(content_left, top), &text_value, &style);
+            }
+        }
         ctx.pop_clip();
 
-        let icon = Rect::new(
-            field.right() - FIELD_PAD * scale - ICON_SIZE * scale,
-            field.y + (field.h - ICON_SIZE * scale) * 0.5,
-            ICON_SIZE * scale,
-            ICON_SIZE * scale,
-        );
-        draw_calendar_icon(ctx, icon, if self.disabled { muted } else { text }, scale);
+        if show_icon {
+            let icon = Rect::new(
+                content_right - icon_size,
+                field.y + (field.h - icon_size) * 0.5,
+                icon_size,
+                icon_size,
+            );
+            draw_calendar_icon(ctx, icon, if self.disabled { muted } else { text }, scale);
+        }
+        if self.disabled {
+            ctx.pop_opacity();
+        }
     }
 
     fn semantics(&self) -> Semantics {
+        let actionable = !self.disabled && self.range_is_valid();
         let mut semantics = Semantics::default()
             .exposed(true)
             .label(self.label.clone())
             .value(self.value_text())
             .expanded(self.open.get())
-            .has_popup(PopupKind::Grid)
             .required(self.required)
             .invalid(self.is_invalid())
             .disabled(self.disabled)
             .focused(self.focused)
-            .action("select")
-            .action("expand")
-            .action("collapse")
             .prop("format", "YYYY-MM-DD");
-        if self.open.get() {
+        if actionable {
+            semantics = semantics
+                .has_popup(PopupKind::Grid)
+                .action("select")
+                .action("expand")
+                .action("collapse");
+        }
+        if actionable && self.open.get() {
             semantics = semantics.controls(self.popup_id());
         }
         if let Some(min) = self.min {
@@ -839,8 +1021,8 @@ fn draw_calendar_icon(ctx: &mut dyn RenderCtx, rect: Rect, color: Color, scale: 
     if rect.is_empty() {
         return;
     }
+    let radius = ctx.theme().tokens().radius.sm * scale;
     let line = (1.0 * scale).max(1.0);
-    let radius = 2.0 * scale;
     ctx.stroke_round_rect(rect, color, line, radius);
     // 顶栏
     ctx.fill_rect(
@@ -921,6 +1103,20 @@ struct Calendar {
     width: f32,
     rect: Rect,
     scale: f32,
+    focused: bool,
+    focus_visible: bool,
+    pressed: Option<CalendarPress>,
+    /// 从 `DatePicker` 继承的 opt-in Typography 样式；`None` 走旧路径。
+    typography: Option<TypographyStyle>,
+    /// 从 `DatePicker` 继承的本地化文案。
+    text: DatePickerText,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CalendarPress {
+    PreviousMonth,
+    NextMonth,
+    Day(Date),
 }
 
 impl Calendar {
@@ -1023,14 +1219,20 @@ impl Calendar {
     }
 
     fn month_title(&self) -> String {
-        format!("{}年{:02}月", self.active.year, self.active.month)
+        self.text.month_title(self.active.year, self.active.month)
     }
 
     fn semantics_label(&self) -> String {
-        if self.label.is_empty() {
-            format!("日期选择 {}", self.month_title())
+        let prefix = if self.label.trim().is_empty() {
+            self.text.calendar_label.trim()
         } else {
-            format!("{} {}", self.label, self.month_title())
+            self.label.trim()
+        };
+        let title = self.month_title();
+        if prefix.is_empty() {
+            title
+        } else {
+            format!("{prefix} {title}")
         }
     }
 
@@ -1114,6 +1316,25 @@ impl Calendar {
         )
     }
 
+    fn press_target(&self, pos: Pos, layout: CalendarLayout) -> Option<CalendarPress> {
+        let (previous, next) = self.nav_rects(layout);
+        if previous.contains(pos) {
+            return Some(CalendarPress::PreviousMonth);
+        }
+        if next.contains(pos) {
+            return Some(CalendarPress::NextMonth);
+        }
+        self.date_at(pos, layout).map(CalendarPress::Day)
+    }
+
+    fn press_enabled(&self, target: CalendarPress) -> bool {
+        match target {
+            CalendarPress::PreviousMonth => self.can_shift_months(-1),
+            CalendarPress::NextMonth => self.can_shift_months(1),
+            CalendarPress::Day(date) => self.within_bounds(date),
+        }
+    }
+
     fn date_at(&self, pos: Pos, layout: CalendarLayout) -> Option<Date> {
         let dates = self.grid_dates();
         for (index, date) in dates.into_iter().enumerate() {
@@ -1156,10 +1377,11 @@ impl Widget for Calendar {
     fn arrange(
         &mut self,
         rect: Rect,
-        _metrics: &dyn TextMetrics,
+        metrics: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
+        self.scale = normalized_scale(metrics.scale());
     }
 
     fn rect(&self) -> Rect {
@@ -1170,13 +1392,29 @@ impl Widget for Calendar {
         if ctx.scale().is_finite() && ctx.scale() > 0.0 {
             self.scale = ctx.scale();
         }
+        if let UiEvent::Focus(focused) = event {
+            let visible = *focused && ctx.is_focus_visible();
+            if self.focused == *focused && self.focus_visible == visible {
+                return EventResult::Ignored;
+            }
+            self.focused = *focused;
+            self.focus_visible = visible;
+            if !*focused {
+                self.pressed = None;
+            }
+            return EventResult::Redraw;
+        }
         if let UiEvent::Action { name, args } = event {
             if name == "shift_month" {
                 let months = args
                     .get("months")
                     .and_then(|value| value.as_f64())
-                    .filter(|months| months.is_finite())
-                    .map(|months| months.trunc() as i64);
+                    .filter(|months| {
+                        months.is_finite()
+                            && months.fract() == 0.0
+                            && (i64::MIN as f64..=i64::MAX as f64).contains(months)
+                    })
+                    .map(|months| months as i64);
                 return match months {
                     Some(months) if months != 0 && self.shift_months(months) => EventResult::Redraw,
                     Some(_) => EventResult::Handled,
@@ -1234,46 +1472,88 @@ impl Widget for Calendar {
             };
         }
 
-        let UiEvent::MouseUp {
+        if let UiEvent::MouseDown {
             pos,
             button: y901_ui::MouseButton::Left,
             ..
         } = event
-        else {
-            return EventResult::Ignored;
-        };
-        let Some(layout) = self.layout() else {
-            return EventResult::Ignored;
-        };
-        let (previous, next) = self.nav_rects(layout);
-        if previous.contains(*pos) {
-            return if self.shift_months(-1) {
-                EventResult::Redraw
-            } else {
-                EventResult::Handled
+        {
+            let Some(layout) = self.layout() else {
+                return EventResult::Ignored;
+            };
+            let Some(target) = self.press_target(*pos, layout) else {
+                return EventResult::Ignored;
+            };
+            if !self.press_enabled(target) {
+                return EventResult::Handled;
+            }
+            ctx.request_focus(self.id.clone());
+            ctx.set_pointer_capture(self.id.clone());
+            self.pressed = Some(target);
+            return EventResult::Redraw;
+        }
+
+        if let UiEvent::MouseUp {
+            pos,
+            button: y901_ui::MouseButton::Left,
+            ..
+        } = event
+        {
+            let Some(pressed) = self.pressed.take() else {
+                return EventResult::Ignored;
+            };
+            ctx.release_pointer_capture();
+            let Some(layout) = self.layout() else {
+                return EventResult::Redraw;
+            };
+            if self.press_target(*pos, layout) != Some(pressed) {
+                return EventResult::Redraw;
+            }
+            return match pressed {
+                CalendarPress::PreviousMonth => {
+                    if self.shift_months(-1) {
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Handled
+                    }
+                }
+                CalendarPress::NextMonth => {
+                    if self.shift_months(1) {
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Handled
+                    }
+                }
+                CalendarPress::Day(date) => {
+                    if self.commit(date, ctx) {
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Handled
+                    }
+                }
             };
         }
-        if next.contains(*pos) {
-            return if self.shift_months(1) {
-                EventResult::Redraw
-            } else {
-                EventResult::Handled
-            };
-        }
-        if let Some(date) = self.date_at(*pos, layout) {
-            return if self.commit(date, ctx) {
-                EventResult::Redraw
-            } else {
-                EventResult::Handled
-            };
+
+        if matches!(event, UiEvent::MouseLeave) && self.pressed.take().is_some() {
+            ctx.release_pointer_capture();
+            return EventResult::Redraw;
         }
         EventResult::Ignored
+    }
+
+    fn pointer_capture_lost(&mut self) {
+        self.pressed = None;
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
         if self.rect.w <= 0.0 || self.rect.h <= 0.0 {
             return;
         }
+        let tokens = {
+            let metrics: &dyn TextMetrics = &*ctx;
+            self.scale = normalized_scale(metrics.scale());
+            metrics.theme_tokens()
+        };
         let Some(layout) = self.layout() else {
             return;
         };
@@ -1291,64 +1571,93 @@ impl Widget for Calendar {
             )
         };
 
-        ctx.fill_round_rect(self.rect, background, 8.0 * scale);
-        ctx.stroke_round_rect(self.rect, border, 1.0 * scale, 8.0 * scale);
+        let panel_radius = tokens.radius.lg * scale;
+        let border_width = tokens.border.width * scale;
+        let cell_radius = tokens.radius.md * scale;
+        let typography = self.typography.clone();
+        ctx.fill_round_rect(self.rect, background, panel_radius);
+        ctx.stroke_round_rect(self.rect, border, border_width, panel_radius);
 
         let title = self.month_title();
-        let title_style = TextStyle::fg(text).bold();
-        let title_width = ctx.measure_text(&title, &title_style).w;
-        let title_y =
-            self.rect.y + layout.pad + (layout.header_h - ctx.line_height(&title_style)) * 0.5;
-        ctx.draw_text(
-            Pos::new(self.rect.x + (self.rect.w - title_width) * 0.5, title_y),
-            &title,
-            &title_style,
-        );
+        let title_style = match typography.as_ref() {
+            Some(typography) => crate::style::typography_text_style(typography, text),
+            None => TextStyle::fg(text).bold(),
+        };
+        let (title_width, title_line_h) = match typography.as_ref() {
+            Some(typography) => (
+                ctx.measure_text_styled(&title, typography).w,
+                ctx.line_height_styled(typography),
+            ),
+            None => (
+                ctx.measure_text(&title, &title_style).w,
+                ctx.line_height(&title_style),
+            ),
+        };
+        let title_y = self.rect.y + layout.pad + (layout.header_h - title_line_h) * 0.5;
+        let title_origin = Pos::new(self.rect.x + (self.rect.w - title_width) * 0.5, title_y);
+        match typography.as_ref() {
+            Some(typography) => {
+                ctx.draw_text_styled(title_origin, &title, &title_style, typography);
+            }
+            None => {
+                ctx.draw_text(title_origin, &title, &title_style);
+            }
+        }
 
         let (previous, next) = self.nav_rects(layout);
         let arrow_box = Rect::new(0.0, 0.0, 8.0 * scale, 10.0 * scale);
-        draw_horizontal_triangle(
-            ctx,
-            Rect::new(
-                previous.x + (previous.w - arrow_box.w) * 0.5,
-                previous.y + (previous.h - arrow_box.h) * 0.5,
-                arrow_box.w,
-                arrow_box.h,
-            ),
-            true,
-            muted,
-        );
-        draw_horizontal_triangle(
-            ctx,
-            Rect::new(
-                next.x + (next.w - arrow_box.w) * 0.5,
-                next.y + (next.h - arrow_box.h) * 0.5,
-                arrow_box.w,
-                arrow_box.h,
-            ),
-            false,
-            muted,
-        );
-
-        let weekdays = ["一", "二", "三", "四", "五", "六", "日"];
-        let weekday_style = TextStyle::fg(muted);
-        let weekday_y = self.rect.y
-            + layout.pad
-            + layout.header_h
-            + (layout.weekday_h - ctx.line_height(&weekday_style)) * 0.5;
-        for (column, weekday) in weekdays.iter().enumerate() {
-            let width = ctx.measure_text(weekday, &weekday_style).w;
-            ctx.draw_text(
-                Pos::new(
-                    self.rect.x
-                        + layout.pad
-                        + column as f32 * layout.cell_w
-                        + (layout.cell_w - width) * 0.5,
-                    weekday_y,
+        for (rect, months, point_left) in [(previous, -1_i64, true), (next, 1_i64, false)] {
+            let enabled = self.can_shift_months(months);
+            if !enabled {
+                ctx.push_opacity(tokens.disabled_alpha());
+            }
+            draw_horizontal_triangle(
+                ctx,
+                Rect::new(
+                    rect.x + (rect.w - arrow_box.w) * 0.5,
+                    rect.y + (rect.h - arrow_box.h) * 0.5,
+                    arrow_box.w,
+                    arrow_box.h,
                 ),
-                weekday,
-                &weekday_style,
+                point_left,
+                muted,
             );
+            if !enabled {
+                ctx.pop_opacity();
+            }
+        }
+
+        let weekdays = &self.text.weekdays;
+        let weekday_style = match typography.as_ref() {
+            Some(typography) => crate::style::typography_text_style(typography, muted),
+            None => TextStyle::fg(muted),
+        };
+        let weekday_line_h = match typography.as_ref() {
+            Some(typography) => ctx.line_height_styled(typography),
+            None => ctx.line_height(&weekday_style),
+        };
+        let weekday_y =
+            self.rect.y + layout.pad + layout.header_h + (layout.weekday_h - weekday_line_h) * 0.5;
+        for (column, weekday) in weekdays.iter().enumerate() {
+            let width = match typography.as_ref() {
+                Some(typography) => ctx.measure_text_styled(weekday, typography).w,
+                None => ctx.measure_text(weekday, &weekday_style).w,
+            };
+            let origin = Pos::new(
+                self.rect.x
+                    + layout.pad
+                    + column as f32 * layout.cell_w
+                    + (layout.cell_w - width) * 0.5,
+                weekday_y,
+            );
+            match typography.as_ref() {
+                Some(typography) => {
+                    ctx.draw_text_styled(origin, weekday, &weekday_style, typography);
+                }
+                None => {
+                    ctx.draw_text(origin, weekday, &weekday_style);
+                }
+            }
         }
 
         let dates = self.grid_dates();
@@ -1368,12 +1677,12 @@ impl Widget for Calendar {
                 (cell.h - inset * 2.0).max(0.0),
             );
             if is_active {
-                ctx.fill_round_rect(inner, active_bg, 4.0 * scale);
+                ctx.fill_round_rect(inner, active_bg, cell_radius);
             } else if is_selected {
-                ctx.fill_round_rect(inner, selected_bg, 4.0 * scale);
+                ctx.fill_round_rect(inner, selected_bg, cell_radius);
             }
             if is_active {
-                ctx.stroke_round_rect(inner, accent, 1.0 * scale, 4.0 * scale);
+                ctx.stroke_round_rect(inner, accent, border_width, cell_radius);
             }
             let same_month = date.year == self.active.year && date.month == self.active.month;
             let day_color = if disabled || !same_month {
@@ -1383,15 +1692,34 @@ impl Widget for Calendar {
             } else {
                 text
             };
-            let day_style = TextStyle::fg(day_color);
+            let day_style = match typography.as_ref() {
+                Some(typography) => crate::style::typography_text_style(typography, day_color),
+                None => TextStyle::fg(day_color),
+            };
             let label = date.day.to_string();
-            let width = ctx.measure_text(&label, &day_style).w;
-            let y = cell.y + (cell.h - ctx.line_height(&day_style)) * 0.5;
-            ctx.draw_text(
-                Pos::new(cell.x + (cell.w - width) * 0.5, y),
-                &label,
-                &day_style,
-            );
+            let (width, line_h) = match typography.as_ref() {
+                Some(typography) => (
+                    ctx.measure_text_styled(&label, typography).w,
+                    ctx.line_height_styled(typography),
+                ),
+                None => (
+                    ctx.measure_text(&label, &day_style).w,
+                    ctx.line_height(&day_style),
+                ),
+            };
+            let y = cell.y + (cell.h - line_h) * 0.5;
+            let origin = Pos::new(cell.x + (cell.w - width) * 0.5, y);
+            match typography.as_ref() {
+                Some(typography) => {
+                    ctx.draw_text_styled(origin, &label, &day_style, typography);
+                }
+                None => {
+                    ctx.draw_text(origin, &label, &day_style);
+                }
+            }
+            if is_active && self.focused && self.focus_visible {
+                crate::style::paint_focus_ring(ctx, inner, cell_radius);
+            }
         }
     }
 
@@ -1400,6 +1728,7 @@ impl Widget for Calendar {
             .exposed(true)
             .label(self.semantics_label())
             .value(self.active.format())
+            .focused(self.focused)
             .prop("month", self.month_title())
             .prop("format", "YYYY-MM-DD")
             .action("select");
@@ -1418,8 +1747,8 @@ impl Widget for Calendar {
         let (previous_rect, next_rect) = self.nav_rects(layout);
         let mut nav_cells = Vec::with_capacity(2);
         for (months, label, rect) in [
-            (-1_i64, "上个月", previous_rect),
-            (1_i64, "下个月", next_rect),
+            (-1_i64, self.text.previous_month.as_str(), previous_rect),
+            (1_i64, self.text.next_month.as_str(), next_rect),
         ] {
             let enabled = self.can_shift_months(months);
             let mut button_semantics = Semantics::default().exposed(true).label(label);
@@ -1456,7 +1785,7 @@ impl Widget for Calendar {
             children: nav_cells,
         });
 
-        let weekdays = ["一", "二", "三", "四", "五", "六", "日"];
+        let weekdays = &self.text.weekdays;
         let mut weekday_children = Vec::with_capacity(GRID_COLS);
         for (column, weekday) in weekdays.iter().enumerate() {
             weekday_children.push(y901_ui::NodeInfo {
@@ -1471,8 +1800,8 @@ impl Widget for Calendar {
                 focused: false,
                 semantics: Semantics::default()
                     .exposed(true)
-                    .label((*weekday).to_string())
-                    .value((*weekday).to_string()),
+                    .label(weekday.clone())
+                    .value(weekday.clone()),
                 active_descendant: None,
                 children: Vec::new(),
             });
@@ -1505,13 +1834,16 @@ impl Widget for Calendar {
                 let Some(date) = dates.get(index).copied().flatten() else {
                     continue;
                 };
+                let enabled = self.within_bounds(date);
                 let mut semantics = Semantics::default()
                     .exposed(true)
                     .label(date.format())
                     .value(date.format())
                     .selected(self.selected == Some(date))
-                    .disabled(!self.within_bounds(date))
-                    .action("select");
+                    .disabled(!enabled);
+                if enabled {
+                    semantics = semantics.action("select");
+                }
                 if date == self.active {
                     semantics = semantics.state("highlighted", true);
                 }
@@ -1521,7 +1853,7 @@ impl Widget for Calendar {
                     id: self.day_id(date),
                     role: Role::GRID_CELL,
                     rect,
-                    focused: false,
+                    focused: self.focused && date == self.active,
                     semantics,
                     active_descendant: None,
                     children: Vec::new(),
@@ -1555,10 +1887,17 @@ impl Widget for Calendar {
     fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
         let suffix = target.strip_prefix(self.id.as_str())?;
         let (action_name, args) = match suffix {
-            "#nav-prev" => ("shift_month", y901_ui::json::Json::obj().set("months", -1)),
-            "#nav-next" => ("shift_month", y901_ui::json::Json::obj().set("months", 1)),
+            "#nav-prev" if self.can_shift_months(-1) => {
+                ("shift_month", y901_ui::json::Json::obj().set("months", -1))
+            }
+            "#nav-next" if self.can_shift_months(1) => {
+                ("shift_month", y901_ui::json::Json::obj().set("months", 1))
+            }
             _ => {
                 let date = Date::parse(suffix.strip_prefix("#day-")?)?;
+                if self.grid_index(date).is_none() || !self.within_bounds(date) {
+                    return None;
+                }
                 (
                     "select_date",
                     y901_ui::json::Json::obj().set("date", date.format()),
@@ -1588,6 +1927,11 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use y901_ui::layout::LayoutCache;
+    use y901_ui::theme::{
+        BorderTokens, ControlMetrics, FocusRing, RadiusTokens, ShadowTokens, SpacingTokens,
+        ThemeTokens, TypographyTokens,
+    };
+    use y901_ui::Theme;
     use y901_ui::{Command, Modifiers, MouseButton};
 
     #[derive(Clone, Copy)]
@@ -1615,6 +1959,10 @@ mod tests {
 
         fn scale(&self) -> f32 {
             self.scale
+        }
+
+        fn theme_tokens(&self) -> ThemeTokens {
+            ThemeTokens::DEFAULT
         }
     }
 
@@ -1710,6 +2058,11 @@ mod tests {
             width: POPUP_LOGICAL_W,
             rect: Rect::ZERO,
             scale: 1.0,
+            focused: false,
+            focus_visible: false,
+            pressed: None,
+            typography: None,
+            text: DatePickerText::default(),
         };
         let mut cache = LayoutCache::new();
         let size = calendar.measure(
@@ -1738,12 +2091,26 @@ mod tests {
         }
     }
 
-    fn left_click(pos: Pos) -> UiEvent {
+    fn mouse_down(pos: Pos) -> UiEvent {
+        UiEvent::MouseDown {
+            pos,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    fn mouse_up(pos: Pos) -> UiEvent {
         UiEvent::MouseUp {
             pos,
             button: MouseButton::Left,
             modifiers: Modifiers::default(),
         }
+    }
+
+    fn click_calendar(popup: &mut Calendar, ctx: &mut EventCtx, pos: Pos) -> EventResult {
+        let down = popup.event(ctx, &mouse_down(pos));
+        assert!(down.is_handled(), "日期格/导航按下应被处理: {down:?}");
+        popup.event(ctx, &mouse_up(pos))
     }
 
     fn center(rect: Rect) -> Pos {
@@ -1887,7 +2254,10 @@ mod tests {
             Constraints::loose(Size::new(300.0, 100.0)),
             &mut cache,
         );
-        assert!((field.h - FIELD_H * 1.5).abs() < 0.001);
+        assert!(
+            (field.h - 32.0 * 1.5).abs() < 0.001,
+            "默认控件高度令牌必须按 DPI 缩放"
+        );
 
         let mut popup = Calendar {
             id: "cal".to_string(),
@@ -1901,6 +2271,11 @@ mod tests {
             width: POPUP_LOGICAL_W * 1.5,
             rect: Rect::ZERO,
             scale: 1.0,
+            focused: false,
+            focus_visible: false,
+            pressed: None,
+            typography: None,
+            text: DatePickerText::default(),
         };
         let popup_size = popup.measure(
             &Metrics::new(1.5),
@@ -1914,7 +2289,6 @@ mod tests {
     #[test]
     fn click_action_enter_and_space_open_popup() {
         let events = vec![
-            left_click(Pos::new(20.0, 10.0)),
             UiEvent::Action {
                 name: "click".to_string(),
                 args: y901_ui::json::Json::Null,
@@ -1933,17 +2307,48 @@ mod tests {
             assert!(ctx.popup_requests[0].anchor.w > 0.0);
             assert_eq!(ctx.focus_request.as_deref(), Some("d"));
         }
+
+        let pos = Pos::new(20.0, 10.0);
+        let mut picker = DatePicker::new("d");
+        arrange_picker(&mut picker);
+        let mut press_ctx = event_ctx(1.0);
+        assert_eq!(
+            picker.event(&mut press_ctx, &mouse_down(pos)),
+            EventResult::Redraw
+        );
+        assert!(!picker.is_open(), "按下阶段不得提前打开弹层");
+        assert!(press_ctx.popup_requests.is_empty());
+        assert_eq!(press_ctx.focus_request.as_deref(), Some("d"));
+        assert_eq!(
+            press_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture("d".to_string()))
+        );
+
+        let mut release_ctx = event_ctx(1.0);
+        assert_eq!(
+            picker.event(&mut release_ctx, &mouse_up(pos)),
+            EventResult::Redraw
+        );
+        assert!(picker.is_open());
+        assert_eq!(release_ctx.popup_requests.len(), 1);
+        assert_eq!(release_ctx.focus_request.as_deref(), Some("d"));
+        assert_eq!(
+            release_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
     }
 
     #[test]
     fn disabled_picker_vetoes_focus_and_cannot_open() {
         let mut picker = DatePicker::new("d").disabled(true);
         arrange_picker(&mut picker);
+        assert!(!picker.focusable(), "禁用字段不得参与焦点遍历");
         let mut ctx = event_ctx(1.0);
         assert_eq!(
-            picker.event(&mut ctx, &left_click(Pos::new(20.0, 10.0))),
+            picker.event(&mut ctx, &mouse_down(Pos::new(20.0, 10.0))),
             EventResult::Ignored
         );
+        assert!(ctx.pointer_capture.is_none());
         assert!(ctx.popup_requests.is_empty());
         assert!(!picker.is_open());
         assert_eq!(
@@ -1954,10 +2359,13 @@ mod tests {
         let semantics = picker.semantics();
         assert!(semantics.disabled);
         assert_eq!(semantics.expanded, Some(false));
-        assert!(
-            has_action(&semantics, "select"),
-            "禁用只影响行为；语义仍应声明 select 动作"
-        );
+        assert_eq!(semantics.has_popup, None, "禁用控件不得声明可展开浮层");
+        for action in ["select", "expand", "collapse"] {
+            assert!(
+                !has_action(&semantics, action),
+                "禁用控件不得暴露 {action} 动作"
+            );
+        }
     }
 
     #[test]
@@ -2229,8 +2637,9 @@ mod tests {
             .grid_index(date(2024, 2, 15))
             .expect("15 日应在六周网格中");
         let mut ctx = event_ctx(1.0);
+        let day_pos = center(popup.day_rect(index, layout));
         assert_eq!(
-            popup.event(&mut ctx, &left_click(center(popup.day_rect(index, layout)))),
+            click_calendar(&mut popup, &mut ctx, day_pos),
             EventResult::Redraw
         );
         assert_eq!(popup.shared.get(), Some(date(2024, 2, 15)));
@@ -2242,13 +2651,13 @@ mod tests {
         let (_, next) = navigated.nav_rects(layout);
         let mut ctx = event_ctx(1.0);
         assert_eq!(
-            navigated.event(&mut ctx, &left_click(center(next))),
+            click_calendar(&mut navigated, &mut ctx, center(next)),
             EventResult::Redraw
         );
         assert_eq!(navigated.active, date(2024, 3, 10));
         let (previous, _) = navigated.nav_rects(layout);
         assert_eq!(
-            navigated.event(&mut ctx, &left_click(center(previous))),
+            click_calendar(&mut navigated, &mut ctx, center(previous)),
             EventResult::Redraw
         );
         assert_eq!(navigated.active, date(2024, 2, 10));
@@ -2267,8 +2676,14 @@ mod tests {
         let index = popup.grid_index(date(2024, 2, 21)).expect("21 日应可见");
         let mut ctx = event_ctx(1.0);
         assert_eq!(
-            popup.event(&mut ctx, &left_click(center(popup.day_rect(index, layout)))),
+            popup.event(&mut ctx, &mouse_down(center(popup.day_rect(index, layout)))),
             EventResult::Handled
+        );
+        assert!(ctx.pointer_capture.is_none());
+        assert_eq!(popup.pressed, None);
+        assert_eq!(
+            popup.event(&mut ctx, &mouse_up(center(popup.day_rect(index, layout)))),
+            EventResult::Ignored
         );
         assert_eq!(popup.shared.get(), None);
         assert!(popup.open.get());
@@ -2278,6 +2693,152 @@ mod tests {
         let children = popup.a11y_virtual_children();
         let cell = find_virtual_node(&children, &target).expect("越界日期仍应作为禁用格暴露");
         assert!(cell.semantics.disabled);
+        assert!(!has_action(&cell.semantics, "select"));
+        assert!(popup
+            .a11y_virtual_event(
+                &target,
+                &UiEvent::Action {
+                    name: "select".to_string(),
+                    args: y901_ui::json::Json::Null,
+                },
+            )
+            .is_none());
+    }
+
+    fn english_calendar_text() -> DatePickerText {
+        DatePickerText {
+            previous_month: "Previous month".to_string(),
+            next_month: "Next month".to_string(),
+            weekdays: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map(|day| day.to_string()),
+            months: [
+                "January",
+                "February",
+                "March",
+                "April",
+                "May",
+                "June",
+                "July",
+                "August",
+                "September",
+                "October",
+                "November",
+                "December",
+            ]
+            .map(|month| month.to_string()),
+            month_title_format: "{month_name} {year}".to_string(),
+            calendar_label: "Date picker".to_string(),
+        }
+    }
+
+    #[test]
+    fn custom_calendar_text_localizes_title_weekdays_and_navigation() {
+        let english = english_calendar_text();
+        assert_eq!(english.month_title(2024, 2), "February 2024");
+
+        let mut popup = calendar(date(2024, 2, 15), None, None, None);
+        popup.text = english.clone();
+        popup.label = String::new();
+        assert_eq!(popup.month_title(), "February 2024");
+        assert_eq!(popup.semantics_label(), "Date picker February 2024");
+
+        let mut recorder = Recorder::default();
+        popup.render(&mut recorder);
+        assert_eq!(
+            recorder.texts.first().map(String::as_str),
+            Some("February 2024")
+        );
+        for weekday in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] {
+            assert!(
+                recorder.texts.iter().any(|text| text == weekday),
+                "missing localized weekday {weekday}"
+            );
+        }
+        assert!(
+            !recorder.texts.iter().any(|text| text == "一"),
+            "default weekday labels must be replaced"
+        );
+
+        let children = popup.a11y_virtual_children();
+        let previous = find_virtual_node(&children, "cal#nav-prev").expect("previous nav node");
+        let next = find_virtual_node(&children, "cal#nav-next").expect("next nav node");
+        assert_eq!(previous.semantics.label, "Previous month");
+        assert_eq!(next.semantics.label, "Next month");
+        for (column, expected) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+            .iter()
+            .enumerate()
+        {
+            let header = find_virtual_node(&children, &format!("cal#weekday-{column}"))
+                .expect("weekday header node");
+            assert_eq!(header.semantics.label, *expected);
+            assert_eq!(header.semantics.value, *expected);
+        }
+
+        let semantics = popup.semantics();
+        assert_eq!(semantics.label, "Date picker February 2024");
+        assert!(semantics
+            .props
+            .iter()
+            .any(|(key, value)| key == "month" && value == "February 2024"));
+
+        popup.text.calendar_label.clear();
+        assert_eq!(popup.semantics_label(), "February 2024");
+        popup.label = "Explicit".to_string();
+        assert_eq!(popup.semantics_label(), "Explicit February 2024");
+    }
+
+    #[test]
+    fn date_picker_forwards_text_to_mounted_calendar() {
+        let english = english_calendar_text();
+        let mut picker = DatePicker::new("d").text(english).value(date(2024, 2, 15));
+        arrange_picker(&mut picker);
+        let mut ctx = event_ctx(1.0);
+        assert!(picker.request_open_now(&mut ctx));
+        let request = ctx.popup_requests.pop().expect("popup request");
+        let mut popup = (request.factory)();
+        let mut cache = LayoutCache::new();
+        let size = popup.measure(
+            &Metrics::new(1.0),
+            Constraints::loose(Size::new(320.0, 320.0)),
+            &mut cache,
+        );
+        popup.arrange(
+            Rect::new(0.0, 0.0, size.w, size.h),
+            &Metrics::new(1.0),
+            &mut cache,
+        );
+
+        let semantics = popup.semantics();
+        assert!(semantics
+            .props
+            .iter()
+            .any(|(key, value)| key == "month" && value == "February 2024"));
+        let mut recorder = Recorder::default();
+        popup.render(&mut recorder);
+        assert_eq!(
+            recorder.texts.first().map(String::as_str),
+            Some("February 2024")
+        );
+        assert!(recorder.texts.iter().any(|text| text == "Mon"));
+        let children = popup.a11y_virtual_children();
+        let previous = find_virtual_node(&children, "d-calendar#nav-prev")
+            .expect("mounted calendar must localize navigation");
+        assert_eq!(previous.semantics.label, "Previous month");
+    }
+
+    #[test]
+    fn calendar_text_format_defaults_and_unknown_tokens() {
+        let default = DatePickerText::default();
+        assert_eq!(default.month_title(2024, 2), "2024年02月");
+        assert_eq!(default.weekdays[0], "一");
+        assert_eq!(default.weekdays[6], "日");
+        assert_eq!(default.previous_month, "上个月");
+        assert_eq!(default.next_month, "下个月");
+
+        let custom = DatePickerText {
+            month_title_format: "{year}/{month} {month_name} {unknown}".to_string(),
+            ..DatePickerText::default()
+        };
+        assert_eq!(custom.month_title(2024, 2), "2024/02 2月 {unknown}");
     }
 
     #[test]
@@ -2510,6 +3071,11 @@ mod tests {
             width: POPUP_LOGICAL_W,
             rect: Rect::ZERO,
             scale: 1.0,
+            focused: false,
+            focus_visible: false,
+            pressed: None,
+            typography: None,
+            text: DatePickerText::default(),
         };
         popup.arrange(
             Rect::new(0.0, 0.0, 0.0, -20.0),
@@ -2544,5 +3110,1365 @@ mod tests {
 
         picker.shared.set(Some(date(2024, 2, 15)));
         assert!(picker.wants_tick(), "待吸收共享值必须请求 Tick");
+    }
+
+    #[derive(Clone, Copy)]
+    struct RecordedFill {
+        rect: Rect,
+        radius: f32,
+        opacity: f32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct RecordedStroke {
+        rect: Rect,
+        color: Color,
+        width: f32,
+        radius: f32,
+        opacity: f32,
+    }
+
+    struct RecordedText {
+        origin: Pos,
+        text: String,
+        opacity: f32,
+    }
+
+    struct TokenRecorder {
+        theme: Theme,
+        scale: f32,
+        fills: Vec<RecordedFill>,
+        strokes: Vec<RecordedStroke>,
+        texts: Vec<RecordedText>,
+        opacity_stack: Vec<f32>,
+        opacity_pushes: Vec<f32>,
+        opacity_mismatch: bool,
+        clip_depth: i32,
+        clips: Vec<Rect>,
+    }
+
+    impl TokenRecorder {
+        fn new(theme: Theme, scale: f32) -> Self {
+            Self {
+                theme,
+                scale,
+                fills: Vec::new(),
+                strokes: Vec::new(),
+                texts: Vec::new(),
+                opacity_stack: Vec::new(),
+                opacity_pushes: Vec::new(),
+                opacity_mismatch: false,
+                clip_depth: 0,
+                clips: Vec::new(),
+            }
+        }
+
+        fn current_opacity(&self) -> f32 {
+            self.opacity_stack.last().copied().unwrap_or(1.0)
+        }
+    }
+
+    impl TextMetrics for TokenRecorder {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(
+                text.chars().count() as f32 * 7.0 * self.scale,
+                14.0 * self.scale,
+            )
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            14.0 * self.scale
+        }
+
+        fn scale(&self) -> f32 {
+            self.scale
+        }
+
+        fn theme_tokens(&self) -> ThemeTokens {
+            *self.theme.tokens()
+        }
+    }
+
+    impl RenderCtx for TokenRecorder {
+        fn size(&self) -> Size {
+            Size::new(400.0, 400.0)
+        }
+
+        fn fill_rect(&mut self, rect: Rect, _color: Color) {
+            self.fills.push(RecordedFill {
+                rect,
+                radius: 0.0,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn fill_round_rect(&mut self, rect: Rect, _color: Color, radius: f32) {
+            self.fills.push(RecordedFill {
+                rect,
+                radius,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
+            self.strokes.push(RecordedStroke {
+                rect,
+                color,
+                width,
+                radius: 0.0,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn stroke_round_rect(&mut self, rect: Rect, color: Color, width: f32, radius: f32) {
+            self.strokes.push(RecordedStroke {
+                rect,
+                color,
+                width,
+                radius,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn draw_text(&mut self, origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+            self.texts.push(RecordedText {
+                origin,
+                text: text.to_string(),
+                opacity: self.current_opacity(),
+            });
+            text.chars().count() as f32 * 7.0 * self.scale
+        }
+
+        fn push_clip(&mut self, rect: Rect) {
+            self.clip_depth += 1;
+            self.clips.push(rect);
+        }
+
+        fn pop_clip(&mut self) {
+            self.clip_depth -= 1;
+        }
+
+        fn push_opacity(&mut self, opacity: f32) {
+            self.opacity_stack.push(opacity);
+            self.opacity_pushes.push(opacity);
+        }
+
+        fn pop_opacity(&mut self) {
+            if self.opacity_stack.pop().is_none() {
+                self.opacity_mismatch = true;
+            }
+        }
+
+        fn theme(&self) -> &Theme {
+            &self.theme
+        }
+    }
+
+    fn custom_tokens() -> ThemeTokens {
+        ThemeTokens {
+            spacing: SpacingTokens {
+                xs: 5.0,
+                sm: 9.0,
+                md: 13.0,
+                lg: 18.0,
+                xl: 26.0,
+            },
+            radius: RadiusTokens {
+                sm: 3.0,
+                md: 6.0,
+                lg: 10.0,
+            },
+            border: BorderTokens {
+                width: 3.0,
+                emphasis: 5.0,
+            },
+            shadow: ShadowTokens {
+                offset_y: 1.0,
+                blur: 4.0,
+                alpha: 0.5,
+            },
+            control: ControlMetrics {
+                height: 30.0,
+                padding_x: 14.0,
+                padding_y: 7.0,
+                gap: 9.0,
+                icon_size: 20.0,
+            },
+            focus_ring: FocusRing {
+                width: 4.0,
+                offset: 3.0,
+                color: Color::rgba(1.0, 0.9, 0.2, 1.0),
+            },
+            typography: TypographyTokens::DEFAULT,
+            disabled_opacity: 0.7,
+        }
+    }
+
+    #[test]
+    fn render_consumes_theme_tokens_for_field_geometry() {
+        let mut picker = DatePicker::new("d").value(date(2024, 2, 15));
+        arrange_picker(&mut picker);
+
+        let tokens = custom_tokens();
+        let mut recorder = TokenRecorder::new(Theme::DARK.with_tokens(tokens), 1.0);
+        picker.render(&mut recorder);
+        let field = picker.box_rect();
+
+        let fill = recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect == field)
+            .expect("字段背景");
+        assert_eq!(fill.radius, tokens.radius.md, "字段圆角必须来自令牌");
+        let stroke = recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.rect == field)
+            .expect("字段描边");
+        assert_eq!(stroke.width, tokens.border.width);
+        assert_eq!(stroke.radius, tokens.radius.md);
+
+        let text = recorder
+            .texts
+            .iter()
+            .find(|text| text.text == "2024-02-15")
+            .expect("日期文本");
+        assert_eq!(
+            text.origin.x,
+            field.x + tokens.control.padding_x,
+            "字段内边距必须来自 ControlMetrics::padding_x"
+        );
+
+        let icon = recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.rect != field)
+            .expect("几何日历图标描边");
+        assert_eq!(icon.rect.w, tokens.control.icon_size);
+        assert_eq!(icon.rect.h, tokens.control.icon_size);
+        assert_eq!(
+            icon.rect.x,
+            field.right() - tokens.control.padding_x - tokens.control.icon_size
+        );
+        assert_eq!(
+            icon.rect.y,
+            field.y + (field.h - tokens.control.icon_size) * 0.5
+        );
+        assert_eq!(icon.radius, tokens.radius.sm, "图标圆角必须来自令牌");
+        assert!(!recorder.fills.is_empty(), "图标几何仍应产生填充");
+        assert_eq!(recorder.clip_depth, 0);
+        assert!(!recorder.opacity_mismatch);
+        assert!(recorder.opacity_pushes.is_empty(), "启用态不应推入透明度");
+
+        // 默认主题：圆角/边框/控件度量均与默认令牌一致，文本内容不变。
+        let mut default_recorder = TokenRecorder::new(Theme::DARK, 1.0);
+        picker.render(&mut default_recorder);
+        let field = picker.box_rect();
+        let fill = default_recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect == field)
+            .expect("默认字段背景");
+        assert_eq!(fill.radius, ThemeTokens::DEFAULT.radius.md);
+        let stroke = default_recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.rect == field)
+            .expect("默认字段描边");
+        assert_eq!(stroke.width, ThemeTokens::DEFAULT.border.width);
+        let text = default_recorder
+            .texts
+            .iter()
+            .find(|text| text.text == "2024-02-15")
+            .expect("默认日期文本");
+        assert_eq!(
+            text.origin.x,
+            field.x + ThemeTokens::DEFAULT.control.padding_x
+        );
+        let icon = default_recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.rect != field)
+            .expect("默认图标描边");
+        assert_eq!(icon.rect.w, ThemeTokens::DEFAULT.control.icon_size);
+        assert_eq!(icon.radius, ThemeTokens::DEFAULT.radius.sm);
+    }
+
+    #[test]
+    fn measure_and_field_geometry_use_control_height_token() {
+        let tokens = custom_tokens();
+        let mut picker = DatePicker::new("d").value(date(2024, 2, 15));
+        let metrics = TokenRecorder::new(Theme::DARK.with_tokens(tokens), 1.0);
+        let mut cache = LayoutCache::new();
+        let size = picker.measure(
+            &metrics,
+            Constraints::loose(Size::new(180.0, 80.0)),
+            &mut cache,
+        );
+        assert_eq!(size.h, tokens.control.height);
+        picker.arrange(Rect::new(4.0, 6.0, 180.0, size.h), &metrics, &mut cache);
+        assert_eq!(picker.box_rect().h, tokens.control.height);
+
+        let mut recorder = TokenRecorder::new(Theme::DARK.with_tokens(tokens), 1.0);
+        picker.render(&mut recorder);
+        let field = recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect.x == 4.0)
+            .expect("字段背景");
+        assert_eq!(field.rect.h, tokens.control.height);
+        let text = recorder
+            .texts
+            .iter()
+            .find(|text| text.text == "2024-02-15")
+            .expect("日期文本");
+        assert_eq!(text.origin.x, 4.0 + tokens.control.padding_x);
+    }
+
+    #[test]
+    fn disabled_picker_uses_opacity_token_and_focus_ring_follows_tokens() {
+        let mut disabled = DatePicker::new("d").value(date(2024, 2, 15)).disabled(true);
+        arrange_picker(&mut disabled);
+        let tokens = custom_tokens();
+        let mut recorder = TokenRecorder::new(Theme::DARK.with_tokens(tokens), 1.0);
+        disabled.render(&mut recorder);
+        assert!(!recorder.fills.is_empty());
+        assert!(recorder
+            .fills
+            .iter()
+            .all(|fill| fill.opacity == tokens.disabled_opacity));
+        assert!(recorder
+            .strokes
+            .iter()
+            .all(|stroke| stroke.opacity == tokens.disabled_opacity));
+        assert!(recorder
+            .texts
+            .iter()
+            .all(|text| text.opacity == tokens.disabled_opacity));
+        assert_eq!(recorder.opacity_pushes, vec![tokens.disabled_opacity]);
+        assert!(recorder.opacity_stack.is_empty());
+        assert!(recorder
+            .strokes
+            .iter()
+            .all(|stroke| stroke.color != tokens.focus_ring.color));
+
+        let mut default_recorder = TokenRecorder::new(Theme::DARK, 1.0);
+        disabled.render(&mut default_recorder);
+        assert_eq!(
+            default_recorder.opacity_pushes,
+            vec![ThemeTokens::DEFAULT.disabled_opacity]
+        );
+
+        let mut picker = DatePicker::new("d").value(date(2024, 2, 15));
+        arrange_picker(&mut picker);
+        let mut focus_ctx = event_ctx(1.0);
+        focus_ctx.focus_visible = true;
+        assert_eq!(
+            picker.event(&mut focus_ctx, &UiEvent::Focus(true)),
+            EventResult::Handled
+        );
+        assert!(picker.focused);
+        let mut recorder = TokenRecorder::new(Theme::DARK.with_tokens(tokens), 1.0);
+        picker.render(&mut recorder);
+        let field = picker.box_rect();
+        let ring = recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.color == tokens.focus_ring.color)
+            .expect("键盘聚焦必须绘制主题焦点环");
+        assert_eq!(ring.width, tokens.focus_ring.width);
+        assert_eq!(
+            ring.rect,
+            Rect::new(
+                field.x + tokens.focus_ring.offset,
+                field.y + tokens.focus_ring.offset,
+                field.w - tokens.focus_ring.offset * 2.0,
+                field.h - tokens.focus_ring.offset * 2.0,
+            )
+        );
+        assert_eq!(
+            ring.radius,
+            (tokens.radius.md - tokens.focus_ring.offset).max(0.0)
+        );
+
+        // 指针来源聚焦不得绘制焦点环；原有聚焦态字段描边仍在。
+        let mut pointer_ctx = event_ctx(1.0);
+        pointer_ctx.focus_visible = false;
+        picker.event(&mut pointer_ctx, &UiEvent::Focus(true));
+        let mut recorder = TokenRecorder::new(Theme::DARK.with_tokens(tokens), 1.0);
+        picker.render(&mut recorder);
+        assert!(recorder
+            .strokes
+            .iter()
+            .all(|stroke| stroke.color != tokens.focus_ring.color));
+        assert!(recorder.strokes.iter().any(|stroke| stroke.rect == field));
+
+        // 默认主题沿用默认焦点环令牌。
+        let mut focus_ctx = event_ctx(1.0);
+        focus_ctx.focus_visible = true;
+        picker.event(&mut focus_ctx, &UiEvent::Focus(true));
+        let mut default_recorder = TokenRecorder::new(Theme::DARK, 1.0);
+        picker.render(&mut default_recorder);
+        let field = picker.box_rect();
+        let ring = default_recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.color == ThemeTokens::DEFAULT.focus_ring.color)
+            .expect("默认焦点环");
+        assert_eq!(ring.width, ThemeTokens::DEFAULT.focus_ring.width);
+        assert_eq!(
+            ring.rect,
+            Rect::new(
+                field.x + ThemeTokens::DEFAULT.focus_ring.offset,
+                field.y + ThemeTokens::DEFAULT.focus_ring.offset,
+                field.w - ThemeTokens::DEFAULT.focus_ring.offset * 2.0,
+                field.h - ThemeTokens::DEFAULT.focus_ring.offset * 2.0,
+            )
+        );
+        assert_eq!(
+            ring.radius,
+            (ThemeTokens::DEFAULT.radius.md - ThemeTokens::DEFAULT.focus_ring.offset).max(0.0)
+        );
+    }
+
+    #[test]
+    fn render_scales_theme_tokens_by_dpi() {
+        let mut picker = DatePicker::new("d").value(date(2024, 2, 15));
+        let mut cache = LayoutCache::new();
+        let metrics = Metrics::new(2.0);
+        let size = picker.measure(
+            &metrics,
+            Constraints::loose(Size::new(480.0, 160.0)),
+            &mut cache,
+        );
+        picker.arrange(Rect::new(0.0, 0.0, size.w, size.h), &metrics, &mut cache);
+        let mut focus_ctx = event_ctx(2.0);
+        focus_ctx.focus_visible = true;
+        picker.event(&mut focus_ctx, &UiEvent::Focus(true));
+
+        let tokens = custom_tokens();
+        let mut recorder = TokenRecorder::new(Theme::DARK.with_tokens(tokens), 2.0);
+        picker.render(&mut recorder);
+        let field = picker.box_rect();
+        let fill = recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect == field)
+            .expect("字段背景");
+        assert_eq!(fill.radius, tokens.radius.md * 2.0);
+        let stroke = recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.rect == field)
+            .expect("字段描边");
+        assert_eq!(stroke.width, tokens.border.width * 2.0);
+        let text = recorder
+            .texts
+            .iter()
+            .find(|text| text.text == "2024-02-15")
+            .expect("日期文本");
+        assert_eq!(text.origin.x, field.x + tokens.control.padding_x * 2.0);
+        let icon = recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.rect != field && stroke.color != tokens.focus_ring.color)
+            .expect("图标描边");
+        assert_eq!(icon.rect.w, tokens.control.icon_size * 2.0);
+        let ring = recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.color == tokens.focus_ring.color)
+            .expect("焦点环");
+        assert_eq!(ring.width, tokens.focus_ring.width * 2.0);
+        assert_eq!(
+            ring.rect,
+            Rect::new(
+                field.x + tokens.focus_ring.offset * 2.0,
+                field.y + tokens.focus_ring.offset * 2.0,
+                field.w - tokens.focus_ring.offset * 4.0,
+                field.h - tokens.focus_ring.offset * 4.0,
+            )
+        );
+    }
+
+    #[test]
+    fn calendar_render_consumes_radius_and_border_tokens() {
+        let active = date(2024, 2, 15);
+        let mut calendar = calendar(active, Some(date(2024, 2, 20)), None, None);
+        let layout = calendar.layout().expect("日历布局");
+        let index = calendar.grid_index(active).expect("活动日期下标");
+        let cell = calendar.day_rect(index, layout);
+        let inner = Rect::new(cell.x + 2.0, cell.y + 2.0, cell.w - 4.0, cell.h - 4.0);
+        let tokens = custom_tokens();
+        let mut recorder = TokenRecorder::new(Theme::DARK.with_tokens(tokens), 1.0);
+        calendar.render(&mut recorder);
+
+        let panel_fill = recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect == calendar.rect)
+            .expect("浮层背景");
+        assert_eq!(panel_fill.radius, tokens.radius.lg);
+        let panel_stroke = recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.rect == calendar.rect)
+            .expect("浮层描边");
+        assert_eq!(panel_stroke.width, tokens.border.width);
+        assert_eq!(panel_stroke.radius, tokens.radius.lg);
+
+        let active_fill = recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect == inner)
+            .expect("活动日期背景");
+        assert_eq!(active_fill.radius, tokens.radius.md);
+        let active_stroke = recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.rect == inner)
+            .expect("活动日期描边");
+        assert_eq!(active_stroke.width, tokens.border.width);
+        assert_eq!(active_stroke.radius, tokens.radius.md);
+        assert!(recorder.fills.iter().any(|fill| {
+            fill.rect != calendar.rect && fill.rect != inner && fill.radius == tokens.radius.md
+        }));
+        assert_eq!(recorder.clip_depth, 0);
+        assert!(!recorder.opacity_mismatch);
+
+        let mut default_recorder = TokenRecorder::new(Theme::DARK, 1.0);
+        calendar.render(&mut default_recorder);
+        let panel_fill = default_recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect == calendar.rect)
+            .expect("默认浮层背景");
+        assert_eq!(panel_fill.radius, ThemeTokens::DEFAULT.radius.lg);
+        let panel_stroke = default_recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.rect == calendar.rect)
+            .expect("默认浮层描边");
+        assert_eq!(panel_stroke.width, ThemeTokens::DEFAULT.border.width);
+        let active_fill = default_recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect == inner)
+            .expect("默认活动日期背景");
+        assert_eq!(active_fill.radius, ThemeTokens::DEFAULT.radius.md);
+        let active_stroke = default_recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.rect == inner)
+            .expect("默认活动日期描边");
+        assert_eq!(active_stroke.width, ThemeTokens::DEFAULT.border.width);
+    }
+
+    #[test]
+    fn field_pointer_lifecycle_requires_matching_release() {
+        let pos = Pos::new(20.0, 10.0);
+        let outside = Pos::new(320.0, 320.0);
+
+        // MouseLeave 取消未完成的按压。
+        let mut picker = DatePicker::new("d");
+        arrange_picker(&mut picker);
+        let mut ctx = event_ctx(1.0);
+        assert_eq!(
+            picker.event(&mut ctx, &mouse_down(pos)),
+            EventResult::Redraw
+        );
+        assert!(picker.pressed);
+        assert_eq!(
+            ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture("d".to_string()))
+        );
+        assert!(ctx.popup_requests.is_empty());
+        let mut leave_ctx = event_ctx(1.0);
+        assert_eq!(
+            picker.event(&mut leave_ctx, &UiEvent::MouseLeave),
+            EventResult::Redraw
+        );
+        assert!(!picker.pressed);
+        assert_eq!(
+            leave_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+        assert_eq!(
+            picker.event(&mut leave_ctx, &mouse_up(pos)),
+            EventResult::Ignored
+        );
+        assert!(!picker.is_open());
+        assert!(leave_ctx.popup_requests.is_empty());
+
+        // pointer_capture_lost 取消未完成的按压。
+        let mut lost = DatePicker::new("d");
+        arrange_picker(&mut lost);
+        let mut ctx = event_ctx(1.0);
+        assert_eq!(lost.event(&mut ctx, &mouse_down(pos)), EventResult::Redraw);
+        lost.pointer_capture_lost();
+        assert!(!lost.pressed);
+        let mut release_ctx = event_ctx(1.0);
+        assert_eq!(
+            lost.event(&mut release_ctx, &mouse_up(pos)),
+            EventResult::Ignored
+        );
+        assert!(release_ctx.popup_requests.is_empty());
+        assert!(!lost.is_open());
+
+        // 在字段外释放不触发打开。
+        let mut outside_release = DatePicker::new("d");
+        arrange_picker(&mut outside_release);
+        let mut ctx = event_ctx(1.0);
+        assert_eq!(
+            outside_release.event(&mut ctx, &mouse_down(pos)),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            outside_release.event(&mut ctx, &mouse_up(outside)),
+            EventResult::Redraw
+        );
+        assert!(!outside_release.pressed);
+        assert_eq!(ctx.pointer_capture, Some(y901_ui::PointerCapture::Release));
+        assert!(ctx.popup_requests.is_empty());
+        assert!(!outside_release.is_open());
+
+        // 没有按下记录的孤立 MouseUp 不得激活控件。
+        let mut orphan = DatePicker::new("d");
+        arrange_picker(&mut orphan);
+        let mut ctx = event_ctx(1.0);
+        assert_eq!(orphan.event(&mut ctx, &mouse_up(pos)), EventResult::Ignored);
+        assert!(!orphan.is_open());
+        assert!(ctx.popup_requests.is_empty());
+
+        // 同目标释放才会打开，并释放捕获。
+        let mut opened = DatePicker::new("d");
+        arrange_picker(&mut opened);
+        let mut ctx = event_ctx(1.0);
+        assert_eq!(
+            opened.event(&mut ctx, &mouse_down(pos)),
+            EventResult::Redraw
+        );
+        assert_eq!(opened.event(&mut ctx, &mouse_up(pos)), EventResult::Redraw);
+        assert!(opened.is_open());
+        assert!(!opened.pressed);
+        assert_eq!(ctx.popup_requests.len(), 1);
+        assert_eq!(ctx.pointer_capture, Some(y901_ui::PointerCapture::Release));
+    }
+
+    #[test]
+    fn field_pointer_capture_lost_in_tree_cancels_open() {
+        use y901_ui::{Flex, UiTree};
+
+        let mut tree = UiTree::new(Box::new(
+            Flex::column("root").push(Box::new(DatePicker::new("d"))),
+        ));
+        tree.layout(Size::new(400.0, 300.0), &Metrics::new(1.0));
+        let pos = {
+            let picker = tree.node_as_mut::<DatePicker>("d").expect("picker");
+            center(picker.box_rect())
+        };
+
+        assert_eq!(tree.dispatch(&mouse_down(pos)), EventResult::Redraw);
+        assert_eq!(tree.focus(), Some("d"));
+        assert!(tree.notify_pointer_capture_lost(), "字段应持有指针捕获");
+        assert_eq!(tree.dispatch(&mouse_up(pos)), EventResult::Ignored);
+        assert!(!tree.has_popup());
+        let picker = tree.node_as_mut::<DatePicker>("d").expect("picker");
+        assert!(!picker.pressed);
+        assert!(!picker.is_open());
+    }
+
+    #[test]
+    fn calendar_pointer_lifecycle_cancels_on_leave_mismatch_and_capture_loss() {
+        let mut popup = calendar(
+            date(2024, 2, 10),
+            Some(date(2024, 2, 10)),
+            Some(date(2024, 2, 10)),
+            Some(date(2024, 2, 20)),
+        );
+        let layout = popup.layout().expect("日历布局");
+        let index15 = popup.grid_index(date(2024, 2, 15)).expect("15 日");
+        let index16 = popup.grid_index(date(2024, 2, 16)).expect("16 日");
+        let day15 = center(popup.day_rect(index15, layout));
+        let day16 = center(popup.day_rect(index16, layout));
+
+        // MouseLeave 取消。
+        let mut ctx = event_ctx(1.0);
+        assert_eq!(
+            popup.event(&mut ctx, &mouse_down(day15)),
+            EventResult::Redraw
+        );
+        assert_eq!(popup.pressed, Some(CalendarPress::Day(date(2024, 2, 15))));
+        assert_eq!(
+            ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture("cal".to_string()))
+        );
+        assert_eq!(ctx.focus_request.as_deref(), Some("cal"));
+        assert_eq!(popup.shared.get(), None);
+        assert_eq!(
+            popup.event(&mut ctx, &UiEvent::MouseLeave),
+            EventResult::Redraw
+        );
+        assert_eq!(popup.pressed, None);
+        assert_eq!(ctx.pointer_capture, Some(y901_ui::PointerCapture::Release));
+        let mut orphan_ctx = event_ctx(1.0);
+        assert_eq!(
+            popup.event(&mut orphan_ctx, &mouse_up(day15)),
+            EventResult::Ignored
+        );
+        assert_eq!(popup.shared.get(), None);
+
+        // 捕获丢失取消。
+        let mut ctx = event_ctx(1.0);
+        assert_eq!(
+            popup.event(&mut ctx, &mouse_down(day15)),
+            EventResult::Redraw
+        );
+        popup.pointer_capture_lost();
+        assert_eq!(popup.pressed, None);
+        let mut orphan_ctx = event_ctx(1.0);
+        assert_eq!(
+            popup.event(&mut orphan_ctx, &mouse_up(day15)),
+            EventResult::Ignored
+        );
+        assert_eq!(popup.shared.get(), None);
+
+        // 不同目标释放取消。
+        let mut ctx = event_ctx(1.0);
+        assert_eq!(
+            popup.event(&mut ctx, &mouse_down(day15)),
+            EventResult::Redraw
+        );
+        assert_eq!(popup.event(&mut ctx, &mouse_up(day16)), EventResult::Redraw);
+        assert_eq!(popup.pressed, None);
+        assert_eq!(ctx.pointer_capture, Some(y901_ui::PointerCapture::Release));
+        assert_eq!(popup.shared.get(), None);
+        assert!(popup.open.get());
+
+        // 同目标释放才提交。
+        let mut ctx = event_ctx(1.0);
+        assert_eq!(
+            popup.event(&mut ctx, &mouse_down(day15)),
+            EventResult::Redraw
+        );
+        assert_eq!(popup.event(&mut ctx, &mouse_up(day15)), EventResult::Redraw);
+        assert_eq!(popup.shared.get(), Some(date(2024, 2, 15)));
+        assert!(!popup.open.get());
+        assert_eq!(ctx.close_popup_requests, vec!["cal".to_string()]);
+        assert_eq!(ctx.pointer_capture, Some(y901_ui::PointerCapture::Release));
+    }
+
+    #[test]
+    fn calendar_disabled_nav_uses_disabled_opacity_and_pointer_guards() {
+        let min = date(2024, 1, 1);
+        let max = date(2024, 3, 31);
+        let mut popup = calendar(min, None, Some(min), Some(max));
+        let layout = popup.layout().expect("日历布局");
+        let (previous, next) = popup.nav_rects(layout);
+
+        let mut disabled_ctx = event_ctx(1.0);
+        assert_eq!(
+            popup.event(&mut disabled_ctx, &mouse_down(center(previous))),
+            EventResult::Handled
+        );
+        assert!(disabled_ctx.pointer_capture.is_none());
+        assert_eq!(popup.pressed, None);
+        assert_eq!(
+            popup.event(&mut disabled_ctx, &mouse_up(center(previous))),
+            EventResult::Ignored
+        );
+        assert_eq!(popup.active, min);
+
+        // 按下下个月，但在上个月按钮上释放：取消且不移动。
+        let mut mismatch_ctx = event_ctx(1.0);
+        assert_eq!(
+            popup.event(&mut mismatch_ctx, &mouse_down(center(next))),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            popup.event(&mut mismatch_ctx, &mouse_up(center(previous))),
+            EventResult::Redraw
+        );
+        assert_eq!(popup.active, min);
+        assert_eq!(popup.pressed, None);
+
+        // 同一导航按钮上按下并释放：切换月份。
+        let mut ctx = event_ctx(1.0);
+        assert_eq!(
+            click_calendar(&mut popup, &mut ctx, center(next)),
+            EventResult::Redraw
+        );
+        assert_eq!(popup.active, date(2024, 2, 1));
+        assert_eq!(popup.shared.get(), None);
+
+        // 越界日期格按下被吸收但不产生捕获/提交。
+        let mut bounded = calendar(
+            date(2024, 2, 10),
+            None,
+            Some(date(2024, 2, 10)),
+            Some(date(2024, 2, 20)),
+        );
+        let layout = bounded.layout().expect("日历布局");
+        let out_of_range = bounded.grid_index(date(2024, 2, 21)).expect("21 日应可见");
+        let out_pos = center(bounded.day_rect(out_of_range, layout));
+        let mut ctx = event_ctx(1.0);
+        assert_eq!(
+            bounded.event(&mut ctx, &mouse_down(out_pos)),
+            EventResult::Handled
+        );
+        assert!(ctx.pointer_capture.is_none());
+        assert_eq!(bounded.pressed, None);
+        assert_eq!(
+            bounded.event(&mut ctx, &mouse_up(out_pos)),
+            EventResult::Ignored
+        );
+        assert_eq!(bounded.shared.get(), None);
+        assert!(bounded.open.get());
+    }
+
+    #[test]
+    fn calendar_focus_tracks_source_and_paints_focus_ring_on_active_cell() {
+        let tokens = custom_tokens();
+        let mut popup = calendar(date(2024, 2, 15), None, None, None);
+        let inner_for = |calendar: &Calendar| {
+            let layout = calendar.layout().expect("日历布局");
+            let index = calendar
+                .grid_index(calendar.active)
+                .expect("活动日期应在网格内");
+            let cell = calendar.day_rect(index, layout);
+            Rect::new(cell.x + 2.0, cell.y + 2.0, cell.w - 4.0, cell.h - 4.0)
+        };
+
+        let mut visible_ctx = event_ctx(1.0);
+        visible_ctx.focus_visible = true;
+        assert_eq!(
+            popup.event(&mut visible_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert!(popup.focused);
+        assert!(popup.focus_visible);
+        assert!(popup.semantics().focused);
+        let mut recorder = TokenRecorder::new(Theme::DARK.with_tokens(tokens), 1.0);
+        popup.render(&mut recorder);
+        let inner = inner_for(&popup);
+        let ring = recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.color == tokens.focus_ring.color)
+            .expect("键盘聚焦应绘制日历焦点环");
+        assert_eq!(
+            ring.rect,
+            Rect::new(
+                inner.x + tokens.focus_ring.offset,
+                inner.y + tokens.focus_ring.offset,
+                inner.w - tokens.focus_ring.offset * 2.0,
+                inner.h - tokens.focus_ring.offset * 2.0,
+            )
+        );
+        assert_eq!(ring.width, tokens.focus_ring.width);
+        assert_eq!(
+            ring.radius,
+            (tokens.radius.md - tokens.focus_ring.offset).max(0.0)
+        );
+        assert_eq!(recorder.clip_depth, 0);
+
+        // 指针来源聚焦不画焦点环。
+        let mut pointer_ctx = event_ctx(1.0);
+        pointer_ctx.focus_visible = false;
+        assert_eq!(
+            popup.event(&mut pointer_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert!(popup.focused);
+        assert!(!popup.focus_visible);
+        let mut recorder = TokenRecorder::new(Theme::DARK.with_tokens(tokens), 1.0);
+        popup.render(&mut recorder);
+        assert!(recorder
+            .strokes
+            .iter()
+            .all(|stroke| stroke.color != tokens.focus_ring.color));
+        assert!(popup.semantics().focused);
+
+        // 键盘移动活动日期后焦点环跟随新格子。
+        let mut visible_ctx = event_ctx(1.0);
+        visible_ctx.focus_visible = true;
+        assert_eq!(
+            popup.event(&mut visible_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            popup.event(&mut visible_ctx, &key(Key::Right)),
+            EventResult::Redraw
+        );
+        assert_eq!(popup.active, date(2024, 2, 16));
+        let moved_inner = inner_for(&popup);
+        let mut recorder = TokenRecorder::new(Theme::DARK.with_tokens(tokens), 1.0);
+        popup.render(&mut recorder);
+        let ring = recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.color == tokens.focus_ring.color)
+            .expect("焦点环应随活动日期迁移");
+        assert_eq!(
+            ring.rect,
+            Rect::new(
+                moved_inner.x + tokens.focus_ring.offset,
+                moved_inner.y + tokens.focus_ring.offset,
+                moved_inner.w - tokens.focus_ring.offset * 2.0,
+                moved_inner.h - tokens.focus_ring.offset * 2.0,
+            )
+        );
+
+        assert_eq!(
+            popup.event(&mut visible_ctx, &UiEvent::Focus(false)),
+            EventResult::Redraw
+        );
+        assert!(!popup.focused);
+        assert!(!popup.focus_visible);
+        assert!(!popup.semantics().focused);
+        let mut recorder = TokenRecorder::new(Theme::DARK.with_tokens(tokens), 1.0);
+        popup.render(&mut recorder);
+        assert!(recorder
+            .strokes
+            .iter()
+            .all(|stroke| stroke.color != tokens.focus_ring.color));
+    }
+
+    #[test]
+    fn calendar_disabled_nav_is_dimmed_and_virtual_actions_follow_bounds() {
+        let tokens = custom_tokens();
+        let min_max = date(2024, 2, 10);
+        let mut locked = calendar(min_max, Some(min_max), Some(min_max), Some(min_max));
+        let mut recorder = TokenRecorder::new(Theme::DARK.with_tokens(tokens), 1.0);
+        locked.render(&mut recorder);
+        assert_eq!(
+            recorder.opacity_pushes,
+            vec![tokens.disabled_opacity, tokens.disabled_opacity],
+            "上下月都禁用时两个箭头都必须变淡"
+        );
+        assert!(recorder.opacity_stack.is_empty());
+        assert!(!recorder.opacity_mismatch);
+        assert!(recorder
+            .fills
+            .iter()
+            .any(|fill| fill.opacity == tokens.disabled_opacity));
+
+        let mut open_range = calendar(
+            date(2024, 2, 10),
+            None,
+            Some(date(2024, 1, 1)),
+            Some(date(2024, 3, 31)),
+        );
+        let mut recorder = TokenRecorder::new(Theme::DARK.with_tokens(tokens), 1.0);
+        open_range.render(&mut recorder);
+        assert!(recorder.opacity_pushes.is_empty());
+        assert!(recorder.fills.iter().all(|fill| fill.opacity == 1.0));
+
+        let bounded = calendar(
+            date(2024, 2, 10),
+            None,
+            Some(date(2024, 2, 10)),
+            Some(date(2024, 2, 20)),
+        );
+        let children = bounded.a11y_virtual_children();
+        let previous = find_virtual_node(&children, "cal#nav-prev").expect("上个月按钮");
+        assert!(previous.semantics.disabled);
+        assert!(!has_action(&previous.semantics, "click"));
+        let next = find_virtual_node(&children, "cal#nav-next").expect("下个月按钮");
+        assert!(!next.semantics.disabled);
+        assert!(has_action(&next.semantics, "click"));
+
+        let disabled_day = bounded.day_id(date(2024, 2, 21));
+        let disabled_cell = find_virtual_node(&children, &disabled_day).expect("越界日期格");
+        assert!(disabled_cell.semantics.disabled);
+        assert!(!has_action(&disabled_cell.semantics, "select"));
+        let enabled_day = bounded.day_id(date(2024, 2, 15));
+        let enabled_cell = find_virtual_node(&children, &enabled_day).expect("合法日期格");
+        assert!(!enabled_cell.semantics.disabled);
+        assert!(has_action(&enabled_cell.semantics, "select"));
+
+        let action = |name: &str| UiEvent::Action {
+            name: name.to_string(),
+            args: y901_ui::json::Json::Null,
+        };
+        assert!(bounded
+            .a11y_virtual_event(&disabled_day, &action("select"))
+            .is_none());
+        assert!(bounded
+            .a11y_virtual_event("cal#nav-prev", &action("click"))
+            .is_none());
+        assert!(bounded
+            .a11y_virtual_event("cal#day-2024-04-15", &action("select"))
+            .is_none());
+        assert!(bounded
+            .a11y_virtual_event("cal#day-2024-02-30", &action("select"))
+            .is_none());
+        assert!(bounded
+            .a11y_virtual_event("cal#unknown", &action("select"))
+            .is_none());
+        let translated = bounded
+            .a11y_virtual_event(&enabled_day, &action("select"))
+            .expect("合法日期格应翻译为 select_date");
+        assert!(matches!(
+            translated,
+            UiEvent::Action { name, args }
+                if name == "select_date"
+                    && args.get("date").and_then(|value| value.as_str())
+                        == Some("2024-02-15")
+        ));
+        let translated_nav = bounded
+            .a11y_virtual_event("cal#nav-next", &action("click"))
+            .expect("可用导航应翻译为 shift_month");
+        assert!(matches!(
+            translated_nav,
+            UiEvent::Action { name, args }
+                if name == "shift_month"
+                    && args.get("months").and_then(|value| value.as_f64()) == Some(1.0)
+        ));
+    }
+
+    #[test]
+    fn calendar_rejects_non_integer_shift_month_actions() {
+        let mut popup = calendar(date(2024, 2, 10), None, None, None);
+        let shift = |months: y901_ui::json::Json| UiEvent::Action {
+            name: "shift_month".to_string(),
+            args: y901_ui::json::Json::obj().set("months", months),
+        };
+        let mut ctx = event_ctx(1.0);
+        for invalid in [
+            y901_ui::json::Json::Num(1.5),
+            y901_ui::json::Json::Num(-0.5),
+            y901_ui::json::Json::Num(f64::NAN),
+            y901_ui::json::Json::Num(f64::INFINITY),
+            y901_ui::json::Json::Num(1.0e30),
+            y901_ui::json::Json::Str("1".to_string()),
+        ] {
+            assert_eq!(popup.event(&mut ctx, &shift(invalid)), EventResult::Ignored);
+            assert_eq!(popup.active, date(2024, 2, 10));
+        }
+        assert_eq!(
+            popup.event(&mut ctx, &shift(y901_ui::json::Json::Num(0.0))),
+            EventResult::Handled
+        );
+        assert_eq!(popup.active, date(2024, 2, 10));
+        assert_eq!(
+            popup.event(&mut ctx, &shift(y901_ui::json::Json::Num(1.0))),
+            EventResult::Redraw
+        );
+        assert_eq!(popup.active, date(2024, 3, 10));
+        assert_eq!(popup.shared.get(), None, "换月不等于提交日期");
+    }
+
+    #[test]
+    fn narrow_field_keeps_content_clip_and_icon_inside_bounds() {
+        let tokens = ThemeTokens::DEFAULT;
+        let metrics = Metrics::new(1.0);
+        let mut cache = LayoutCache::new();
+        for width in [1.0_f32, 8.0, 24.0, 30.0, 39.0, 40.0, 56.0, 240.0] {
+            let mut picker = DatePicker::new("d").value(date(2024, 2, 15));
+            picker.measure(
+                &metrics,
+                Constraints::loose(Size::new(width, 80.0)),
+                &mut cache,
+            );
+            picker.arrange(
+                Rect::new(0.0, 0.0, width, tokens.control.height),
+                &metrics,
+                &mut cache,
+            );
+            let field = picker.box_rect();
+            let mut recorder = TokenRecorder::new(Theme::DARK, 1.0);
+            picker.render(&mut recorder);
+            assert_eq!(recorder.clip_depth, 0);
+            for fill in &recorder.fills {
+                assert!(
+                    fill.rect.x >= field.x - 0.001 && fill.rect.right() <= field.right() + 0.001,
+                    "width={width}: fill {:?} 越出字段 {field:?}",
+                    fill.rect
+                );
+            }
+            for stroke in &recorder.strokes {
+                assert!(
+                    stroke.rect.x >= field.x - 0.001
+                        && stroke.rect.right() <= field.right() + 0.001,
+                    "width={width}: stroke {:?} 越出字段 {field:?}",
+                    stroke.rect
+                );
+            }
+            for clip in &recorder.clips {
+                assert!(
+                    clip.x >= field.x - 0.001 && clip.right() <= field.right() + 0.001,
+                    "width={width}: clip {clip:?} 越出字段 {field:?}"
+                );
+            }
+        }
+
+        // 内容宽度不足以容纳图标时省略图标，避免负坐标或越界。
+        let mut narrow = DatePicker::new("d");
+        narrow.measure(
+            &metrics,
+            Constraints::loose(Size::new(30.0, 80.0)),
+            &mut cache,
+        );
+        narrow.arrange(
+            Rect::new(0.0, 0.0, 30.0, tokens.control.height),
+            &metrics,
+            &mut cache,
+        );
+        let mut recorder = TokenRecorder::new(Theme::DARK, 1.0);
+        narrow.render(&mut recorder);
+        assert_eq!(
+            recorder.strokes.len(),
+            1,
+            "极窄字段应只保留字段描边并省略日历图标"
+        );
+    }
+
+    #[test]
+    fn typography_date_picker_uses_styled_hooks_for_field_and_calendar() {
+        use crate::typography_test_support::{
+            probe_typography, StyledProbe, STYLED_ADVANCE, STYLED_HEIGHT,
+        };
+
+        let typography = probe_typography();
+        let mut picker = DatePicker::new("styled.date")
+            .value(date(2024, 3, 15))
+            .typography(typography.clone());
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = picker.measure(
+            &probe,
+            Constraints::loose(Size::new(200.0, 200.0)),
+            &mut cache,
+        );
+        assert_eq!(size.w, 200.0);
+        assert_eq!(size.h, 32.0);
+        assert_eq!(picker.ink_overflow(&probe), Some(6.0));
+        picker.arrange(Rect::new(0.0, 0.0, size.w, size.h), &probe, &mut cache);
+        let mut field_probe = StyledProbe::default();
+        picker.render(&mut field_probe);
+        assert_eq!(field_probe.legacy_draws.get(), 0);
+        {
+            let calls = field_probe.styled_calls.borrow();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].text, "2024-03-15");
+            assert_eq!(calls[0].typography, typography);
+            assert_eq!(calls[0].style.size, Some(18.0));
+            assert!(calls[0].style.italic);
+            assert!(!calls[0].style.bold);
+            assert!((calls[0].origin.x - 12.0).abs() < 1e-4);
+            assert!((calls[0].origin.y - (32.0 - STYLED_HEIGHT) * 0.5).abs() < 1e-4);
+        }
+
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 400.0));
+        picker.mount_popup(&mut ctx);
+        assert_eq!(ctx.popup_requests.len(), 1);
+        let request = ctx.popup_requests.pop().expect("popup request");
+        let mut calendar = (request.factory)();
+        let calendar_probe = StyledProbe::default();
+        let calendar_size = calendar.measure(
+            &calendar_probe,
+            Constraints::loose(Size::new(400.0, 400.0)),
+            &mut cache,
+        );
+        assert_eq!(calendar_size, Size::new(POPUP_LOGICAL_W, POPUP_LOGICAL_H));
+        calendar.arrange(
+            Rect::new(0.0, 0.0, calendar_size.w, calendar_size.h),
+            &calendar_probe,
+            &mut cache,
+        );
+        let mut render_probe = StyledProbe::default();
+        calendar.render(&mut render_probe);
+        assert_eq!(render_probe.legacy_draws.get(), 0);
+        let calls = render_probe.styled_calls.borrow();
+        assert_eq!(calls.len(), 1 + 7 + GRID_ROWS * GRID_COLS);
+        assert_eq!(calls[0].text, "2024年03月");
+        assert_eq!(
+            calls[1..8]
+                .iter()
+                .map(|call| call.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["一", "二", "三", "四", "五", "六", "日"]
+        );
+        for call in calls.iter() {
+            assert_eq!(call.typography, typography);
+            assert_eq!(call.style.size, Some(18.0));
+            assert!(call.style.italic);
+            assert!(!call.style.bold);
+        }
+        let title_w = calls[0].text.chars().count() as f32 * STYLED_ADVANCE;
+        assert!((calls[0].origin.x - (POPUP_LOGICAL_W - title_w) * 0.5).abs() < 1e-4);
+        let expected_day_y = POPUP_PAD
+            + HEADER_H
+            + WEEKDAY_H
+            + (calendar_size.h - POPUP_PAD * 2.0 - HEADER_H - WEEKDAY_H) / GRID_ROWS as f32 * 0.5
+            - STYLED_HEIGHT * 0.5;
+        assert!((calls[8].origin.y - expected_day_y).abs() < 1e-2);
+    }
+
+    #[test]
+    fn render_only_metrics_changes_reflow_date_field_without_rearrange() {
+        use crate::typography_test_support::{probe_typography, ReflowProbe};
+        use y901_ui::FontGeneration;
+
+        let tokens = ThemeTokens {
+            control: ControlMetrics {
+                padding_x: 10.0,
+                icon_size: 14.0,
+                ..ControlMetrics::DEFAULT
+            },
+            radius: RadiusTokens {
+                md: 5.0,
+                ..RadiusTokens::DEFAULT
+            },
+            ..ThemeTokens::DEFAULT
+        };
+        let mut picker = DatePicker::new("reflow.date")
+            .value(date(2024, 3, 15))
+            .typography(probe_typography());
+        let base = ReflowProbe::new(1.0, FontGeneration::legacy(1), 20.0);
+        let mut cache = LayoutCache::new();
+        let size = picker.measure(
+            &base,
+            Constraints::loose(Size::new(220.0, 140.0)),
+            &mut cache,
+        );
+        assert_eq!(size.h, 32.0);
+        let arranged = ReflowProbe::new(1.5, FontGeneration::legacy(1), 20.0);
+        picker.arrange(Rect::new(10.0, 20.0, 220.0, 140.0), &arranged, &mut cache);
+        assert_eq!(
+            picker.scale, 1.5,
+            "arrange 也必须消费当前 DPI，而不是只沿用 measure 的旧值"
+        );
+
+        let generation = FontGeneration::legacy(2);
+        let mut scaled = ReflowProbe::new(2.0, generation, 48.0).with_tokens(tokens);
+        picker.render(&mut scaled);
+
+        assert_eq!(picker.scale, 2.0);
+        assert_eq!(picker.tokens, tokens);
+        assert!(scaled.clips_balanced());
+        assert!(scaled.round_fills.iter().any(|(rect, _, radius)| {
+            *rect == Rect::new(10.0, 20.0, 220.0, 64.0) && (*radius - 10.0).abs() < 1e-4
+        }));
+        assert_eq!(scaled.draws.len(), 1);
+        assert_eq!(scaled.draws[0].text, "2024-03-15");
+        assert_eq!(scaled.draws[0].origin, Pos::new(30.0, 28.0));
+        assert_eq!(scaled.draws[0].style.size, Some(18.0));
+        assert!(scaled.draws[0].typography.is_some());
+    }
+
+    #[test]
+    fn render_only_metrics_changes_reflow_calendar_without_rearrange() {
+        use crate::typography_test_support::{probe_typography, ReflowProbe};
+        use y901_ui::FontGeneration;
+
+        let active = date(2024, 3, 15);
+        let mut calendar = Calendar {
+            id: "reflow.calendar".to_string(),
+            label: "日期".to_string(),
+            active,
+            selected: Some(active),
+            min: None,
+            max: None,
+            shared: Rc::new(Cell::new(None)),
+            open: Rc::new(Cell::new(true)),
+            width: POPUP_LOGICAL_W,
+            rect: Rect::ZERO,
+            scale: 1.0,
+            focused: false,
+            focus_visible: false,
+            pressed: None,
+            typography: Some(probe_typography()),
+            text: DatePickerText::default(),
+        };
+        let base = ReflowProbe::new(1.0, FontGeneration::legacy(1), 20.0);
+        let mut cache = LayoutCache::new();
+        calendar.measure(
+            &base,
+            Constraints::loose(Size::new(560.0, 500.0)),
+            &mut cache,
+        );
+        let arranged = ReflowProbe::new(1.5, FontGeneration::legacy(1), 20.0);
+        calendar.arrange(Rect::new(0.0, 0.0, 560.0, 500.0), &arranged, &mut cache);
+        assert_eq!(calendar.scale, 1.5);
+
+        let generation = FontGeneration::legacy(2);
+        let mut scaled = ReflowProbe::new(2.0, generation, 48.0);
+        calendar.render(&mut scaled);
+
+        assert_eq!(calendar.scale, 2.0);
+        let layout = calendar.layout().expect("calendar layout");
+        assert!((layout.pad - 16.0).abs() < 1e-4);
+        assert!((layout.header_h - 72.0).abs() < 1e-4);
+        assert!((layout.weekday_h - 44.0).abs() < 1e-4);
+        assert!((layout.grid_top - 132.0).abs() < 1e-4);
+        assert!((layout.cell_w - 528.0 / 7.0).abs() < 1e-4);
+        assert!((layout.cell_h - 352.0 / 6.0).abs() < 1e-4);
+        assert!(scaled.clips_balanced());
+        assert!(scaled.round_fills.iter().any(|(rect, _, radius)| {
+            *rect == Rect::new(0.0, 0.0, 560.0, 500.0) && (*radius - 16.0).abs() < 1e-4
+        }));
+
+        let title = scaled
+            .draws
+            .iter()
+            .find(|call| call.text == "2024年03月")
+            .expect("month title draw");
+        assert_eq!(title.origin, Pos::new(216.0, 28.0));
+        assert_eq!(title.style.size, Some(18.0));
+        assert!(title.typography.is_some());
+        let weekday = scaled
+            .draws
+            .iter()
+            .find(|call| call.text == "一")
+            .expect("first weekday draw");
+        assert!((weekday.origin.x - 45.714_287).abs() < 1e-3);
+        assert!((weekday.origin.y - 86.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn legacy_date_picker_without_typography_never_uses_styled_hooks() {
+        use crate::typography_test_support::StyledProbe;
+
+        let mut picker = DatePicker::new("legacy.date").value(date(2024, 3, 15));
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = picker.measure(
+            &probe,
+            Constraints::loose(Size::new(200.0, 200.0)),
+            &mut cache,
+        );
+        assert_eq!(size.h, 32.0);
+        assert_eq!(picker.ink_overflow(&probe), None);
+        picker.arrange(Rect::new(0.0, 0.0, size.w, size.h), &probe, &mut cache);
+        let mut field_probe = StyledProbe::default();
+        picker.render(&mut field_probe);
+        assert!(field_probe.styled_calls.borrow().is_empty());
+        assert_eq!(field_probe.legacy_draws.get(), 1);
+
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 400.0));
+        picker.mount_popup(&mut ctx);
+        let request = ctx.popup_requests.pop().expect("popup request");
+        let mut calendar = (request.factory)();
+        let calendar_size = calendar.measure(
+            &probe,
+            Constraints::loose(Size::new(400.0, 400.0)),
+            &mut cache,
+        );
+        calendar.arrange(
+            Rect::new(0.0, 0.0, calendar_size.w, calendar_size.h),
+            &probe,
+            &mut cache,
+        );
+        let mut render_probe = StyledProbe::default();
+        calendar.render(&mut render_probe);
+        assert!(render_probe.styled_calls.borrow().is_empty());
+        assert_eq!(
+            render_probe.legacy_draws.get(),
+            1 + 7 + GRID_ROWS * GRID_COLS
+        );
+        assert_eq!(probe.measure_styled_calls.get(), 0);
+        assert_eq!(probe.line_height_styled_calls.get(), 0);
     }
 }

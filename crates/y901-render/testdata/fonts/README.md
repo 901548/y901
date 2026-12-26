@@ -212,6 +212,60 @@ the source fixtures keep their original tables unchanged.
 CJK subsets include only the requested text and a space glyph; they are not
 general-purpose CJK fonts.
 
+## NotoSansVar-test.ttf
+
+- Family/version: Noto Sans `Version 2.015` (`2.015;GOOG;NotoSans-Regular`),
+  variable font with `fvar` axes:
+  - `wght` 100..900, default 400
+  - `wdth` 62.5..100, default 100
+- Copyright: `Copyright 2022 The Noto Project Authors
+  (https://github.com/notofonts/latin-greek-cyrillic)`
+- Source: `https://raw.githubusercontent.com/google/fonts/main/ofl/notosans/NotoSans%5Bwdth%2Cwght%5D.ttf`
+  - Source file SHA-256:
+    `BFB7BB691513F12E734DC346C03A03F784912432D7E3FA8E56EFCF906FE86B3D`
+    (2,049,096 bytes, retrieved 2026-12-23)
+- Generation: subset deterministically with fontTools 4.57.0 on 2026-12-23:
+  `python -m fontTools.subset "NotoSans[wdth,wght].ttf" --unicodes=U+0041,U+0042,U+0048,U+0049,U+0061,U+0062,U+0068,U+0069,U+0078 --no-hinting --output-file=NotoSansVar-test.ttf`
+  - Committed subset: 6,824 bytes.
+  - Preserved variation tables: `fvar`, `gvar`, `HVAR`, `MVAR`, `avar`,
+    `STAT`, plus `cmap`/`hmtx`/`glyf`/`name`/`GSUB`/`GPOS`.
+  - `--no-hinting` only drops TrueType instructions/`prep`; gvar/HVAR/MVAR
+    remain intact, so axis instancing is still real.
+- License: SIL Open Font License 1.1, see `LICENSE-OFL-1.1.txt`
+- Coverage checked in the cmap: `A` U+0041, `B` U+0042, `H` U+0048,
+  `I` U+0049, `a` U+0061, `b` U+0062, `h` U+0068, `i` U+0069, `x` U+0078.
+- Intended test scenarios:
+  - non-empty `VariationKey` acceptance when the `fvar` axis exists;
+  - fail-closed rejection of unknown axes and out-of-range values;
+  - `wght` 400 vs 700 producing different `hmtx`/HVAR advances and `gvar`
+    outlines;
+  - shaping and rasterization consuming the same variation instance;
+  - glyph/shaping cache identity distinguishing variation instances.
+
+This fixture is intentionally a nine-glyph subset, not a general-purpose
+Latin font.
+
+## Y901Locale-test.ttf
+
+- Family/version: `Y901 Locale Test`, deterministic project-generated fixture.
+- Generation: built on 2026-12-24 with fontTools 4.57.0 (`FontBuilder`,
+  `TTGlyphPen`, `addOpenTypeFeaturesFromString`).
+- Coverage checked in the cmap: `a` U+0061, `b` U+0062, `x` U+0078.
+- GSUB: `latn` script with a `TRK ` language system and a `locl` single
+  substitution `a -> b`. The default language system intentionally has no
+  substitution.
+- License: the generated payload is covered by the repository's MIT/Apache-2.0
+  license; it contains no third-party font data or outlines.
+- Intended test scenarios:
+  - language-neutral shaping keeps `a` on its own glyph;
+  - `tr` language input changes the shaped glyph id through `locl`;
+  - language is carried through `FontSelectionRequest`, `ShapingFace`, engine
+    cache identity and the fallback plan identity;
+  - no test depends on a host-installed Turkish font.
+
+The committed binary and its SHA-256 are the reproducibility boundary. This
+fixture is deliberately tiny and is not a general-purpose locale font.
+
 ## Licensing
 
 - `LICENSE-DejaVu.txt` is copied verbatim from the DejaVu 2.37 release.

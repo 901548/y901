@@ -55,8 +55,9 @@ pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools
 | `www/pkg-a11y-editable` | 实验性可编辑 ARIA 镜像包 |
 
 这些目录都是生成物，不入库。Release 构建同时执行硬体积预算：`www/pkg`
-1.5 MiB、`www/pkg-a11y` 1.75 MiB、`www/pkg-shaping` 2.25 MiB、`www/pkg-webgl`
-1.5 MiB；`pkg-a11y-editable` 为实验性包，不进入发布预算矩阵。当前实测基线见
+1.75 MiB、`www/pkg-a11y` 2.1 MiB、`www/pkg-shaping` 2.5 MiB、`www/pkg-webgl`
+1.9 MiB；release 构建默认启用 `LTO=fat` 与 `codegen-units=1`。
+`pkg-a11y-editable` 为实验性包，不进入发布预算矩阵。当前实测基线见
 [PERFORMANCE.md](PERFORMANCE.md)。
 
 ## 无头浏览器冒烟
@@ -80,6 +81,9 @@ pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -A11y
 node scripts/web-smoke.mjs --page a11y-form
 ```
 
+普通 `-A11y`（不带 `-DevTools`）也必须能启动同一页面；该检查会捕获页面静态
+导入 DevTools 专属探针所导致的模块链接失败。
+
 该模式加载 `www/a11y-form.html` 与 `www/pkg-a11y`，先断言镜像容器的
 `role="application"`、assertive live region、三个表单 textbox 的
 label/required/invalid 状态、非敏感值可见、敏感密码只显示占位且 secret 不进入
@@ -88,8 +92,39 @@ label/required/invalid 状态、非敏感值可见、敏感密码只显示占位
 无障碍树，断言 application/alert/textbox/table/row/cell/columnheader 角色、
 required/invalid 属性、活动单元格 idref，并再次确认 secret 不在 AXTree 中。
 `--dump-ax <path>` 可保存原始 AXTree。AXTree 是浏览器读屏器消费的自动化表面，
-但仍不等于键盘/IME、真人读屏器或完整交互验收。AXTree 模式需要 Node.js 22+
-（使用内置全局 `WebSocket`），不需要额外 npm 依赖。
+但仍不等于真实系统 IME、物理输入设备、真人读屏器或跨浏览器验收。AXTree 模式
+需要 Node.js 22+（使用内置全局 `WebSocket`），不需要额外 npm 依赖。
+
+要驱动真实浏览器事件链路，可加 `--interaction`（要求相应 bundle 带
+`-DevTools`）：
+
+```powershell
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools
+node scripts/web-smoke.mjs --interaction
+
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools -WebGl
+node scripts/web-smoke.mjs `
+  --pkg-dir www/pkg-webgl --expect-backend webgl2 --interaction
+
+pwsh -NoProfile -File scripts/web-build.ps1 -Profile dev -DevTools -A11y
+node scripts/web-smoke.mjs --page a11y-form --interaction
+```
+
+交互模式继续通过 DevTools Protocol 驱动浏览器，覆盖：
+
+- `debug.html`：真实鼠标点击命中、语义树焦点与隐藏输入代理焦点；`Tab` /
+  `Shift+Tab`；真实文本插入；`Ctrl+C` / `Ctrl+V` 内部剪贴板往返；`Ctrl+S`
+  命令派发；`DPR=2` 视口与 canvas backing store 同步、renderer/tree viewport
+  同步、`Resize` 与 `ScaleChanged` 计数以及缩放后的命中测试；按下指针后 window
+  blur 只产生一次 `PointerCancel`、不伪造 `MouseUp`、迟到 release 被忽略、
+  focus 后恢复代理；`visibilitychange` 的 suspend/resume 生命周期。
+- `a11y-form.html`：开发探针存在时点击邮箱并输入，断言 TextInput 探针、隐藏
+  ARIA 镜像与 Chrome AXTree 同步更新；点击敏感密码后隐藏代理切换为
+  `type=password`，镜像和 AXTree 均保持脱敏；合成 window paste 事件更新
+  工作区剪贴板缓存。
+
+交互模式遇到未捕获异常、控制台 error 或 `[y901]` 警告会失败；它验证的是浏览器
+自动化输入，不等于物理键盘/触摸、真实 OS IME 或跨浏览器验收。
 
 脚本只使用 Node 内置模块，通过本地 HTTP 提供 `www/pkg`（`application/wasm`）
 与仓库内固定字体 fixture，要求 Chrome/Chromium 已安装；可用 `--chrome` 或
@@ -99,7 +134,7 @@ required/invalid 属性、活动单元格 idref，并再次确认 secret 不在 
 
 该脚本验证的是 dev/`-DevTools` 的 CPU Canvas 2D 与 WebGL2 路径；WebGL2 使用
 无头 Chrome 的 SwiftShader 软件 GL，不等于真实硬件 GPU/驱动、上下文丢失恢复、
-IME、真实鼠标/键盘交互、跨浏览器或真人读屏器验收。
+真实系统 IME、物理输入硬件、跨浏览器或真人读屏器验收。
 
 ## 运行
 
@@ -123,8 +158,17 @@ python -m http.server 8000 --directory www
 
 ## 浏览器集成
 
-- Pointer Events 在拖出 canvas 后继续捕获拖拽。
-- 高频 `pointermove` 在 DOM 边界合并为最新坐标。
+- Pointer Events 按浏览器 `pointerId` 独立跟踪所有活动鼠标、触摸与手写笔；每个
+  活动指针都在 canvas 上分别捕获，拖出 canvas 后继续收到 move/up/cancel。画布
+  内联样式显式设置 `touch-action: none`，由框架而不是宿主页面 CSS 保证触摸拖拽
+  不会被浏览器滚动/缩放手势截走。
+- `pointerup`/`pointercancel` 先注销活动指针再释放捕获；浏览器隐式收回捕获发出的
+  `lostpointercapture` 会对仍处于按下态的指针补发且仅补发一次
+  `RawEvent::PointerCancel`。窗口 blur 与页面隐藏会取消全部活动指针、释放捕获并
+  清空待处理悬停坐标，避免页面切回后留下永久拖拽态。
+- 高频 `pointermove` 在 DOM 边界按指针身份合并为最新坐标，不跨指针或按钮事件合并。
+- 多指输入已进入统一 `PointerId` 路由；控件/应用仍需自行选择多指手势语义，真实
+  触摸硬件、跨浏览器捕获与手势行为尚未做真机验收（**NOT VERIFIED**）。
 - 连续 wheel delta 累积，不跨按钮或键盘事件合并。
 - 隐藏 input 承接 IME；候选窗位置由浏览器控制。
 - 文件拖放只暴露浏览器提供的 name/size/MIME，不暴露绝对路径。
@@ -152,12 +196,20 @@ WASM 端只接受调用方显式提供的字体 bytes，不枚举系统字体，
 - `y901_font_register(family, weight, style, role, face_index, bytes)`（返回
   非零 `registration_id`）；
 - `y901_font_replace(registration_id, family, weight, style, role, face_index, bytes)`；
+- `y901_font_register_with_variation(family, weight, style, role, face_index,
+  variation_tags, variation_values, bytes)` 与
+  `y901_font_replace_with_variation(registration_id, family, weight, style,
+  role, face_index, variation_tags, variation_values, bytes)`（均含 `_for`）；
 - `y901_font_unregister(registration_id)` 与 `y901_font_clear()`。
 
 `style` 为 `0 = Normal / 1 = Italic / 2 = Oblique`，`role` 为
 `0 = Primary / 1 = Fallback`。字体目录无实际变化时不递增
 `FontContextRevision`；实际变化单次递增并使 layout/shaped cache 失效。所有
-`*_for` 变体只作用于指定 runtime 实例。
+`*_for` 变体只作用于指定 runtime 实例。variation 入口的两个数组必须等长，
+`variation_tags` 使用四字节大端整数（例如 `"wght"` = `0x77676874`），
+`variation_values` 为有限 `f32`；非 variable 字体、未知轴、越界值、重复 tag
+或非有限值均 fail closed，不修改旧 catalog。仅修改 variation 而 bytes 不变时
+复用同一个 `FontResourceId`，但产生新的 `ResolvedFaceId` 并递增一次 revision。
 
 启用 `shaping` 后，Web 文本路径与桌面共用 shaped 布局、Unicode Bidi、私有
 multi-fragment mapping 校验和私有 fallback resolver；字体解析与回退仍只使用
@@ -170,8 +222,9 @@ Web 端不会把原生 input 的 `value` 复制到镜像，避免敏感文本泄
 `web-editable-mirror` 是实验性焦点面，不属于稳定 API。文本 selection/caret
 由隐藏原生输入代理持有，只读 ARIA 镜像不复制；真实浏览器读屏器验收为
 **NOT VERIFIED**。可用 `node scripts/web-smoke.mjs --page a11y-form` 对
-序列化 DOM 与 Chrome AXTree（CDP）做无头冒烟，但该检查不能替代真人读屏器、
-键盘/IME 或完整交互验收。
+序列化 DOM 与 Chrome AXTree（CDP）做无头冒烟；加 `--interaction` 还会验证
+点击焦点、邮箱输入同步、密码代理 `type=password` 与脱敏、剪贴板桥接。上述
+检查不能替代真实系统 IME、物理键盘/触摸、跨浏览器或真人读屏器验收。
 
 ## 限制
 
@@ -179,9 +232,10 @@ Web 端不会把原生 input 的 `value` 复制到镜像，避免敏感文本泄
 - 浏览器内的独立 OS 弹层不可用。
 - 剪贴板权限、全屏和 IME 行为受浏览器安全模型限制。
 - 无头 Chrome 已对 dev/`-DevTools` 的 CPU Canvas 2D 与 WebGL2/SwiftShader
-  bundle 做启动、字体加载与首帧冒烟（见 `scripts/web-smoke.mjs`）；真实硬件
-  GPU/驱动、上下文丢失恢复、IME、真实交互、跨浏览器与真人读屏器验收仍为
-  **NOT VERIFIED**，不能由编译、release 体积门禁或该冒烟脚本替代。
+  bundle 做启动、字体加载、首帧与 `--interaction` 浏览器交互冒烟（见
+  `scripts/web-smoke.mjs`）；真实硬件 GPU/驱动、上下文丢失恢复、真实系统
+  IME、物理输入、跨浏览器与真人读屏器验收仍为 **NOT VERIFIED**，不能由编译、
+  release 体积门禁或该冒烟脚本替代。
 - 整屏动画仍受 CPU 软光栅限制。
 - 不支持在浏览器中 spawn 进程；`TerminalWidget::attach_shell` 会返回错误。
 - `system_theme()` 是媒体查询快照；`Options::theme_mode(ThemeMode::System)` 会监听

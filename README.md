@@ -15,7 +15,8 @@ Win32/D3D11, X11/EGL-GLES3 and Web/WebGL2 backends.
 ## Status
 
 `0.15.0` is the current release and the latest published version on crates.io
-(`0.14.0` was the previous release). The framework is experimental (0.x),
+(`0.14.0` was the previous release); `main` currently carries the unpublished
+`0.16.0` release candidate. The framework is experimental (0.x),
 but the repository, packaging metadata and public entry points are kept in a
 release-ready state.
 
@@ -193,8 +194,10 @@ still a separate manual verification step.
 
 - Shaping is opt-in. Without the `shaping` feature the compatibility cell pipeline keeps
   monospace advances and `NSimSun`-style layout.
-- Color glyph painting is not complete; hyphenation, justification and exhaustive
-  script-by-script typographic validation are not implemented.
+- Color glyph painting is not complete; automatic hyphenation and exhaustive
+  script-by-script typographic validation are not implemented. `TextAlign::Justify`
+  is implemented for LTR/RTL/CJK/mixed-bidi text, and soft-hyphen line breaking
+  follows UAX #14.
 - The Web backend is Tier 3. A headless Chrome smoke test covers the CPU Canvas 2D
   and WebGL2 (SwiftShader) dev bundles, and an optional `--page a11y-form` mode
   checks the hidden ARIA mirror's serialized DOM plus Chrome's real AXTree via
@@ -206,20 +209,26 @@ still a separate manual verification step.
   Orca/AT-SPI and browser screen-reader acceptance have not been re-run for this
   candidate; old evidence is historical. Native AccessKit exposes text
   selection/caret through `TextRun`/`TextSelection`; the Web read-only ARIA mirror
-  does not copy selection, and there is no general live-announcement queue.
+  does not copy selection. The application-level live-announcement queue
+  (`UiTree::announce`) is exported through AccessKit and ARIA live nodes, while
+  platform speech scheduling and real Narrator/Orca/browser acceptance remain
+  NOT VERIFIED.
 - macOS has no backend. Native Wayland is an experimental opt-in backend (`y901/wayland`,
   Linux only); the default Linux path remains X11/XWayland. Clipboard covers UTF-8 text
-  only; pointer cursors are implemented client-side via `wl_pointer.set_cursor` with
-  Xcursor theme search and six built-in shapes, but real desktop theme visuals,
-  high-DPI/fractional rendering and `wp_cursor_shape_v1` are not verified. Keyboard
+  only; pointer cursors opportunistically use compositor `wp_cursor_shape_v1` and fall
+  back client-side via `wl_pointer.set_cursor` with Xcursor theme search and six built-in
+  shapes. Weston 9 provides no `wp_cursor_shape_v1`, so only the client-side fallback
+  smoke is verified; real `wp_cursor_shape_v1` compositor paths, real desktop theme
+  visuals and high-DPI/fractional rendering are not verified. Keyboard
   input parses the compositor-provided XKB keymap in a private pure-Rust module and
   supports Shift/AltGr/CapsLock plus dead-key/Compose sequences, with a Weston German
-  QWERTZ smoke; full IME, non-Latin layouts, real-desktop multi-group/layout switching,
-  fractional scaling, multi-output migration, AT-SPI accessibility, native popups and
-  GPU/dmabuf are not implemented or not verified.
+  QWERTZ smoke; experimental main-surface AT-SPI exists behind `wayland,a11y`, but
+  full IME, non-Latin layouts, real-desktop multi-group/layout switching, fractional
+  scaling, multi-output migration, native popups, GPU/dmabuf and real GNOME/KDE/Orca
+  acceptance remain incomplete or NOT VERIFIED.
   See [docs/design/wayland-backend.md](https://github.com/901548/y901/blob/main/docs/design/wayland-backend.md).
-- The declarative `y901::app` layer is experimental v1 in the `0.15.0` candidate and is
-  not part of the published `0.14.0` API. Message-driven updates rebuild the whole root tree,
+- The declarative `y901::app` layer is experimental v1 (available since the published
+  `0.15.0` release). Message-driven updates rebuild the whole root tree,
   popups close during rebuilds, in-progress IME composition is cancelled, and incremental
   diffing is not implemented. Async message wakeup, background tasks, `run_app_many`, and the
   dynamic `run_app_session` entry are available; multi-window state coordination remains

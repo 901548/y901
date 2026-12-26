@@ -126,7 +126,7 @@
 | `cargo audit --no-fetch --stale` | 0 vulnerability；6 条已记录 unmaintained warnings |
 | `scripts/check-packaging.ps1` | 12/12 crate 可打包 |
 | app 模板 Windows 与 wasm32 锁定检查、下游消费者 path 编译矩阵 | 通过 |
-| 字体 fixture `SHA256SUMS` 校验 | 14/14 匹配 |
+| 字体 fixture `SHA256SUMS` 校验 | 14/14 匹配（0.15.0 历史快照；当前工作树为 17 个 payload） |
 | GitHub Actions YAML 语法检查 | 3/3 通过 |
 
 发布后验证：

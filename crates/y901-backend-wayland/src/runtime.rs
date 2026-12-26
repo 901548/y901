@@ -11,7 +11,7 @@ use y901_runtime::session::{
 };
 use y901_runtime::window::WindowBackend;
 use y901_runtime::{Host, Options, PlatformRuntime, WindowFactory};
-use y901_ui::{Size, UiTree};
+use y901_ui::{PopupHosting, Size, UiTree};
 
 use crate::window::WaylandWindow;
 
@@ -172,6 +172,12 @@ impl Drop for SessionExitGuard {
     }
 }
 
+fn apply_ui_options(tree: &mut UiTree, options: &Options) {
+    if options.native_popups_enabled() {
+        tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
+    }
+}
+
 fn run_session_window(
     id: y901_runtime::session::WindowId,
     options: Options,
@@ -212,6 +218,7 @@ fn run_session_window(
     host.attach_waker(Arc::clone(&waker));
     control.set_waker(waker);
 
+    apply_ui_options(&mut tree, &options);
     let (width, height) = window.viewport();
     tree.layout(Size::new(width as f32, height as f32), window.soft_mut());
     y901_runtime::runtime::run_loop_with_session(
@@ -256,6 +263,7 @@ impl PlatformRuntime for WaylandRuntime {
         host.attach_waker(window.waker());
 
         let mut tree = build();
+        apply_ui_options(&mut tree, &options);
         let (width, height) = window.viewport();
         tree.layout(Size::new(width as f32, height as f32), window.soft_mut());
         y901_runtime::runtime::run_loop(&mut window, &mut tree, host.as_mut())
@@ -321,5 +329,34 @@ impl PlatformRuntime for WaylandRuntime {
         on_ready: Box<dyn FnOnce(SessionHandle)>,
     ) -> Result<(), String> {
         y901_runtime::run_session_with_handle_spawner(self, initial, make, on_ready)
+    }
+}
+
+#[cfg(test)]
+mod options_tests {
+    use super::apply_ui_options;
+    use y901_runtime::Options;
+    use y901_ui::{Flex, PopupHosting, UiTree};
+
+    #[test]
+    fn native_popup_option_is_applied_to_the_runtime_tree() {
+        let mut tree = UiTree::new(Box::new(Flex::column("options-root")));
+
+        apply_ui_options(&mut tree, &Options::new("default", 320, 200));
+        assert_eq!(
+            tree.popup_hosting(),
+            PopupHosting::InWindow,
+            "默认必须保持窗口内浮层"
+        );
+
+        apply_ui_options(
+            &mut tree,
+            &Options::new("native", 320, 200).native_popups(true),
+        );
+        assert_eq!(
+            tree.popup_hosting(),
+            PopupHosting::NativeWhenClipped,
+            "Wayland Runtime 入口必须真正启用 xdg_popup 原生弹层选项"
+        );
     }
 }

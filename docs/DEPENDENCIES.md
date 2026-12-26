@@ -27,8 +27,9 @@
 **当前边界**：`LinuxFontLocator` 是 `y901-backend-x11` 的私有模块，已接入
 X11 生产软后端的启动扫描与弹层/DPI 重建缓存路径，只构建请求字族与
 `FontPolicy` 回退字族的 catalog；目录构建失败时回退旧的
-`resolve_font_path` / `platform_fallback_paths` 路径。真实 Linux 桌面、
-系统字体热更新与跨平台 fallback 验收仍未完成。
+`resolve_font_path` / `platform_fallback_paths` 路径。系统字体热刷新与运行期
+`set_font` 已接线；真实 Linux 桌面运行时验收与跨平台 fallback 验收仍未完成
+（**NOT VERIFIED**）。
 
 **重新评估条件**：升级 Rust MSRV、引入默认 feature（尤其是 fontconfig/C 绑定）、
 需要支持不可信远程字体文件，或 `fontdb` 出现实际安全公告时重新审计。
@@ -146,18 +147,29 @@ shaping 只做字形映射，不执行字体里的 hinting 程序（`ttf-parser`
 
 ## 审计基线
 
-### 当前门禁（2026-12-19）
+### 当前门禁（2026-12-26）
 
 ```text
-cargo deny --offline --all-features check
+cargo deny --offline --locked --all-features check
   → advisories ok, bans ok, licenses ok, sources ok
   → exit code 0
+
+cargo audit --no-fetch --stale --file Cargo.lock -D warnings
+  （仅 ignore deny.toml 已记录的 6 条维护性公告）
+  → loaded 1662 security advisories
+  → scanning 203 crate dependencies
+  → 0 vulnerabilities, exit code 0
 ```
+
+本轮离线 advisory 数据库日期为 2026-12-19（commit
+`5b2b7853b76ff541d8c5af72de0f8b919abed179`）。在线刷新尝试
+`cargo deny --all-features check` 在拉取 RustSec 数据库时因
+`Connection was reset` 失败（exit 1），因此本轮结果不能外推为“没有未来公告”；
+发布前仍应在可联网环境刷新数据库并重跑。
 
 `deny.toml` 的 `[graph] all-features = true` 强制把 `shaping`、`unix-atspi`、
 `windows-uia` 等可选依赖也纳入检查；6 条 ignore 与 §`ttf-parser`/`rustybuzz`/
-`zvariant` 的说明一一对应。该命令在离线状态使用本地 advisory 数据库，发布前
-仍应在可联网环境刷新数据库并重跑；不要把离线结果外推为“没有未来公告”。
+`zvariant` 的说明一一对应。
 
 ### 历史快照（2026-11-22，`cargo audit`）
 

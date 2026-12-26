@@ -1,14 +1,17 @@
 //! Wayland 指针光标：Xcursor 主题解析与内置后备。
 //!
-//! Wayland 没有跨 compositor 的光标名称协议；客户端通过
-//! `wl_pointer.set_cursor` 提交 `wl_shm` 光标表面。本模块在不引入 C 依赖的
-//! 前提下读取 Xcursor 主题文件，主题缺失时生成确定性的内置形状，并把像素
-//! 归一为 `wl_shm::Format::Argb8888` 的预乘内存布局。
+//! compositor 提供 `wp_cursor_shape_v1` 时窗口直接提交枚举形状，由 compositor
+//! 按用户主题与缩放绘制光标；该协议不可用时，客户端回退到
+//! `wl_pointer.set_cursor` 并提交 `wl_shm` 光标表面。本模块实现的是后者的
+//! 主题/内置形状来源：在不引入 C 依赖的前提下读取 Xcursor 主题文件，主题缺失
+//! 时生成确定性的内置形状，并把像素归一为 `wl_shm::Format::Argb8888` 的预乘
+//! 内存布局。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use wayrs_protocols::cursor_shape_v1::wp_cursor_shape_device_v1::Shape;
 use y901_ui::Cursor;
 
 pub(crate) const DEFAULT_CURSOR_SIZE: u32 = 24;
@@ -60,6 +63,20 @@ pub(crate) fn cursor_scale(scale: f32) -> u32 {
         scale.ceil().max(1.0) as u32
     } else {
         1
+    }
+}
+
+/// 把框架光标映射为 `wp_cursor_shape_device_v1::shape` v1 枚举。
+///
+/// 这里只使用 v1 已定义的形状值；manager 即使协商到 v2，v1 形状仍保持兼容。
+pub(crate) fn protocol_cursor_shape(cursor: Cursor) -> Shape {
+    match cursor {
+        Cursor::Default => Shape::Default,
+        Cursor::Pointer => Shape::Pointer,
+        Cursor::Text => Shape::Text,
+        Cursor::ResizeHorizontal => Shape::EwResize,
+        Cursor::ResizeVertical => Shape::NsResize,
+        Cursor::Grab => Shape::Grab,
     }
 }
 
@@ -894,6 +911,19 @@ mod tests {
         assert_eq!(cursor_size(Some("0")), DEFAULT_CURSOR_SIZE);
         assert_eq!(cursor_size(Some("not-a-number")), DEFAULT_CURSOR_SIZE);
         assert_eq!(cursor_size(Some("9999")), MAX_CURSOR_SIZE);
+    }
+
+    #[test]
+    fn protocol_cursor_shapes_use_exact_v1_enum_values() {
+        assert_eq!(u32::from(protocol_cursor_shape(Cursor::Default)), 1);
+        assert_eq!(u32::from(protocol_cursor_shape(Cursor::Pointer)), 4);
+        assert_eq!(u32::from(protocol_cursor_shape(Cursor::Text)), 9);
+        assert_eq!(u32::from(protocol_cursor_shape(Cursor::Grab)), 16);
+        assert_eq!(
+            u32::from(protocol_cursor_shape(Cursor::ResizeHorizontal)),
+            26
+        );
+        assert_eq!(u32::from(protocol_cursor_shape(Cursor::ResizeVertical)), 27);
     }
 
     #[test]

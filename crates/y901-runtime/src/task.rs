@@ -41,7 +41,8 @@ use std::task::{Context, Poll, Wake, Waker as StdWaker};
 /// 任务在运行时内的稳定身份。
 ///
 /// 从 `1` 开始单调分配，同一运行时内不复用。它只用于日志、诊断和取消请求，
-/// 不是线程下标。
+/// 不是线程下标。`u64::MAX` 保留为分配耗尽时立即关闭句柄的哨兵身份，
+/// 不关联任何实际任务。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TaskId(u64);
 
@@ -603,12 +604,32 @@ impl TaskSpawner {
 }
 
 impl RuntimeInner {
+    fn allocate_task_id(&self) -> Option<TaskId> {
+        self.next_id
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                if current > 0 && current < u64::MAX {
+                    Some(current + 1)
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .map(TaskId)
+    }
+
     fn spawn<F>(self: Arc<Self>, future: F) -> JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let id = TaskId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let Some(id) = self.allocate_task_id() else {
+            let id = TaskId(u64::MAX);
+            return JoinHandle {
+                id,
+                state: Arc::new(JoinState::ready(Err(JoinError::Shutdown(id)))),
+                runtime: Arc::downgrade(&self),
+            };
+        };
         let join = Arc::new(JoinState::pending());
 
         let task: Arc<dyn TaskObject> = {
@@ -1204,5 +1225,32 @@ mod tests {
         assert_eq!(b.id().get(), 2);
         let _ = block_on(a);
         let _ = block_on(b);
+    }
+
+    #[test]
+    fn task_id_exhaustion_fails_closed_without_wrapping_to_zero() {
+        let runtime = TaskRuntime::with_workers(1);
+        runtime.inner.next_id.store(u64::MAX - 1, Ordering::SeqCst);
+
+        let last = runtime.spawn(async { 7u32 });
+        assert_eq!(last.id().get(), u64::MAX - 1);
+        assert_eq!(block_on(last), Ok(7));
+
+        let exhausted = runtime.spawn(async { 9u32 });
+        assert_eq!(exhausted.id().get(), u64::MAX);
+        assert_eq!(
+            block_on(exhausted),
+            Err(JoinError::Shutdown(TaskId(u64::MAX)))
+        );
+        assert_eq!(
+            runtime.inner.next_id.load(Ordering::SeqCst),
+            u64::MAX,
+            "耗尽后计数器必须保持饱和，不得回绕"
+        );
+
+        let again = runtime.spawn(async {});
+        assert_eq!(again.id().get(), u64::MAX);
+        assert_eq!(block_on(again), Err(JoinError::Shutdown(TaskId(u64::MAX))));
+        assert_eq!(runtime.active_tasks(), 0);
     }
 }

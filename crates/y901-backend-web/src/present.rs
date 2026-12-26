@@ -1012,6 +1012,61 @@ mod tests {
 
     #[cfg(feature = "webgl")]
     #[test]
+    fn rebuilt_scene_resources_are_observed_and_schedule_image_reupload() {
+        let src = include_str!("present.rs");
+        let dirty_start = src
+            .find("pub fn present_dirty(")
+            .expect("present_dirty 存在");
+        let dirty_end = src[dirty_start..]
+            .find("let Some(ctx) = self.ctx.as_ref()")
+            .map(|offset| dirty_start + offset)
+            .expect("WebGL 上传分支结束");
+        let dirty = &src[dirty_start..dirty_end];
+        for required in [
+            "let generation = webgl.resources_generation();",
+            "if generation != self.seen_scene_generation {",
+            "self.seen_scene_generation = generation;",
+            "self.gpu_scene_reupload_pending = true;",
+        ] {
+            assert!(dirty.contains(required), "上屏恢复路径缺少：{required}");
+        }
+
+        let scene_start = src
+            .find("pub fn present_gpu_scene(")
+            .expect("present_gpu_scene 存在");
+        let scene_end = src[scene_start..]
+            .find("pub fn present(")
+            .map(|offset| scene_start + offset)
+            .expect("present_gpu_scene 方法体结束");
+        let scene = &src[scene_start..scene_end];
+        assert!(scene.contains("self.seen_scene_generation = webgl.resources_generation();"));
+        let error_branch = scene
+            .split("Err(error) =>")
+            .nth(1)
+            .expect("present_gpu_scene 错误分支存在");
+        assert!(
+            error_branch.contains("if scene_failure_is_permanent(webgl.scene_error())")
+                && error_branch.contains("self.gpu_scene_disabled = true;")
+                && error_branch.contains("self.gpu_scene_reupload_pending = true;"),
+            "临时失败必须请求下一帧重传图片，而不是永久禁用场景"
+        );
+
+        let take_start = src
+            .find("pub fn take_gpu_scene_reupload_request")
+            .expect("take_gpu_scene_reupload_request 存在");
+        let take_end = src[take_start..]
+            .find("/// 成功提交的实例化 GPU 场景帧数")
+            .map(|offset| take_start + offset)
+            .expect("take_gpu_scene_reupload_request 方法体结束");
+        assert!(
+            src[take_start..take_end]
+                .contains("std::mem::take(&mut self.gpu_scene_reupload_pending)"),
+            "重传请求必须是一帧一次性消费，不能在连续帧重复触发"
+        );
+    }
+
+    #[cfg(feature = "webgl")]
+    #[test]
     fn atlas_upload_counters_ignore_zero_and_saturate() {
         let mut uploads = 0u64;
         let mut total = 0u64;

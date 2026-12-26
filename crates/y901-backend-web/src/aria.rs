@@ -62,9 +62,11 @@
 //!   提示走 `aria-description` 而不是 `aria-roledescription`：后者在 Chrome
 //!   CDP 的 AX 属性里对非 ASCII 文本实测会变成乱码。可编辑镜像实验启用时，
 //!   这一代理只保留给回退到隐藏原生代理的控件；
-//! - **只播报校验错误**：容器内有一个永久存在的隐藏 `role="alert"` live region。
-//!   同一 `(focus id, 公告文本)` 只写一次 DOM；焦点切换或 invalid 清除时清空并
-//!   重置，下一次无效可再次播报。敏感节点只播报固定通用文案；
+//! - **校验错误走固定 live region**：容器内有一个永久存在的隐藏 `role="alert"`
+//!   live region。同一 `(focus id, 公告文本)` 只写一次 DOM；焦点切换或 invalid
+//!   清除时清空并重置，下一次无效可再次播报。敏感节点只播报固定通用文案；
+//!   应用级 `UiTree::announce` 公告则经语义镜像里的稳定 `status`/`alert` 节点
+//!   同步（文本内容 + `aria-live` + `aria-atomic`），由浏览器负责播报；
 //! - 不映射文本光标位置（canvas 无此语义）。
 
 use std::cell::{Cell, RefCell};
@@ -1627,7 +1629,7 @@ fn focused_node(node: &AriaNode) -> Option<&AriaNode> {
 #[cfg(feature = "web-editable-mirror")]
 fn editable_mirror_node(root: &AriaNode) -> Option<&AriaNode> {
     let node = focused_node(root)?;
-    if node.role != "textbox" && node.role != "spinbutton"
+    if node.role != "textbox" && node.role != "searchbox" && node.role != "spinbutton"
         || node.attr("data-y901-sensitive") == Some("true")
         || node.attr("aria-disabled") == Some("true")
         || node.attr("aria-readonly") == Some("true")
@@ -1684,7 +1686,7 @@ fn nested_text_value(node: &AriaNode) -> Option<&str> {
         if child.attr("data-y901-sensitive") == Some("true") {
             return None;
         }
-        if child.role == "textbox" && !child.text.is_empty() {
+        if matches!(child.role, "textbox" | "searchbox") && !child.text.is_empty() {
             return Some(child.text.as_str());
         }
         if child.role == "spinbutton" {
@@ -1774,6 +1776,7 @@ fn aria_role_description(role: &str) -> &'static str {
         "text" => "文本",
         "button" => "按钮",
         "textbox" => "文本输入框",
+        "searchbox" => "搜索框",
         "spinbutton" => "数值输入框",
         "list" => "列表",
         "listitem" => "列表项",
@@ -1843,7 +1846,7 @@ fn focus_proxy_for_tree(root: &AriaNode) -> Option<FocusProxy> {
         if let Some(active) = active_descendant_phrase(node) {
             parts.push(active);
         }
-        let direct_value = if node.role == "textbox" {
+        let direct_value = if matches!(node.role, "textbox" | "searchbox") {
             node.text.as_str()
         } else {
             node.attr("aria-valuetext")
@@ -3002,6 +3005,19 @@ mod tests {
     }
 
     #[test]
+    fn focus_proxy_announces_searchbox_role_and_value() {
+        let focused = aria_node(
+            "search",
+            "searchbox",
+            &[("aria-label", "查找"), ("data-y901-focused", "true")],
+            "query",
+        );
+        let proxy = focus_proxy_for_tree(&focused).expect("focused proxy");
+        assert_eq!(proxy.label.as_deref(), Some("查找"));
+        assert_eq!(proxy.description.as_deref(), Some("搜索框；当前值：query"));
+    }
+
+    #[test]
     fn focus_proxy_reads_a_nested_spinbutton_value() {
         let count = aria_node(
             "dialog#count",
@@ -3059,6 +3075,10 @@ mod tests {
         assert!(
             editable_mirror_node(&aria_node("count", "spinbutton", &base, "42")).is_some(),
             "数值框同样需要可编辑镜像，不能因 spinbutton 语义退回旧隐藏代理"
+        );
+        assert!(
+            editable_mirror_node(&aria_node("search", "searchbox", &base, "query")).is_some(),
+            "搜索框也必须保留可编辑镜像，不能因 searchbox 语义退回旧隐藏代理"
         );
 
         for excluded in [

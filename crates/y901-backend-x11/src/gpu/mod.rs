@@ -11,9 +11,8 @@ mod gl;
 
 use std::time::Duration;
 
-use y901_render::{FontEngine, GpuFrameMeta, GpuScene};
+use y901_render::{GpuFrameMeta, GpuScene};
 use y901_runtime::render_stats;
-use y901_ui::theme::Theme;
 
 use egl::EglContext;
 use gl::{Gl, SceneResources};
@@ -51,7 +50,6 @@ pub(crate) struct X11GpuBackend {
     egl: EglContext,
     gl: Gl,
     resources: SceneResources,
-    scene: GpuScene,
     force_atlas_reset: bool,
     egl_version: String,
     gl_version: String,
@@ -67,7 +65,6 @@ impl X11GpuBackend {
         visual_id: u32,
         width: u32,
         height: u32,
-        theme: Theme,
     ) -> Result<Self, X11GpuInitError> {
         let egl = EglContext::new(display_name, window, visual_id, width, height)?;
         let gl = Gl::load(&egl)?;
@@ -94,8 +91,6 @@ impl X11GpuBackend {
             )));
         }
         let resources = SceneResources::new(&gl)?;
-        let mut scene = GpuScene::new(Some(theme));
-        scene.set_viewport(width, height);
         let egl_version = egl.egl_version().to_string();
         let glsl_version = gl.shading_language_version();
         let gl_vendor = gl.vendor();
@@ -103,7 +98,6 @@ impl X11GpuBackend {
             egl,
             gl,
             resources,
-            scene,
             force_atlas_reset: true,
             egl_version,
             gl_version: version,
@@ -113,30 +107,9 @@ impl X11GpuBackend {
         })
     }
 
-    pub(crate) fn scene(&self) -> &GpuScene {
-        &self.scene
-    }
-
-    pub(crate) fn scene_mut(&mut self) -> &mut GpuScene {
-        &mut self.scene
-    }
-
-    pub(crate) fn finish(&mut self, font: &mut dyn FontEngine) -> GpuFrameMeta {
-        self.scene.finish(font)
-    }
-
-    pub(crate) fn set_viewport(&mut self, width: u32, height: u32) {
-        self.scene.set_viewport(width, height);
-    }
-
     pub(crate) fn resize_surface(&mut self, width: u32, height: u32) -> Result<(), String> {
         self.egl.resize_surface(width, height)?;
-        self.scene.set_viewport(width, height);
         Ok(())
-    }
-
-    pub(crate) fn set_theme(&mut self, theme: Theme) {
-        self.scene.set_theme(theme);
     }
 
     pub(crate) fn mark_font_rebuilt(&mut self) {
@@ -147,6 +120,7 @@ impl X11GpuBackend {
     /// 上传图集/图片，绘制实例，再 `eglSwapBuffers`。
     pub(crate) fn submit(
         &mut self,
+        scene: &GpuScene,
         atlas: &[u8],
         atlas_size: u32,
         meta: &GpuFrameMeta,
@@ -186,7 +160,7 @@ impl X11GpuBackend {
         let upload = render_stats::since(t_upload);
 
         let t_submit = render_stats::mark(on);
-        let (instances, batches) = gl::draw(&self.gl, &self.resources, &self.scene, clear)?;
+        let (instances, batches) = gl::draw(&self.gl, &mut self.resources, scene, clear)?;
         let submit = render_stats::since(t_submit);
 
         let t_present = render_stats::mark(on);
@@ -233,5 +207,70 @@ impl Drop for X11GpuBackend {
         self.resources.destroy(&self.gl);
         // `EglContext` 的 Drop 随后解绑并销毁 surface/context；
         // 字段顺序保证 GL 资源先于 EGL/Xlib 句柄释放。
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn function_body<'a>(source: &'a str, marker: &str, next_marker: &str) -> &'a str {
+        let start = source.find(marker).expect("函数起点必须存在");
+        let rest = &source[start..];
+        let end = rest
+            .find(next_marker)
+            .map(|offset| start + offset)
+            .unwrap_or(source.len());
+        &source[start..end]
+    }
+
+    #[test]
+    fn gpu_backend_does_not_own_the_persistent_scene() {
+        let backend = include_str!("mod.rs");
+        let struct_start = backend
+            .find("pub(crate) struct X11GpuBackend")
+            .expect("X11GpuBackend 结构存在");
+        let struct_body = &backend[struct_start..backend.find("impl X11GpuBackend").expect("impl")];
+        assert!(
+            !struct_body.contains("scene: GpuScene"),
+            "GpuScene 必须由窗口持久持有，不能随 GPU 后端重建而丢弃"
+        );
+
+        let window = include_str!("../window.rs");
+        let window_start = window
+            .find("pub struct X11Window")
+            .expect("X11Window 结构存在");
+        let window_body =
+            &window[window_start..window.find("impl Drop for X11Window").expect("Drop")];
+        assert!(
+            window_body.contains("gpu_scene: Option<GpuScene>"),
+            "X11Window 必须持有跨后端重建的 GpuScene"
+        );
+    }
+
+    #[test]
+    fn gpu_recreation_keeps_scene_and_requests_image_reupload() {
+        let window = include_str!("../window.rs");
+        let ensure = function_body(
+            window,
+            "fn ensure_gpu(&mut self) -> bool",
+            "fn record_gpu_failure",
+        );
+        assert!(ensure.contains("self.gpu_scene.get_or_insert_with"));
+        assert!(ensure.contains("scene.request_image_reupload_all();"));
+
+        let failure = function_body(window, "fn record_gpu_failure(", "pub fn gpu_active");
+        assert!(failure.contains("self.gpu = None;"));
+        assert!(
+            !failure.contains("self.gpu_scene = None")
+                && !failure.contains("self.gpu_scene.take()"),
+            "GPU 提交失败只能丢弃设备资源，不得清空跨重建场景"
+        );
+
+        let render = function_body(window, "fn render_gpu_frame(", "fn resize_gpu_surface");
+        assert!(render.contains("self.gpu_scene"));
+        assert!(render.contains("gpu.submit(scene,"));
+        assert!(
+            !render.contains("gpu.scene_mut()"),
+            "GPU 帧录制必须使用窗口持久场景，而不是后端私有场景"
+        );
     }
 }

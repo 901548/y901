@@ -86,6 +86,8 @@ use std::ptr::{null, null_mut, slice_from_raw_parts};
 
 use windows_sys::Win32::Foundation::HWND;
 
+use y901_render::{GpuLayer, GpuRenderOp};
+
 /// HRESULT；负值表示失败。
 pub type Hresult = i32;
 
@@ -93,6 +95,8 @@ pub type Hresult = i32;
 pub const INSTANCE_SIZE: usize = 96;
 /// 单帧实例上限。超出时按此截断而不是扩缓冲——每帧重分配缓冲比少画几个元素更糟。
 pub const INSTANCE_CAPACITY: usize = 10_000;
+
+const MAX_LAYER_DEPTH: usize = super::MAX_LAYER_DEPTH;
 
 /// 需要 `needed` 个实例时缓冲应该有多大。
 ///
@@ -206,11 +210,11 @@ fn snapshot_enabled() -> bool {
 /// |------|------|------|
 /// | 0  | pos        | 左上角像素坐标 |
 /// | 8  | size       | 像素尺寸 |
-/// | 16 | uv_rect    | 图集 UV（`xy == zw` 表示纯色，不采样） |
+/// | 16 | uv_rect    | 图集 UV；圆角图元用私有形状元数据 |
 /// | 32 | color      | 纯色 / 渐变起点色 |
 /// | 48 | color_end  | 渐变终点色（纯色时等于 `color`） |
-/// | 64 | gradient   | `(dir.x, dir.y, mode, offset)`；mode=1 表示线性渐变 |
-/// | 80 | params     | `(radius, softness, 0, 0)`；radius>0 时走 SDF 圆角 |
+/// | 64 | gradient   | mode=1 线性，mode=2 外阴影，mode=3 径向，mode=4 锥形，mode=5 内阴影 |
+/// | 80 | params     | `(radius, softness, stroke_width, opacity)` |
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Instance {
@@ -218,16 +222,24 @@ pub struct Instance {
     pub pos: [f32; 2],
     /// 像素尺寸。
     pub size: [f32; 2],
-    /// 图集 UV。`xy == zw` 表示纯色/渐变（不采样），这是纯色矩形走同一管线的关键：少一个分支就少一次状态切换。
+    /// 图集 UV。`xy == zw` 表示纯色/渐变（不采样），这是纯色矩形走同一管线的关键：
+    /// 少一个分支就少一次状态切换。圆角与阴影图元以
+    /// `[quad_left - shape_left, quad_top - shape_top, shape_width, shape_height]`
+    /// 保存原始 SDF 形状，避免裁剪后沿裁剪边重新生成圆角。
     pub uv_rect: [f32; 4],
     /// 主色（渐变起点、字形颜色）。
     pub color: [f32; 4],
     /// 渐变终点色；纯色实例与 `color` 相同。
     pub color_end: [f32; 4],
-    /// `(方向 x, 方向 y, 是否渐变, 偏移)`。
+    /// `(a, b, mode, c)`：mode=0 纯色/字形；1 线性渐变 `(gx, gy, 1, bias)`；
+    /// 2 线性衰减外阴影；3 径向渐变 `(center_x_local, center_y_local, 3, radius)`；
+    /// 4 锥形渐变 `(center_x_local, center_y_local, 4, start_angle)`；
+    /// 5 线性衰减内阴影 `(offset_x, offset_y, 5, 0)`，偏移以原形状局部设备像素
+    /// 为单位。局部坐标以可见裁剪四边形左上角为原点，因此裁剪不改变原有渐变
+    /// 相位或 SDF 基准。
     pub gradient: [f32; 4],
-    /// `(radius, softness, reserved, reserved)`；`radius > 0` 时像素着色器
-    /// 用 SDF 计算圆角覆盖率（`softness` 默认 1.0 = 1px 过渡）。
+    /// `(radius, softness, stroke_width, opacity)`；圆角/描边/阴影使用 SDF
+    /// 覆盖率，外/内阴影的 `softness=max(2*blur, 1)`。
     pub params: [f32; 4],
 }
 
@@ -298,8 +310,21 @@ impl Instance {
     ///
     /// 输入：位置、尺寸、颜色、半径（像素，自动夹到半宽/半高）。
     pub fn round_rect(pos: [f32; 2], size: [f32; 2], color: [f32; 4], radius: f32) -> Self {
-        let r = radius.clamp(0.0, size[0].min(size[1]) * 0.5);
-        let mut inst = Self::solid(pos, size, [0.0, 0.0, 0.0, 0.0], color);
+        Self::round_rect_with_bounds(pos, size, pos, size, color, radius)
+    }
+
+    /// 构造可见裁剪四边形与原始 SDF 形状分离的圆角填充实例。
+    pub(crate) fn round_rect_with_bounds(
+        pos: [f32; 2],
+        size: [f32; 2],
+        shape_pos: [f32; 2],
+        shape_size: [f32; 2],
+        color: [f32; 4],
+        radius: f32,
+    ) -> Self {
+        let r = radius.clamp(0.0, shape_size[0].min(shape_size[1]) * 0.5);
+        let uv = shape_metadata(pos, shape_pos, shape_size, r > 0.0);
+        let mut inst = Self::solid(pos, size, uv, color);
         inst.params = [r, 1.0, 0.0, 1.0];
         inst
     }
@@ -315,8 +340,33 @@ impl Instance {
         dir: [f32; 2],
         radius: f32,
     ) -> Self {
-        let mut inst = Self::gradient_rect(pos, size, from, to, dir);
-        let r = radius.clamp(0.0, size[0].min(size[1]) * 0.5);
+        Self::gradient_round_rect_with_basis(
+            [pos[0], pos[1], size[0], size[1]],
+            [pos[0], pos[1], size[0], size[1]],
+            from,
+            to,
+            dir,
+            radius,
+        )
+    }
+
+    /// 圆角渐变：可见四边形与原始形状/渐变基准分离。
+    pub(crate) fn gradient_round_rect_with_basis(
+        quad: [f32; 4],
+        shape: [f32; 4],
+        from: [f32; 4],
+        to: [f32; 4],
+        dir: [f32; 2],
+        radius: f32,
+    ) -> Self {
+        let pos = [quad[0], quad[1]];
+        let size = [quad[2], quad[3]];
+        let shape_pos = [shape[0], shape[1]];
+        let shape_size = [shape[2], shape[3]];
+        let mut inst =
+            Self::gradient_rect_with_basis(pos, size, shape_pos, shape_size, from, to, dir);
+        let r = radius.clamp(0.0, shape_size[0].min(shape_size[1]) * 0.5);
+        inst.uv_rect = shape_metadata(pos, shape_pos, shape_size, r > 0.0);
         inst.params = [r, 1.0, 0.0, 1.0];
         inst
     }
@@ -331,10 +381,77 @@ impl Instance {
         width: f32,
         radius: f32,
     ) -> Self {
-        let r = radius.clamp(0.0, size[0].min(size[1]) * 0.5);
-        let mut inst = Self::solid(pos, size, [0.0, 0.0, 0.0, 0.0], color);
-        inst.params = [r, 1.0, width.max(0.0), 1.0];
+        Self::round_stroke_with_bounds(pos, size, pos, size, color, width, radius)
+    }
+
+    /// 构造可见裁剪四边形与原始 SDF 形状分离的圆角描边实例。
+    pub(crate) fn round_stroke_with_bounds(
+        pos: [f32; 2],
+        size: [f32; 2],
+        shape_pos: [f32; 2],
+        shape_size: [f32; 2],
+        color: [f32; 4],
+        width: f32,
+        radius: f32,
+    ) -> Self {
+        let width = width.max(0.0);
+        let r = radius.clamp(0.0, shape_size[0].min(shape_size[1]) * 0.5);
+        let uv = shape_metadata(pos, shape_pos, shape_size, r > 0.0 || width > 0.0);
+        let mut inst = Self::solid(pos, size, uv, color);
+        inst.params = [r, 1.0, width, 1.0];
         inst
+    }
+
+    /// 构造可见裁剪四边形与原始阴影形状分离的外阴影实例。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shadow_with_bounds(
+        pos: [f32; 2],
+        size: [f32; 2],
+        shape_pos: [f32; 2],
+        shape_size: [f32; 2],
+        color: [f32; 4],
+        radius: f32,
+        softness: f32,
+    ) -> Self {
+        let r = radius.clamp(0.0, shape_size[0].min(shape_size[1]) * 0.5);
+        let uv = shape_metadata(pos, shape_pos, shape_size, true);
+        Self {
+            pos,
+            size,
+            uv_rect: uv,
+            color,
+            color_end: color,
+            gradient: [0.0, 0.0, 2.0, 0.0],
+            params: [r, softness.max(0.001), 0.0, 1.0],
+        }
+    }
+
+    /// 构造可见裁剪四边形与原始内阴影形状分离的内阴影实例。
+    ///
+    /// `offset` 是投射形状相对原形状的局部设备像素平移，编码在
+    /// `gradient.xy`；原形状仍由 `uv_rect` 保留用于内部裁剪与 1px 抗锯边。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn inner_shadow_with_bounds(
+        pos: [f32; 2],
+        size: [f32; 2],
+        shape_pos: [f32; 2],
+        shape_size: [f32; 2],
+        color: [f32; 4],
+        radius: f32,
+        offset: [f32; 2],
+        softness: f32,
+    ) -> Self {
+        let r = radius.clamp(0.0, shape_size[0].min(shape_size[1]) * 0.5);
+        let uv = shape_metadata(pos, shape_pos, shape_size, true);
+        Self {
+            pos,
+            size,
+            uv_rect: uv,
+            color,
+            color_end: color,
+            gradient: [offset[0], offset[1], 5.0, 0.0],
+            params: [r, softness.max(0.001), 0.0, 1.0],
+        }
     }
 
     /// 线性渐变实例。
@@ -403,6 +520,93 @@ impl Instance {
             params: [0.0, 1.0, 0.0, 0.0],
         }
     }
+
+    /// 径向渐变实例：可见四边形 `pos/size` 与设备空间原始圆心分离，编码时把
+    /// 圆心转换成相对可见四边形左上角的局部坐标。
+    pub(crate) fn radial_gradient(
+        pos: [f32; 2],
+        size: [f32; 2],
+        from: [f32; 4],
+        to: [f32; 4],
+        center: [f32; 2],
+        radius: f32,
+    ) -> Self {
+        let local = [center[0] - pos[0], center[1] - pos[1]];
+        if size[0] <= 0.0
+            || size[1] <= 0.0
+            || !pos.iter().all(|value| value.is_finite())
+            || !size.iter().all(|value| value.is_finite())
+            || !center.iter().all(|value| value.is_finite())
+            || !local.iter().all(|value| value.is_finite())
+            || !radius.is_finite()
+            || radius <= 0.0
+        {
+            return Self::solid(pos, size, [0.0; 4], from);
+        }
+        Self {
+            pos,
+            size,
+            uv_rect: [0.0; 4],
+            color: from,
+            color_end: to,
+            gradient: [local[0], local[1], 3.0, radius],
+            params: [0.0, 1.0, 0.0, 0.0],
+        }
+    }
+
+    /// 锥形渐变实例：圆心相对可见裁剪四边形编码，起始角规范化为 `[0, 2π)`。
+    pub(crate) fn conical_gradient(
+        pos: [f32; 2],
+        size: [f32; 2],
+        from: [f32; 4],
+        to: [f32; 4],
+        center: [f32; 2],
+        start_angle: f32,
+    ) -> Self {
+        let local = [center[0] - pos[0], center[1] - pos[1]];
+        if size[0] <= 0.0
+            || size[1] <= 0.0
+            || !pos.iter().all(|value| value.is_finite())
+            || !size.iter().all(|value| value.is_finite())
+            || !center.iter().all(|value| value.is_finite())
+            || !local.iter().all(|value| value.is_finite())
+            || !start_angle.is_finite()
+        {
+            return Self::solid(pos, size, [0.0; 4], from);
+        }
+        Self {
+            pos,
+            size,
+            uv_rect: [0.0; 4],
+            color: from,
+            color_end: to,
+            gradient: [
+                local[0],
+                local[1],
+                4.0,
+                start_angle.rem_euclid(std::f32::consts::TAU),
+            ],
+            params: [0.0, 1.0, 0.0, 0.0],
+        }
+    }
+}
+
+fn shape_metadata(
+    quad_pos: [f32; 2],
+    shape_pos: [f32; 2],
+    shape_size: [f32; 2],
+    enabled: bool,
+) -> [f32; 4] {
+    if enabled {
+        [
+            quad_pos[0] - shape_pos[0],
+            quad_pos[1] - shape_pos[1],
+            shape_size[0],
+            shape_size[1],
+        ]
+    } else {
+        [0.0; 4]
+    }
 }
 
 const _: () = assert!(std::mem::size_of::<Instance>() == INSTANCE_SIZE);
@@ -446,6 +650,179 @@ pub fn verify_instance_layout() -> Result<(), String> {
         std::mem::offset_of!(Instance, params),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod instance_geometry_tests {
+    use super::{compile_shader, Instance};
+
+    #[test]
+    fn scene_shaders_compile_with_shape_interpolants() {
+        // Safety: 源码与入口点都是本模块的编译期常量。
+        unsafe {
+            compile_shader("vs_main", "vs_5_0").expect("场景顶点着色器必须可编译");
+            compile_shader("ps_main", "ps_5_0").expect("场景像素着色器必须可编译");
+            compile_shader("ps_image", "ps_5_0").expect("图片像素着色器必须可编译");
+            compile_shader("ps_layer", "ps_5_0").expect("图层合成像素着色器必须可编译");
+        }
+    }
+
+    #[test]
+    fn clipped_round_instances_keep_full_sdf_shape_metadata() {
+        let fill = Instance::round_rect_with_bounds(
+            [30.0, 10.0],
+            [40.0, 60.0],
+            [10.0, 10.0],
+            [100.0, 60.0],
+            [1.0; 4],
+            20.0,
+        );
+        assert_eq!(fill.pos, [30.0, 10.0]);
+        assert_eq!(fill.size, [40.0, 60.0]);
+        assert_eq!(fill.uv_rect, [20.0, 0.0, 100.0, 60.0]);
+        assert_eq!(fill.params[0], 20.0);
+
+        let gradient = Instance::gradient_round_rect_with_basis(
+            [50.0, 20.0, 50.0, 40.0],
+            [0.0, 0.0, 100.0, 80.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [1.0, 0.0],
+            16.0,
+        );
+        assert_eq!(gradient.pos, [50.0, 20.0]);
+        assert_eq!(gradient.size, [50.0, 40.0]);
+        assert_eq!(gradient.uv_rect, [50.0, 20.0, 100.0, 80.0]);
+        assert_eq!(gradient.params[0], 16.0);
+
+        let stroke = Instance::round_stroke_with_bounds(
+            [50.0, 20.0],
+            [50.0, 40.0],
+            [0.0, 0.0],
+            [100.0, 80.0],
+            [1.0; 4],
+            4.0,
+            16.0,
+        );
+        assert_eq!(stroke.pos, [50.0, 20.0]);
+        assert_eq!(stroke.size, [50.0, 40.0]);
+        assert_eq!(stroke.uv_rect, [50.0, 20.0, 100.0, 80.0]);
+        assert_eq!(stroke.params[0], 16.0);
+        assert_eq!(stroke.params[2], 4.0);
+    }
+
+    #[test]
+    fn inactive_sdf_keeps_solid_uv_sentinel() {
+        let fill = Instance::round_rect([0.0, 0.0], [10.0, 10.0], [1.0; 4], 0.0);
+        assert_eq!(fill.uv_rect, [0.0; 4]);
+        let stroke = Instance::round_stroke([0.0, 0.0], [10.0, 10.0], [1.0; 4], 0.0, 0.0);
+        assert_eq!(stroke.uv_rect, [0.0; 4]);
+    }
+
+    #[test]
+    fn shadow_instance_keeps_full_sdf_shape_and_mode() {
+        let shadow = Instance::shadow_with_bounds(
+            [30.0, 10.0],
+            [40.0, 60.0],
+            [14.0, 16.0],
+            [100.0, 60.0],
+            [0.0, 0.0, 0.0, 0.5],
+            20.0,
+            16.0,
+        );
+        assert_eq!(shadow.pos, [30.0, 10.0]);
+        assert_eq!(shadow.size, [40.0, 60.0]);
+        assert_eq!(shadow.uv_rect, [16.0, -6.0, 100.0, 60.0]);
+        assert_eq!(shadow.color, [0.0, 0.0, 0.0, 0.5]);
+        assert_eq!(shadow.color_end, [0.0, 0.0, 0.0, 0.5]);
+        assert_eq!(shadow.gradient, [0.0, 0.0, 2.0, 0.0]);
+        assert_eq!(shadow.params, [20.0, 16.0, 0.0, 1.0]);
+
+        let square = Instance::shadow_with_bounds(
+            [0.0, 0.0],
+            [100.0, 100.0],
+            [0.0, 0.0],
+            [100.0, 100.0],
+            [1.0; 4],
+            -3.0,
+            0.5,
+        );
+        assert_eq!(square.gradient[2], 2.0);
+        // 半径=0 的阴影仍必须保留 shape metadata，不能退化成 uv 哨兵。
+        assert_eq!(square.uv_rect, [0.0, 0.0, 100.0, 100.0]);
+        assert_eq!(square.params[0], 0.0);
+        assert_eq!(square.params[1], 0.5);
+    }
+
+    #[test]
+    fn inner_shadow_instance_keeps_full_sdf_shape_shift_and_mode() {
+        let inner = Instance::inner_shadow_with_bounds(
+            [30.0, 10.0],
+            [40.0, 60.0],
+            [10.0, 10.0],
+            [100.0, 60.0],
+            [0.0, 0.0, 0.0, 0.5],
+            20.0,
+            [8.0, -4.0],
+            16.0,
+        );
+        assert_eq!(inner.pos, [30.0, 10.0]);
+        assert_eq!(inner.size, [40.0, 60.0]);
+        assert_eq!(inner.uv_rect, [20.0, 0.0, 100.0, 60.0]);
+        assert_eq!(inner.color, [0.0, 0.0, 0.0, 0.5]);
+        assert_eq!(inner.color_end, [0.0, 0.0, 0.0, 0.5]);
+        assert_eq!(inner.gradient, [8.0, -4.0, 5.0, 0.0]);
+        assert_eq!(inner.params, [20.0, 16.0, 0.0, 1.0]);
+
+        let square = Instance::inner_shadow_with_bounds(
+            [0.0, 0.0],
+            [100.0, 100.0],
+            [0.0, 0.0],
+            [100.0, 100.0],
+            [1.0; 4],
+            -3.0,
+            [0.0, 0.0],
+            0.5,
+        );
+        assert_eq!(square.gradient[2], 5.0);
+        // 半径=0 的内阴影仍必须保留 shape metadata，不能退化成 uv 哨兵。
+        assert_eq!(square.uv_rect, [0.0, 0.0, 100.0, 100.0]);
+        assert_eq!(square.params[0], 0.0);
+        assert_eq!(square.params[1], 0.5);
+    }
+
+    #[test]
+    fn radial_and_conical_instances_encode_clipped_centers_and_modes() {
+        let radial = Instance::radial_gradient(
+            [8.0, 4.0],
+            [8.0, 16.0],
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [12.5, 12.5],
+            8.0,
+        );
+        assert_eq!(radial.pos, [8.0, 4.0]);
+        assert_eq!(radial.size, [8.0, 16.0]);
+        assert_eq!(radial.uv_rect, [0.0; 4]);
+        assert_eq!(radial.gradient, [4.5, 8.5, 3.0, 8.0]);
+        assert_eq!(radial.params, [0.0, 1.0, 0.0, 0.0]);
+
+        let conical = Instance::conical_gradient(
+            [12.0, 4.0],
+            [8.0, 16.0],
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [12.5, 12.5],
+            -std::f32::consts::FRAC_PI_2,
+        );
+        assert_eq!(conical.pos, [12.0, 4.0]);
+        assert_eq!(conical.size, [8.0, 16.0]);
+        assert_eq!(conical.uv_rect, [0.0; 4]);
+        assert_eq!(conical.gradient[0], 0.5);
+        assert_eq!(conical.gradient[1], 8.5);
+        assert_eq!(conical.gradient[2], 4.0);
+        assert!((conical.gradient[3] - 3.0 * std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+    }
 }
 
 #[repr(C)]
@@ -560,6 +937,13 @@ impl GfxError {
 
     pub(crate) fn needs_rebuild(&self) -> bool {
         matches!(self, Self::RebuildRequired(_))
+    }
+
+    fn hresult_or(&self, fallback: Hresult) -> Hresult {
+        match self {
+            Self::Hresult { hr, .. } => *hr,
+            Self::RebuildRequired(_) | Self::Message(_) => fallback,
+        }
     }
 }
 
@@ -1113,14 +1497,14 @@ impl Device {
     /// `desc.ByteWidth` 必须与对应 InputLayout 的 **stride 整除**（`ByteWidth % stride == 0`）；
     /// `D3D11_USAGE_DYNAMIC` 时 `CPUAccessFlags` 必须包含 `CPU_ACCESS_WRITE`，否则 Map 失败。
     /// 违反后果：调用本身可能成功（D3D11 不校验这一点），但**绘制时读到错位的顶点**——画面错乱，严重时越界读取。
-    unsafe fn create_buffer(&self, desc: &BufferDesc) -> Result<Buffer, String> {
+    unsafe fn create_buffer(&self, desc: &BufferDesc) -> Result<Buffer, GfxError> {
         let table = vtbl::<DeviceVtbl>(self.as_ptr());
         let mut raw: *mut c_void = null_mut();
         let hr = (table.create_buffer)(self.as_ptr(), desc, null(), &mut raw);
         if hr < 0 {
-            return Err(format!("CreateBuffer failed: 0x{:08X}", hr as u32));
+            return Err(GfxError::hresult("CreateBuffer failed", hr));
         }
-        Buffer::from_raw(raw).ok_or_else(|| "CreateBuffer returned null".into())
+        Buffer::from_raw(raw).ok_or_else(|| GfxError::message("CreateBuffer returned null"))
     }
 
     /// # Safety
@@ -1129,18 +1513,16 @@ impl Device {
     /// 成功时返回的 COM 接口**所有权转交调用方**（本类 `Drop` 负责 Release 一次）。
     /// `texture` 必须由**同一个 device** 创建，且 `BindFlags` 含 `RENDER_TARGET`。
     /// 违反后果：跨设备创建视图 → `E_INVALIDARG`；缺标志时视图可能创建成功但渲染结果未定义。
-    unsafe fn create_render_target(&self, texture: &Texture) -> Result<RenderTarget, String> {
+    unsafe fn create_render_target(&self, texture: &Texture) -> Result<RenderTarget, GfxError> {
         let table = vtbl::<DeviceVtbl>(self.as_ptr());
         let mut raw: *mut c_void = null_mut();
         let hr =
             (table.create_render_target_view)(self.as_ptr(), texture.as_ptr(), null(), &mut raw);
         if hr < 0 {
-            return Err(format!(
-                "CreateRenderTargetView failed: 0x{:08X}",
-                hr as u32
-            ));
+            return Err(GfxError::hresult("CreateRenderTargetView failed", hr));
         }
-        RenderTarget::from_raw(raw).ok_or_else(|| "CreateRenderTargetView returned null".into())
+        RenderTarget::from_raw(raw)
+            .ok_or_else(|| GfxError::message("CreateRenderTargetView returned null"))
     }
 
     /// # Safety
@@ -1153,7 +1535,7 @@ impl Device {
         &self,
         elements: &[InputElementDesc],
         signature: &[u8],
-    ) -> Result<InputLayout, String> {
+    ) -> Result<InputLayout, GfxError> {
         let table = vtbl::<DeviceVtbl>(self.as_ptr());
         let mut raw: *mut c_void = null_mut();
         let hr = (table.create_input_layout)(
@@ -1165,9 +1547,10 @@ impl Device {
             &mut raw,
         );
         if hr < 0 {
-            return Err(format!("CreateInputLayout failed: 0x{:08X}", hr as u32));
+            return Err(GfxError::hresult("CreateInputLayout failed", hr));
         }
-        InputLayout::from_raw(raw).ok_or_else(|| "CreateInputLayout returned null".into())
+        InputLayout::from_raw(raw)
+            .ok_or_else(|| GfxError::message("CreateInputLayout returned null"))
     }
 
     /// # Safety
@@ -1176,7 +1559,7 @@ impl Device {
     /// 成功时返回的 COM 接口**所有权转交调用方**（本类 `Drop` 负责 Release 一次）。
     /// `code` 必须是面向 `vs_4_0`/`vs_5_0` 编译出的 DXBC 字节；传入错误 profile 会在创建时报 `E_INVALIDARG`。
     /// 违反后果：编译产物与 profile 不匹配时此处拒绝；若签名与 InputLayout 不匹配，错误会**延后到绘制时**才暴露。
-    unsafe fn create_vertex_shader(&self, code: &[u8]) -> Result<VertexShader, String> {
+    unsafe fn create_vertex_shader(&self, code: &[u8]) -> Result<VertexShader, GfxError> {
         let table = vtbl::<DeviceVtbl>(self.as_ptr());
         let mut raw: *mut c_void = null_mut();
         let hr = (table.create_vertex_shader)(
@@ -1187,9 +1570,10 @@ impl Device {
             &mut raw,
         );
         if hr < 0 {
-            return Err(format!("CreateVertexShader failed: 0x{:08X}", hr as u32));
+            return Err(GfxError::hresult("CreateVertexShader failed", hr));
         }
-        VertexShader::from_raw(raw).ok_or_else(|| "CreateVertexShader returned null".into())
+        VertexShader::from_raw(raw)
+            .ok_or_else(|| GfxError::message("CreateVertexShader returned null"))
     }
 
     /// # Safety
@@ -1198,7 +1582,7 @@ impl Device {
     /// 成功时返回的 COM 接口**所有权转交调用方**（本类 `Drop` 负责 Release 一次）。
     /// `code` 必须是面向 `ps_4_0`/`ps_5_0` 编译出的 DXBC，且与所用 RTV 的格式兼容。
     /// 违反后果：格式不兼容时绘制会被调试层报错，否则输出颜色错位。
-    unsafe fn create_pixel_shader(&self, code: &[u8]) -> Result<PixelShader, String> {
+    unsafe fn create_pixel_shader(&self, code: &[u8]) -> Result<PixelShader, GfxError> {
         let table = vtbl::<DeviceVtbl>(self.as_ptr());
         let mut raw: *mut c_void = null_mut();
         let hr = (table.create_pixel_shader)(
@@ -1209,9 +1593,10 @@ impl Device {
             &mut raw,
         );
         if hr < 0 {
-            return Err(format!("CreatePixelShader failed: 0x{:08X}", hr as u32));
+            return Err(GfxError::hresult("CreatePixelShader failed", hr));
         }
-        PixelShader::from_raw(raw).ok_or_else(|| "CreatePixelShader returned null".into())
+        PixelShader::from_raw(raw)
+            .ok_or_else(|| GfxError::message("CreatePixelShader returned null"))
     }
 
     /// # Safety
@@ -1220,14 +1605,14 @@ impl Device {
     /// 成功时返回的 COM 接口**所有权转交调用方**（本类 `Drop` 负责 Release 一次）。
     /// `desc` 的枚举字段（混合因子/运算）必须在 SDK 定义范围内，否则返回 `E_INVALIDARG`。
     /// 违反后果：超出范围时创建失败（本函数转为 `Err`）；合法但语义错误的值会“正常”渲染出错色。
-    unsafe fn create_blend_state(&self, desc: &BlendDesc) -> Result<BlendState, String> {
+    unsafe fn create_blend_state(&self, desc: &BlendDesc) -> Result<BlendState, GfxError> {
         let table = vtbl::<DeviceVtbl>(self.as_ptr());
         let mut raw: *mut c_void = null_mut();
         let hr = (table.create_blend_state)(self.as_ptr(), desc, &mut raw);
         if hr < 0 {
-            return Err(format!("CreateBlendState failed: 0x{:08X}", hr as u32));
+            return Err(GfxError::hresult("CreateBlendState failed", hr));
         }
-        BlendState::from_raw(raw).ok_or_else(|| "CreateBlendState returned null".into())
+        BlendState::from_raw(raw).ok_or_else(|| GfxError::message("CreateBlendState returned null"))
     }
 
     /// # Safety
@@ -1239,14 +1624,15 @@ impl Device {
     unsafe fn create_rasterizer_state(
         &self,
         desc: &RasterizerDesc,
-    ) -> Result<RasterizerState, String> {
+    ) -> Result<RasterizerState, GfxError> {
         let table = vtbl::<DeviceVtbl>(self.as_ptr());
         let mut raw: *mut c_void = null_mut();
         let hr = (table.create_rasterizer_state)(self.as_ptr(), desc, &mut raw);
         if hr < 0 {
-            return Err(format!("CreateRasterizerState failed: 0x{:08X}", hr as u32));
+            return Err(GfxError::hresult("CreateRasterizerState failed", hr));
         }
-        RasterizerState::from_raw(raw).ok_or_else(|| "CreateRasterizerState returned null".into())
+        RasterizerState::from_raw(raw)
+            .ok_or_else(|| GfxError::message("CreateRasterizerState returned null"))
     }
 
     /// # Safety
@@ -1260,14 +1646,14 @@ impl Device {
         &self,
         desc: &Texture2DDesc,
         data: &SubresourceData,
-    ) -> Result<Texture, String> {
+    ) -> Result<Texture, GfxError> {
         let table = vtbl::<DeviceVtbl>(self.as_ptr());
         let mut raw: *mut c_void = null_mut();
         let hr = (table.create_texture_2d)(self.as_ptr(), desc, data, &mut raw);
         if hr < 0 {
-            return Err(format!("CreateTexture2D failed: 0x{:08X}", hr as u32));
+            return Err(GfxError::hresult("CreateTexture2D failed", hr));
         }
-        Texture::from_raw(raw).ok_or_else(|| "CreateTexture2D returned null".into())
+        Texture::from_raw(raw).ok_or_else(|| GfxError::message("CreateTexture2D returned null"))
     }
 
     /// 创建一张**没有初始数据**的纹理（渲染目标用）。
@@ -1280,14 +1666,14 @@ impl Device {
     /// 成功时返回的 COM 接口**所有权转交调用方**（本类 `Drop` 负责 Release 一次）。
     /// 同 `create_texture_2d`，但**不提供初始数据**（`pInitialData = null`）；因此内容在首次写入前是未定义的。
     /// 违反后果：若以为它已清零，首帧会出现**未初始化素材**（花屏）。
-    unsafe fn create_texture_2d_empty(&self, desc: &Texture2DDesc) -> Result<Texture, String> {
+    unsafe fn create_texture_2d_empty(&self, desc: &Texture2DDesc) -> Result<Texture, GfxError> {
         let table = vtbl::<DeviceVtbl>(self.as_ptr());
         let mut raw: *mut c_void = null_mut();
         let hr = (table.create_texture_2d)(self.as_ptr(), desc, null(), &mut raw);
         if hr < 0 {
-            return Err(format!("CreateTexture2D failed: 0x{:08X}", hr as u32));
+            return Err(GfxError::hresult("CreateTexture2D failed", hr));
         }
-        Texture::from_raw(raw).ok_or_else(|| "CreateTexture2D returned null".into())
+        Texture::from_raw(raw).ok_or_else(|| GfxError::message("CreateTexture2D returned null"))
     }
 
     /// # Safety
@@ -1299,19 +1685,16 @@ impl Device {
     unsafe fn create_shader_resource_view(
         &self,
         texture: &Texture,
-    ) -> Result<ShaderResourceView, String> {
+    ) -> Result<ShaderResourceView, GfxError> {
         let table = vtbl::<DeviceVtbl>(self.as_ptr());
         let mut raw: *mut c_void = null_mut();
         let hr =
             (table.create_shader_resource_view)(self.as_ptr(), texture.as_ptr(), null(), &mut raw);
         if hr < 0 {
-            return Err(format!(
-                "CreateShaderResourceView failed: 0x{:08X}",
-                hr as u32
-            ));
+            return Err(GfxError::hresult("CreateShaderResourceView failed", hr));
         }
         ShaderResourceView::from_raw(raw)
-            .ok_or_else(|| "CreateShaderResourceView returned null".into())
+            .ok_or_else(|| GfxError::message("CreateShaderResourceView returned null"))
     }
 
     /// # Safety
@@ -1320,7 +1703,7 @@ impl Device {
     /// 成功时返回的 COM 接口**所有权转交调用方**（本类 `Drop` 负责 Release 一次）。
     /// 本函数不接受描述结构，内部固定为双线性 + Clamp；若需其他采样方式必须改本函数而非传参。
     /// 违反后果：无（内部枚举已固定）；但同一 device 上多个 sampler 共存时，PS 引用的槽位必须与绑定一致。
-    unsafe fn create_sampler_state(&self) -> Result<SamplerState, String> {
+    unsafe fn create_sampler_state(&self) -> Result<SamplerState, GfxError> {
         let table = vtbl::<DeviceVtbl>(self.as_ptr());
         let desc = SamplerDesc {
             filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -1337,9 +1720,10 @@ impl Device {
         let mut raw: *mut c_void = null_mut();
         let hr = (table.create_sampler_state)(self.as_ptr(), &desc, &mut raw);
         if hr < 0 {
-            return Err(format!("CreateSamplerState failed: 0x{:08X}", hr as u32));
+            return Err(GfxError::hresult("CreateSamplerState failed", hr));
         }
-        SamplerState::from_raw(raw).ok_or_else(|| "CreateSamplerState returned null".into())
+        SamplerState::from_raw(raw)
+            .ok_or_else(|| GfxError::message("CreateSamplerState returned null"))
     }
 
     /// 创建 GPU 计时查询。
@@ -1348,7 +1732,7 @@ impl Device {
     ///
     /// `self` 必须是**本线程且未释放**的 ID3D11Device；`query` 必须是 SDK 定义的
     /// `D3D11_QUERY_*` 枚举值。成功时返回值接管 COM 所有权。
-    unsafe fn create_query(&self, query: u32) -> Result<Query, String> {
+    unsafe fn create_query(&self, query: u32) -> Result<Query, GfxError> {
         let table = vtbl::<DeviceVtbl>(self.as_ptr());
         let desc = QueryDesc {
             query,
@@ -1357,9 +1741,9 @@ impl Device {
         let mut raw: *mut c_void = null_mut();
         let hr = (table.create_query)(self.as_ptr(), &desc, &mut raw);
         if hr < 0 {
-            return Err(format!("CreateQuery failed: 0x{:08X}", hr as u32));
+            return Err(GfxError::hresult("CreateQuery failed", hr));
         }
-        Query::from_raw(raw).ok_or_else(|| "CreateQuery returned null".into())
+        Query::from_raw(raw).ok_or_else(|| GfxError::message("CreateQuery returned null"))
     }
 }
 
@@ -1648,6 +2032,13 @@ impl Context {
         (table.psset_shader_resources)(self.as_ptr(), 1, 1, views.as_ptr());
     }
 
+    /// 解绑 t1，避免把即将绑成 RTV 的图层纹理同时保留为 SRV。
+    unsafe fn clear_ps_image_texture(&self) {
+        let table = vtbl::<ContextVtbl>(self.as_ptr());
+        let views = [null_mut()];
+        (table.psset_shader_resources)(self.as_ptr(), 1, 1, views.as_ptr());
+    }
+
     /// # Safety
     ///
     /// `srv` 与 `sampler` 必须同属本 device，且 SRV 对应的纹理创建时带 `SHADER_RESOURCE`。
@@ -1793,6 +2184,8 @@ struct VSOutput
     float4 gradient : TEXCOORD5;
     float2 size     : TEXCOORD6;
     float4 params   : TEXCOORD7;
+    float2 shape_local : TEXCOORD8;
+    float2 shape_size  : TEXCOORD9;
 };
 
 VSOutput vs_main(uint vertex_id : SV_VertexID, VSInput input)
@@ -1824,8 +2217,21 @@ VSOutput vs_main(uint vertex_id : SV_VertexID, VSInput input)
     output.params = input.params;
     output.size = input.size;
     output.local = corner;
-    // uv.zw == uv.xy 表示"纯色矩形"（背景、光标），不需要采样图集。
-    output.solid = (input.uv.x == input.uv.z && input.uv.y == input.uv.w) ? 1.0 : 0.0;
+    // 圆角图元把原始形状相对裁剪四边形的偏移与完整尺寸放在 uv。
+    // 绘制范围仍由 pos/size 决定，但 SDF 必须使用未裁剪的原形状坐标，
+    // 否则裁剪边会被误当成新的圆角边。
+    bool shadow = input.gradient.z > 1.5 && input.gradient.z < 2.5;
+    bool inner_shadow = input.gradient.z > 4.5 && input.gradient.z < 5.5;
+    bool rounded = input.params.x > 0.0 || input.params.z > 0.0 || shadow || inner_shadow;
+    output.shape_local = rounded
+        ? corner * input.size + input.uv.xy
+        : corner * input.size;
+    output.shape_size = rounded ? input.uv.zw : input.size;
+    // uv.zw == uv.xy 表示"纯色矩形"（背景、光标），不需要采样图集；
+    // 圆角图元即使携带形状元数据也仍然是纯色/渐变。
+    output.solid = (rounded || (input.uv.x == input.uv.z && input.uv.y == input.uv.w))
+        ? 1.0
+        : 0.0;
     return output;
 }
 
@@ -1833,10 +2239,12 @@ float4 ps_main(VSOutput input) : SV_Target
 {
     // 混合状态是 SrcBlend=ONE（预乘 Alpha），所以输出必须已经乘过 alpha。
     //
-    // 三种图元：
-    //   1. 渐变（gradient.z > 0.5）：不采样图集，按局部坐标投影插值
+    // 图元类型：
+    //   1. 线性渐变（0.5 < mode < 1.5）：不采样图集，按局部坐标投影插值
     //   2. 纯色（uv.xy == uv.zw）：直接输出顶点色
     //   3. 字形：采样图集覆盖率
+    //   4. 径向渐变（2.5 < mode < 3.5）与锥形渐变（3.5 < mode < 4.5）
+    // 外阴影（mode=2）与内阴影（mode=5）走 SDF 覆盖率分支，不采样图集也不插值颜色。
     // 圆角：SDF（有向距离场）覆盖率。d<0 在内，d>0 在外。
     // 覆盖率 = saturate(0.5 - d / softness)，softness=1 时就是 1px 过渡带（完美 AA）。
     // 与 y901-render/src/sdf.rs 的 rounded_rect_distance / stroke_coverage 逐字对应。
@@ -1845,10 +2253,12 @@ float4 ps_main(VSOutput input) : SV_Target
     // params = (radius, softness, stroke_width, 0)
     //   radius > 0 或 stroke_width > 0 时走 SDF；
     //   stroke_width > 0 时只保留"轮廓带" |d| <= width/2（圆角描边）。
-    if (input.params.x > 0.0 || input.params.z > 0.0)
+    if (input.params.x > 0.0 || input.params.z > 0.0 ||
+        (input.gradient.z > 1.5 && input.gradient.z < 2.5) ||
+        (input.gradient.z > 4.5 && input.gradient.z < 5.5))
     {
-        float2 half_size = input.size * 0.5;
-        float2 p = input.local * input.size - half_size;
+        float2 half_size = input.shape_size * 0.5;
+        float2 p = input.shape_local - half_size;
         float r = clamp(input.params.x, 0.0, min(half_size.x, half_size.y));
         float2 q = abs(p) - half_size + r;
         float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
@@ -1858,6 +2268,16 @@ float4 ps_main(VSOutput input) : SV_Target
             // 描边：距离"轮廓中线" |d| 与半宽比较
             float w = input.params.z;
             sdf_cov = saturate(0.5 - (abs(d) - w * 0.5) / soft);
+        }
+        else if (input.gradient.z > 4.5 && input.gradient.z < 5.5)
+        {
+            // 内阴影：原始形状内部覆盖率 × 平移形状外部的线性衰减。
+            // inside 使用 1px 抗锯边，把阴影裁剪在原形状内部。
+            float inside_cov = saturate(0.5 - d);
+            float2 ps = input.shape_local - input.gradient.xy - half_size;
+            float2 qs = abs(ps) - half_size + r;
+            float sd = min(max(qs.x, qs.y), 0.0) + length(max(qs, 0.0)) - r;
+            sdf_cov = inside_cov * saturate(0.5 + sd / soft);
         }
         else
         {
@@ -1869,13 +2289,33 @@ float4 ps_main(VSOutput input) : SV_Target
         }
     }
 
-    if (input.gradient.z > 0.5)
+    if (input.gradient.z > 0.5 && input.gradient.z < 1.5)
     {
         float2 px = input.local * input.size;
         float t = saturate(dot(px, input.gradient.xy) + input.gradient.w);
         float4 c = lerp(input.color, input.color_end, t);
         // 预乘：blend state 是 SrcBlend=ONE，RGB 必须已乘 alpha。
         // 不透明度在**最终输出**上乘一次（params.w）：lerp 之后才乘，所以 color/color_end 都不用提前处理。
+        return float4(c.rgb * c.a, c.a) * sdf_cov * input.params.w;
+    }
+    if (input.gradient.z > 2.5 && input.gradient.z < 3.5)
+    {
+        float2 px = input.local * input.size;
+        float radius = max(input.gradient.w, 0.000001);
+        float t = saturate(length(px - input.gradient.xy) / radius);
+        float4 c = lerp(input.color, input.color_end, t);
+        return float4(c.rgb * c.a, c.a) * sdf_cov * input.params.w;
+    }
+    if (input.gradient.z > 3.5 && input.gradient.z < 4.5)
+    {
+        float2 px = input.local * input.size;
+        float2 d = px - input.gradient.xy;
+        float t = 0.0;
+        if (dot(d, d) > 1e-12)
+        {
+            t = frac((atan2(d.y, d.x) - input.gradient.w) / 6.283185307179586);
+        }
+        float4 c = lerp(input.color, input.color_end, t);
         return float4(c.rgb * c.a, c.a) * sdf_cov * input.params.w;
     }
     if (input.solid > 0.5)
@@ -1907,6 +2347,12 @@ float4 ps_image(VSOutput input) : SV_Target
     float4 tex = image_texture.Sample(atlas_sampler, input.uv);
     float a = input.color.a * tex.a;
     return float4(input.color.rgb * tex.rgb * a, a) * input.params.w;
+}
+
+// 预乘离屏图层合成：源纹理已带预乘 RGB，组透明度只乘一次。
+float4 ps_layer(VSOutput input) : SV_Target
+{
+    return image_texture.Sample(atlas_sampler, input.uv) * input.params.w;
 }
 
 // 全屏 blit：把自持 RT 原样搬到交换链后备缓冲（1:1，线性采样精确）。
@@ -1963,6 +2409,8 @@ struct Pipeline {
     blit_ps: PixelShader,
     /// 图片纹理着色器（`ps_image`）
     image_ps: PixelShader,
+    /// 图层合成着色器（`ps_layer`）
+    layer_ps: PixelShader,
     input_layout: InputLayout,
     blend: BlendState,
     rasterizer: RasterizerState,
@@ -2012,16 +2460,18 @@ struct Atlas {
 /// 内部编排：所有组件（VS/PS/InputLayout/BlendState/RasterizerState）都由**同一个 `device`** 创建，
 /// 且 InputLayout 的字段序与 VS 输入签名逐项匹配 —— 这两条由下面的构建代码保证，不在类型里。
 /// 违反后果：签名不匹配时 D3D11 **不校验**，Draw 时静默丢帧（画面空着但没有错误码）。
-unsafe fn create_pipeline(device: &Device) -> Result<Pipeline, String> {
-    let vs_blob = compile_shader("vs_main", "vs_5_0")?;
-    let ps_blob = compile_shader("ps_main", "ps_5_0")?;
-    let blit_blob = compile_shader("ps_blit", "ps_5_0")?;
-    let image_blob = compile_shader("ps_image", "ps_5_0")?;
+unsafe fn create_pipeline(device: &Device) -> Result<Pipeline, GfxError> {
+    let vs_blob = compile_shader("vs_main", "vs_5_0").map_err(GfxError::message)?;
+    let ps_blob = compile_shader("ps_main", "ps_5_0").map_err(GfxError::message)?;
+    let blit_blob = compile_shader("ps_blit", "ps_5_0").map_err(GfxError::message)?;
+    let image_blob = compile_shader("ps_image", "ps_5_0").map_err(GfxError::message)?;
+    let layer_blob = compile_shader("ps_layer", "ps_5_0").map_err(GfxError::message)?;
 
     let vertex_shader = device.create_vertex_shader(vs_blob.bytes())?;
     let pixel_shader = device.create_pixel_shader(ps_blob.bytes())?;
     let blit_ps = device.create_pixel_shader(blit_blob.bytes())?;
     let image_ps = device.create_pixel_shader(image_blob.bytes())?;
+    let layer_ps = device.create_pixel_shader(layer_blob.bytes())?;
 
     let elements = [
         InputElementDesc {
@@ -2152,6 +2602,7 @@ unsafe fn create_pipeline(device: &Device) -> Result<Pipeline, String> {
         pixel_shader,
         blit_ps,
         image_ps,
+        layer_ps,
         input_layout,
         blend,
         rasterizer,
@@ -2366,13 +2817,30 @@ unsafe fn draw_scene(
     pipeline: &Pipeline,
     atlas: &Atlas,
     cached: &CachedTarget,
+    layer_targets: &[CachedTarget],
     count: usize,
     batches: &[Batch],
+    ops: &[GpuRenderOp],
     images: &std::collections::HashMap<u64, ImageTexture>,
     rect: RectI32,
     w: f32,
     h: f32,
 ) -> Result<DrawPassStats, Hresult> {
+    if !ops.is_empty() {
+        return draw_layered_scene(
+            context,
+            pipeline,
+            atlas,
+            cached,
+            layer_targets,
+            count,
+            ops,
+            images,
+            rect,
+            w,
+            h,
+        );
+    }
     bind_scene_target(context, pipeline, cached, w, h);
     context.set_ps_texture(&atlas.srv, &atlas.sampler);
     // scissor 必须在 draw 之前设置；`scissor_enable = 1` 时未设置 = 0 面积 = 什么都不画
@@ -2456,8 +2924,10 @@ unsafe fn draw_full_scene(
     pipeline: &Pipeline,
     atlas: &Atlas,
     cached: &CachedTarget,
+    layer_targets: &[CachedTarget],
     count: usize,
     batches: &[Batch],
+    ops: &[GpuRenderOp],
     images: &std::collections::HashMap<u64, ImageTexture>,
     w: f32,
     h: f32,
@@ -2470,8 +2940,355 @@ unsafe fn draw_full_scene(
     };
     clear_scene_region(context, pipeline, cached, full, true, w, h)?;
     draw_scene(
-        context, pipeline, atlas, cached, count, batches, images, full, w, h,
+        context,
+        pipeline,
+        atlas,
+        cached,
+        layer_targets,
+        count,
+        batches,
+        ops,
+        images,
+        full,
+        w,
+        h,
     )
+}
+
+#[derive(Clone, Copy)]
+struct ActiveGpuLayer {
+    layer: GpuLayer,
+    scissor: RectI32,
+}
+
+fn intersect_scissor(a: RectI32, b: RectI32) -> RectI32 {
+    let left = a.left.max(b.left);
+    let top = a.top.max(b.top);
+    let right = a.right.min(b.right);
+    let bottom = a.bottom.min(b.bottom);
+    if left >= right || top >= bottom {
+        RectI32 {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        }
+    } else {
+        RectI32 {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+}
+
+fn layer_scissor(layer: &GpuLayer, parent: RectI32, width: f32, height: f32) -> RectI32 {
+    let bounds = layer.bounds;
+    let left = bounds.x.max(0.0).min(width).floor() as i32;
+    let top = bounds.y.max(0.0).min(height).floor() as i32;
+    let right = (bounds.x + bounds.w).max(0.0).min(width).ceil() as i32;
+    let bottom = (bounds.y + bounds.h).max(0.0).min(height).ceil() as i32;
+    intersect_scissor(
+        parent,
+        RectI32 {
+            left,
+            top,
+            right,
+            bottom,
+        },
+    )
+}
+
+fn layer_bounds_valid(layer: &GpuLayer, width: f32, height: f32) -> bool {
+    let bounds = layer.bounds;
+    let right = bounds.x + bounds.w;
+    let bottom = bounds.y + bounds.h;
+    bounds.x.is_finite()
+        && bounds.y.is_finite()
+        && bounds.w.is_finite()
+        && bounds.h.is_finite()
+        && bounds.w > 0.0
+        && bounds.h > 0.0
+        && right.is_finite()
+        && bottom.is_finite()
+        && bounds.x >= -0.001
+        && bounds.y >= -0.001
+        && right <= width + 0.001
+        && bottom <= height + 0.001
+}
+
+fn validate_layer_ops(
+    instance_count: usize,
+    ops: &[GpuRenderOp],
+    width: f32,
+    height: f32,
+) -> Result<usize, &'static str> {
+    if ops.is_empty() {
+        return Ok(0);
+    }
+    let mut active: Vec<GpuLayer> = Vec::with_capacity(MAX_LAYER_DEPTH);
+    let mut cursor = 0usize;
+    let mut max_depth = 0usize;
+    for op in ops {
+        match *op {
+            GpuRenderOp::BeginLayer(layer) => {
+                let depth = usize::from(layer.depth);
+                if depth >= MAX_LAYER_DEPTH {
+                    return Err("图层深度超过上限");
+                }
+                if depth != active.len() {
+                    return Err("图层开始深度与嵌套栈不一致");
+                }
+                if !layer_bounds_valid(&layer, width, height) {
+                    return Err("图层边界无效或越出视口");
+                }
+                let start = layer.start as usize;
+                let end = layer.end as usize;
+                if start < cursor || start >= end || end > instance_count {
+                    return Err("图层实例区间越界或顺序错误");
+                }
+                if let Some(parent) = active.last() {
+                    if start < parent.start as usize || end > parent.end as usize {
+                        return Err("图层区间未严格嵌套");
+                    }
+                }
+                max_depth = max_depth.max(depth + 1);
+                active.push(layer);
+            }
+            GpuRenderOp::Draw(batch) => {
+                if batch.count == 0 {
+                    continue;
+                }
+                let start = batch.start as usize;
+                let end = start
+                    .checked_add(batch.count as usize)
+                    .ok_or("绘制批次越界")?;
+                if start != cursor || end > instance_count {
+                    return Err("绘制批次未连续覆盖实例流");
+                }
+                cursor = end;
+            }
+            GpuRenderOp::EndLayer(layer) => {
+                let Some(opened) = active.pop() else {
+                    return Err("图层结束指令缺少开始指令");
+                };
+                if opened != layer {
+                    return Err("图层结束指令与栈顶不匹配");
+                }
+                if cursor != layer.end as usize {
+                    return Err("图层结束位置与已绘制实例不一致");
+                }
+            }
+        }
+    }
+    if !active.is_empty() {
+        return Err("图层指令在帧末仍未闭合");
+    }
+    if cursor != instance_count {
+        return Err("绘制指令未覆盖全部实例");
+    }
+    Ok(max_depth)
+}
+
+fn layer_composite_instance(layer: &GpuLayer, width: f32, height: f32) -> Instance {
+    let viewport_w = width.max(1.0);
+    let viewport_h = height.max(1.0);
+    let bounds = layer.bounds;
+    let opacity = if layer.opacity.is_finite() {
+        layer.opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let left = (bounds.x / viewport_w).clamp(0.0, 1.0);
+    let top = (bounds.y / viewport_h).clamp(0.0, 1.0);
+    let right = ((bounds.x + bounds.w) / viewport_w).clamp(0.0, 1.0);
+    let bottom = ((bounds.y + bounds.h) / viewport_h).clamp(0.0, 1.0);
+    let mut instance = Instance::solid(
+        [bounds.x, bounds.y],
+        [bounds.w, bounds.h],
+        [left, top, right, bottom],
+        [1.0, 1.0, 1.0, 1.0],
+    );
+    instance.params[3] = opacity;
+    instance
+}
+
+/// 绑定固定 stride 的实例顶点缓冲。
+///
+/// # Safety
+///
+/// `buffer` 必须由创建本 context 的 device 创建、容量至少覆盖调用方随后
+/// `DrawInstanced` 的实例范围，并按 [`INSTANCE_SIZE`] 紧密排列。
+unsafe fn bind_scene_instance_buffer(context: &Context, buffer: &Buffer) {
+    let buffers = [buffer.as_ptr()];
+    let strides = [INSTANCE_SIZE as u32];
+    let offsets = [0u32];
+    let table = vtbl::<ContextVtbl>(context.as_ptr());
+    (table.iaset_vertex_buffers)(
+        context.as_ptr(),
+        0,
+        1,
+        buffers.as_ptr(),
+        strides.as_ptr(),
+        offsets.as_ptr(),
+    );
+}
+
+/// 上传单个实例到动态缓冲。
+///
+/// # Safety
+///
+/// 同 [`Context::map_discard`] 与 [`Context::unmap`]；`buffer` 必须由当前
+/// device 创建且带有动态写标志。
+unsafe fn upload_single_instance(
+    context: &Context,
+    buffer: &Buffer,
+    instance: &Instance,
+) -> Result<(), Hresult> {
+    let mapped = context.map_discard(buffer)?;
+    std::ptr::copy_nonoverlapping(
+        instance as *const Instance as *const u8,
+        mapped.data as *mut u8,
+        INSTANCE_SIZE,
+    );
+    context.unmap(buffer);
+    Ok(())
+}
+
+/// 按顺序图层指令绘制整段实例流，并在所有路径上恢复根目标与完整管线状态。
+///
+/// # Safety
+///
+/// 同 [`draw_scene`]：GPU 资源、线程与实例缓冲前置条件必须成立；
+/// `layer_targets` 必须来自当前 device，且数量覆盖指令流的最大嵌套深度。
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_layered_scene(
+    context: &Context,
+    pipeline: &Pipeline,
+    atlas: &Atlas,
+    cached: &CachedTarget,
+    layer_targets: &[CachedTarget],
+    count: usize,
+    ops: &[GpuRenderOp],
+    images: &std::collections::HashMap<u64, ImageTexture>,
+    rect: RectI32,
+    w: f32,
+    h: f32,
+) -> Result<DrawPassStats, Hresult> {
+    let required = validate_layer_ops(count, ops, w, h).map_err(|reason| {
+        eprintln!("[y901] 图层指令无效：{reason}");
+        HRESULT_E_FAIL
+    })?;
+    if layer_targets.len() < required {
+        eprintln!(
+            "[y901] 图层目标不足：需要 {required} 个，实际 {} 个",
+            layer_targets.len()
+        );
+        return Err(HRESULT_E_FAIL);
+    }
+
+    let result = (|| -> Result<DrawPassStats, Hresult> {
+        context.set_render_target(Some(&cached.rtv));
+        context.set_viewport(w, h);
+        context.set_pipeline(pipeline);
+        context.set_ps_texture(&atlas.srv, &atlas.sampler);
+        context.set_ps_shader(&pipeline.pixel_shader);
+        context.set_scissor(rect);
+
+        let mut active: Vec<ActiveGpuLayer> = Vec::with_capacity(MAX_LAYER_DEPTH);
+        let mut stats = DrawPassStats::default();
+        for op in ops {
+            match *op {
+                GpuRenderOp::BeginLayer(layer) => {
+                    let depth = usize::from(layer.depth);
+                    let target = layer_targets.get(depth).ok_or(HRESULT_E_FAIL)?;
+                    let parent_scissor = active.last().map_or(rect, |entry| entry.scissor);
+                    let scissor = layer_scissor(&layer, parent_scissor, w, h);
+                    // 先把 t1 从任何可能即将成为 RTV 的图层纹理上解绑，避免反馈环路。
+                    context.clear_ps_image_texture();
+                    context.set_render_target(Some(&target.rtv));
+                    context.set_viewport(w, h);
+                    context.clear(&target.rtv, [0.0, 0.0, 0.0, 0.0]);
+                    context.set_scissor(scissor);
+                    context.set_ps_shader(&pipeline.pixel_shader);
+                    active.push(ActiveGpuLayer { layer, scissor });
+                }
+                GpuRenderOp::Draw(batch) => {
+                    if batch.count == 0 {
+                        continue;
+                    }
+                    let scissor = active.last().map_or(rect, |entry| entry.scissor);
+                    context.set_scissor(scissor);
+                    match batch.image {
+                        Some(id) => {
+                            let Some(srv) = images.get(&id).and_then(|image| image.srv.as_ref())
+                            else {
+                                continue;
+                            };
+                            context.set_ps_shader(&pipeline.image_ps);
+                            context.set_ps_image_texture(srv);
+                            context.draw_instances(batch.count, batch.start);
+                            stats.record_image(batch.count);
+                            context.set_ps_shader(&pipeline.pixel_shader);
+                        }
+                        None => {
+                            context.set_ps_shader(&pipeline.pixel_shader);
+                            context.draw_instances(batch.count, batch.start);
+                            stats.record(batch.count);
+                        }
+                    }
+                }
+                GpuRenderOp::EndLayer(layer) => {
+                    let Some(opened) = active.pop() else {
+                        return Err(HRESULT_E_FAIL);
+                    };
+                    if opened.layer != layer {
+                        return Err(HRESULT_E_FAIL);
+                    }
+                    let depth = usize::from(layer.depth);
+                    let target = layer_targets.get(depth).ok_or(HRESULT_E_FAIL)?;
+                    let parent_rtv = match active.last() {
+                        Some(parent) => {
+                            let parent_depth = usize::from(parent.layer.depth);
+                            &layer_targets.get(parent_depth).ok_or(HRESULT_E_FAIL)?.rtv
+                        }
+                        None => &cached.rtv,
+                    };
+                    let parent_scissor = active.last().map_or(rect, |entry| entry.scissor);
+                    let composite = layer_composite_instance(&layer, w, h);
+
+                    context.set_render_target(Some(parent_rtv));
+                    context.set_viewport(w, h);
+                    upload_single_instance(context, &pipeline.blit_buffer, &composite)?;
+                    bind_scene_instance_buffer(context, &pipeline.blit_buffer);
+                    context.set_scissor(opened.scissor);
+                    context.set_ps_image_texture(&target.srv);
+                    context.set_ps_shader(&pipeline.layer_ps);
+                    context.draw_instances(1, 0);
+                    stats.record(1);
+                    context.set_ps_shader(&pipeline.pixel_shader);
+                    bind_scene_instance_buffer(context, &pipeline.instance_buffer);
+                    context.set_scissor(parent_scissor);
+                }
+            }
+        }
+        if !active.is_empty() {
+            return Err(HRESULT_E_FAIL);
+        }
+        Ok(stats)
+    })();
+
+    // 无论绘制成功还是中途出错，都把状态恢复成根目标上的正常场景管线，
+    // 让后续 blit、脏区提交和诊断重绘不依赖任何图层残留绑定。
+    context.set_render_target(Some(&cached.rtv));
+    context.set_viewport(w, h);
+    context.set_pipeline(pipeline);
+    context.set_ps_texture(&atlas.srv, &atlas.sampler);
+    context.set_ps_shader(&pipeline.pixel_shader);
+    context.clear_ps_image_texture();
+    context.set_scissor(rect);
+    result
 }
 
 /// 把自持 RT 整张 blit 到交换链后备缓冲。
@@ -2594,7 +3411,7 @@ impl GpuTimer {
     /// # Safety
     ///
     /// `device` 必须是本线程、未释放且支持 D3D11 timestamp query 的设备。
-    unsafe fn new(device: &Device) -> Result<Self, String> {
+    unsafe fn new(device: &Device) -> Result<Self, GfxError> {
         Ok(Self {
             disjoint: device.create_query(D3D11_QUERY_TIMESTAMP_DISJOINT)?,
             start: device.create_query(D3D11_QUERY_TIMESTAMP)?,
@@ -2875,6 +3692,8 @@ pub struct Gfx {
     height: u32,
     /// 自持渲染目标（尺寸随窗口，重建/改变尺寸时丢弃重建）。
     cached: Option<CachedTarget>,
+    /// 图层隔离目标池（按嵌套深度索引，与视口等大，重建/改变尺寸时丢弃）。
+    layer_targets: Vec<CachedTarget>,
     /// 本帧需要更新的矩形列表（`None`/空 = 整窗）。
     ///
     /// 为什么是列表而不是包围盒：两块不相邻的脏区若按包围盒清屏，
@@ -2910,6 +3729,39 @@ pub struct Gfx {
     last_submit_probe: SubmitProbe,
 }
 
+#[cfg(test)]
+impl Gfx {
+    /// 仅用于不触碰设备的几何/录制测试。
+    pub(crate) fn uninitialized_for_test(width: u32, height: u32) -> Self {
+        Self {
+            atlas: None,
+            atlas_data: Vec::new(),
+            atlas_size: 0,
+            pipeline: None,
+            rtv: None,
+            swap_chain: None,
+            context: None,
+            device: None,
+            width,
+            height,
+            cached: None,
+            layer_targets: Vec::new(),
+            dirty: None,
+            dirty_preclipped: false,
+            frames: 0,
+            force_full: false,
+            snapshot_requested: false,
+            snapshot: None,
+            images: std::collections::HashMap::new(),
+            next_image: 0,
+            images_pending_restore: false,
+            gpu_timer: None,
+            #[cfg(test)]
+            last_submit_probe: SubmitProbe::default(),
+        }
+    }
+}
+
 impl Gfx {
     /// 创建 D3D11 设备、交换链与管线，并绑定到给定窗口。
     ///
@@ -2931,6 +3783,7 @@ impl Gfx {
             width,
             height,
             cached: None,
+            layer_targets: Vec::new(),
             dirty: None,
             dirty_preclipped: false,
             frames: 0,
@@ -2999,6 +3852,7 @@ impl Gfx {
         self.atlas = None;
         self.pipeline = None;
         self.cached = None;
+        self.layer_targets.clear();
         self.rtv = None;
         self.swap_chain = None;
         self.context = None;
@@ -3009,9 +3863,8 @@ impl Gfx {
         // 新设备/新自持 RT 的内容全部未初始化；下一帧不得只刷新旧脏区。
         self.force_full = true;
 
-        let (device, context, swap_chain) =
-            create_device_and_swap_chain(hwnd, width, height).map_err(GfxError::message)?;
-        let pipeline = create_pipeline(&device).map_err(GfxError::message)?;
+        let (device, context, swap_chain) = create_device_and_swap_chain(hwnd, width, height)?;
+        let pipeline = create_pipeline(&device)?;
         // 查询创建失败**不阻断重建**：默认渲染不受影响，只是统计里
         // `gpu_execute` 会以“查询不可用”交付，绝不写 0。
         let gpu_timer = match GpuTimer::new(&device) {
@@ -3022,12 +3875,30 @@ impl Gfx {
             }
         };
         let texture = swap_chain.back_buffer(0)?;
-        let rtv = device
-            .create_render_target(&texture)
-            .map_err(GfxError::message)?;
+        let rtv = device.create_render_target(&texture)?;
         // 图集也属于新设备。必须在发布任何字段之前构造成功，否则
         // `device: Some / atlas: None` 会被 `is_ready()` 之外的历史代码误判为已初始化。
         let atlas = Self::build_atlas_for(&device, &self.atlas_data, self.atlas_size)?;
+
+        // 图片恢复也在发布点之前完成：可构造的句柄先暂存，设备丢失直接返回，
+        // 不发布任何新核心资源；普通单张失败只保留 pending 供后续帧重试。
+        let mut restored_images = Vec::with_capacity(images);
+        let images_pending_restore = if images > 0 {
+            match Self::stage_pending_image_restores(
+                &device,
+                &context,
+                &self.images,
+                &mut restored_images,
+            ) {
+                Ok(pending) => pending,
+                Err(err) => {
+                    self.images_pending_restore = true;
+                    return Err(err);
+                }
+            }
+        } else {
+            false
+        };
 
         // 所有核心资源都已构造成功，以下才是唯一的发布点。
         self.pipeline = Some(pipeline);
@@ -3040,10 +3911,17 @@ impl Gfx {
         self.height = height;
         self.atlas = atlas;
         self.cached = None;
+        self.layer_targets.clear();
         self.force_full = true;
 
+        for (id, texture, srv) in restored_images {
+            let image = self.images.get_mut(&id).expect("id 来自同一张表");
+            image.texture = Some(texture);
+            image.srv = Some(srv);
+        }
+        self.images_pending_restore = images_pending_restore;
+
         if images > 0 {
-            self.restore_pending_images();
             let restored = self
                 .images
                 .values()
@@ -3102,13 +3980,9 @@ impl Gfx {
         };
         let subresource = rgba_atlas_subresource(data, size);
 
-        let texture = device
-            .create_texture_2d(&desc, &subresource)
-            .map_err(GfxError::message)?;
-        let srv = device
-            .create_shader_resource_view(&texture)
-            .map_err(GfxError::message)?;
-        let sampler = device.create_sampler_state().map_err(GfxError::message)?;
+        let texture = device.create_texture_2d(&desc, &subresource)?;
+        let srv = device.create_shader_resource_view(&texture)?;
+        let sampler = device.create_sampler_state()?;
         Ok(Some(Atlas {
             texture,
             srv,
@@ -3270,6 +4144,7 @@ impl Gfx {
         context.set_render_target(None);
         self.rtv = None;
         self.cached = None;
+        self.layer_targets.clear();
         self.force_full = true;
 
         // 只有交换链与 RTV 都重建成功后才提交 width/height。失败时保留旧尺寸，
@@ -3277,9 +4152,7 @@ impl Gfx {
         let rebuilt_rtv = (|| -> Result<RenderTarget, GfxError> {
             swap_chain.resize_buffers(width, height)?;
             let texture = swap_chain.back_buffer(0)?;
-            device
-                .create_render_target(&texture)
-                .map_err(GfxError::message)
+            device.create_render_target(&texture)
         })();
         let rtv = match rebuilt_rtv {
             Ok(rtv) => rtv,
@@ -3297,6 +4170,7 @@ impl Gfx {
         self.height = height;
         // 尺寸变了：自持 RT 必须重建（旧尺寸 blit 会错位/越界）。
         self.cached = None;
+        self.layer_targets.clear();
         // 新 RT 是**未初始化**的。下一帧必须整帧清屏，
         // 否则没被脏区覆盖的区域保持 alpha=0 → blit 出纯黑。
         self.force_full = true;
@@ -3388,48 +4262,90 @@ impl Gfx {
         })
     }
 
-    /// 用 CPU 阴影恢复所有缺少 GPU 句柄的图片纹理。
+    /// 用当前设备的 CPU 阴影恢复所有缺少 GPU 句柄的图片纹理。
     ///
-    /// 设备重建后会调用；单张失败不会删掉条目，而是留下
-    /// `images_pending_restore`，后续渲染帧继续重试。
+    /// 设备重建的成功路径不走本函数：重建会在发布核心资源前调用
+    /// [`Self::stage_pending_image_restores`] 暂存新句柄。本函数用于后续渲染帧重试；
+    /// 普通单张失败继续保留 `images_pending_restore`，设备丢失则直接返回错误。
     ///
     /// # Safety
     ///
     /// 必须在新设备已完整创建、且调用线程拥有该 immediate context 时调用。
-    unsafe fn restore_pending_images(&mut self) {
-        self.images_pending_restore = false;
-        let (Some(device), Some(context)) = (self.device.as_ref(), self.context.as_ref()) else {
+    unsafe fn restore_pending_images(&mut self) -> Result<(), GfxError> {
+        if self.device.is_none() || self.context.is_none() {
             self.images_pending_restore = self.images.values().any(|image| image.srv.is_none());
-            return;
-        };
+            return Ok(());
+        }
 
-        let ids: Vec<u64> = self.images.keys().copied().collect();
-        for id in ids {
-            if self.images.get(&id).is_none_or(|image| image.srv.is_some()) {
-                continue;
-            }
-            let created = {
-                let image = &self.images[&id];
-                Self::create_image_texture_on(
-                    device,
-                    context,
-                    image.width,
-                    image.height,
-                    &image.rgba,
-                )
-            };
-            match created {
-                Ok((texture, srv)) => {
+        let mut restored = Vec::new();
+        let outcome = {
+            let device = self
+                .device
+                .as_ref()
+                .ok_or_else(|| GfxError::rebuild_required("gfx is not initialized"))?;
+            let context = self
+                .context
+                .as_ref()
+                .ok_or_else(|| GfxError::rebuild_required("immediate context is missing"))?;
+            Self::stage_pending_image_restores(device, context, &self.images, &mut restored)
+        };
+        match outcome {
+            Ok(pending) => {
+                for (id, texture, srv) in restored {
                     let image = self.images.get_mut(&id).expect("id 来自同一张表");
                     image.texture = Some(texture);
                     image.srv = Some(srv);
                 }
+                self.images_pending_restore = pending;
+                Ok(())
+            }
+            Err(err) => {
+                self.images_pending_restore = true;
+                Err(err)
+            }
+        }
+    }
+
+    /// 在新设备/上下文中构造缺失的图片纹理，但先暂存句柄，不修改 GPU 句柄表。
+    ///
+    /// 返回值：`true` 表示至少一张图片遇到非设备丢失的可重试失败，调用方应保留
+    /// `images_pending_restore` 让后续帧重试；设备丢失直接返回 `Err`。
+    ///
+    /// # Safety
+    ///
+    /// 必须使用调用线程拥有的新设备与 immediate context；`images` 中缺少句柄的
+    /// 条目必须仍保留与尺寸一致的完整 CPU RGBA 阴影。
+    unsafe fn stage_pending_image_restores(
+        device: &Device,
+        context: &Context,
+        images: &std::collections::HashMap<u64, ImageTexture>,
+        restored: &mut Vec<(u64, Texture, ShaderResourceView)>,
+    ) -> Result<bool, GfxError> {
+        let mut pending = false;
+        let ids: Vec<u64> = images.keys().copied().collect();
+        for id in ids {
+            let Some(image) = images.get(&id) else {
+                continue;
+            };
+            if image.srv.is_some() {
+                continue;
+            }
+            match Self::create_image_texture_on(
+                device,
+                context,
+                image.width,
+                image.height,
+                &image.rgba,
+            ) {
+                Ok((texture, srv)) => restored.push((id, texture, srv)),
+                Err(err) if err.is_device_lost() => return Err(err),
                 Err(err) => {
-                    self.images_pending_restore = true;
+                    pending = true;
                     eprintln!("[y901] 图片纹理 {id} 恢复失败（后续帧重试）: {err}");
                 }
             }
         }
+        Ok(pending)
     }
 
     /// 创建一张图片纹理（`R8G8B8A8_UNORM`）并返回它与 SRV。
@@ -3457,6 +4373,7 @@ impl Gfx {
             return Err("immediate context is not initialized".to_string());
         };
         Self::create_image_texture_on(device, context, width, height, rgba)
+            .map_err(|error| error.to_string())
     }
 
     unsafe fn create_image_texture_on(
@@ -3465,13 +4382,13 @@ impl Gfx {
         width: u32,
         height: u32,
         rgba: &[u8],
-    ) -> Result<(Texture, ShaderResourceView), String> {
+    ) -> Result<(Texture, ShaderResourceView), GfxError> {
         let need = (width as usize)
             .checked_mul(height as usize)
             .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or_else(|| "invalid texture size".to_string())?;
+            .ok_or_else(|| GfxError::message("invalid texture size"))?;
         if width == 0 || height == 0 || rgba.len() < need {
-            return Err("invalid texture size or data".to_string());
+            return Err(GfxError::message("invalid texture size or data"));
         }
 
         // **生成完整 mip 链**（2×2 盒式缩小，直到 1×1）。
@@ -3523,6 +4440,57 @@ impl Gfx {
         Ok((texture, srv))
     }
 
+    /// 确保离屏图层目标池至少有 `required` 个与视口等大的纹理。
+    ///
+    /// 目标池按嵌套深度索引；设备重建或交换链改尺寸时会被整体清空，
+    /// 因此这里只追加缺失项，且任一新目标构造失败时不发布半成品。
+    ///
+    /// # Safety
+    ///
+    /// 必须在拥有当前 D3D11 设备的线程上调用，且 `required` 不超过
+    /// [`MAX_LAYER_DEPTH`]。
+    unsafe fn ensure_layer_targets(&mut self, required: usize) -> Result<(), GfxError> {
+        let required = required.min(MAX_LAYER_DEPTH);
+        if required == 0 || self.layer_targets.len() >= required {
+            return Ok(());
+        }
+        let device = self
+            .device
+            .as_ref()
+            .ok_or_else(|| GfxError::rebuild_required("gfx is not initialized"))?;
+        let width = self.width.max(1);
+        let height = self.height.max(1);
+        let desc = Texture2DDesc {
+            width,
+            height,
+            mip_levels: 1,
+            array_size: 1,
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            sample_desc: SampleDesc {
+                count: 1,
+                quality: 0,
+            },
+            usage: D3D11_USAGE_DEFAULT,
+            bind_flags: D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+            cpu_access_flags: 0,
+            misc_flags: 0,
+        };
+        let missing = required - self.layer_targets.len();
+        let mut created = Vec::with_capacity(missing);
+        for _ in 0..missing {
+            let texture = device.create_texture_2d_empty(&desc)?;
+            let rtv = device.create_render_target(&texture)?;
+            let srv = device.create_shader_resource_view(&texture)?;
+            created.push(CachedTarget {
+                _texture: texture,
+                rtv,
+                srv,
+            });
+        }
+        self.layer_targets.append(&mut created);
+        Ok(())
+    }
+
     /// 实例数超过当前容量时**扩容实例缓冲**（RENDER-BUG-01 / issue #7）。
     ///
     /// 为什么扩容而不是分批提交：`Batch::start` 是**全局实例下标**，
@@ -3536,7 +4504,7 @@ impl Gfx {
     /// # Safety
     ///
     /// 同 [`Gfx::render_batched`]：必须在拥有本 D3D 设备的线程上调用。
-    unsafe fn ensure_instance_capacity(&mut self, needed: usize) -> bool {
+    unsafe fn ensure_instance_capacity(&mut self, needed: usize) -> Result<(), GfxError> {
         // 容量与缓冲**同一个所有者**（`Pipeline`），所以这里读到的就是真实容量。
         let old_cap = self
             .pipeline
@@ -3544,26 +4512,20 @@ impl Gfx {
             .map(|p| p.instance_capacity)
             .unwrap_or(0);
         if needed <= old_cap {
-            return true;
+            return Ok(());
         }
         let new_cap = capacity_for(needed);
         let Some(device) = self.device.as_ref() else {
-            return false;
+            return Err(GfxError::rebuild_required("gfx is not initialized"));
         };
-        let buffer = match device.create_buffer(&BufferDesc {
+        let buffer = device.create_buffer(&BufferDesc {
             byte_width: (new_cap * INSTANCE_SIZE) as u32,
             usage: D3D11_USAGE_DYNAMIC,
             bind_flags: D3D11_BIND_VERTEX_BUFFER,
             cpu_access_flags: D3D11_CPU_ACCESS_WRITE,
             misc_flags: 0,
             structure_byte_stride: 0,
-        }) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("[y901] 实例缓冲扩容失败（{e}）；本帧仍按旧容量截断");
-                return false;
-            }
-        };
+        })?;
         match self.pipeline.as_mut() {
             Some(p) => {
                 p.instance_buffer = buffer;
@@ -3571,9 +4533,11 @@ impl Gfx {
                 eprintln!(
                     "[y901] 实例缓冲扩容：{old_cap} → {new_cap} 个实例（本次需要 {needed} 个）"
                 );
-                true
+                Ok(())
             }
-            None => false,
+            None => Err(GfxError::rebuild_required(
+                "pipeline is not initialized for instance capacity growth",
+            )),
         }
     }
 
@@ -3607,18 +4571,39 @@ impl Gfx {
         self.render_batched_timed(instances, batches, sync_interval, None)
     }
 
-    /// 带分阶段计时的提交实现（crate 内部；`acc == None` 时零计时开销）。
+    /// 兼容旧调用点的非图层提交：等价于传入空图层指令流。
     pub(crate) unsafe fn render_batched_timed(
         &mut self,
         instances: &[Instance],
         batches: &[Batch],
         sync_interval: u32,
+        acc: Option<&mut crate::backend::BackendAcc>,
+    ) -> Hresult {
+        self.render_batched_layered_timed(instances, batches, &[], sync_interval, acc)
+    }
+
+    /// 带图层指令流与分阶段计时的提交实现（`acc == None` 时零计时开销）。
+    ///
+    /// # Safety
+    ///
+    /// 同 [`Gfx::render_batched`]；`ops` 必须来自合法录制的严格嵌套指令流，
+    /// 且其 `Draw` 批次覆盖 `instances` 的全部下标一次。
+    pub(crate) unsafe fn render_batched_layered_timed(
+        &mut self,
+        instances: &[Instance],
+        batches: &[Batch],
+        ops: &[GpuRenderOp],
+        sync_interval: u32,
         mut acc: Option<&mut crate::backend::BackendAcc>,
     ) -> Hresult {
         // 设备重建时图片恢复可能因瞬态 OOM 失败；在提交前重试，避免一张图
-        // 永久缺失。成功路径只有一次布尔判断，不在热路径分配。
+        // 永久缺失。设备丢失必须像其他 Map/Create 失败一样向上传播，不能只打日志。
         if self.images_pending_restore && !self.is_empty() {
-            self.restore_pending_images();
+            if let Err(err) = self.restore_pending_images() {
+                eprintln!("[y901] 图片纹理恢复失败：{err}");
+                self.force_full = true;
+                return err.hresult_or(HRESULT_E_FAIL);
+            }
         }
         // 统计关闭时 `acc == None`：下面所有 `Option` 操作都不成立，
         // **一次 `Instant::now()` 都不会调用**。
@@ -3655,13 +4640,34 @@ impl Gfx {
         if let Err(err) = self.ensure_cached() {
             eprintln!("[y901] cached RT 创建失败: {err}");
             self.force_full = true;
+            return err.hresult_or(HRESULT_E_FAIL);
+        }
+        let required_layers = ops
+            .iter()
+            .filter_map(|op| match op {
+                GpuRenderOp::BeginLayer(layer) => Some(usize::from(layer.depth).saturating_add(1)),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        if required_layers > MAX_LAYER_DEPTH {
+            eprintln!("[y901] 图层指令无效：深度超过上限 {MAX_LAYER_DEPTH}");
+            self.force_full = true;
             return HRESULT_E_FAIL;
+        }
+        if let Err(err) = self.ensure_layer_targets(required_layers) {
+            eprintln!("[y901] 图层目标创建失败: {err}");
+            self.force_full = true;
+            return err.hresult_or(HRESULT_E_FAIL);
         }
         // **先保证容量够**：不够就扩容（issue #7）；扩容失败时本帧拒绝提交，
         // 保留脏区等待下一帧重试，绝不静默截断实例。
-        let capacity_ok = self.ensure_instance_capacity(instances.len());
-        // 扩容刚失败时 `capacity_ok=false`，此时容量仍是旧值 —— 这里读的就是
-        // **真实缓冲容量**，`count` 由它夹紧，绝不会超出映射区。
+        if let Err(err) = self.ensure_instance_capacity(instances.len()) {
+            eprintln!("[y901] 实例缓冲扩容失败（{err}），本帧拒绝提交（将保留脏区重试）");
+            self.force_full = true;
+            return err.hresult_or(HRESULT_E_FAIL);
+        }
+        // 这里的容量始终是**真实缓冲容量**，`count` 由它夹紧，绝不会超出映射区。
         let capacity = self
             .pipeline
             .as_ref()
@@ -3683,6 +4689,7 @@ impl Gfx {
             self.force_full = true;
             return HRESULT_E_FAIL;
         };
+        let layer_targets = self.layer_targets.as_slice();
 
         let (w, h) = (self.width as f32, self.height as f32);
         // padding.x 用作 ClearType gamma 指数（可用 Y901_GAMMA 覆盖，便于 A/B）
@@ -3700,10 +4707,9 @@ impl Gfx {
         // 现在先尝试**扩容**（issue #7）；扩容失败则本帧显式失败并保留脏区。
         if instances.len() > count {
             eprintln!(
-                "[y901] 实例数 {} 超过缓冲容量 {}（扩容{}），本帧拒绝提交（将保留脏区重试）。",
+                "[y901] 实例数 {} 超过缓冲容量 {}，本帧拒绝提交（将保留脏区重试）。",
                 instances.len(),
-                capacity,
-                if capacity_ok { "成功" } else { "失败" }
+                capacity
             );
             self.force_full = true;
             return HRESULT_E_FAIL;
@@ -3777,8 +4783,10 @@ impl Gfx {
                 pipeline,
                 atlas,
                 cached,
+                layer_targets,
                 count,
                 batches,
+                ops,
                 &self.images,
                 w,
                 h,
@@ -3810,8 +4818,10 @@ impl Gfx {
                     pipeline,
                     atlas,
                     cached,
+                    layer_targets,
                     count,
                     batches,
+                    ops,
                     &self.images,
                     full,
                     w,
@@ -3845,8 +4855,10 @@ impl Gfx {
                         pipeline,
                         atlas,
                         cached,
+                        layer_targets,
                         count,
                         batches,
+                        ops,
                         &self.images,
                         rect,
                         w,
@@ -3904,8 +4916,10 @@ impl Gfx {
                     pipeline,
                     atlas,
                     cached,
+                    layer_targets,
                     count,
                     batches,
+                    ops,
                     &self.images,
                     w,
                     h,
@@ -3930,8 +4944,10 @@ impl Gfx {
                 pipeline,
                 atlas,
                 cached,
+                layer_targets,
                 count,
                 batches,
+                ops,
                 &self.images,
                 w,
                 h,
@@ -3963,8 +4979,10 @@ impl Gfx {
                 pipeline,
                 atlas,
                 cached,
+                layer_targets,
                 count,
                 batches,
+                ops,
                 &self.images,
                 small,
                 w,
@@ -3989,8 +5007,10 @@ impl Gfx {
                 pipeline,
                 atlas,
                 cached,
+                layer_targets,
                 count,
                 batches,
+                ops,
                 &self.images,
                 w,
                 h,
@@ -4017,8 +5037,10 @@ impl Gfx {
                 pipeline,
                 atlas,
                 cached,
+                layer_targets,
                 count,
                 batches,
+                ops,
                 &self.images,
                 w,
                 h,
@@ -4328,13 +5350,13 @@ impl Gfx {
     ///
     /// 只在**拥有该 HWND 的线程**上、且 `Gfx` 已完成初始化后调用：
     /// 内部直接解引用 vtable 与裸指针（交换链/设备/上下文），外部无法伪造这些前置条件。
-    unsafe fn ensure_cached(&mut self) -> Result<(), String> {
+    unsafe fn ensure_cached(&mut self) -> Result<(), GfxError> {
         if self.cached.is_some() {
             return Ok(());
         }
         let (Some(device), Some(swap_chain)) = (self.device.as_ref(), self.swap_chain.as_ref())
         else {
-            return Err("gfx is not initialized".to_string());
+            return Err(GfxError::rebuild_required("gfx is not initialized"));
         };
         let (w, h) = (self.width.max(1), self.height.max(1));
         // 格式必须与交换链一致（B8G8R8A8），否则 blit 会出现通道错位。
@@ -4480,7 +5502,7 @@ unsafe fn create_device_and_swap_chain(
     hwnd: HWND,
     width: u32,
     height: u32,
-) -> Result<(Device, Context, SwapChain), String> {
+) -> Result<(Device, Context, SwapChain), GfxError> {
     let desc = SwapChainDesc {
         buffer_desc: ModeDesc {
             width,
@@ -4548,13 +5570,15 @@ unsafe fn create_device_and_swap_chain(
             ) {
                 return Ok((device, context, swap_chain));
             }
-            return Err("D3D11CreateDeviceAndSwapChain returned null objects".to_string());
+            return Err(GfxError::message(
+                "D3D11CreateDeviceAndSwapChain returned null objects",
+            ));
         }
 
         if driver_type == D3D_DRIVER_TYPE_WARP {
-            return Err(format!(
-                "D3D11CreateDeviceAndSwapChain failed: 0x{:08X}",
-                hr as u32
+            return Err(GfxError::hresult(
+                "D3D11CreateDeviceAndSwapChain failed",
+                hr,
             ));
         }
     }
@@ -4564,7 +5588,9 @@ unsafe fn create_device_and_swap_chain(
     // 保留一个**可报错的**出口，而不是 `unreachable!()`：一旦上面的循环被改动，
     // 这里会返回一个可诊断的 Err，而不是直接 panic 掉整个进程。
     debug_assert!(false, "device creation loop should have returned");
-    Err("D3D11 device creation loop exited without a result".to_string())
+    Err(GfxError::message(
+        "D3D11 device creation loop exited without a result",
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -4812,10 +5838,10 @@ mod dirty_submit_mode_tests {
 #[cfg(test)]
 mod render_failure_tests {
     use super::{
-        checked_map_result, checked_resize_result, fail_frame, Buffer, Context, ContextVtbl,
-        Device, DeviceVtbl, Gfx, GfxError, Hresult, MappedSubresource, SubmitProbe,
-        SubresourceData, SwapChain, SwapChainVtbl, Texture2DDesc, DXGI_ERROR_DEVICE_REMOVED,
-        HRESULT_E_FAIL,
+        checked_map_result, checked_resize_result, fail_frame, Buffer, BufferDesc, Context,
+        ContextVtbl, Device, DeviceVtbl, Gfx, GfxError, Hresult, ImageTexture, MappedSubresource,
+        SubmitProbe, SubresourceData, SwapChain, SwapChainVtbl, Texture2DDesc,
+        DXGI_ERROR_DEVICE_REMOVED, HRESULT_E_FAIL,
     };
     use std::ffi::c_void;
     use std::ptr;
@@ -4833,6 +5859,7 @@ mod render_failure_tests {
             width: 320,
             height: 200,
             cached: None,
+            layer_targets: Vec::new(),
             dirty: Some(vec![super::RectI32 {
                 left: 0,
                 top: 0,
@@ -4851,6 +5878,25 @@ mod render_failure_tests {
             #[cfg(test)]
             last_submit_probe: SubmitProbe::default(),
         }
+    }
+
+    fn gfx_with_pending_image(device: Device, context: Context) -> Gfx {
+        let mut gfx = uninitialized_gfx();
+        gfx.device = Some(device);
+        gfx.context = Some(context);
+        gfx.images.insert(
+            7,
+            ImageTexture {
+                texture: None,
+                srv: None,
+                width: 2,
+                height: 2,
+                refs: 1,
+                rgba: vec![0x80; 2 * 2 * 4],
+            },
+        );
+        gfx.images_pending_restore = true;
+        gfx
     }
 
     #[test]
@@ -5036,7 +6082,196 @@ mod render_failure_tests {
             error.to_string().contains("CreateTexture2D"),
             "错误必须来自真实 CreateTexture2D 路径：{error}"
         );
+        assert!(
+            error.is_device_lost(),
+            "图集资源创建阶段也必须保留设备丢失 HRESULT：{error}"
+        );
         assert!(gfx.atlas.is_none(), "失败时不得发布半成品图集");
+    }
+
+    #[test]
+    fn image_restore_keeps_non_lost_failure_pending() {
+        unsafe extern "system" fn create_texture_failed(
+            _: *mut c_void,
+            _: *const Texture2DDesc,
+            _: *const SubresourceData,
+            out: *mut *mut c_void,
+        ) -> Hresult {
+            if !out.is_null() {
+                *out = ptr::null_mut();
+            }
+            HRESULT_E_FAIL
+        }
+
+        let (mut device_object, _device_vtable) = mock_vtable::<DeviceVtbl>(&[(
+            std::mem::offset_of!(DeviceVtbl, create_texture_2d),
+            create_texture_failed as usize,
+        )]);
+        let (mut context_object, _context_vtable) = mock_unknown_object();
+        let device = unsafe { Device::from_raw(&mut device_object as *mut MockCom as *mut c_void) }
+            .expect("mock device");
+        let context =
+            unsafe { Context::from_raw(&mut context_object as *mut MockCom as *mut c_void) }
+                .expect("mock context");
+        let mut gfx = gfx_with_pending_image(device, context);
+
+        let restored = unsafe { gfx.restore_pending_images() };
+        assert!(restored.is_ok(), "普通失败必须留给后续帧重试：{restored:?}");
+        assert!(gfx.images_pending_restore, "普通失败必须保持 pending");
+        let image = gfx.images.get(&7).expect("图片条目必须保留");
+        assert!(
+            image.texture.is_none() && image.srv.is_none(),
+            "普通失败不得发布半成品句柄"
+        );
+    }
+
+    #[test]
+    fn image_restore_propagates_device_lost_without_publishing_handles() {
+        unsafe extern "system" fn create_texture_device_removed(
+            _: *mut c_void,
+            _: *const Texture2DDesc,
+            _: *const SubresourceData,
+            out: *mut *mut c_void,
+        ) -> Hresult {
+            if !out.is_null() {
+                *out = ptr::null_mut();
+            }
+            DXGI_ERROR_DEVICE_REMOVED as i32
+        }
+
+        let (mut device_object, _device_vtable) = mock_vtable::<DeviceVtbl>(&[(
+            std::mem::offset_of!(DeviceVtbl, create_texture_2d),
+            create_texture_device_removed as usize,
+        )]);
+        let (mut context_object, _context_vtable) = mock_unknown_object();
+        let device = unsafe { Device::from_raw(&mut device_object as *mut MockCom as *mut c_void) }
+            .expect("mock device");
+        let context =
+            unsafe { Context::from_raw(&mut context_object as *mut MockCom as *mut c_void) }
+                .expect("mock context");
+        let mut gfx = gfx_with_pending_image(device, context);
+
+        let error =
+            unsafe { gfx.restore_pending_images() }.expect_err("恢复期间设备丢失必须向上返回错误");
+        assert!(error.is_device_lost(), "必须保留设备丢失 HRESULT：{error}");
+        assert!(
+            gfx.images_pending_restore,
+            "设备丢失后必须保留 pending，等待整套重建"
+        );
+        let image = gfx.images.get(&7).expect("图片条目必须保留");
+        assert!(
+            image.texture.is_none() && image.srv.is_none(),
+            "设备丢失时不得发布新设备的半成品句柄"
+        );
+    }
+
+    #[test]
+    fn cached_target_creation_preserves_device_lost() {
+        unsafe extern "system" fn create_texture_device_removed(
+            _: *mut c_void,
+            _: *const Texture2DDesc,
+            _: *const SubresourceData,
+            out: *mut *mut c_void,
+        ) -> Hresult {
+            if !out.is_null() {
+                *out = ptr::null_mut();
+            }
+            DXGI_ERROR_DEVICE_REMOVED as i32
+        }
+
+        let (mut device_object, _device_vtable) = mock_vtable::<DeviceVtbl>(&[(
+            std::mem::offset_of!(DeviceVtbl, create_texture_2d),
+            create_texture_device_removed as usize,
+        )]);
+        let (mut swap_chain_object, _swap_chain_vtable) = mock_vtable::<SwapChainVtbl>(&[]);
+        let mut gfx = uninitialized_gfx();
+        gfx.device = Some(
+            unsafe { Device::from_raw(&mut device_object as *mut MockCom as *mut c_void) }
+                .expect("mock device"),
+        );
+        gfx.swap_chain = Some(
+            unsafe { SwapChain::from_raw(&mut swap_chain_object as *mut MockCom as *mut c_void) }
+                .expect("mock swapchain"),
+        );
+
+        let error = unsafe { gfx.ensure_cached() }.expect_err("cached RT 创建失败必须上报");
+        assert!(error.is_device_lost(), "不得吞掉设备丢失 HRESULT：{error}");
+        assert!(gfx.cached.is_none(), "失败时不得发布半成品 cached RT");
+    }
+
+    #[test]
+    fn layer_target_creation_preserves_device_lost() {
+        unsafe extern "system" fn create_texture_device_removed(
+            _: *mut c_void,
+            _: *const Texture2DDesc,
+            _: *const SubresourceData,
+            out: *mut *mut c_void,
+        ) -> Hresult {
+            if !out.is_null() {
+                *out = ptr::null_mut();
+            }
+            DXGI_ERROR_DEVICE_REMOVED as i32
+        }
+
+        let (mut device_object, _device_vtable) = mock_vtable::<DeviceVtbl>(&[(
+            std::mem::offset_of!(DeviceVtbl, create_texture_2d),
+            create_texture_device_removed as usize,
+        )]);
+        let mut gfx = uninitialized_gfx();
+        gfx.device = Some(
+            unsafe { Device::from_raw(&mut device_object as *mut MockCom as *mut c_void) }
+                .expect("mock device"),
+        );
+
+        let error = unsafe { gfx.ensure_layer_targets(2) }.expect_err("图层目标创建失败必须上报");
+        assert!(error.is_device_lost(), "不得吞掉设备丢失 HRESULT：{error}");
+        assert!(
+            gfx.layer_targets.is_empty(),
+            "失败时不得发布半成品图层目标池"
+        );
+    }
+
+    #[test]
+    fn instance_capacity_growth_preserves_device_lost() {
+        unsafe extern "system" fn create_buffer_device_removed(
+            _: *mut c_void,
+            _: *const BufferDesc,
+            _: *const SubresourceData,
+            out: *mut *mut c_void,
+        ) -> Hresult {
+            if !out.is_null() {
+                *out = ptr::null_mut();
+            }
+            DXGI_ERROR_DEVICE_REMOVED as i32
+        }
+
+        let (mut device_object, _device_vtable) = mock_vtable::<DeviceVtbl>(&[(
+            std::mem::offset_of!(DeviceVtbl, create_buffer),
+            create_buffer_device_removed as usize,
+        )]);
+        let mut gfx = uninitialized_gfx();
+        gfx.device = Some(
+            unsafe { Device::from_raw(&mut device_object as *mut MockCom as *mut c_void) }
+                .expect("mock device"),
+        );
+
+        let error =
+            unsafe { gfx.ensure_instance_capacity(1) }.expect_err("实例缓冲扩容失败必须上报");
+        assert!(error.is_device_lost(), "不得吞掉设备丢失 HRESULT：{error}");
+        assert!(gfx.pipeline.is_none(), "失败时不得发布半成品管线状态");
+    }
+
+    #[test]
+    fn render_error_fallback_only_applies_to_non_hresult_failures() {
+        let lost = GfxError::hresult("CreateTexture2D failed", DXGI_ERROR_DEVICE_REMOVED as i32);
+        assert_eq!(
+            lost.hresult_or(HRESULT_E_FAIL),
+            DXGI_ERROR_DEVICE_REMOVED as i32
+        );
+        assert_eq!(
+            GfxError::message("incomplete state").hresult_or(HRESULT_E_FAIL),
+            HRESULT_E_FAIL
+        );
     }
 
     #[test]
@@ -5132,6 +6367,7 @@ mod device_object_lifetime_tests {
             "self.atlas = None",
             "self.pipeline = None",
             "self.cached = None",
+            "self.layer_targets.clear()",
             "self.rtv = None",
             "self.swap_chain = None",
             "self.context = None",
@@ -5167,9 +6403,23 @@ mod device_object_lifetime_tests {
             atlas_created < first_publish,
             "所有核心资源（含图集）必须在第一次发布前构造完成"
         );
+        let restore = body
+            .find("Self::stage_pending_image_restores")
+            .expect("rebuild 必须在新设备上暂存恢复图片纹理");
         assert!(
-            body.contains("self.restore_pending_images()"),
-            "rebuild 必须在创建新设备后按 CPU 阴影恢复图片纹理"
+            restore < first_publish,
+            "图片纹理恢复必须在核心资源发布前完成，设备丢失时才能不发布半套状态"
+        );
+        assert!(
+            body.contains("self.images_pending_restore = images_pending_restore"),
+            "rebuild 必须把图片恢复的 pending 结果发布回 Gfx"
+        );
+        let attach = body
+            .find("image.texture = Some(texture)")
+            .expect("rebuild 必须把暂存句柄装回图片表");
+        assert!(
+            first_publish < attach,
+            "图片 GPU 句柄只能在核心资源发布后装回"
         );
         assert!(
             body.contains("self.gpu_timer = None"),
@@ -5178,6 +6428,331 @@ mod device_object_lifetime_tests {
         assert!(
             body.contains("GpuTimer::new(&device)"),
             "rebuild 必须在新设备上重建 timestamp 查询对象"
+        );
+    }
+}
+
+#[cfg(test)]
+mod gpu_layer_tests {
+    use super::{
+        layer_composite_instance, layer_scissor, validate_layer_ops, GpuLayer, GpuRenderOp,
+        RectI32, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, DXGI_FORMAT_B8G8R8A8_UNORM,
+        MAX_LAYER_DEPTH, SHADER_SOURCE,
+    };
+    use y901_render::GpuBatch;
+    use y901_ui::Rect;
+
+    fn outer_layer() -> GpuLayer {
+        GpuLayer {
+            start: 0,
+            end: 2,
+            bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
+            opacity: 0.5,
+            depth: 0,
+        }
+    }
+
+    fn inner_layer() -> GpuLayer {
+        GpuLayer {
+            start: 1,
+            end: 2,
+            bounds: Rect::new(10.0, 10.0, 50.0, 50.0),
+            opacity: 0.25,
+            depth: 1,
+        }
+    }
+
+    fn valid_nested_ops() -> Vec<GpuRenderOp> {
+        let outer = outer_layer();
+        let inner = inner_layer();
+        vec![
+            GpuRenderOp::BeginLayer(outer),
+            GpuRenderOp::Draw(GpuBatch {
+                start: 0,
+                count: 1,
+                image: None,
+            }),
+            GpuRenderOp::BeginLayer(inner),
+            GpuRenderOp::Draw(GpuBatch {
+                start: 1,
+                count: 1,
+                image: Some(7),
+            }),
+            GpuRenderOp::EndLayer(inner),
+            GpuRenderOp::EndLayer(outer),
+        ]
+    }
+
+    #[test]
+    fn layer_composite_quad_keeps_top_left_uv_and_applies_opacity_once() {
+        let layer = GpuLayer {
+            start: 0,
+            end: 1,
+            bounds: Rect::new(10.0, 20.0, 100.0, 50.0),
+            opacity: 0.25,
+            depth: 0,
+        };
+        let instance = layer_composite_instance(&layer, 320.0, 200.0);
+        assert_eq!(instance.pos, [10.0, 20.0]);
+        assert_eq!(instance.size, [100.0, 50.0]);
+        assert_eq!(
+            instance.uv_rect,
+            [10.0 / 320.0, 20.0 / 200.0, 110.0 / 320.0, 70.0 / 200.0,],
+            "D3D11 不用翻转 V，左上角直接采样离屏纹理左上角"
+        );
+        assert_eq!(instance.color, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(
+            instance.params[3], 0.25,
+            "组透明度只能在 ps_layer 合成时乘一次"
+        );
+
+        let mut nan = layer;
+        nan.opacity = f32::NAN;
+        assert_eq!(layer_composite_instance(&nan, 320.0, 200.0).params[3], 0.0);
+        let mut clamped = layer;
+        clamped.opacity = 4.0;
+        assert_eq!(
+            layer_composite_instance(&clamped, 320.0, 200.0).params[3],
+            1.0
+        );
+    }
+
+    #[test]
+    fn layer_scissor_intersects_parent_and_clamps_to_viewport() {
+        let layer = GpuLayer {
+            start: 0,
+            end: 1,
+            bounds: Rect::new(10.2, 20.2, 100.0, 50.0),
+            opacity: 1.0,
+            depth: 0,
+        };
+        let parent = RectI32 {
+            left: 0,
+            top: 0,
+            right: 80,
+            bottom: 100,
+        };
+        let scissor = layer_scissor(&layer, parent, 320.0, 200.0);
+        assert_eq!(
+            (scissor.left, scissor.top, scissor.right, scissor.bottom),
+            (10, 20, 80, 71)
+        );
+
+        let outside = GpuLayer {
+            bounds: Rect::new(130.0, 0.0, 20.0, 20.0),
+            ..layer
+        };
+        let empty = layer_scissor(&outside, parent, 320.0, 200.0);
+        assert_eq!(
+            (empty.left, empty.top, empty.right, empty.bottom),
+            (0, 0, 0, 0)
+        );
+
+        let full = RectI32 {
+            left: 0,
+            top: 0,
+            right: 320,
+            bottom: 200,
+        };
+        let clipped = layer_scissor(
+            &GpuLayer {
+                bounds: Rect::new(-5.0, -8.0, 400.0, 300.0),
+                ..layer
+            },
+            full,
+            320.0,
+            200.0,
+        );
+        assert_eq!(
+            (clipped.left, clipped.top, clipped.right, clipped.bottom),
+            (0, 0, 320, 200)
+        );
+    }
+
+    #[test]
+    fn layer_plan_validation_accepts_nesting_and_rejects_malformed_ops() {
+        let ops = valid_nested_ops();
+        assert_eq!(validate_layer_ops(2, &ops, 320.0, 200.0), Ok(2));
+
+        let mut bad_depth = ops.clone();
+        bad_depth[0] = GpuRenderOp::BeginLayer(GpuLayer {
+            depth: 1,
+            ..outer_layer()
+        });
+        assert_eq!(
+            validate_layer_ops(2, &bad_depth, 320.0, 200.0),
+            Err("图层开始深度与嵌套栈不一致")
+        );
+
+        let missing_end = &ops[..ops.len() - 1];
+        assert_eq!(
+            validate_layer_ops(2, missing_end, 320.0, 200.0),
+            Err("图层指令在帧末仍未闭合")
+        );
+
+        let mut mismatched_end = ops.clone();
+        mismatched_end[4] = GpuRenderOp::EndLayer(outer_layer());
+        assert_eq!(
+            validate_layer_ops(2, &mismatched_end, 320.0, 200.0),
+            Err("图层结束指令与栈顶不匹配")
+        );
+
+        let mut non_finite = ops.clone();
+        non_finite[0] = GpuRenderOp::BeginLayer(GpuLayer {
+            bounds: Rect::new(f32::NAN, 0.0, 10.0, 10.0),
+            ..outer_layer()
+        });
+        assert_eq!(
+            validate_layer_ops(2, &non_finite, 320.0, 200.0),
+            Err("图层边界无效或越出视口")
+        );
+
+        let mut outside = ops.clone();
+        outside[0] = GpuRenderOp::BeginLayer(GpuLayer {
+            bounds: Rect::new(310.0, 0.0, 20.0, 10.0),
+            ..outer_layer()
+        });
+        assert_eq!(
+            validate_layer_ops(2, &outside, 320.0, 200.0),
+            Err("图层边界无效或越出视口")
+        );
+
+        let gap = vec![GpuRenderOp::Draw(GpuBatch {
+            start: 1,
+            count: 1,
+            image: None,
+        })];
+        assert_eq!(
+            validate_layer_ops(2, &gap, 320.0, 200.0),
+            Err("绘制批次未连续覆盖实例流")
+        );
+
+        let too_deep = GpuRenderOp::BeginLayer(GpuLayer {
+            depth: MAX_LAYER_DEPTH as u16,
+            ..outer_layer()
+        });
+        assert_eq!(
+            validate_layer_ops(1, &[too_deep], 320.0, 200.0),
+            Err("图层深度超过上限")
+        );
+    }
+
+    #[test]
+    fn ps_layer_samples_premultiplied_target_and_scales_opacity_once() {
+        let start = SHADER_SOURCE
+            .find("float4 ps_layer")
+            .expect("ps_layer 存在");
+        let rest = &SHADER_SOURCE[start..];
+        let end = rest.find("float4 ps_blit").expect("ps_blit 紧随 ps_layer");
+        let body = &rest[..end];
+        assert!(
+            body.contains("image_texture.Sample(atlas_sampler, input.uv)"),
+            "ps_layer 必须采样当前绑定的离屏图层纹理"
+        );
+        assert_eq!(
+            body.matches("input.params.w").count(),
+            1,
+            "组透明度只能在预乘图层样本上乘一次"
+        );
+        assert!(body.contains("* input.params.w;"));
+    }
+
+    #[test]
+    fn layered_render_uses_same_ops_for_diagnostics_and_restores_root_state() {
+        let src = include_str!("d3d11.rs");
+        let start = src
+            .find("pub(crate) unsafe fn render_batched_layered_timed(")
+            .expect("render_batched_layered_timed 存在");
+        let rest = &src[start..];
+        let end = rest
+            .find("    /// 请求下一帧快照")
+            .expect("render_batched_layered_timed 方法体边界存在");
+        let body = &rest[..end];
+        assert!(body.contains("self.ensure_layer_targets(required_layers)"));
+        assert!(body.contains("let layer_targets = self.layer_targets.as_slice();"));
+
+        for name in ["draw_full_scene(", "draw_scene("] {
+            let mut rest = body;
+            let mut count = 0usize;
+            while let Some(offset) = rest.find(name) {
+                let tail = &rest[offset..];
+                let image_at = tail
+                    .find("&self.images,")
+                    .expect("场景绘制调用必须传入图片表");
+                let args = &tail[..image_at];
+                assert!(
+                    args.contains("layer_targets,") && args.contains("ops,"),
+                    "{name} 调用必须复用本帧图层目标与指令：\n{args}"
+                );
+                count += 1;
+                rest = &tail[image_at + "&self.images,".len()..];
+            }
+            assert!(count > 0, "未找到 {name} 调用");
+        }
+
+        let helper_start = src
+            .find("unsafe fn draw_layered_scene(")
+            .expect("draw_layered_scene 存在");
+        let helper_rest = &src[helper_start..];
+        let helper_end = helper_rest
+            .find("unsafe fn blit_cached(")
+            .expect("blit_cached 紧随图层执行器");
+        let helper = &helper_rest[..helper_end];
+        for required in [
+            "validate_layer_ops(count, ops, w, h)",
+            "context.clear_ps_image_texture()",
+            "context.clear(&target.rtv, [0.0, 0.0, 0.0, 0.0])",
+            "context.set_ps_image_texture(&target.srv)",
+            "context.set_ps_shader(&pipeline.layer_ps)",
+            "bind_scene_instance_buffer(context, &pipeline.instance_buffer)",
+            "context.set_render_target(Some(&cached.rtv))",
+            "context.set_scissor(rect)",
+        ] {
+            assert!(helper.contains(required), "图层执行器缺少：{required}");
+        }
+        let closure = helper.find("let result = (||").expect("图层执行闭包存在");
+        let cleanup = helper
+            .rfind("context.set_render_target(Some(&cached.rtv))")
+            .expect("恢复根目标");
+        assert!(cleanup > closure, "错误路径也必须在闭包之后恢复根目标");
+    }
+
+    #[test]
+    fn layer_targets_match_viewport_format_and_device_lifecycle() {
+        let src = include_str!("d3d11.rs");
+        let start = src
+            .find("unsafe fn ensure_layer_targets(")
+            .expect("ensure_layer_targets 存在");
+        let rest = &src[start..];
+        let end = rest
+            .find("unsafe fn ensure_instance_capacity(")
+            .expect("ensure_instance_capacity 紧随图层目标池");
+        let body = &rest[..end];
+        for required in [
+            "let width = self.width.max(1)",
+            "let height = self.height.max(1)",
+            "format: DXGI_FORMAT_B8G8R8A8_UNORM",
+            "bind_flags: D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE",
+            "device.create_texture_2d_empty(&desc)",
+            "device.create_render_target(&texture)",
+            "device.create_shader_resource_view(&texture)",
+            "self.layer_targets.append(&mut created)",
+        ] {
+            assert!(body.contains(required), "图层目标池缺少：{required}");
+        }
+        assert_eq!(DXGI_FORMAT_B8G8R8A8_UNORM, 87);
+        assert_eq!(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0x28);
+
+        let resize_start = src
+            .find("pub(crate) unsafe fn resize_typed(")
+            .expect("resize_typed 存在");
+        let resize_rest = &src[resize_start..];
+        let resize_end = resize_rest
+            .find("    /// 上传一张图片纹理")
+            .expect("resize_typed 边界存在");
+        assert!(
+            resize_rest[..resize_end].contains("self.layer_targets.clear()"),
+            "交换链改尺寸后旧图层目标必须失效并重建"
         );
     }
 }

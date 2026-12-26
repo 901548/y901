@@ -87,6 +87,7 @@ fn build_self_engine(
     size_px: f32,
     cell: Size,
     refresh_catalog: bool,
+    require_fresh_catalog: bool,
     locator_cache: &FontLocatorCache,
 ) -> Result<MyFontEngine, String> {
     let requested = y901_ui::FontFamily::new(family);
@@ -102,6 +103,9 @@ fn build_self_engine(
             if let Err(error) =
                 locator.refresh_system_for_families(&selected, context, refresh_catalog)
             {
+                if require_fresh_catalog {
+                    return Err(format!("Linux 系统字体目录刷新失败：{error}"));
+                }
                 eprintln!("[y901] Linux 系统字体目录刷新失败，将尝试旧字体路径：{error}");
             }
         }
@@ -115,12 +119,20 @@ fn build_self_engine(
         ) {
             Ok(engine) => return Ok(engine),
             Err(error) => {
+                if require_fresh_catalog {
+                    return Err(format!("Linux 字体目录无可用候选：{error}"));
+                }
                 eprintln!("[y901] Linux 字体目录无可用候选，回退旧字体路径：{error}");
             }
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (refresh_catalog, locator_cache, &selected);
+    let _ = (
+        refresh_catalog,
+        require_fresh_catalog,
+        locator_cache,
+        &selected,
+    );
 
     let primary = y901_render::resolve_font_path(family);
     let mut engine = MyFontEngine::new(y901_render::load_font(&primary)?, size_px, cell)?
@@ -291,6 +303,54 @@ fn build_soft(
     locator_cache: &FontLocatorCache,
     rescan_fonts: bool,
 ) -> Result<SoftBackend, String> {
+    build_soft_inner(
+        width,
+        height,
+        dpi_scale,
+        font,
+        theme,
+        locator_cache,
+        rescan_fonts,
+        false,
+    )
+}
+
+/// 系统字体热刷新专用入口：必须重扫并发布新 catalog，失败返回错误。
+///
+/// 与启动/DPI/弹层路径不同，这里**不允许**在目录刷新失败时悄悄回退旧字体
+/// 路径：调用窗口会保留旧软后端，并在下一轮轮询重试。
+#[cfg(target_os = "linux")]
+fn build_soft_for_font_refresh(
+    width: u32,
+    height: u32,
+    dpi_scale: f32,
+    font: &y901_runtime::FontConfig,
+    theme: y901_ui::theme::Theme,
+    locator_cache: &FontLocatorCache,
+) -> Result<SoftBackend, String> {
+    build_soft_inner(
+        width,
+        height,
+        dpi_scale,
+        font,
+        Some(theme),
+        locator_cache,
+        true,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_soft_inner(
+    width: u32,
+    height: u32,
+    dpi_scale: f32,
+    font: &y901_runtime::FontConfig,
+    theme: Option<y901_ui::theme::Theme>,
+    locator_cache: &FontLocatorCache,
+    rescan_fonts: bool,
+    require_fresh_catalog: bool,
+) -> Result<SoftBackend, String> {
     let physical_font = (font.size() * dpi_scale).max(1.0);
     let (cw, ch) = y901_render::cell_metrics_for(physical_font);
     let cell = Size::new(cw, ch);
@@ -302,6 +362,7 @@ fn build_soft(
         physical_font,
         cell,
         rescan_fonts,
+        require_fresh_catalog,
         locator_cache,
     )?;
     let engine: Box<dyn y901_render::FontEngine> = Box::new(engine);
@@ -407,6 +468,11 @@ fn create_configured_window(options: &Options) -> Result<ConfiguredWindow, Strin
         &locator_cache,
         true,
     )?;
+    // 启动软后端完成字体扫描后再记录签名：签名包含本次 `fontdb` 发现结果
+    // 中的字体文件，若在扫描前采集，会让首轮轮询误判为"字体已变化"而重建一次。
+    // 若构建期间字体目录确实发生并发变化，下一轮轮询仍会看到不同签名并刷新。
+    #[cfg(target_os = "linux")]
+    let initial_font_signature = locator_cache.borrow().system_font_signature();
 
     let mut window = X11Window::create_with_attributes(
         crate::window::CreateArgs {
@@ -421,15 +487,41 @@ fn create_configured_window(options: &Options) -> Result<ConfiguredWindow, Strin
         dpi_scale,
     )?;
     window.set_theme_mode(options.theme_mode_ref());
+    let font_state = window.install_font_config(font.clone());
+    // **运行期切换字体**：共享 `font_state` 让缩放、弹层与系统字体热刷新都
+    // 消费同一份当前逻辑字体，不会在切换后被旧配方悄悄改回启动字体。
+    {
+        let change_locator = locator_cache.clone();
+        window.set_font_change_factory(Box::new(move |width, height, scale, theme, font| {
+            build_soft(
+                width,
+                height,
+                scale,
+                font,
+                Some(theme),
+                &change_locator,
+                true,
+            )
+        }));
+    }
 
     // 原生弹层需要独立表面的软光栅器；字体/主题/DPI 必须与主窗口一致，
     // 否则同一棵树在主窗口与弹层里会画成两种字号或两套配色。
     {
-        let popup_font = font.clone();
+        let popup_font = font_state.clone();
         let popup_theme = startup_theme;
         let popup_locator = locator_cache.clone();
         window.set_soft_factory(Box::new(move |w, h, scale| {
-            build_soft(w, h, scale, &popup_font, popup_theme, &popup_locator, false)
+            let current_font = popup_font.borrow().clone();
+            build_soft(
+                w,
+                h,
+                scale,
+                &current_font,
+                popup_theme,
+                &popup_locator,
+                false,
+            )
         }));
     }
 
@@ -437,24 +529,55 @@ fn create_configured_window(options: &Options) -> Result<ConfiguredWindow, Strin
     // 不注入时窗口根本不查设置（默认零开销）；注入后每秒最多查一次。
     {
         let logical = configured_size;
-        let font = font.clone();
+        let rescale_font = font_state.clone();
         let theme = startup_theme;
         let rescale_locator = locator_cache.clone();
         window.set_rescale_factory(
             dpi_scale,
             Box::new(move |scale: f32| {
                 let (w, h) = crate::window::x11_dip_size(logical, scale)?;
+                let current_font = rescale_font.borrow().clone();
                 build_soft(
                     w as u32,
                     h as u32,
                     scale,
-                    &font,
+                    &current_font,
                     theme,
                     &rescale_locator,
                     false,
                 )
             }),
         );
+    }
+    // **系统字体热刷新（P2.3）**：与 DPI/主题共用 `wait_events` 的节流轮询。
+    // 签名不变时闭包直接返回 `Ok(None)`，不会触达软后端重建；变化时严格重扫
+    // 并发布新 catalog，失败保留旧后端并在下一轮轮询重试。
+    #[cfg(target_os = "linux")]
+    {
+        let refresh_font = font_state.clone();
+        let refresh_locator = locator_cache.clone();
+        let mut applied_signature = Some(initial_font_signature);
+        window.set_font_refresh_factory(Box::new(move |width, height, scale, theme| {
+            let signature = {
+                let locator = refresh_locator.borrow();
+                locator.system_font_signature()
+            };
+            crate::font_locator::refresh_if_signature_changed(
+                &mut applied_signature,
+                signature,
+                || {
+                    let current_font = refresh_font.borrow().clone();
+                    build_soft_for_font_refresh(
+                        width,
+                        height,
+                        scale,
+                        &current_font,
+                        theme,
+                        &refresh_locator,
+                    )
+                },
+            )
+        }));
     }
     eprintln!(
         "[y901] X11 后端就绪：display={display} 逻辑 {}x{}（物理 {width}x{height}，scale={dpi_scale:.2}），字形引擎=自研 TTF",

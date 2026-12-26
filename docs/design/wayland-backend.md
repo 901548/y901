@@ -1,19 +1,27 @@
 # 原生 Wayland 后端（实验性）
 
 > 状态：**Experimental / 实验性**。`y901-backend-wayland` 已实现基础原生
-> Wayland 窗口、`wl_shm` 软件上屏、`wl_seat` 指针/键盘、`xdg-shell` 生命周期与
-> `wl_data_device` UTF-8 文本剪贴板，以及 `wl_pointer.set_cursor` 客户端光标形状
-> （Xcursor 主题解析 + 内置后备）。键盘已接入私有纯 Rust XKB keymap 解析与
+> Wayland 窗口、`wl_shm` 软件上屏、`wl_seat` 指针/键盘/触摸、`xdg-shell`
+> 生命周期、基础原生 `xdg_popup` 弹层（建面、configure/ack、上屏、
+> `popup_done`、失败闭合回退）与 `wl_data_device` UTF-8 文本剪贴板，以及机会式
+> `wp_cursor_shape_v1` compositor 光标（不可用时回退 `wl_pointer.set_cursor`
+> 的 Xcursor 主题 + 内置形状）。键盘已接入私有纯 Rust XKB keymap 解析与
 > dead-key/Compose 状态机，并通过 `wp_presentation` feedback 记录呈现延迟与刷新
-> 周期诊断。它在真实 Weston compositor 下通过首帧、seat、双窗口
-> 剪贴板、六形状光标与 German QWERTZ/AltGr/CapsLock/dead-key 冒烟测试。它不是
+> 周期诊断；同时启用 `a11y` 时接入实验性主窗口 AT-SPI 适配器。它在真实 Weston
+> compositor 下通过首帧、seat、双窗口剪贴板、六形状光标、German
+> QWERTZ/AltGr/CapsLock/dead-key、单弹层与多弹层栈冒烟测试。它不是
 > X11 后端的替代品，也没有达到与 Win32/X11 相同的支持承诺；默认 Linux 后端仍是
 > X11。
 >
-> **不得**把本文描述为“Wayland 支持已完成”。剪贴板仅覆盖 UTF-8 文本；光标仅
-> 验证内置形状，真实桌面 Xcursor 主题视觉与高 DPI 渲染、完整 IME、GNOME/KDE 等
-> 真实桌面多布局切换与非 Latin 布局、分数缩放、无障碍、原生弹层与平台服务仍有
-> 明确缺口，见 §6。
+> **不得**把本文描述为“Wayland 支持已完成”。剪贴板仅覆盖 UTF-8 文本；光标在
+> Weston 9 只验证客户端回退路径的内置形状与表面缓存，`wp_cursor_shape_v1`
+> 真实 compositor 路径与真实桌面 Xcursor 主题视觉、高 DPI 渲染均未验收；
+> 完整 IME、GNOME/KDE 等
+> 真实桌面多布局切换与非 Latin 布局、分数缩放、原生弹层 `grab` 与真实桌面
+> 多弹层交互、平台服务仍有明确缺口；真实触摸屏与多指手势验收尚未完成；
+> AT-SPI 适配器仅覆盖主 surface 且
+> 使用 surface-local 物理像素 bounds，
+> 真实 GNOME/KDE/Orca 验收尚未完成，见 §6。
 
 ## 1. 支持等级与启用方式
 
@@ -22,6 +30,7 @@
 | 编译目标 | `target_os = "linux"`；其它目标编译空壳 |
 | 默认 Linux 后端 | X11（不因存在 `WAYLAND_DISPLAY` 而改变历史默认，除非下文条件成立） |
 | 启用 feature | `y901/wayland` → `y901-shell/wayland` → `dep:y901-backend-wayland` |
+| 可选 AT-SPI | 同时启用 `y901/wayland,a11y`；shell 弱转发到 `y901-backend-wayland?/a11y` |
 | 默认 feature | 仍为空；`wayland` 不会自动启用 |
 | 平台选择 | `Y901_BACKEND=x11` 或 `Y901_BACKEND=wayland` |
 | 自动选择 | 仅在启用 `wayland` feature、存在 `WAYLAND_DISPLAY` 且不存在 `DISPLAY` 时选 Wayland |
@@ -35,8 +44,10 @@ Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可�
 `system_clipboard()` 与窗口后端使用同一选择规则：启用 `wayland` feature 且选择
 原生 Wayland 时，UTF-8 文本剪贴板经当前获得键盘焦点的 Wayland 窗口桥接；文件
 对话框、通知与系统主题等仍以 Win32/X11/Web 路径为主，不会因启用 Wayland 窗口
-后端而自动获得。指针光标形状由窗口后端通过客户端侧 `wl_pointer.set_cursor`
-提供（Xcursor 主题搜索 + 六种内置形状），不依赖 X11/XWayland。
+后端而自动获得。指针光标优先使用 compositor 的
+`wp_cursor_shape_manager_v1` / `wp_cursor_shape_device_v1.set_shape`（用户主题与
+缩放由 compositor 负责）；协议不可用时回退到客户端侧
+`wl_pointer.set_cursor`（Xcursor 主题搜索 + 六种内置形状），不依赖 X11/XWayland。
 
 ## 2. 架构
 
@@ -56,6 +67,22 @@ Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可�
   共享内存时释放造成 use-after-free。
 - **帧节流**：每帧提交 `wl_surface.frame` callback；没有可用 buffer 时返回
   `RenderOutcome::RetryScheduled`，不阻塞 UI 线程。
+- **原生弹层（`xdg_popup`）**：当树处于 `PopupHosting::NativeWhenClipped` 且
+  `native_popup_stack()` 返回连续原生后缀时，按层创建独立 `wl_surface` /
+  `xdg_surface` / `xdg_positioner` / `xdg_popup`（parent 为主 `xdg_surface`），
+  支持 `wp_viewporter` 与双缓冲 `wl_shm` 上屏。`PopupOrigin` 固定在树内自然
+  摆放矩形，不随 compositor configure 的 x/y 漂移；指针 enter/motion 与触摸
+  down 通过该原点投回窗口物理坐标。`xdg_popup.configure` 的宽高必须与请求的
+  逻辑尺寸一致，非法位置或尺寸不匹配 fail closed；ack 后重绘提交。
+  `popup_done` 关闭对应 token 的弹层；`wl_keyboard.leave` 与键盘能力移除会把
+  全部原生弹层标为 dismiss（销毁时按归属清理触点与 surface）。几何或协议失败
+  时销毁全部原生弹层并回退 `PopupHosting::InWindow`
+  （`native_popup_fallbacks`），不静默重试同一失败输入。同一批多弹层复用连续
+  前缀，从栈顶（Vec 尾部）逆序销毁；没有可用 buffer 时保留 `needs_repaint`
+  并在后续帧重试。能力摘要暴露 `native_popups_created/active`、
+  `popup_configure_acks`、`popup_frames_presented`、
+  `native_popup_dismissals` 与 `native_popup_fallbacks`。未实现
+  `xdg_popup.grab`，因此不声称外部点击或键盘焦点转移会自动 dismiss。
 - **呈现反馈**：绑定 `wp_presentation`（v1..=2）并记录 `clock_id`；每次有效渲染
   在 `wl_surface.commit` 前请求一次性 `wp_presentation_feedback`，最多保留 64 个
   待定 feedback。`presented` / `discarded` 计数保存在 crate-private 能力摘要中；
@@ -71,8 +98,28 @@ Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可�
   总超时）预取并缓存；失焦销毁 offer 并清除远端缓存，自有 `wl_data_source` 保留到
   compositor 发出 `cancelled`。没有焦点窗口时 fail closed，不伪造 serial。
 - **逻辑/物理像素**：整棵 UI 树按物理像素布局；`wl_pointer` 的逻辑坐标乘以
-  当前 scale 后进入 UI。IME 光标矩形反向除以 scale，转换为 surface-local 坐标。
-- **指针光标**：按 `XCURSOR_THEME` / `XCURSOR_SIZE` / `XCURSOR_PATH` /
+  当前 scale 后进入 UI，`wl_touch` 同样按当前 scale 换算。IME 光标矩形反向除以
+  scale，转换为 surface-local 坐标。窗口通过 `wl_surface.enter` / `leave` 跟踪
+  surface 当前所在输出；每个 `wl_output` 的整数 scale 独立保存，surface 的整数
+  scale 取当前所在输出的最大值，只有在尚未收到任何 enter 时才回退到全局最大整数
+  scale。
+- **触摸**：`wl_seat.capabilities` 的 Touch 能力创建 `wl_touch`，能力移除或窗口
+  销毁时调用 v3+ `release`。`down` 先校验 surface 属于当前窗口，再占用活动 ID；
+  `motion`/`up` 只接受活动 ID，负 ID、重复 down、未配对事件和非有限坐标 fail
+  closed。Wayland 触摸 id 映射为 `PointerId(id + 1)`，避免与
+  `PointerId::MOUSE == 0` 冲突；坐标按当前 scale 换算为窗口物理像素。`up` 使用
+  最后记录位置，`cancel` 清空全部活动触点并按原始 ID 升序逐个发出
+  `PointerCancel`；成功 `down`/`up` 更新剪贴板桥输入 serial。`frame`、`shape`
+  与 `orientation` 当前不参与基础指针映射。
+- **指针光标**：启动时机会式绑定 `wp_cursor_shape_manager_v1`（v1..=2）；
+  seat 提供 pointer capability 时为其创建 `wp_cursor_shape_device_v1`。在
+  `after_frame` 按最近指针坐标调用 `tree.cursor_at`，在最近一次
+  `wl_pointer.enter` serial 下发送 `set_shape`，枚举值固定为 v1 的
+  `Default`/`Pointer`/`Text`/`EwResize`/`NsResize`/`Grab`；leave 或重新 enter
+  会清空已应用状态并在新 serial 下重发，pointer capability 移除或窗口销毁时销毁
+  device/manager。compositor 路径不创建客户端光标表面，scale 变化也不重建表面。
+  协议缺失或没有可用 device 时回退客户端路径：按 `XCURSOR_THEME` /
+  `XCURSOR_SIZE` / `XCURSOR_PATH` /
   `XDG_DATA_DIRS` / `HOME` 搜索并解析 Xcursor 主题（含 `Inherits` 链、字节/尺寸
   上限与畸形输入拒绝）；主题缺失时回退到 6 种内置形状（`Default`、`Pointer`、
   `Text`、`ResizeHorizontal`、`ResizeVertical`、`Grab`）。每个形状缓存独立的
@@ -80,7 +127,7 @@ Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可�
   与 surface-local 热点。仅在 `wl_pointer.enter` 记录最新 serial 后才调用
   `wl_pointer.set_cursor(serial, surface, hotspot_x, hotspot_y)`；leave、失焦或
   seat 移除会清空 serial 与应用状态，scale 变化时先取消光标再重建表面，窗口销毁
-  前取消光标并销毁缓存表面。没有使用 `wp_cursor_shape_v1`。
+  前取消光标并销毁缓存表面。两条路径不会在同一 pointer 上混用。
 - **键盘与 Compose**：私有 `keymap` 模块解析 compositor 下发的展开后 XKB 文本
   keymap（`xkb_keycodes` / `xkb_types` / `xkb_symbols`、key alias、最多 8 个
   group 与 type map/preserve）。`xkb_compatibility` / `xkb_geometry` 与 key 内的
@@ -94,6 +141,13 @@ Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可�
   与 keymap 状态。
 - **唤醒**：`Waker` 通过非阻塞 pipe 唤醒 `poll`，支持 runtime 任务/命令在窗口
   空闲时立即推进。
+- **无障碍（opt-in）**：`a11y` feature 使用共享的
+  `y901-a11y::platform::unix_atspi::UnixAtspi`。Wayland 不暴露全局窗口坐标，
+  根 bounds 固定为 surface-local 物理像素 `(0,0)..(width,height)`；键盘焦点来自
+  `wl_keyboard` 的 enter/leave，不根据指针或应用状态猜测。每次渲染帧边界与空闲
+  `refresh_a11y` 会推送语义快照，并用该窗口最近一次 `NodeIdMap` 回派异步动作；
+  未知或已删除节点丢弃，适配器异常不影响窗口生命周期。AT-SPI 仍只暴露一个
+  主 root；原生弹层没有独立 a11y root。
 
 ## 3. 协议与能力矩阵
 
@@ -102,7 +156,7 @@ Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可�
 | `xdg-shell` 顶层窗口 / configure / ack / close | 是 | Weston headless 首帧通过 |
 | `wl_compositor` + `wl_surface` 生命周期 | 是 | 同上 |
 | `wl_shm` + `wl_buffer` release | 是（双缓冲、retire-on-release） | 首帧提交与 frame callback 通过 |
-| `wl_seat` / `wl_pointer` / `wl_keyboard` 基础事件 | 是 | Weston X11 后端 seat 冒烟与 German keymap 按键注入冒烟通过 |
+| `wl_seat` / `wl_pointer` / `wl_keyboard` / `wl_touch` 基础事件 | 是（touch 见下行） | Weston X11 后端 seat 冒烟与 German keymap 按键注入冒烟通过；touch 为 crate 单测 |
 | 键盘重复 | 客户端按 `repeat_info` 实现，重复时按当前 modifiers/group 重解析；dead key 不重复 | 单测覆盖；未做真实长按重复验收（**NOT VERIFIED**） |
 | XKB keymap 解析 / 多 group / 死键 / Compose | 是：私有纯 Rust 有界 XKB 文本解析（keycodes/types/symbols、别名、最多 8 group、type map/preserve）、keysym 转换与本地 Compose 状态机；无有效 keymap 时才回退 US | crate 单测 + Weston German QWERTZ/AltGr/CapsLock/dead_acute 冒烟通过；非 Latin 布局、GNOME/KDE 真实多布局切换与完整 IME 未验收 |
 | `zwp_text_input_v3` preedit/commit | 基础接入（enable/disable、光标矩形、preedit/commit） | Weston 9 无该协议；**NOT VERIFIED** |
@@ -110,19 +164,20 @@ Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可�
 | 剪贴板 selection 读写 | UTF-8 文本（`text/plain;charset=utf-8` / `UTF8_STRING` / `text/plain`），路由到焦点窗口，后台 pipe 有界读取 | Weston X11 后端双窗口跨连接读写与 source cancelled 清理冒烟通过；图像/富文本/PRIMARY 与真实桌面互操作未验收 |
 | `wp_viewporter` | 是（逻辑 destination + buffer scale 1） | Weston headless `viewport=true` 路径通过 |
 | `wp_fractional_scale_v1` | 协议存在且 viewporter 可用时启用 | Weston 9 无该协议；**NOT VERIFIED** |
-| 多输出整数缩放 | 取所有 `wl_output` 的最大整数 scale 作后备 | 未做多输出迁移验收 |
+| 多输出整数缩放 | 按 `wl_surface.enter` / `leave` 跟踪 surface 所在输出，每个 `wl_output` 独立记录整数 scale 并取 surface 当前输出的最大值；未收到 enter 前回退到全局最大值 | crate 单测覆盖 enter/leave、多输出取最大、fractional 优先与全局回退；真实多输出迁移验收 **NOT VERIFIED** |
 | `wp_presentation` | 绑定 v1..=2，记录 `clock_id`；每个渲染提交请求一次性 feedback，统计 presented/discarded，解析刷新周期、sequence/flags 并以同一 clock 计算提交到呈现延迟；最多 64 个待定；仅诊断，节流仍用 frame callback | Weston 9 headless 首帧冒烟通过：收到 `clock_id` 与 `presented`、刷新周期及延迟有值、`discarded == 0`、待定项清空；真实桌面多输出/可变刷新率与自适应调度未验收 |
-| `xdg_popup` 原生弹层 | **否**；应用浮层仍在同一主 surface 内绘制 | — |
-| 光标形状 / `wp_cursor_shape_v1` | 客户端侧 `wl_pointer.set_cursor`：Xcursor 主题解析 + 6 种内置形状、`wl_shm` 表面、buffer scale 与热点 | Weston X11 后端 + `xdotool` 六区域六形状冒烟通过；真实桌面 Xcursor 主题视觉、高 DPI/fractional 渲染与 `wp_cursor_shape_v1` 未验证 |
-| 触摸 | **否** | — |
-| 无障碍（AT-SPI） | **否**；`a11y` feature 只有依赖占位，未接入与验收 | — |
+| `xdg_popup` 原生弹层 | 基础链路：连续原生后缀的 `xdg_positioner` + `xdg_popup`（父为主 `xdg_surface`）、有限值/边界校验、configure 尺寸校验与 ack、`wl_shm` 双缓冲上屏、`popup_done` 关闭、多弹层按栈顺序复用与逆序销毁、失败闭合回退 `InWindow`；输入原点固定在树内自然摆放矩形；不调用 `xdg_popup.grab` | Weston 9 headless 单弹层与双弹层栈冒烟通过（configure/ack/首帧、关闭栈顶保留底层、`popup_done`、非法锚点回退 `InWindow`）；真实桌面（GNOME/KDE）多弹层交互、外部点击/键盘焦点转移自动 dismiss 与 grab **NOT VERIFIED** |
+| 光标形状 / `wp_cursor_shape_v1` | 机会式 `wp_cursor_shape_manager_v1` + per-pointer device + `set_shape`（v1 六种枚举）；协议缺失时回退客户端 `wl_pointer.set_cursor`（Xcursor 主题 + 6 种内置形状、`wl_shm` 表面、buffer scale 与热点） | 单测固定六种 v1 枚举值；Weston 9 无该协议，客户端回退的六区域六形状冒烟通过；支持 `wp_cursor_shape_v1` 的真实 compositor 路径、真实桌面 Xcursor 主题视觉、高 DPI/fractional 渲染 **NOT VERIFIED** |
+| 触摸 | 是：`wl_touch` down/motion/up/cancel → `RawEvent::Pointer*`；ID+1、scale 换算、多触点独立跟踪、重复/未配对/错误 surface 拒绝与稳定顺序 cancel | crate 单测覆盖精确事件序列与边界；真实触摸屏/compositor 注入、多指手势协调、palm rejection、pressure/shape/orientation 与真机热插拔 **NOT VERIFIED** |
+| 无障碍（AT-SPI） | **实验性 opt-in**：`wayland,a11y` 接入主 surface 的 AccessKit Unix adapter；根 bounds 为 surface-local 物理像素，焦点来自 `wl_keyboard`，动作经最新 `NodeIdMap` 回派；fail-open，无 `xdg_popup` 独立根 | crate 单测覆盖 bounds/焦点/动作回派；真实 GNOME/KDE compositor 与 Orca **NOT VERIFIED** |
 | GPU / dmabuf | **否**；只有 CPU `wl_shm` | — |
 
 ## 4. 窗口与事件语义
 
 - 启动时绑定 `wl_compositor`、`wl_shm`、`xdg_wm_base`，机会式绑定
   `wl_seat`、`wp_viewporter`、`wp_fractional_scale_v1`、
-  `wp_presentation`、`zwp_text_input_manager_v3`、`wl_data_device_manager`。
+  `wp_presentation`、`wp_cursor_shape_manager_v1`、`zwp_text_input_manager_v3`、
+  `wl_data_device_manager`。
 - `xdg_wm_base.ping` 立即 `pong`；`xdg_surface.configure` 与
   `xdg_toplevel.configure` 合并处理，ack 最后一个 serial。
 - `width/height == 0` 的 configure 保留客户端当前逻辑尺寸；非零时采用 compositor
@@ -136,11 +191,28 @@ Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可�
   协议，不伪造更新。
 - 关闭请求映射为 `RawEvent::Close`；窗口错误通过 `take_forced_close` 与
   `render` 的 `Err` 传播，不 panic。
-- 指针光标在 `after_frame` 按最近指针坐标调用 `tree.cursor_at`；同形状复用缓存
-  表面，新 enter、形状变化或 scale 变化才重新提交 `set_cursor`。单形状表面创建
-  失败只记录一次并保持上一光标，不把窗口置为终止。
-- 键盘 `Enter` / `Key` / `Modifiers` 与指针 `Enter` / `Button` 更新剪贴板桥的最近
-  输入 serial；`wl_keyboard.leave` 销毁 selection offer 并使桥失焦，自有
+- 原生弹层计划只接受 `native_popup_stack()` 的连续原生后缀；重复 id、z_index
+  错位、非连续层或超过 `MAX_NATIVE_POPUP_LAYERS` 均失败闭合。被裁剪的主窗口、
+  工具提示与模态 `NativePopupPlan::Modal` 不创建原生表面（模态会关闭已有原生
+  弹层）；`NoStack`/`NoSurface` 同样销毁已有弹层。弹层逻辑尺寸按
+  `ceil(physical / scale)` 计算；完全越界的锚点视为非法输入，零尺寸点锚点按
+  1×1 处理；`Below`/`Above`/`Left`/`Right` 映射到 positioner 的
+  anchor/gravity，constraint adjustment 固定为 `FlipX|FlipY|SlideX|SlideY`。
+  compositor 返回的 configure 位置只做有限值校验，不改变 UiTree 命中或输入
+  投影原点。弹层创建前置条件为主 surface 已映射并完成首帧提交；所有弹层共享
+  主窗口 scale，缩放或逻辑尺寸变化会销毁全部原生弹层并请求重绘。
+- 指针 enter/motion 与触摸 down 按 `popup_surface_origins` 把 surface-local
+  坐标投回主窗口物理坐标；未知表面忽略；`popup_done` 只关闭对应 token 的
+  弹层；`wl_keyboard.leave`、键盘能力移除会把全部原生弹层标为 dismiss
+  （`wl_keyboard.enter` 清除该标志），指针能力移除只清理指针焦点与状态。
+  销毁弹层时只取消该弹层的活动触点，不影响其他弹层或主窗口。
+- 指针光标在 `after_frame` 按最近指针坐标调用 `tree.cursor_at`。有 compositor
+  device 时同形状不重复 `set_shape`，新 enter 或形状变化才重发；没有 device 时
+  同形状复用缓存表面，新 enter、形状变化或 scale 变化才重新提交 `set_cursor`。
+  单形状表面创建失败只记录一次并保持上一光标，不把窗口置为终止。
+- 键盘 `Enter` / `Key` / `Modifiers`、指针 `Enter` / `Button` 与触摸
+  `down` / `up` 更新剪贴板桥的最近输入 serial；`wl_keyboard.leave` 销毁
+  selection offer 并使桥失焦，自有
   `wl_data_source` 不随失焦销毁，以便继续应答其他客户端的 `send`。
 - `wl_keyboard.modifiers` 的 depressed/latched/locked 与 group 进入
   `ModifierState`；Shift/AltGr/CapsLock 由 XKB type map、level 与 preserve 语义
@@ -157,40 +229,50 @@ Wayland 会话没有 XWayland 时，XSettings 等 X11 专用平台服务不可�
 
 ## 5. 已执行的运行验证
 
-验证日期：2026-12-23。测试环境：WSL2 Ubuntu 22.04，Weston 9.0.0；独立
-`CARGO_TARGET_DIR`（工作树外，不复用其他任务缓存）。所有结果来自当前工作树，
-不是历史报告。
+Weston 运行冒烟验证日期：2026-12-23（2026-12-26 更新原生 `xdg_popup` 冒烟）；
+AT-SPI 适配器与 shell feature 组合验证日期：2026-12-25。
+测试环境：WSL2 Ubuntu 22.04，Weston 9.0.0；独立 `CARGO_TARGET_DIR`（工作树外，
+不复用其他任务缓存）。所有结果来自当前工作树，不是历史报告。
 
 | 验证 | 命令要点 | 结果 |
 |---|---|---|
-| crate 单元测试 | `cargo test --locked -p y901-backend-wayland --lib` | 74 passed, 0 failed, 5 ignored（共 79） |
-| crate shaping 测试 | `cargo test --locked -p y901-backend-wayland --lib --features shaping` | 74 passed, 0 failed, 5 ignored |
-| shell Wayland 测试 | `cargo test --locked -p y901-shell --lib --features wayland` | 46 passed, 0 failed |
+| crate 单元测试 | `cargo test --locked -p y901-backend-wayland --lib` | 99 passed, 0 failed, 7 ignored（共 106） |
+| crate shaping 测试 | `cargo test --locked -p y901-backend-wayland --lib --features shaping` | 99 passed, 0 failed, 7 ignored（共 106） |
+| shell Wayland/a11y/shaping 测试 | `cargo test --locked -p y901-shell --lib --features wayland,a11y,shaping` | 46 passed, 0 failed |
 | Weston headless 首帧 | `wayland_smoke_presents_first_frame_and_acknowledges_callback -- --ignored` | 1 passed；320×200 首帧 `Presented`，收到 frame callback 与 `wp_presentation` feedback；`clock_id`、刷新周期与延迟有值，`discarded=0`，待定 feedback 清空；`viewport=true`、`seat=false` |
+| Weston headless 原生弹层 | `wayland_smoke_maps_native_xdg_popup_and_acknowledges_configure` | 1 passed；120×120 原生 `xdg_popup`（anchor `Rect(200,180,80,20)`、树内 rect `(200,200,120,120)`）完成 configure、ack 与首帧上屏，configure ack 与 presented 计数递增；UI `close_popup` 销毁表面；重开后注入 `popup_done` 关闭并计数；非法锚点 `Rect(400,100,20,10)` 触发失败闭合回退 `InWindow`，重排后 Overlay rect 为 `(200,0,120,120)` |
+| Weston headless 多弹层栈 | `wayland_smoke_keeps_lower_native_xdg_popup_when_top_closes` | 1 passed；同时打开 `popup-a`（120×100，树内 rect `(200,200,120,100)`）与 `popup-b`（90×70，树内 rect `(20,200,90,70)`），两层 z_index `[0,1]` 均创建/configure/呈现且输入原点等于各自 rect；关闭栈顶 b 后保留 a 的 surface/token，`native_popups_created` 仍为 2；再关闭 a 后 `native_popups_active=0` |
 | Weston X11 后端 seat | 同上，`wayland_smoke_exposes_pointer_and_keyboard_when_seat_present` | 1 passed；`seat=true pointer=true keyboard=true` |
 | Weston X11 后端剪贴板 | 同上，`wayland_smoke_clipboard_roundtrips_between_focused_windows` | 1 passed；窗口 A 写入，窗口 B 经独立连接读取且内容逐字节一致；B 接管后 A 的 data source 收到 cancelled 并清理 |
-| Weston X11 后端光标 | 同上，`wayland_smoke_applies_pointer_cursor_shapes` | 1 passed；全屏 800×600，`xdotool` 注入六个区域；`Default`/`Pointer`/`Text`/`ResizeHorizontal`/`ResizeVertical`/`Grab` 均经 `wl_pointer.set_cursor` 应用，6 个 24×24 表面与热点精确匹配；`scale=1`、`buffer_scale=1` |
+| Weston X11 后端光标 | 同上，`wayland_smoke_applies_pointer_cursor_shapes` | 1 passed；Weston 9 不提供 `wp_cursor_shape_v1`（`cursor_shape_protocol=false`），回退路径下全屏 800×600 经 `xdotool` 注入六个区域；`Default`/`Pointer`/`Text`/`ResizeHorizontal`/`ResizeVertical`/`Grab` 均经 `wl_pointer.set_cursor` 应用，6 个 24×24 表面与热点精确匹配；`scale=1`、`buffer_scale=1` |
 | Weston X11 后端 German 键盘 | 同上，`wayland_smoke_translates_non_us_keymap_and_dead_keys` | 1 passed；German QWERTZ 的物理 Z/Y 键输出 `y`/`z`，AltGr+E 输出 `€`，`dead_acute`+e 输出单个 `é`，CapsLock+AltGr+Q 输出 `@`，Shift+CapsLock+AltGr+Q 输出 `Ω`，关闭 CapsLock 后恢复 `q` |
+| crate shaping+a11y 单测 | `cargo test --locked -p y901-backend-wayland --lib --features shaping,a11y`（WSL2） | 101 passed, 0 failed, 7 ignored（共 108）；除弹层/输入单测外覆盖 surface-local bounds、焦点与尺寸更新、最新 `NodeIdMap` 动作回派、未知节点不误派发与无 AT-SPI 客户端时 fail-open；未运行真实 AT-SPI 客户端/compositor 或 Orca |
 
 运行脚本思路：为测试进程创建私有 `XDG_RUNTIME_DIR`，以
 `weston --backend=headless-backend.so`（或 `x11-backend.so --use-pixman`）启动
 临时 compositor，等待 socket 后执行 ignored 测试；测试结束杀掉 compositor。
 headless 后端不提供 `wl_seat`，所以 seat 测试必须使用 X11/Wayland 后端或带
 seat 的桌面 compositor。在 Xvfb 下执行
-`xvfb-run -a bash scripts/wayland-smoke.sh` 时，五条 ignored 冒烟测试均通过；
+`xvfb-run -a bash scripts/wayland-smoke.sh` 时，七条 ignored 冒烟测试均通过
+（headless 首帧、原生单弹层、双弹层栈，加 X11 后端 seat/剪贴板/光标/keymap）；
 脚本会依次启动 headless Weston 与 X11 后端 Weston。X11 后端冒烟需要
 `xdotool` 注入真实指针/按键位置；German keymap 冒烟还需要 `setxkbmap`
 （`x11-xkb-utils`），因为 Weston 的 X11 后端会继承宿主 X server keymap。脚本会
 在测试后恢复原 X11 布局，CI 会安装 `weston`、`xdotool` 与相应 XKB 工具。
 
-这些验证只覆盖“建窗 + 首帧 + frame callback + presentation feedback”、“seat
-能力探测”、“两个聚焦窗口之间的 UTF-8 文本剪贴板读写与取消清理”和“六种内置
-光标形状的应用、表面缓存、缓冲尺寸与热点”以及“Weston German 单一 group 的
-QWERTZ、AltGr、CapsLock 与 dead_acute Compose”，**不覆盖**完整 IME、分数缩放、GNOME/KDE
-真实多布局切换、非 Latin 布局、触摸、无障碍、弹层 grab、多输出迁移或 GPU。
+这些验证只覆盖“建窗 + 首帧 + frame callback + presentation feedback”、“原生
+`xdg_popup` 单弹层的 configure/ack/首帧/`popup_done`/非法锚点回退与双弹层栈
+关闭栈顶保留底层”、“seat 能力探测”、“两个聚焦窗口之间的 UTF-8 文本剪贴板
+读写与取消清理”和“六种内置光标形状的应用、表面缓存、缓冲尺寸与热点”以及
+“Weston German 单一 group 的 QWERTZ、AltGr、CapsLock 与 dead_acute Compose”、
+`wl_touch` 多触点/取消/坐标换算 crate 单测，以及 a11y 适配器的 crate 单测，
+**不覆盖**完整 IME、分数缩放、
+GNOME/KDE 真实多布局切换、非 Latin 布局、真实触摸屏/多指手势、真实
+AT-SPI/Orca 无障碍验收、弹层 grab、多输出迁移或 GPU。
 剪贴板验证不覆盖真实桌面应用互操作、
 `PRIMARY` selection、图像/富文本或系统剪贴板管理器；光标验证不覆盖真实桌面
-Xcursor 主题视觉、高 DPI/fractional 渲染、`wp_cursor_shape_v1` 或硬件光标平面。
+Xcursor 主题视觉、高 DPI/fractional 渲染、支持 `wp_cursor_shape_v1` 的 compositor
+路径或硬件光标平面。
 不得用编译通过或上述冒烟测试替代这些验收。
 
 ## 6. 明确缺口（本轮不扩大范围）
@@ -207,16 +289,29 @@ Xcursor 主题视觉、高 DPI/fractional 渲染、`wp_cursor_shape_v1` 或硬�
 3. **IME**：`zwp_text_input_v3` 只有基础路径；没有真实输入法验收，也没有
    content purpose/hint 的控件级映射。
 4. **分数缩放**：协议路径已实现但 Weston 9 缺少该协议，未做真实 compositor
-   验收；多输出迁移与每-surface scale 未验证。
+   验收；每-surface 整数 scale 已按 `wl_surface.enter` / `leave` 跟踪并由 crate
+   单测覆盖，真实多输出迁移仍未验证（**NOT VERIFIED**）。
 5. **平台服务与光标视觉**：文件对话框、通知与系统主题仍依赖 X11/Win32/Web；
-   原生 Wayland 会话没有等价服务。指针光标已由客户端侧 Xcursor 主题/内置后备
-   实现，但真实桌面主题视觉、高 DPI/fractional 渲染与 `wp_cursor_shape_v1`
-   尚未验收。
-6. **无障碍**：AT-SPI 未接入；`a11y` feature 不构成 Wayland 无障碍支持。
-7. **原生弹层**：没有 `xdg_popup`；浮层在主 surface 内绘制，与 X11 原生弹层
-   语义不同。
+   原生 Wayland 会话没有等价服务。指针光标已接入机会式
+   `wp_cursor_shape_v1`（compositor 主题/缩放）与客户端 Xcursor/内置后备，但
+   支持该协议的真实 compositor 路径、真实桌面主题视觉与高 DPI/fractional 渲染
+   尚未验收（**NOT VERIFIED**）。
+6. **无障碍**：AT-SPI 适配器已作为实验性 `a11y` feature 接入，但只覆盖主
+   surface，bounds 是 surface-local 物理像素而非桌面全局坐标；原生弹层没有
+   独立 AT-SPI 根。真实 GNOME/KDE compositor、Orca 朗读、焦点顺序与完整
+   控件矩阵均未验收（**NOT VERIFIED**）。
+7. **原生弹层的剩余缺口**：已实现基础 `xdg_popup` 建面、configure/ack、双缓冲
+   上屏、`popup_done`、多弹层栈复用/逆序销毁与失败闭合回退 `InWindow`，但
+   **未调用 `xdg_popup.grab`**；没有 grab 时外部点击与键盘焦点转移的自动关闭
+   只能依赖 compositor 的 `popup_done`，真实 GNOME/KDE 多弹层交互、嵌套 grab、
+   每弹层独立分数缩放、独立 IME/AT-SPI 根与真实桌面验收均未完成
+   （**NOT VERIFIED**）。当前所有原生弹层共享主窗口的整数/分数 scale，且
+   compositor 若返回与请求不同的 configure 尺寸会被视为失败并回退 `InWindow`。
 8. **GPU**：没有 EGL/dmabuf 路径；所有像素经 CPU 软光栅 + `wl_shm`。
-9. **触摸与输入设备热插拔**：只处理 pointer/keyboard 能力变化，无触摸。
+9. **触摸与输入设备热插拔**：`wl_touch` 基础映射与 pointer/keyboard/touch
+   能力移除已实现并由单测覆盖；真实触摸屏/compositor 注入、多指手势协调、
+   手掌拒绝、pressure、`shape`/`orientation`（当前忽略）与真机热插拔场景均为
+   **NOT VERIFIED**。
 10. **Presentation**：`wp_presentation` feedback 仅用于延迟/刷新周期统计与诊断；
     尚未实现自适应帧调度、presentation queue、多输出刷新预测或 deadline pacing，
     真实桌面多显示器与可变刷新率场景未验收。
@@ -252,10 +347,10 @@ CARGO_TARGET_DIR=../y901-wayland-target \
 ```
 
 脚本为每次运行创建私有 `XDG_RUNTIME_DIR` 与唯一 socket，不会连接用户正在使用
-的 compositor。headless 模式验证首帧；X11 模式验证 `wl_seat` 的 pointer/keyboard
-能力、双窗口剪贴板往返、六种光标形状与 German keymap/dead-key 序列；headless
-模式还会检查 `wp_presentation` 的 `clock_id`、`presented`、刷新周期、延迟、
-无 discarded 与待定项清理。脚本需要 `weston`、`xdotool` 以及 keymap 测试所需的
+的 compositor。headless 模式验证首帧、`wp_presentation` feedback、原生
+`xdg_popup` 单弹层与双弹层栈；X11 模式验证 `wl_seat` 的 pointer/keyboard
+能力、双窗口剪贴板往返、六种光标形状与 German keymap/dead-key 序列。脚本需要
+`weston`、`xdotool` 以及 keymap 测试所需的
 `setxkbmap`；没有 `DISPLAY` 时明确跳过 seat、剪贴板、光标与 keymap 测试，此时
 只能标记 **NOT VERIFIED**，不能写成通过。CI 在 Xvfb 下执行同一脚本。
 

@@ -3,7 +3,7 @@
 > 状态：**实验性 v1（随 0.15.0 发布）**。本文描述当前工作树中的
 > `y901::app`；应用入口、生命周期、消息/任务与多窗口会话 API 已具备 v1 能力，
 > 但在 1.0 前不承诺完整 API 稳定性，0.x minor 版本仍可能需要迁移。该层首次随
-> `0.15.0` 候选版本提供，不在已发布的 `0.14.0` 中。分级规则见
+> `0.15.0` 提供，不在 `0.14.0` 中。分级规则见
 > [API_STABILITY.md](API_STABILITY.md)，发布状态以 [STATUS.md](STATUS.md) 为准。
 
 ## 定位
@@ -21,15 +21,19 @@
   仍应使用 retained-mode，参见 [FRAMEWORK_GUIDE.md](FRAMEWORK_GUIDE.md) 与
   [FRAMEWORK.md](FRAMEWORK.md)。异步消息、后台任务和多窗口会话已由应用层提供。
 
-当前 v1 支持的基础元素是 `text`、`button`、`text_input`、`text_area`、
-`checkbox`、`row`、`column`、`scroll`、`spacer`、`Element::custom` 与
+当前 v1 支持的基础元素是 `text`、`button`、`text_input`、`search_field`、
+`text_area`、`checkbox`、`row`、`column`、`scroll`、`spacer`、`Element::custom` 与
 `Element::custom_with_commands`。v1.3 实验 API 另提供 `progress`、`slider`、
 `select`、`tabs`、`tree` 与 `table`。v1.4 在此基础上增加
 `radio_group`、`switch`、`number_input`、`spinner`、`list_view` 与
 `ListSelection`。v1.5 增加运行期多窗口会话入口 `run_app_session` /
-`run_app_session_with_handle`，以及 `Cx::window_id` / `Cx::session` 窗口身份。
-公开入口主要有 `App`、`Cx`、`CxHandle`、`Element`、`AppHost`、`run_app`、
-`run_app_many`、`run_app_session` 与 `run_app_session_with_handle`。
+`run_app_session_with_handle`，以及 `Cx::window_id` / `Cx::session` 窗口身份；
+同时新增无弹层状态与组合工厂 `badge`、`badge_dot`、`alert`、`empty_state`、
+`error_state`、`form_field` 与 `status_bar`。`Element` 同时补齐 Typography、
+占位提示、折行、禁用与滚动属性转发。
+公开入口主要有 `App`、`AppError`、`Cx`、`CxHandle`、`Element`、`AppHost`、
+`run_app`、`run_app_many`、`run_app_session` 与
+`run_app_session_with_handle`。
 
 ## 最小计数器
 
@@ -76,7 +80,8 @@ fn main() -> Result<(), String> {
 `run_app` 是单窗口启动便利入口。需要自行组合 runtime 时，`AppHost::new(app)` 返回
 `(AppHost<A>, UiTree)`：先把两者交给 `PlatformRuntime::run`，后续由 `Host::idle`
 驱动消息处理与重建。`AppHost::new` 还会执行 `App::init`、清空初始化阶段投递的
-消息并构建首棵树。
+消息并构建首棵树；`AppHost::try_new(app)` 执行同一流程但以 `AppError` 返回契约
+错误，不会 panic。多窗口构造入口另有 `try_new_in_session`。
 
 普通应用开发者只需要实现 `App`、用 `Element` 描述 `view()`，并通过 `Cx` 投递消息、
 请求重绘、启动任务与访问会话；不需要直接操作 `UiTree`、底层 `Command` 或平台
@@ -118,7 +123,34 @@ Widget event
   重建 view。
 - 在 `update` 中继续 `send` 的消息也等到下一轮 `idle`。需要多条消息完成的状态，
   不要假设它们在同一次 `update` 中同步跑完。
-- `App::init` 中投递的消息会在首棵树构建前反复处理；超过 64 轮仍未清空会 panic。
+- `App::init` 中投递的消息会在首棵树构建前反复处理；超过 64 轮仍未清空时
+  `AppHost::try_new*` 返回 `AppError::InitMessageLimitExceeded`，兼容入口
+  `AppHost::new*` 则 panic。
+
+## 初始化与重建错误处理
+
+`AppError` 是实验性 `y901::app` 的结构化契约错误，当前覆盖：
+
+- `DuplicateElementIds { ids }`：新树中存在重复的有效 ID；
+- `DuplicateCommand { name }`：多个控件注册了同一个命令名（包括
+  `number_input` 的 `{id}:submit`）；
+- `DuplicateCustomCommandFallback`：同一棵树注册了多个
+  `custom_with_commands` 回退处理器；
+- `InitMessageLimitExceeded { max_rounds }`：`App::init` 自触发消息超过 64 轮。
+
+初始化阶段调用 `AppHost::try_new` / `try_new_in_session` 会返回
+`Result<(AppHost<A>, UiTree), AppError>`；失败时不会返回半初始化的宿主或树。
+`AppHost::new` / `new_in_session` 保留原签名，内部对错误 panic，作为兼容外壳。
+`run_app` 使用 `try_new`，因此首帧前的契约错误会通过现有 `Result<(), String>`
+返回；`run_app_many` 与 `run_app_session*` 的运行时窗口工厂签名不携带
+`Result`，仍通过兼容外壳创建宿主。
+
+运行期 `Host::idle` 的签名不能返回 `Result`。当消息处理触发重建且
+`App::view` 产生上述错误时，`AppHost` 不会 panic，也不会替换当前树或命令表：
+旧树、旧命令表与控件状态保持配对，宿主向 stderr 写出一条诊断并把最新错误保存；
+调用方可在 `idle` 后通过 `AppHost::take_error()` 取走错误。成功重建不会清除
+尚未取走的错误，调用方应明确消费它。该行为避免无效的重建把正在显示的界面
+破坏成半成品。
 
 ## Cx 语义
 
@@ -450,7 +482,8 @@ impl<M> Cx<M> {
   `App::on_close_request` 审批语义。
 - 需要绕开声明式层自行组合运行时，可调用
   `AppHost::new_in_session(window_id, session, app)`；它与
-  [`y901_runtime::PlatformRuntime::run_session`] 的工厂签名直接对应。
+  [`y901_runtime::PlatformRuntime::run_session`] 的工厂签名直接对应；结构化错误
+  版本为 `AppHost::try_new_in_session`。
 - wasm32 固定为单 page/canvas：两个会话入口都返回明确的不支持错误，不会降级
   成单窗口并伪装成功。
 - 会话层不提供跨窗口广播、共享业务状态或焦点策略；应用自行用 `Arc<Mutex<_>>`、
@@ -460,8 +493,8 @@ impl<M> Cx<M> {
 
 > 状态：`v1.3 / experimental`。`progress`、`slider`、`select`、`tabs`、`tree`、
 > `table` 以及 `Cx::focus` / `Cx::clear_focus` / `Cx::set_theme` 是当前
-> `0.15.0` 候选工作树中的实验 API，不在已发布的 `0.14.0` 中；在 `0.15.0`
-> 候选版本中仍标记为实验性，签名与语义可能调整。
+> `0.16.0` 候选工作树中的实验 API，自 `0.15.0` 起提供（不在 `0.14.0` 中）；
+> 在已发布 `0.15.0` 与当前 `0.16.0` 候选中均标记为实验性，签名与语义可能调整。
 
 这些元素沿用 v1 的整树重建模型。每个元素应设置稳定 `.id(...)` 或 `.key(...)`；
 交互命令名就是最终有效 ID。
@@ -507,7 +540,8 @@ Msg::VolumeChanged(value) => self.volume = value,
 - 只有用户输入会发送 `Command::App { args: {"value": f32} }`；程序侧改值不发命令。
   应用层要求该字段为有限数值，转 `f32` 后再 clamp 到 `0..=1`；NaN、Infinity、
   非数字或缺失参数返回 `None`。
-- 支持 `.label(...)`、`.disabled(bool)` 与 `.flex(...)`。
+- 支持 `.placeholder(...)`（未选中时替代默认“请选择”）、`.typography(...)`、
+  `.label(...)`、`.disabled(bool)` 与 `.flex(...)`。
 
 ### Select（ComboBox）
 
@@ -631,7 +665,9 @@ Msg::TableSelection(selection) => {
 - 控件命令参数为 `{"row": usize, "rows": [usize, ...]}`。若 `rows` 缺失或含任一
   非法值，应用层回退为 `vec![row]`；若 `row` 缺失或非法，整条命令返回 `None`。
   这个兼容回退允许旧控件只发送 `row`。
-- 支持 `.label(...)` 与 `.flex(...)`。
+- 支持 `.label(...)`、`.typography(...)` 与 `.flex(...)`。设置 `.typography(...)`
+  后，表头、单元格、编辑缓冲、预编辑与验证错误文字走 styled 度量/绘制 hook，
+  行高与表头高度随 styled 行高增长；命中、布局、光标与绘制共用同一几何。
 
 ### Tree（TreeView）
 
@@ -684,7 +720,7 @@ fn update(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
 ```
 
 - 请求在下一次 `Host::idle` 的消息处理与可能发生的重建之后应用；`AppHost::new`
-  也会在首棵树构建后应用 `App::init` 中的请求。
+  与 `AppHost::try_new` 都会在首棵树构建后应用 `App::init` 中的请求。
 - `focus` / `clear_focus` 共用一次性槽位，后写覆盖前写；它们不标记 dirty、
   不触发重建、不发送命令，也不唤醒 waker。
 - 聚焦是 **best-effort**：目标不存在、不可聚焦或被控件否决时不会 panic；失败会
@@ -707,15 +743,16 @@ fn update(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
 
 - `Theme` 是 `Copy`；`Cx` 只保存最近一次请求，后写覆盖先写。
 - `AppHost` 实现 `Host::take_theme_request`：第一次取走返回 `Some(theme)` 并清空，
-  第二次返回 `None`。运行时应用主题后会全量失效；应用层不把主题请求标记为 dirty。
+  第二次返回 `None`。运行时应用主题后会全量失效并在本帧布局前重排；应用层不把
+  主题请求标记为 dirty。
 - 若同一条消息还改变了需要重新生成 view 的业务状态，请另外使用 `send` 或
   `request_redraw`；`set_theme` 本身只表达主题意图。
 
 ## v1.4 实验性表单控件
 
 > 状态：`v1.4 / experimental`。`radio_group`、`switch`、`number_input`、`spinner`
-> 与 `list_view` 在 `0.15.0` 候选版本中仍标记为实验性，不属于已发布的 `0.14.0`；签名与
-> 行为仍可能调整。
+> 与 `list_view` 自 `0.15.0` 起提供（不属于 `0.14.0`），在已发布 `0.15.0` 与
+> 当前 `0.16.0` 候选中仍标记为实验性；签名与行为仍可能调整。
 
 这些元素沿用 v1 的整树重建模型。每个元素应设置稳定 `.id(...)` 或 `.key(...)`；
 交互命令名就是最终有效 ID。
@@ -815,8 +852,10 @@ Msg::AmountSubmitted(value) => {
   存在且有限的 `value`；非数字、NaN、Infinity 或缺失参数返回 `None`。应用层不会
   再次 clamp 或取整，范围与精度由控件的 `.range(...)`、`.decimals(...)` 负责。
 - `.step(impl Into<f64>)` 设置方向键与滚轮步进；`.range(min, max)` 设置提交时的
-  钳制范围；`.decimals(usize)` 设置展示与规范化精度，控件收敛到 `0..=6`。非法
-  step/range 由控件忽略。
+  钳制范围；`.decimals(usize)` 设置展示与规范化精度，控件收敛到 `0..=6`；
+  `.decimal_separator(char)` 只接受 `'.'` 或 `','`，设为 `','` 后显示、编辑、
+  解析与语义值都使用逗号（输入点号会规范化为逗号），默认保持 `'.'`。非法
+  step/range/分隔符由控件忽略。
 - `Element::on_submit(impl Fn(f64) -> M)` 已支持，用于监听 **Enter 显式提交**。启用后
   应用层额外注册 `{id}:submit` 命令，载荷为 `{"value": f64}`；它通过
   `NumberInput::submit_command` 发出，与原来的 `{id}` change 命令完全独立。值变化后
@@ -829,7 +868,8 @@ Msg::AmountSubmitted(value) => {
   快照一致时发生；外部状态已改成另一个值时会丢弃旧草稿。
 - 支持 `.on_submit(...)`、`.label(...)`、`.disabled(bool)` 与 `.flex(...)`。
 - submit 命令名固定为 `{有效ID}:submit`。使用显式 `.id(...)` 时，必须确保这个
-  名字不与其他节点的有效 ID 或已注册命令名重复；应用层命令注册重名会 panic。
+  名字不与其他节点的有效 ID 或已注册命令名重复；重复注册会以
+  `AppError::DuplicateCommand` 失败（`new` 兼容外壳会 panic）。
 - 限制：submit 只表示 Enter 显式确认；失焦提交仍然只有 change。非法或空缓冲不会
   产生 submit，应用不能把它当作“任意提交路径”的统一回调。
 
@@ -854,6 +894,18 @@ spinner::<Msg>()
   进度时使用 `progress`。
 
 ### ListView
+
+`ListView` 同时支持 opt-in `.typography(TypographyStyle)` 与 painter 绘制逃生口：
+
+- `ListView::from_strings` 的默认文本行在设置 typography 后走 styled 度量/绘制
+  hook（含段落方向），行高至少为 styled 行高加 4px 余量；未设置时保持 legacy
+  文本原点与固定行高。
+- 自定义 `painter` 仍自行组织行内容：需要 styled 文字时在回调内按
+  `TypographyStyle` 调用 `ctx.draw_text_styled(...)` /
+  `ctx.draw_text_directional_styled(...)`，并按 `ctx.line_height_styled(...)`
+  安排行内几何。设置 `.typography(...)` 后行高同样按 styled 行高增高，命中、
+  滚动与无障碍虚拟行共享同一几何；`.painter(...)` / `.set_painter(...)` 覆盖
+  `from_strings` 的默认文本绘制。
 
 ```rust
 use y901::app::{list_view, ListSelection};
@@ -921,7 +973,8 @@ Msg::RowsSelected(selection) => {
   `rows`，忽略 `selected_count`。`rows` 缺失或非法时回退为 `vec![row]`。所有
   下标都是数据行下标，不是显示位置。
 - 受控属性是 `.selected(Option<usize>)` 活动行、`.multi_select(bool)` 多选开关与
-  `.selected_rows(Vec<usize>)` 完整选择集合；支持 `.label(...)` 与 `.flex(...)`。
+  `.selected_rows(Vec<usize>)` 完整选择集合；支持 `.label(...)`、`.typography(...)`
+  与 `.flex(...)`。设置 typography 后行高至少容纳 styled 行高加 4px 余量。
   `.selected_rows(...)` 应配合 `.multi_select(true)` 使用，应用层会在
   `.selected(...)`、`.multi_select(...)` 之后调用 `ListView::select_many` 回填完整
   集合。活动行不在集合内时，活动行如何回落由控件决定。
@@ -945,6 +998,144 @@ Msg::RowsSelected(selection) => {
 - 限制：这是非声明式列表，应用层只提供整表选择命令，没有内建的行内子控件、
   按行事件路由或自定义命中测试；固定 `row_height` 也意味着应用层不暴露动态行高
   provider。
+
+## v1.5 实验性状态与组合工厂
+
+> 状态：`v1.5 / experimental`。`badge`、`badge_dot`、`alert`、`empty_state`、
+> `error_state`、`form_field` 与 `status_bar` 是当前候选工作树中的实验 API，签名与
+> 行为仍可能调整。它们都在主树内构建普通控件，不创建浮层或原生窗口，不提供通知
+> 队列、自动消失或堆叠管理。
+
+这些工厂沿用整树重建模型。交互动作以元素最终有效 ID 注册为应用命令，载荷为
+`null`；禁用态通过控件自身的 disabled 语义抑制用户动作，而不是切换消息类型。
+
+### Badge
+
+```rust
+use y901::app::{badge, badge_dot};
+use y901::widgets::BadgeKind;
+
+badge("beta")
+    .id("release.badge")
+    .badge_kind(BadgeKind::Accent)
+    .label("Beta channel");
+
+badge_dot()
+    .id("inbox.unread")
+    .badge_kind(BadgeKind::Error)
+    .label("Unread messages");
+```
+
+- `badge(text)` 等价于 `Badge::new`；`badge_dot()` 等价于 `Badge::dot`，不绘制文字。
+- 支持 `.badge_kind(BadgeKind)`、`.label(&str)`、`.typography(TypographyStyle)` 与
+  `.flex(FlexItem)`。
+- 徽标不注册应用命令。带文字徽标默认以文字作为无障碍名称；纯圆点徽标没有可见文字，
+  必须通过 `.label(...)` 提供名称，否则不会暴露为语义节点。
+
+### Alert
+
+```rust
+use y901::app::alert;
+use y901::widgets::AlertKind;
+
+alert(AlertKind::Warning, "Disk almost full")
+    .id("notice.disk")
+    .description("Free up space before exporting.")
+    .on_dismiss(|| Msg::DismissNotice);
+```
+
+- `alert(kind, title)` 只渲染一条内联提示；不提供队列、自动消失、堆叠或多条合并。
+- `.on_dismiss(impl Fn() -> M + 'static)` 注册关闭处理器。用户关闭时控件发出
+  `Command::App { name: "<有效ID>", args: null }`，应用层调用处理器得到消息；未设置
+  处理器时没有关闭动作，也不注册对应命令。
+- 支持 `.description(...)`、`.disabled(bool)`、`.typography(TypographyStyle)` 与
+  `.flex(FlexItem)`。`.typography(...)` 作用于标题与说明；关闭字形 `×` 继续使用
+  legacy 字形路径。禁用态不暴露 `dismiss` 语义动作，也不接收用户关闭操作。
+
+### EmptyState 与 ErrorState
+
+```rust
+use y901::app::{empty_state, error_state};
+
+empty_state("No documents")
+    .id("documents.empty")
+    .description("Create your first document.")
+    .action("Create", || Msg::CreateDocument);
+
+error_state("Could not load")
+    .id("documents.error")
+    .description("The server returned 500.")
+    .action("Retry", || Msg::RetryLoad);
+```
+
+- `empty_state(title)` 与 `error_state(title)` 分别构建空状态和错误状态；都由
+  `.action(label, impl Fn() -> M + 'static)` 配置唯一操作按钮。激活按钮时发出
+  `Command::App { name: "<有效ID>", args: null }` 并调用处理器；未配置动作时没有按钮
+  与命令。重复调用 `.action(...)` 只保留最后一次配置。
+- 支持 `.description(...)`、`.disabled(bool)`、`.typography(TypographyStyle)` 与
+  `.flex(FlexItem)`。`.typography(...)` 同时作用于标题、说明与操作按钮文字。
+- 语义动作名固定为：`empty_state` 的 `"action"`，`error_state` 的 `"retry"`；禁用
+  时两者都关闭动作并标记 `disabled`。`EmptyState` 的说明进入
+  `props["description"]`；`ErrorState` 的说明进入一等 `description` 字段，并带
+  `props["kind"]="error"` 与 Assertive live region。
+
+### FormField
+
+```rust
+use y901::app::{form_field, text_input};
+
+form_field(
+    "Email",
+    text_input(self.email.clone(), Msg::EmailChanged),
+)
+.id("account.email")
+.required(true)
+.help_text("Use your work address.")
+.error("Enter a valid email.")
+.invalid(!self.email_is_valid);
+```
+
+- `form_field(label, child)` 包装一个输入子元素。子元素默认有效 ID 为
+  `"{字段有效ID}/0"`；子元素自己的 `.id(...)` 或 `.key(...)` 仍然优先，其命令按
+  正常规则以最终有效 ID 注册。字段包装自身不注册命令。
+- 支持 `.label(&str)`（覆盖 `form_field` 的可见标签参数）、`.help_text(...)`、
+  `.error(...)`、`.required(bool)`、`.invalid(bool)`、`.typography(TypographyStyle)`
+  与 `.flex(FlexItem)`。
+- `.error(non_empty)` 会隐式进入无效态；随后调用 `.invalid(false)` 可隐藏错误显示并
+  退出无效语义，但控件内部仍保留错误文案，之后 `.invalid(true)` 会再次显示。
+  同一构建链上的调用顺序决定最终状态。
+- `.typography(...)` 只作用于字段标签、必填标记、帮助与错误文字，不覆盖子控件自己的
+  文字样式。字段标签、必填、无效和帮助/错误描述会投影到字段语义及首个可聚焦后代；
+  后代已经显式提供的语义字段优先。
+- `FormField` 自身没有禁用态，`.disabled(...)` 不会转发给字段包装；需要禁用输入时，
+  请设置子控件的 `.disabled(...)`。
+
+### StatusBar
+
+```rust
+use y901::app::status_bar;
+use y901::widgets::StatusBarItem;
+
+status_bar(
+    [
+        StatusBarItem::new("Ready"),
+        StatusBarItem::new("Syncing").disabled(true),
+    ],
+    [StatusBarItem::new("UTF-8"), StatusBarItem::new("Ln 1")],
+)
+.id("workspace.status")
+.label("Workspace status")
+.separators(true);
+```
+
+- `status_bar(left, right)` 接收左右两组项目；每项可以是 `StatusBarItem`、`String`
+  或字符串切片，保留传入顺序。右侧整组靠右对齐。
+- 支持 `.label(&str)`（整条状态栏的无障碍名称，未设置时为 `Status bar`）、
+  `.disabled(bool)`（整条禁用）、`.separators(bool)`（默认绘制项目分隔符）、
+  `.typography(TypographyStyle)` 与 `.flex(FlexItem)`。逐项禁用通过
+  `StatusBarItem::disabled(true)` 设置。
+- 状态栏是只读控件，不注册应用命令，语义角色为 `status`、live region 为 Polite；
+  左右项目通过虚拟 `group`/`TEXT` 语义子节点暴露，并包含各自禁用状态。
 
 ## 受控输入与状态迁移
 
@@ -974,9 +1165,18 @@ text_area(self.notes.clone(), |text| Msg::Notes(text.to_string()))
   迁移到新值。
 - 密码模式与快照不一致时，整份编辑状态拒绝迁移；普通输入与密码输入之间不会
   互相继承选区、滚动或撤销历史。
-- 焦点由 `UiTree::replace_root` 按 ID 单独恢复，不属于文本快照。新树中不存在该
-  ID、控件不可聚焦/已禁用，或焦点恢复被控件 veto 时，焦点不会恢复，也不会重试。
-- IME 进行中的 `preedit` 不进入快照。整树重建会取消组合态，之后需要重新开始输入。
+- 焦点由 `UiTree::replace_root` 按 ID 单独恢复，不属于文本快照；恢复时保留原焦点
+  来源，因此键盘聚焦后的 `:focus-visible` 焦点环可见性不会因重建被误判为指针聚焦。
+  新树中不存在该 ID、控件不可聚焦/已禁用，或焦点恢复被控件 veto 时，焦点不会恢复，
+  也不会重试。
+- 仍在进行的指针手势与控件状态快照一起迁移：文本输入/文本区的选区拖拽、数值输入
+  拖拽、滑杆拖拽、滚动容器/列表/表格的滚动条拖拽，以及表格列宽与按压目标，会在
+  新树的同 ID 控件收到活动指针捕获后继续处理移动和松手。新树里目标消失、隐藏或
+  禁用时，捕获按丢失语义收尾；源或目标消失的活动拖放会话会先按取消语义结束，
+  不会把松手误投递给尚未协商过的新节点。
+- `TextInput`/`TextArea` 的 IME 进行中 `preedit` 会随 widget 状态快照迁移；
+  候选窗锚点由新控件按恢复后的几何重新计算。平台自身是否保持 composition
+  仍取决于后端，不能把控件状态迁移等同于真实 IME 验收。
 
 `radio_group` 的 `selected`、`switch` 的 `checked`、`number_input` 的已提交
 `value`、`slider`、`select`、`tabs`、`table` 与 `list_view` 的选择参数同样是
@@ -1034,32 +1234,53 @@ scroll(column(rows).gap(4.0))
 | 元素 | 可用属性 |
 |---|---|
 | `row` / `column` | `.background(Color)`、`.padding(Edges)`、`.gap(f32)`、`.align(Align)`、`.justify(Justify)`、`.flex(FlexItem)` |
-| `text` | `.text_color(Color)`、`.font_size(f32)`、`.flex(FlexItem)` |
-| `button` | `.disabled(bool)`、`.flex(FlexItem)` |
-| `text_input` / `text_area` | `.label(&str)`、`.password(bool)`、`.disabled(bool)`、`.padding(Edges)`、`.flex(FlexItem)` |
-| `checkbox` | `.disabled(bool)`、`.flex(FlexItem)` |
-| `radio_group` | `.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
+| `text` | `.typography(TypographyStyle)`、`.wrap(bool)`、`.wrap_mode(WrapMode)`、`.max_lines(usize)`、`.ellipsis(bool)`、`.text_align(TextAlign)`、`.text_direction(TextDirection)`、`.text_color(Color)`、`.font_size(f32)`、`.flex(FlexItem)` |
+| `button` | `.typography(TypographyStyle)`、`.disabled(bool)`、`.flex(FlexItem)` |
+| `text_input` / `search_field` | `.typography(TypographyStyle)`、`.placeholder(&str)`、`.label(&str)`、`.password(bool)`、`.disabled(bool)`、`.padding(Edges)`、`.flex(FlexItem)` |
+| `text_area` | `.typography(TypographyStyle)`、`.placeholder(&str)`、`.label(&str)`、`.password(bool)`、`.disabled(bool)`、`.padding(Edges)`、`.wrap(bool)`、`.wrap_mode(WrapMode)`、`.rows(usize)`、`.flex(FlexItem)` |
+| `checkbox` | `.typography(TypographyStyle)`、`.disabled(bool)`、`.flex(FlexItem)` |
+| `radio_group` | `.typography(TypographyStyle)`、`.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
 | `switch` | `.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
-| `number_input` | `.step(f64)`、`.range(f64, f64)`、`.decimals(usize)`、`.on_submit(...)`、`.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
-| `progress` | `.show_text(bool)`、`.label(&str)`、`.flex(FlexItem)` |
+| `number_input` | `.typography(TypographyStyle)`、`.step(f64)`、`.range(f64, f64)`、`.decimals(usize)`、`.decimal_separator(char)`、`.on_submit(...)`、`.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
+| `progress` | `.typography(TypographyStyle)`、`.show_text(bool)`、`.label(&str)`、`.flex(FlexItem)` |
 | `spinner` | `.spinner_size(f32)`、`.label(&str)`、`.flex(FlexItem)` |
+| `badge` / `badge_dot` | `.badge_kind(BadgeKind)`、`.label(&str)`、`.typography(TypographyStyle)`、`.flex(FlexItem)` |
+| `alert` | `.description(&str)`、`.on_dismiss(...)`、`.disabled(bool)`、`.typography(TypographyStyle)`、`.flex(FlexItem)` |
+| `empty_state` / `error_state` | `.description(&str)`、`.action(...)`、`.disabled(bool)`、`.typography(TypographyStyle)`、`.flex(FlexItem)` |
+| `form_field` | `.label(&str)`、`.help_text(&str)`、`.error(&str)`、`.required(bool)`、`.invalid(bool)`、`.typography(TypographyStyle)`、`.flex(FlexItem)` |
+| `status_bar` | `.label(&str)`、`.disabled(bool)`、`.separators(bool)`、`.typography(TypographyStyle)`、`.flex(FlexItem)` |
 | `slider` | `.step(f32)`、`.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
-| `select` | `.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
-| `tabs` | `.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
-| `tree` | `.selected_path(Vec<usize>)`、`.label(&str)`、`.flex(FlexItem)` |
-| `table` | `.selected(Option<usize>)`、`.selected_rows(Vec<usize>)`、`.multi_select(bool)`、`.label(&str)`、`.flex(FlexItem)` |
-| `list_view` | `.selected(Option<usize>)`、`.selected_rows(Vec<usize>)`、`.multi_select(bool)`、`.label(&str)`、`.flex(FlexItem)` |
-| `scroll` | `.label(&str)`、`.stick_to_bottom(bool)`、`.flex(FlexItem)` |
+| `select` | `.typography(TypographyStyle)`、`.placeholder(&str)`、`.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
+| `tabs` | `.typography(TypographyStyle)`、`.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
+| `tree` | `.typography(TypographyStyle)`、`.selected_path(Vec<usize>)`、`.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
+| `table` | `.typography(TypographyStyle)`、`.selected(Option<usize>)`、`.selected_rows(Vec<usize>)`、`.multi_select(bool)`、`.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
+| `list_view` | `.selected(Option<usize>)`、`.selected_rows(Vec<usize>)`、`.multi_select(bool)`、`.stick_to_bottom(bool)`、`.label(&str)`、`.disabled(bool)`、`.flex(FlexItem)` |
+| `scroll` | `.label(&str)`、`.disabled(bool)`、`.horizontal_scroll(bool)`、`.stick_to_bottom(bool)`、`.flex(FlexItem)` |
 | `custom` | 不转发样式；factory 返回的控件自行设置 |
 
 - `.background(...)` 只应用于 `row` / `column`；`.text_color(...)` 与
   `.font_size(...)` 只应用于 `text`。对不支持的元素设置这些属性会被忽略。
+- `.typography(...)` 只转发给原生支持 opt-in `TypographyStyle` 的上述控件；
+  `switch`、`slider`、`spinner`、`list_view`、`scroll` 与容器元素当前忽略该属性。
+  `text` 的 `.wrap(...)`、`.wrap_mode(...)`、`.max_lines(...)`、
+  `.ellipsis(...)`、`.text_align(...)` 与 `.text_direction(...)` 只在 styled
+  路径生效，并共同决定最终折行、省略和绘制位置。
+- `.placeholder(...)` 由 `text_input`、`search_field`、`text_area` 与 `select`
+  消费：文本输入控件不把它写入文本缓冲区或无障碍值，`select` 在未选中项目时
+  用它替代默认“请选择”显示文字与语义值。`.wrap(...)` 与 `.wrap_mode(...)`
+  同样应用于 `text_area`；`.rows(...)` 只控制 `text_area` 在无高度约束时的
+  默认可视行数。
 - `.font_size(...)` 使用逻辑像素；非有限或非正数的值被忽略。连续设置时，无效值不会
   覆盖此前已经设置的有效字号。
 - `.padding(...)` 应用于 `row` / `column`、`text_input` 与 `text_area`。
+- `.description(...)`、`.on_dismiss(...)`、`.action(...)`、`.help_text(...)`、
+  `.error(...)`、`.required(...)`、`.invalid(...)` 与 `.separators(...)` 只由各自
+  对应的状态/表单工厂消费；设置在其他元素上会被忽略。
 - `checkbox`、`radio_group`、`switch`、`number_input`、`progress`、`spinner`、
   `slider`、`select`、`tabs`、`tree`、`table` 与 `list_view` 的 `.flex(...)`
-  会参与父容器布局。Slider 直接接收 `flex_item`，没有额外的应用层包装节点。
+  以及 `badge`、`badge_dot`、`alert`、`empty_state`、`error_state`、`form_field`、
+  `status_bar` 的 `.flex(...)` 会参与父容器布局。Slider 直接接收 `flex_item`，
+  没有额外的应用层包装节点。
 - `custom` 是唯一不自动转发 `.flex(...)` 的元素；自定义 factory 必须在返回的控件上
   自行设置 flex（若控件支持）。
 
@@ -1073,11 +1294,14 @@ scroll(column(rows).gap(4.0))
 
 约束：
 
-- 同一棵树内的有效 ID 必须唯一。重复 ID 会在 `AppHost::new` 或重建后的校验中
-  panic，属于 fail fast。
-- 按钮与可编辑控件用有效 ID 作为命令名；重复命令注册同样会 panic。
+- 同一棵树内的有效 ID 必须唯一。重复 ID 在 `AppHost::try_new*` 中返回
+  `AppError::DuplicateElementIds`，在兼容的 `AppHost::new*` 中 panic；运行期重建
+  发现重复 ID 时不替换旧树，并把错误保存到 `AppHost::take_error()`。
+- 按钮与可编辑控件用有效 ID 作为命令名；重复命令注册在 `try_new*` 中返回
+  `AppError::DuplicateCommand`，在兼容入口中 panic；运行期重建同样保留旧树。
 - `number_input(...).on_submit(...)` 额外注册 `{有效ID}:submit`。显式 `.id(...)`
-  时必须保证该后缀命令不与其他节点 ID 或命令名冲突，否则同样会触发重名 panic。
+  时必须保证该后缀命令不与其他节点 ID 或命令名冲突，否则同样会触发
+  `DuplicateCommand`。
 - key 用于让同一位置的元素在重建、插入和重排后仍被识别为同一逻辑节点。
 - 动态列表必须为列表项提供稳定 key，例如使用业务对象的 ID，而不是仅依赖下标。
   未设置 key 的列表项只按路径识别，重排后会把文本、焦点等状态关联到错误的行。
@@ -1101,23 +1325,28 @@ column(
 
 - `handler` 接收 `(命令名, 参数 JSON)`，返回 `Option<Msg>`；返回 `Some` 表示接受。
 - 精确注册的内置命令优先；只有未命中时才调用自定义 fallback。
-- 同一棵树最多允许一个 `custom_with_commands` fallback；重复注册会 panic。
+- 同一棵树最多允许一个 `custom_with_commands` fallback；重复注册在 `try_new*`
+  中返回 `AppError::DuplicateCustomCommandFallback`，在兼容入口中 panic。
 - factory 仍必须返回使用有效 ID 的控件。
 
 flex 转发：`Element::flex(...)` 可直接应用于 `text`、`button`、`text_input`、
 `text_area`、`checkbox`、`radio_group`、`switch`、`number_input`、`progress`、
 `spinner`、`slider`、`select`、`tabs`、`tree`、`table`、`list_view`、`scroll`
-以及 `row` / `column`。`custom` 不会由应用层自动套用 `.flex`；自定义 factory
-需要在返回的控件上自行设置 flex（若该控件支持）。
+以及 `badge`、`badge_dot`、`alert`、`empty_state`、`error_state`、`form_field`、
+`status_bar` 与 `row` / `column`。`custom` 不会由应用层自动套用 `.flex`；自定义
+factory 需要在返回的控件上自行设置 flex（若该控件支持）。
 
 ## v1 限制
 
 - 每次需要刷新界面时重建整棵根树，没有细粒度 diff，也没有局部 view 更新。
-- 控件实例会随根树替换而重新挂载/卸载；未通过 `save_state` 暴露的瞬时状态会丢失。
+- 控件实例仍会随根树替换而重新挂载/卸载，并无物理实例复用；焦点来源、活动指针
+  捕获及内置编辑/拖拽状态会迁移，但未通过 `save_state` 暴露的 hover 等瞬时状态
+  仍会丢失。
 - 旧树卸载与合成 `Focus(false)` 产生的未消费命令会随树代际切换作废，包括
   `Command::Node` 级联，不会在新树的命令注册表上误执行。
 - 控件自己打开的 popup/overlay 不属于主树状态，整树替换时会被关闭。
-- IME 组合态在整树重建时取消，`preedit` 不会迁移。
+- `TextInput`/`TextArea` 会迁移进行中的 `preedit`；其他控件和平台原生
+  composition 生命周期仍可能有各自限制。
 - 桌面已提供 `run_app_many` 与 `run_app_session*` 多窗口入口，但不提供跨窗口广播、
   共享状态或焦点协调；wasm 仍是单 canvas，后台任务应使用异步任务而非线程。
 - `custom` 的 `Element::flex(...)` 不生效，必须由 factory 自行设置。
@@ -1132,7 +1361,7 @@ flex 转发：`Element::flex(...)` 可直接应用于 `text`、`button`、`text_
   `selected_rows` 时，整树重建后只会保留活动行。若活动行不在集合内，控件会选中
   集合中显示顺序最靠前的成员。
 - 焦点请求是 best-effort，目标不存在/不可聚焦/被拒绝时只写 stderr 并保留原焦点。
-- 主题请求只消费一次且不标记 dirty；运行时负责应用主题并全量失效。
+- 主题请求只消费一次且不标记 dirty；运行时负责应用主题、全量失效并在同帧重排。
 - `scroll` 不是虚拟列表；应用需要限制日志/列表长度，避免整树重建和布局成本无限增长。
 - 应用层 `number_input` 的 `.on_submit(...)` 只覆盖 Enter 显式提交；失焦提交仍只有
   change，非法/空缓冲不会触发 submit。显式 ID 必须避免与 `{id}:submit` 重名。
@@ -1145,8 +1374,14 @@ flex 转发：`Element::flex(...)` 可直接应用于 `text`、`button`、`text_
   整树重建后只保留活动行。
 - `spinner` 没有应用消息、启停或确定性进度 API，挂载期间持续动画；`switch`、
   `radio_group`、`number_input` 与 `spinner` 的 `.label(...)` 不自动绘制可见标签。
+- `badge`、`alert`、`empty_state`、`error_state` 与 `status_bar` 都不是浮层或通知
+  队列：`alert` 每次只画一条，不自动消失；`empty_state` / `error_state` 每个实例只
+  有一个动作；`status_bar` 只读且没有点击命令。
+- `form_field` 只包装一个工厂传入的子元素，不执行校验、不拥有禁用态，也不会把自身
+  Typography 级联给子控件；禁用与输入样式由子控件负责。
 - 动态列表若缺少稳定 key，重排后状态会串行。
-- `App::init` 阶段的自触发消息最多处理 64 轮，超过后 panic。
+- `App::init` 阶段的自触发消息最多处理 64 轮，超过后 `try_new*` 返回
+  `AppError::InitMessageLimitExceeded`，兼容入口 panic。
 
 这些限制是 v1 的已知边界，不应被文档或示例描述成 1.0 稳定保证。
 
@@ -1178,7 +1413,12 @@ pwsh -NoProfile -File scripts/check-doc-links.ps1
 - 下拉框与标签栏的非法 `index` 被拒绝，表格非法 `row` 被拒绝且缺失 `rows` 回退。
 - `init` / `update` 中的焦点请求在正确时机生效，缺失目标不会 panic。
 - 主题请求第一次取走为 `Some`、第二次为 `None`。
-- 重复 ID、重复命令注册与重复自定义 fallback 均 fail fast。
+- 重复 ID、重复命令注册与重复自定义 fallback 在 `try_new*` 中返回对应
+  `AppError`，在 `new*` 兼容入口中 panic；失败重建保留旧树并可通过
+  `take_error()` 观察。
+- 徽标、告警、空/错误状态、字段包装与状态栏的无障碍语义、禁用态和精确绘制路径；
+  `alert` / `empty_state` / `error_state` 的动作命令通过有效 ID 路由，`form_field`
+  子控件通过默认 `{字段ID}/0` 路径发出编辑命令。
 
 源码实现见 `crates/y901/src/app/mod.rs`，行为用例见
 `crates/y901/src/app/tests.rs`。低层 retained-mode 用法继续参见

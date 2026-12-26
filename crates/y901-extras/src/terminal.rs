@@ -549,6 +549,10 @@ impl Widget for TerminalWidget {
                 self.preedit = text.clone();
                 EventResult::Redraw
             }
+            UiEvent::ComposeSnapshot(preedit) => {
+                self.preedit = preedit.text().to_owned();
+                EventResult::Redraw
+            }
             UiEvent::Focus(focused) => {
                 self.focused = *focused;
                 EventResult::Redraw

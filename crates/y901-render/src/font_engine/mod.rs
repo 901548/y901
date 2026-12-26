@@ -158,13 +158,17 @@ pub fn glyph_advance_px_in_face(
     Some(adv * size_px / units)
 }
 
-/// 主字体的 advance（字体单位）的显式 collection face 版本。
-pub(crate) fn glyph_advance_units_in_face(
+/// 主字体 advance（字体单位）的 validated variation 版本。
+///
+/// `FaceSlot` 驱动的引擎用它保证 `advance()` 的字体单位来自同一变体实例。
+pub(crate) fn glyph_advance_units_in_face_variation(
     font_data: &[u8],
     face_index: u32,
     ch: char,
+    variation: &crate::backend_font::VariationKey,
 ) -> Option<f32> {
-    let face = parse_face(font_data, face_index)?;
+    let mut face = parse_face(font_data, face_index)?;
+    crate::backend_font::apply_variation(&mut face, variation).ok()?;
     let gid = face.glyph_index(ch)?;
     face.glyph_hor_advance(gid).map(f32::from)
 }
@@ -194,12 +198,43 @@ pub fn rasterize_gid_phased_in_face(
     phase: u8,
 ) -> Option<GlyphBitmap> {
     let face = parse_face(font_data, face_index)?;
+    rasterize_gid_with_face(&face, gid, size_px, phase)
+}
+
+/// 已解析 face 的按 gid 光栅化主体（不带 variation，默认实例）。
+fn rasterize_gid_with_face(
+    face: &ttf_parser::Face<'_>,
+    gid: u16,
+    size_px: f32,
+    phase: u8,
+) -> Option<GlyphBitmap> {
     let units = face.units_per_em() as f32;
     if units <= 0.0 || size_px <= 0.0 {
         return None;
     }
     let scale = size_px / units;
-    rasterize_resolved(&face, ttf_parser::GlyphId(gid), scale, phase)
+    rasterize_resolved(face, ttf_parser::GlyphId(gid), scale, phase)
+}
+
+/// 按 **validated variation instance** 光栅化一个 glyph。
+///
+/// 这是 `FaceSlot` 驱动的生产路径专用入口：轴合法性已由
+/// [`crate::backend_font::FaceSlot`] 验证；这里重新应用同一份坐标后，gvar/HVAR
+/// 与 MVAR 都按该实例解析，因此 shaping 与 rasterization 共享同一 identity。
+///
+/// 公开的 [`rasterize_gid_phased`] / [`rasterize_gid_phased_in_face`] 保持默认
+/// 实例（空 variation）行为不变。
+pub(crate) fn rasterize_gid_phased_in_face_variation(
+    font_data: &[u8],
+    face_index: u32,
+    gid: u16,
+    size_px: f32,
+    phase: u8,
+    variation: &crate::backend_font::VariationKey,
+) -> Option<GlyphBitmap> {
+    let mut face = parse_face(font_data, face_index)?;
+    crate::backend_font::apply_variation(&mut face, variation).ok()?;
+    rasterize_gid_with_face(&face, gid, size_px, phase)
 }
 
 /// **字符 → 字形 id**（含缺字替身），供调用方把字符键升级成 glyph 键。

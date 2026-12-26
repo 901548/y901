@@ -7,7 +7,9 @@
 //! 3. **不引入业务语义**：这里只有颜色/圆角/描边这些**绘制参数**，
 //!    框架不认识"按钮长什么样才算对"，只负责把参数交给渲染。
 
-use y901_ui::{Color, Rect, RenderCtx, Role, State, Theme};
+use y901_ui::{
+    Color, Rect, RenderCtx, Role, State, TextMetrics, TextStyle, Theme, TypographyStyle,
+};
 
 /// 按主题焦点环令牌绘制焦点描边。
 ///
@@ -48,7 +50,51 @@ pub(crate) fn paint_focus_ring(ctx: &mut dyn RenderCtx, rect: Rect, radius: f32)
     ctx.stroke_round_rect(inset, ring.color, width, (radius - offset).max(0.0));
 }
 
-/// 单个控件的可选样式覆盖。所有字段都是"可选/零值即不覆盖"。
+/// 把 opt-in [`TypographyStyle`] 投影为 legacy [`TextStyle`] 的字号/字重/斜体轴。
+///
+/// 颜色仍由控件当前主题状态决定；family / fallback / language 不进入 legacy
+/// `TextStyle`，只由 styled 度量与绘制 hook 携带完整样式。
+pub(crate) fn typography_text_style(typography: &TypographyStyle, fg: Color) -> TextStyle {
+    let mut style = TextStyle::fg(fg);
+    style.size = typography.size();
+    style.bold = typography.weight().get() >= 600;
+    style.italic = matches!(
+        typography.style(),
+        y901_ui::FontStyle::Italic | y901_ui::FontStyle::Oblique
+    );
+    style
+}
+
+/// opt-in Typography 下的墨迹溢出（脏区外扩用）。
+///
+/// 与 [`y901_ui::ink_margin_for`] 同一算法与 `max(2px, 上限一行)` 约束，
+/// 只是读取 styled 度量；非有限值按 0 处理。
+pub(crate) fn typography_ink_overflow(
+    metrics: &dyn TextMetrics,
+    typography: &TypographyStyle,
+) -> f32 {
+    let (_, ink_depth) = metrics.ink_bounds_styled(typography);
+    let line_h = metrics.line_height_styled(typography);
+    let ink_depth = if ink_depth.is_finite() {
+        ink_depth.max(0.0)
+    } else {
+        0.0
+    };
+    let line_h = if line_h.is_finite() {
+        line_h.max(0.0)
+    } else {
+        0.0
+    };
+    (ink_depth - line_h).max(2.0).min(line_h)
+}
+
+/// 单个控件的可选样式覆盖。
+///
+/// 设置 `WidgetStyle` 后：
+/// - 背景优先使用 `bg` / 渐变，未设置时回退主题底色；
+/// - 圆角由 `radius` 决定（`0` 为直角）；
+/// - 描边仅在显式设置 `border` 时绘制；
+/// - 焦点描边优先使用 `focus_border`，未设置时仍保留主题焦点环。
 ///
 /// 用法：
 /// ```
@@ -76,7 +122,7 @@ pub struct WidgetStyle {
     pub gradient_dir: (f32, f32),
     /// 圆角半径（像素）。`0` = 直角。
     pub radius: f32,
-    /// 常驻描边色。
+    /// 常驻描边色。`None` 表示不绘制自定义描边。
     pub border: Option<Color>,
     /// 常驻描边宽度。
     pub border_width: f32,
@@ -199,11 +245,14 @@ impl WidgetStyle {
     /// 输入：`ctx`、目标矩形。副作用：提交 1 个绘制原语。
     pub fn paint_bg(&self, ctx: &mut dyn y901_ui::RenderCtx, rect: y901_ui::Rect) {
         if let Some(from) = self.bg {
+            let radius = if self.radius.is_finite() {
+                self.radius.max(0.0)
+            } else {
+                0.0
+            };
             match self.bg_to {
-                Some(to) => {
-                    ctx.fill_gradient_round_rect(rect, from, to, self.gradient_dir, self.radius)
-                }
-                None => ctx.fill_round_rect(rect, from, self.radius),
+                Some(to) => ctx.fill_gradient_round_rect(rect, from, to, self.gradient_dir, radius),
+                None => ctx.fill_round_rect(rect, from, radius),
             }
         }
     }
@@ -211,8 +260,13 @@ impl WidgetStyle {
     /// 画常驻描边（如果有）。
     pub fn paint_border(&self, ctx: &mut dyn y901_ui::RenderCtx, rect: y901_ui::Rect) {
         if let Some(color) = self.border {
-            if self.border_width > 0.0 {
-                ctx.stroke_round_rect(rect, color, self.border_width, self.radius);
+            if self.border_width.is_finite() && self.border_width > 0.0 {
+                let radius = if self.radius.is_finite() {
+                    self.radius.max(0.0)
+                } else {
+                    0.0
+                };
+                ctx.stroke_round_rect(rect, color, self.border_width, radius);
             }
         }
     }
@@ -228,8 +282,17 @@ impl WidgetStyle {
             return;
         }
         if let Some(color) = self.focus_border {
-            let w = self.focus_border_width.max(1.0);
-            ctx.stroke_round_rect(rect, color, w, self.radius);
+            let w = if self.focus_border_width.is_finite() {
+                self.focus_border_width.max(1.0)
+            } else {
+                1.0
+            };
+            let radius = if self.radius.is_finite() {
+                self.radius.max(0.0)
+            } else {
+                0.0
+            };
+            ctx.stroke_round_rect(rect, color, w, radius);
         }
     }
 }

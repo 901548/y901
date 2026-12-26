@@ -67,6 +67,7 @@ pub struct WindowId(u64);
 | `open(options)` | `WindowRequest::Open { id, options: Box<Options> }` | 返回新分配的 `WindowId`，只表示请求已入队 | `SessionEvent::Opened` 或 `SessionEvent::OpenFailed` |
 | `close(id)` | `WindowRequest::Close(id)` | `Ok(())` 表示请求已入队；重复调用不额外报错，但可能重复提交关闭副作用，不是完整幂等 | 成功送达后目标窗口最终以 `SessionEvent::Closed` 结束，Host 可否决；未送达时产生 `SessionEvent::CloseFailed` |
 | `focus(id)` | `WindowRequest::Focus(id)` | `Ok(())` 表示请求已入队 | 成功由平台/WM 决定；请求未送达或平台聚焦 API 失败时出现 `SessionEvent::FocusFailed` |
+| `set_window_state(id, state)` | `WindowRequest::SetState { id, state }` | `Ok(())` 只表示请求已入队；`state` 只接受 `WindowState::{Normal, Minimized, Maximized}` | 平台应用成功不额外发事件（操作系统随后产生 `WindowEvent::StateChanged`）；未送达、后端不支持或平台应用失败时产生 `SessionEvent::WindowStateFailed` |
 | `update_window(id, attributes)` | `WindowRequest::Update { id, attributes, token }` | 参数和“已确认 + pending”投影会在同步阶段校验；`Ok(())` 只表示请求已入队 | 平台成功后推进该 token 的 pending；失败时回滚对应 pending 并产生 `SessionEvent::WindowUpdateFailed` |
 | `quit()` | `WindowRequest::Quit` | `Ok(())` 表示请求已入队 | 对所有当前窗口发送关闭请求；不是强制终止 |
 | `drain_events()` | — | 取走共享事件队列 | 只应由一个协调点调用 |
@@ -109,6 +110,7 @@ pub struct WindowId(u64);
 | `Closed { id, error }` | 窗口线程结束；`error = None` 表示正常关闭，`Some` 表示平台或宿主错误 |
 | `CloseFailed { id, error }` | 关闭请求没有送达：窗口不存在/已关闭，或控制接收端已断开 |
 | `FocusFailed { id, error }` | 聚焦请求失败：窗口已不存在、控制通道已关闭，或平台聚焦 API 返回错误 |
+| `WindowStateFailed { id, state, error }` | 状态切换请求未送达、后端不支持运行期状态切换，或平台应用后验证失败；`state` 是未成功应用的目标状态 |
 | `WindowUpdateFailed { id, error }` | 窗口属性更新未送达或平台应用失败；对应 pending 会话快照会回滚，不自动回滚已经部分生效的平台状态 |
 | `CloseVetoed { id }` | Host 否决了关闭请求；窗口仍保持存活 |
 | `Ended { error }` | 所有窗口线程 join 后会话恰好记录一次；`error = None` 表示正常结束 |

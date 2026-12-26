@@ -70,6 +70,13 @@ jobs:
           cargo test --locked -p y901-widgets --lib --features shaping
           cargo test --locked -p y901-backend-win32 --lib --features shaping
           cargo test --locked -p y901 --lib --features shaping
+      - name: Fuzz smoke and target lint
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:Y901_FUZZ_TARGET_DIR = Join-Path $env:RUNNER_TEMP "y901-fuzz-target"
+          pwsh -NoProfile -File scripts/fuzz-smoke.ps1
+          cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets --features fuzzing -- -D warnings
       - name: Accessibility feature tests
         shell: pwsh
         run: |
@@ -92,15 +99,17 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo bench --locked -p y901 --bench framework -- --smoke
+          cargo bench --locked -p y901 --bench framework --features shaping -- --smoke
       - name: Repository quality gates
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           pwsh -NoProfile -File scripts/check-version-consistency.ps1
+          pwsh -NoProfile -File scripts/check-doc-consistency.ps1
           pwsh -NoProfile -File scripts/check-architecture.ps1
-          pwsh -NoProfile -File scripts/check-feature-graph.ps1
+          pwsh -NoProfile -File scripts/check-feature-graph.ps1 -RequireWasm
           pwsh -NoProfile -File scripts/check-doc-links.ps1
+          pwsh -NoProfile -File scripts/check-font-fixtures.ps1
           pwsh -NoProfile -File scripts/check-semver-bump.ps1
           pwsh -NoProfile -File scripts/check-packaging.ps1 -Online
       - name: App template
@@ -184,7 +193,7 @@ jobs:
         run: |
           pwsh -NoProfile -File scripts/check-version-consistency.ps1
           pwsh -NoProfile -File scripts/check-architecture.ps1
-          pwsh -NoProfile -File scripts/check-feature-graph.ps1
+          pwsh -NoProfile -File scripts/check-feature-graph.ps1 -RequireWasm
           pwsh -NoProfile -File scripts/check-doc-links.ps1
       - name: App template
         run: cargo check --locked --manifest-path templates/y901-app/Cargo.toml
@@ -208,7 +217,7 @@ jobs:
           cargo check --locked -p y901-shell --lib --target wasm32-unknown-unknown --features shaping,a11y,webgl,web-editable-mirror
           cargo check --locked -p y901 --lib --target wasm32-unknown-unknown --features shaping,a11y,webgl,web-editable-mirror,devtools
       - name: Feature graph
-        run: pwsh -NoProfile -File scripts/check-feature-graph.ps1
+        run: pwsh -NoProfile -File scripts/check-feature-graph.ps1 -RequireWasm
       - name: Install wasm-bindgen CLI 0.2.129
         run: cargo install --locked wasm-bindgen-cli --version 0.2.129
       - name: Release web bundles and size budgets

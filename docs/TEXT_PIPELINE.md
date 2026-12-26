@@ -153,14 +153,17 @@ Web / Win32 / Soft / GPU 后端都必须复用 `physical_text_px()` 与 `ascent_
 3. `selection_rects` 对每个相交视觉行至少返回一个矩形，矩形不跨行。普通 LTR/RTL
    行合并为每行一个；bidi 逻辑选区在同一行可能对应多个视觉不连续片段，此时返回
    多个矩形是正确行为，不能为了“每行一个”把中间未选中的文字也高亮。
+   实际填充这些矩形前先裁剪到视口并取非重叠几何并集（TextArea 的线性选区与
+   矩形选区一致），避免半透明选区在重叠或相接处重复混合。
 4. 命中测试与光标定位必须消费行盒里的 `carets`，而不是重新按“前缀宽度累加”计算。
    比例字形、kerning 与 bidi 都会让后者出错。
 
 5. `TextInput` / `TextArea` / `NumberInput` 的按词移动、双击选词与按词删除
-   以 UAX #29 扩展字素簇为最小扫描单元；
-   簇首字符是字母、数字或下划线时整簇算词，否则算分隔。`e` + 组合重音、
-   emoji ZWJ 序列等必须整簇跨过，不得因内部字符分类不同被拆开。`Ctrl+←/→`
-   与 `Ctrl+Backspace/Delete` 共用这组边界。
+   使用 UAX #29 词段边界（`UnicodeSegmentation::split_word_bounds`）：相邻词段
+   保持独立，连续空白/标点/emoji 等非词段合并为分隔段；含字母、数字或下划线
+   的 UAX 词段参与跳转，`don't` 与 `29.3` 等由 UAX #29 规则保持完整。`Ctrl+←/→`
+   与 `Ctrl+Backspace/Delete` 共用这组边界并跨过紧邻分隔段；所有结果仍落在
+   UAX #29 扩展字素簇边界，`e` + 组合重音与 emoji ZWJ 序列不会被拆开。
 6. IME 预编辑串非空时，`Backspace` / `Delete` 及其 `Ctrl` 组合只属于输入法
    组合态，控件不得修改已提交正文、撤销栈或 revision。
 7. Web 文本编辑焦点下（含 `NumberInput`），`Ctrl+Backspace/Delete` 必须在键盘闸门阻止隐藏代理的
@@ -195,9 +198,15 @@ Web / Win32 / Soft / GPU 后端都必须复用 `physical_text_px()` 与 `ascent_
    不等于总 shaping 成本下降，后者还需要增量 shaping 或前缀度量缓存。
 5. 对每个视觉行按段落级视觉 run 顺序逐个 shaping，再累加 run 宽度并合并
    caret / glyph 坐标。后端仍使用 `shaped_line_full_directional` 处理单个
-   run；整行不再重新跑 Bidi。full-shaping 失败时退回旧 `shaped_line` →
-   run 顺序的逐簇度量（RTL run 从右向左累计 caret），第一条能返回结果的路径
-   生效。最后一条只保证确定性，不提供 kerning/连字。
+   run；整行不再重新跑 Bidi。`shape_line_runs_outcome` 区分三态：成功、
+   后端不支持 runs、以及严格失败。内置真实 Typography 后端（已绑定
+   `FontContextIdentity`，即 `TextMetrics::shaping_fail_closed()` 为 `true`）
+   在 shaped 布局缺失或只返回空 caret 表时返回 `ShapingFailure` 并 fail
+   closed：布局得到空行盒，度量/光标为零值，绘制不落墨且不写成功缓存，绝不
+   退回 `shaped_line`、逐 run 度量或逐字符 cell 路径。测试替身、DirectWrite
+   legacy 引擎和尚未接入新 Typography 身份的后端保持 `false`，才允许旧
+   `shaped_line` → run 顺序的兼容回退（RTL run 从右向左累计 caret）。该兼容
+   路径只保证确定性，不提供 kerning/连字。
    full-shaping 是**强制**能力：即使文本只含 Latin，也返回真实 glyph / caret；
    `shaped_line` 的 `needs_shaping` 门控只属于兼容入口，不得下沉到 full 构造器。
    同一逻辑偏移在 bidi run 边界可能对应两个视觉 X（离开前一个 run 与进入后一个
@@ -217,9 +226,21 @@ Web / Win32 / Soft / GPU 后端都必须复用 `physical_text_px()` 与 `ascent_
     `draw_text_directional`，避免近似行或自定义行盒整行消失。行尾空白不进入
     可见宽度，也不参与绘制；绘制前按可见末尾裁剪文本与 run。
 
+TextArea 的逻辑行含字面 `\t` 时按制表符拆成 tab-free 分段：每个分段共享
+同一段 `BidiParagraph` 并独立 shaping，分段按逻辑列从左到右依次落在
+`tab_width × cell_w` 的像素制表位上；Caret、命中、选区、软换行与绘制都
+消费同一份分段几何，续行的制表位从可视行左缘重新起算。`\t` 本身不进入
+shaping 文本或绘制 run；不支持 shaped 契约的旧后端仍保留列感知 cell 回退。
+
 `min_content_width()` 取每条 UAX #14 断行机会之间不可再拆片段的最大 shaped 宽度；
 中文等可在字间断行的文本得到单簇宽度，拉丁文得到最长单词宽度。它用于表格列宽与
 `min-content` 计算。
+
+`U+00AD SOFT HYPHEN` 在未断行位置始终零宽且不可见；只有同一段落内确实在它之后
+换行时才显示 `-`。`wrap`、`ProportionalEngine` 的候选探测与 `LineBox.width`、
+`min_content_width`、`TextLabel` / `TextArea` 绘制都按同一语义计入该可见连字符宽度
+（占不下时不得断出超宽连字符行）。`U+00AD` 紧邻任一 Unicode 段落分隔符时不产生
+可见连字符；仅由 `U+00AD`/空白组成的可选断点不会生成空视觉行。
 
 ## 5. 缓存
 
@@ -256,6 +277,12 @@ measure → height_for_width → arrange → render
 
 `TextInput` / `TextArea` / `Table` 等编辑控件把行盒保存在自身编辑缓存中；
 光标表、软换行与绘制必须引用同一份结果。
+
+Soft、GPU 共享路径与 Win32 的 shaped 布局缓存使用固定槽位。查找必须扫描
+全部槽位并比较完整键（文本、字号、方向、runs、字体 generation 与 shaping
+identity），不能只按哈希槽命中；插入同槽碰撞时优先使用空闲槽，不回写覆盖
+已有条目。严格 shaping 失败的结果不进入缓存，避免一次临时失败污染后续
+成功查询。
 
 ## 6. 布局接入
 
@@ -313,14 +340,19 @@ resize 次数增长。完整帧内存验收仍需在目标窗口用 `DebugProbe`
 
 ## 8. 当前不支持
 
-- 连字符断词（hyphenation）与两端对齐；
+- 语言相关连字符断词（hyphenation）；基础 `TextAlign::Justify` 已实现，
+  但在没有连字符机会时只分配词间/字间空间；
+- `TextAlign::Justify` 的词间空白与 CJK 字素间隙分配已覆盖 LTR/RTL/CJK
+  与 mixed-bidi 定向测试；mixed-bidi 使用 shaping 的 visual caret stops
+  定位每个空白簇的两个视觉边界，避免把 run 边界上同一逻辑偏移的两个 X
+  当成一个。逐语言完整排版矩阵与真实字体像素验收仍未穷尽；
 - 彩色字形绘制：COLR/CPAL、SVG 层不展开，CBDT/sbix 位图只回退为单色 alpha 剪影；
 - 逐语言穷尽的排版校验；
 - 双向编辑的剩余平台语义：普通 Left/Right 已按 shaped caret X 做视觉移动，
   Home/End 走视觉端点，一次跨软换行到相邻可视行；`Ctrl+Left/Right` 仍按逻辑
   词边界移动，各操作系统的 RTL 键位映射与双向删除习惯尚未逐平台校准；
-- `Grid` 的 `Auto` 轨道已支持 min-content 压缩，但尚未实现 CSS 风格的
-  “跨越多个轨道的增长上限分配”完整算法；极窄容器在触底后仍由裁剪兜底。
+- `Grid` 的 `Auto` 轨道已支持 min-content 压缩与跨轨道增长上限分配（见
+  [LAYOUT.md](LAYOUT.md)）；极窄容器在触底后仍由裁剪兜底。
 
 单元格策略仍然是受支持路径。不要为了“统一”删除 `CellGridEngine`、
 `cell_metrics_for` 或终端控件对单元格的依赖。
@@ -347,7 +379,7 @@ cargo fmt --all -- --check
 
 T1 在 `y901_ui::typography` 冻结字体选择与行盒身份的最小公共类型：
 `FontFamily`、`FontWeight`、`FontStyle`、`FontFallback`、`FontPolicy`、
-`TypographyStyle`、`FontMetrics` 与 `FontGeneration`。旧的 `TextStyle`、
+`TypographyStyle`、`FontLanguage`、`FontMetrics` 与 `FontGeneration`。旧的 `TextStyle`、
 `FontConfig`、`LineHeight`、`LineBox` 与 `LaidOutText` 字段保持兼容，CellGrid
 路径继续使用原来的“行盒高度 == 行距”语义。
 
@@ -427,8 +459,10 @@ face index 的含义。
 
 `FaceSlot` 保存完整资源快照、已验证的 `ResolvedFaceId` 与由同一 bytes + 同一
 face index 解析出的 `RawFontMetrics`。构造时验证 face index 存在、字体可解析；
-本阶段拒绝非空 `VariationKey`。`rebind` 到 backend 上下文时只替换 context
-identity，保留资源快照、face index、bytes 与 metrics。
+非空 `VariationKey` 必须匹配该 face 的 `fvar` 轴且值落在 `[min, max]` 内，
+未知轴或越界值 fail closed（不 clamp）；实例坐标在构造时绑定，`RawFontMetrics`
+由该实例解析。`rebind` 到 backend 上下文时只替换 context identity，保留资源
+快照、face index、`VariationKey`、bytes 与 metrics。
 
 rustybuzz shaping 与 ttf-parser 的 glyph lookup、advance、metrics 和 rasterization
 都显式接收同一个 `face_index`，并共享同一个 `FaceSlot`。不得按 family name 在
@@ -529,8 +563,9 @@ replacement 后仍有效。`remove_resource` 在同一把锁内完成“计算�
   fontdb locator（11.11）与 WASM 显式 face-index 注册 API（11.12）均已实现，
   Win32 与 Linux/X11 自研引擎生产构造路径也已接入平台 locator（11.16）；
   private fallback resolver（11.14）已接入 shaped Soft/Win32 路径，但完整跨平台
-  deterministic fallback 尚未交付；variation font 实例、全量彩色 emoji 与完整
-  CJK/Indic/Arabic 复杂脚本验收仍未完成。
+  deterministic fallback 尚未交付；平台 locator 驱动的 variation font 命名实例
+  选择已由 11.18 补齐，全量彩色 emoji 与完整 CJK/Indic/Arabic 复杂脚本验收仍
+  未完成（显式 bytes 的轴实例化与 Web 显式注册表 variation 已支持并测试）。
 - 旧 `TextStyle`、`FontConfig`、`LineHeight`、`LineBox`、CellGrid 路径与 T1
   Typography 几何契约保持不变；新路径仍为 opt-in。
 
@@ -578,10 +613,11 @@ replacement 后仍有效。`remove_resource` 在同一把锁内完成“计算�
   `ComplexScriptContextUnsafe` 仅在解析结果显式给出对应 `ClusterCoverage` 时
   发出，不据猜测推断。A4 新增的 `InvalidFace`、`CorruptFont`、
   `NoGlyphOutput`、`InvalidClusterAnchor`、`MappingStructuralFailure` 见 11.8。
-  单次 layout 去重并限制为 64 条；超过上限的唯一诊断计入
-  `diagnostics_dropped`，不静默丢弃。SoftBackend 与 Win32 shaped cache 都保存
-  诊断列表、截断计数与 completeness，cache hit 返回同一份结果。跨 frame /
-  FontGeneration 的全局诊断生命周期尚未实现。
+  单次 layout 去重并限制为 64 条，且每条诊断估算 payload 不超过 16 KiB；
+  超过数量或 payload 上限的未保留事件计入 `diagnostics_dropped`，不静默丢弃。
+  SoftBackend 与 Win32 shaped cache 都保存诊断列表、截断计数与 completeness，
+  cache hit 返回同一份结果。跨 frame / FontGeneration 的全局诊断生命周期
+  尚未实现。
 - **生产接入**：SoftBackend 与 Win32 D3D 在引擎提供新 Typography context
   identity 时使用 resolution-aware shaping，并把诊断随 shaped cache entry
   保存；legacy `TextEngine` 仍走旧兼容入口，DirectWrite glyph id 不进入
@@ -672,8 +708,11 @@ re-export。诊断只记录本次布局实际观察到的证据，不改变正�
 - **去重与有界内存**：诊断身份由 `source_range`、codepoints、script、
   direction、fragment、primary face、selected face 与 reason 共同决定，不使用
   短 hash。相同身份合并 `notdef_count`，并集 `glyph_evidence_ids` 与
-  `candidate_faces` 并保持确定性顺序。单次布局最多保留 64 条；达到上限后新
-  身份只增加 `diagnostics_dropped`，已有身份仍可去重聚合，不维护无界去重表。
+  `candidate_faces` 并保持确定性顺序。单次布局最多保留 64 条，单条估算
+  payload 上限 16 KiB；超预算的新诊断或合并不会进入缓存并增加
+  `diagnostics_dropped`。达到上限后新身份只增加事件计数，已有且未超预算的
+  身份仍可去重聚合，不维护无界去重表。`diagnostics_dropped` 的语义是未保留
+  的诊断事件数，不是跨布局唯一身份数。
 - **完整度**：`ShapedLayoutReport` / `ShapedRunsReport` 发布独立的
   `ownership_completeness` 与 `association_completeness`。resolution 路径从
   mapping 的 ownership accounting 与 grapheme association 状态投影；legacy
@@ -695,7 +734,7 @@ re-export。诊断只记录本次布局实际观察到的证据，不改变正�
   corrupt font、overlapping fragment 结构失败、非法 cluster anchor 与精确
   glyph evidence ID、空 rejected list 的覆盖诊断、去重合并与 64 条上限、
   completeness 投影（含 legacy `Unavailable`），以及 Soft/Win32 cache hit
-  保留诊断与完整度。
+  保留诊断与完整度、单条 payload 预算与 dropped event 计数语义。
 
 该阶段仍不实现公开诊断查询 API、跨 frame / FontGeneration 的全局诊断生命周期、
 自动 fallback 重选、诊断面板或 A5 Unicode 验收矩阵。设计记录见
@@ -712,8 +751,9 @@ shaping 对照。
 - **固定 fixtures**：在既有 DejaVu Sans、DejaVu Sans Mono、Noto Sans SC、
   Noto Emoji 基础上新增 Noto Sans Devanagari、Noto Sans JP、Noto Sans KR、
   Noto Sans TC 与 Noto Emoji Sequences 文本子集。README 记录来源与许可证，
-  `SHA256SUMS` 覆盖全部字体 payload（P2.5/P2.6 又加入一个两 face TTC 与四个
-  派生诊断子集，总计 14 个 payload），fixture 测试校验哈希与 cmap 覆盖。
+  `SHA256SUMS` 覆盖全部字体 payload（P2.5/P2.6 又加入两 face TTC、四个派生
+  诊断子集、CFF OTC、variable font 与 locale fixture，总计 17 个 payload），
+  fixture 测试校验哈希与 cmap 覆盖。
 - **矩阵范围**：Latin（ASCII、Extended Latin、combining mark、fi/fl
   ligature、kerning）、Arabic（RTL、joining、lam-alef、ZWNJ、combining
   mark、mixed direction）、Devanagari（reordering、conjunct、complex
@@ -814,8 +854,9 @@ runtime 验证或新的公开 mapping API。完整矩阵、真实数据断言与
 - **生产接线**：`LinuxFontLocator` 仍是私有模块，但已接入 X11 生产软后端的启动
   扫描与弹层/DPI 重建缓存路径；目录只加载请求字族与策略回退字族，刷新失败时
   保留旧 catalog 并回退旧的 `resolve_font_path` / `platform_fallback_paths`
-  路径。系统字体后台热更新与真实 Linux 桌面运行验收仍未完成；完整接线语义见
-  11.16。
+  路径。系统字体热更新通过精确结构化目录/文件签名轮询触发，变化时严格重扫并
+  在尺寸、主题、缩放校验后原子替换软后端；真实 Linux 桌面运行验收仍未完成
+  （**NOT VERIFIED**）。完整接线语义见 11.16。
 
 ### 11.12 P2.4 WASM Font Adapter
 
@@ -826,10 +867,16 @@ WASM 端新增显式字体适配器，只接受调用方提供的字体 bytes：
   `ExplicitFontRegistry`、`FontRegistrationId`、`FontRole`、
   `FontRegistrationSpec` 与 `FontRegistryError`。注册表绑定
   `FontContextIdentity`，支持 primary/fallback 角色、可选 collection
-  `face_index`，以及 register / replace / unregister / clear 生命周期。
+  `face_index`、可选 OpenType variation，以及 register / replace /
+  unregister / clear 生命周期。`register_with_variation`、
+  `replace_with_variation`、`set_primary_with_variation` 与
+  `add_fallback_with_variation` 保持原有无 variation 入口不变；后者仍使用空
+  `VariationKey`。仅 variation 变化时复用 `FontResourceSnapshot`/
+  `FontResourceId`，但生成新的 `ResolvedFaceId` 并推进一次 revision。
   相同 bytes 复用同一个 `FontResourceSnapshot` 与 `FontResourceId`；同一资源
   的不同 face 共享资源 ID、用 `ResolvedFaceId.face_index` 区分身份。face 越界
-  或字体损坏时整个操作失败且不改变旧状态。
+  或字体损坏、非 variable 字体请求 variation、未知轴、越界值或非有限值时，
+  整个操作失败且不改变旧状态。
 - **原子提交**：`sync_to` 构建新的 `FontCatalog` 与 `MyFontEngine`（无 primary
   时使用占位 `WasmFontEngine`），先校验上下文与引擎绑定，再发布 catalog 和
   引擎。内容未变化时不递增 `FontContextRevision`；实际变化只递增一次。角色
@@ -846,13 +893,18 @@ WASM 端新增显式字体适配器，只接受调用方提供的字体 bytes：
   `y901_font_register(_for)`、`y901_font_replace(_for)`、
   `y901_font_unregister(_for)`、`y901_font_clear(_for)`。style 编码为
   0=Normal / 1=Italic / 2=Oblique，role 编码为 0=Primary / 1=Fallback；
-  字体 revision 变化后清 layout cache、重新布局并整窗失效。
-- **测试与边界**：`font_registry.rs` 的 9 个宿主测试覆盖 TTC face 0/1 共享
+  字体 revision 变化后清 layout cache、重新布局并整窗失效。variation 专用
+  导出 `y901_font_register_with_variation(_for)` 与
+  `y901_font_replace_with_variation(_for)` 接收等长的大端 tag 整数数组和
+  `f32` 值数组，在 JS 边界拒绝长度不一致、重复 tag、超过 63 轴与非有限值。
+- **测试与边界**：`font_registry.rs` 的 14 个宿主测试覆盖 TTC face 0/1 共享
   资源与不同 `face_index`、无效 face 回滚、重复注册 no-op 与单次 revision、
   同字节复用资源与新字节新 ID、角色互换单次失效、注销/清空生命周期、无
   primary 的 fallback 暂存、未知句柄与上下文不匹配 fail-closed、metadata 变化
-  复用资源。WASM 目标执行了 `cargo check --target wasm32-unknown-unknown
-  --features shaping`；浏览器 runtime 手工验收未执行。
+  复用资源，以及 variable fixture 的 variation identity、HVAR advance、仅轴值
+  替换复用资源、DPI 重建保持 variation 与非法轴/越界/非 variable fail-closed。
+  WASM 目标执行了 `cargo check --target wasm32-unknown-unknown --all-features`；
+  浏览器 runtime 手工验收未执行。
 
 ### 11.13 P2.5 TTC/OTC Runtime 验证
 
@@ -916,9 +968,36 @@ TrueType Collection，不改动任一面表的 outline/cmap/metrics/name；来�
   Arabic joining 部分覆盖、Arab/Indic 上下文安全边界和“cmap 覆盖但序列不支持”；
   `fallback.rs` 与 `engine.rs::fallback_resolver_tests` 覆盖分段、候选顺序、
   缓存失效、runs 上下文、emoji 单元与上下文 `ContextUnsafe`，并通过
-  `text/layout/acceptance.rs` 的最终布局验证。当前 Typography 尚无 locale /
-  language tag 输入，language 阶段表现为确定性的单桶；后续若加入 locale，
-  必须插在 script 与 face selection 之间。
+  `text/layout/acceptance.rs` 的最终布局验证。
+- **语言轴（当前核心契约）**：`FontLanguage` 提供受限 ASCII 标签；`FontPolicy`
+  保存 exact/parent 语言 fallback，`FontSelectionRequest` 与
+  `MyFontEngine::from_font_context_with_request` 将语言用于候选链顺序、
+  rustybuzz `Buffer::set_language`、fallback-plan 与 sequence-support 缓存
+  身份。`TypographyStyle::with_language` 是该轴在 UI Typography contract 中的
+  入口；它不改变 `ResolvedFaceId` 或 glyph bitmap identity。
+  `Y901Locale-test.ttf` 的 `TRK ` `locl` `a -> b` 测试直接断言 neutral 与
+  Turkish shaping 的不同 glyph id。核心 resolver 不声称完整 BCP-47/ICU；
+  `TextLabel`、`Button`、`Checkbox`、`RadioGroup`、`TextInput`、`SearchField`、
+  `TextArea`、`Badge`、`ProgressBar`、`Tabs`、`Tooltip`/`TooltipHost`、`Alert`、
+  `EmptyState`、`ErrorState`、`StatusBar`、`FormField`、`ComboBox`、`MenuBar`、
+  `ContextMenu`、`Menu`、`Dialog`、`NumberInput`、`TreeView`、`Table`、`ListView`、
+  `Accordion`、`DatePicker`、`ToastQueue`、`CommandPalette` 与
+  `RichText`/`StyledText` 的
+  `.typography(TypographyStyle)` 已 opt-in 经 `TextMetrics` / `RenderCtx` 的
+  styled hook 把完整 `TypographyStyle`（含 language）传到 Soft/GPU/Win32 的
+  逐调用 shaping 与绘制，targeted 测试断言缓存隔离、精确 locale glyph id 与
+  绘制实例。弹出层（`ComboList`、`Calendar`、`Menu` 与 `Tooltip`）继承所属
+  控件的 opt-in 样式；`Menu`/`MenuBar` 保持固定行高命中几何，其余控件在 styled
+  行高超过主题基线时增高行盒并同步绘制、命中与布局几何。`RichText` 保持跨
+  `InlineStyle` span 的独立折行实现，按 span 把显式加粗/斜体/字号覆盖到基础
+  `TypographyStyle`，并让段落与代码块使用同一 styled 行高/基线度量；未设置样式
+  时 legacy 路径保持不变。`Table` 的表头、单元格、编辑缓冲、预编辑与验证错误
+  文字已经接入该模型，行高与表头随 styled 行高增长，命中、布局、光标与绘制
+  共用同一几何；`ListView` 也通过 `.typography(TypographyStyle)` opt-in：
+  `from_strings` 走 styled 度量/绘制并让行高随 styled 行高增长，自定义 painter
+  仍自行使用 `RenderCtx` 的 styled hooks（行几何同样按 styled 行高增长）。
+  其余未 opt-in 调用点的自动语言传播、X11 真实 styled 运行验收仍是后续接线，详见
+  [design/p2.6-language-fallback.md](design/p2.6-language-fallback.md)。
 
 ### 11.15 P2.7 Multi-face Metrics
 
@@ -962,7 +1041,9 @@ TrueType Collection，不改动任一面表的 outline/cmap/metrics/name；来�
   重建以 `rescan = false` 复用已枚举 face 与按文件戳缓存的资源快照。目录只包含
   请求字族与策略回退字族，发布与引擎构造流程与 Win32 对称；目录刷新失败时回退
   既有 `resolve_font_path` / `platform_fallback_paths` 路径。X11 运行期
-  `set_font` 仍不支持，字体在启动时固定。
+  `set_font` 已支持：先校验非空字族与有限正字号，再通过共享当前字体状态重建并
+  校验软后端，成功后原子替换并清布局缓存、更新 GPU 字体状态；失败保留旧后端和
+  旧字体。`after_frame` 也会消费 `Host::take_font_request` 并强制重排。
 - **失败与刷新语义**：刷新失败、空目录或 catalog 构建失败时，旧 catalog、
   revision 与资源缓存保持不变；空目录 fail-closed，不发布半构造 catalog。
   目录内容实际变化时 `replace_catalog` 递增一次 `FontContextRevision`；在使用
@@ -976,8 +1057,72 @@ TrueType Collection，不改动任一面表的 outline/cmap/metrics/name；来�
   `FontResolver` 元数据、`MyFontEngine` 主/回退 face 链与实际光栅化，并在
   forced-soft、DPI 与原生弹层测试中走生产构造路径；X11 locator 单元测试覆盖
   对应目录过滤、回滚与引擎链断言，Linux 专属枚举路径通过
-  `x86_64-unknown-linux-gnu` 目标编译检查。当前环境没有真实 Linux/X11 运行
-  验收，Windows 真实设备/Narrator 也未在本轮重验；系统字体后台热更新、完整
-  deterministic fallback 与 variable font 仍属于后续范围；CFF OTC 的显式
+  `x86_64-unknown-linux-gnu` 目标编译检查。Win32 `WM_FONTCHANGE` 去抖/合并、
+  有界重试与帧边界替换测试通过；X11 热刷新与 `set_font`/字体请求测试为
+  Linux-only，当前 Windows 宿主只完成跨目标编译，**真实 X11 运行时验收仍为
+  NOT VERIFIED**。Windows 真实设备/Narrator 也未在本轮重验；完整 deterministic
+  fallback 仍属于后续范围；平台 locator 驱动的 variable font 命名实例选择见
+  11.18；CFF OTC 的显式
   bytes/face-index 路径已由固定 fixture 验证，平台 locator 发现真实系统 CFF
   OTC 仍未验收。
+
+### 11.17 P1 严格 shaping 失败闭环
+
+真实 Typography 后端的结构失败不得静默退回 legacy cell 或逐 run 度量。本轮
+通过 `shape_line_runs_outcome` 的三态返回把“能力不支持”与“已承诺 shaping
+却失败”分开，并让以下生产路径一致 fail closed：
+
+- **布局与度量**：`ProportionalEngine` 返回空行盒、零尺寸和零 caret，不写
+  LRU；`min_content_width` 返回 0。Soft/GPU/Win32 的 `measure_text`、
+  `caret_x`、`caret_offset` 在复杂文本严格失败时返回安全零值；不触发 shaped
+  的纯 ASCII legacy 度量保持不变。
+- **绘制与缓存**：Soft/GPU/Win32 的 shaped 绘制在失败或 runs 非法时返回
+  `0.0` 且不产生 ink/GPU 实例，不退回 cell 绘制；失败布局不写缓存，同哈希槽
+  碰撞保留两个独立条目。
+- **编辑控件**：`TextInput` 只保留零位停靠点、零宽和空 runs；`TextArea`
+  只保留一条空可视行且 `line_shapes[0] == None`；`RichText` 的测量与折行、
+  `Table` 的单元格宽度与编辑光标均不退回 legacy 度量。
+
+验证覆盖三态分类、成功/失败/空 caret、完整 `LaidOutText` 结构、后端零 ink
+与零 GPU 实例、缓存碰撞、Soft 测量/光标零值、D3D 失败不缓存、TextInput /
+TextArea / RichText / Table 最终结果，以及不触发 shaped 的纯 ASCII 兼容路径。
+真实 Windows/X11/Web 设备与 IME 验收不在此单测范围内，仍为 **NOT VERIFIED**。
+
+### 11.18 P2.2/P2.3 平台 locator 命名实例选择
+
+Win32 DirectWrite 与 Linux/X11 locator 现在会把已验证 variable font 的
+`fvar` 命名实例展开进 `FontCatalog`，同时保持 `FaceSlot` 作为唯一验证边界。
+
+- **展开与身份**：`FaceSlot::named_instance_slots()` 直接读取同一份已验证资源
+  的 `fvar` 表，按记录顺序生成每个命名实例的 `FaceSlot`。所有实例共享原
+  `FontResourceSnapshot`/`FontResourceId`、context 与 collection
+  `face_index`，仅 `VariationKey`、metrics 与由 `wdth` 派生的宽度类别不同；
+  每个实例因此获得独立 `ResolvedFaceId`，不复制字体字节。非 variable 字体
+  返回空列表；损坏的 `fvar` 或超限命名实例表 fail closed 返回错误，不产生部分
+  实例。展开过程在每次实例化前恢复所有轴默认值，避免跨实例坐标泄漏。
+- **目录元数据**：`FontWeight` 由 `wght` 轴就近取整到 `1..=1000`，没有
+  `wght` 轴时回退到基础 face 字重；`FontStretch` 由 `wdth` 轴按 OpenType 标准
+  九个宽度百分比（50/62.5/75/87.5/100/112.5/125/150/200）就近映射，缺轴时
+  保持 OS/2 `usWidthClass`；`FontStyle` 由声明了 `ital`/`slnt` 的实例派生
+  （`ital >= 0.5` → Italic，负 `slnt` → Oblique，否则 Normal），未声明样式轴
+  时保留平台发现层样式。空 `VariationKey` 默认槽的字重改用 `fvar` `wght`
+  默认值校正，避免把平台枚举出的某个命名实例字重误配给默认 face。
+- **平台差异处理**：DirectWrite 会把 variable font 的每个命名实例作为独立
+  `IDWriteFont` 返回（同一文件与 face index，不同 `GetWeight()`）。Win32
+  locator 因此按 `(FontResourceId, face_index)` 缓存展开结果并合并同一默认槽，
+  最终得到“一个默认 face + 每个命名实例一项”，不会为 9 个 `IDWriteFont` 对象
+  制造 9 个空 variation 假槽。Linux fontdb locator 对每个物理 face 使用相同
+  展开逻辑。
+- **失败语义与边界**：损坏的可选命名实例表只让该 face 不发布命名实例，已经
+  验证的默认 face 仍保留；catalog 构建失败、空目录或发布失败仍保持旧
+  catalog/revision 不变。此次没有新增公开 UI API 或依赖，只在既有
+  `#[doc(hidden)]` `backend_font` 集成桥上增加仅供后端 locator 使用的命名实例
+  展开与轴投影方法。
+- **验证与未验证**：固定 `NotoSansVar-test.ttf` 的 renderer 单测覆盖命名
+  实例顺序/身份/资源复用、顺序展开无坐标泄漏、静态字体空列表、损坏 `fvar`
+  fail-closed、`wght` 取整与越界拒绝、`wdth`/`ital`/`slnt` 映射与 catalog
+  按 stretch 选择；Win32 DirectWrite fixture collection 与 X11 locator 测试
+  覆盖一个默认 face + 9 个命名实例、Thin/Bold 精确 variation、共享 resource
+  与 `MyFontEngine` HVAR advance 差异。真实 Windows 系统 variable font、
+  真实 Linux/X11 桌面字体、真实 `ital`/`slnt`/`wdth` 命名实例以及平台 runtime
+  验收仍未在目标设备上执行（**NOT VERIFIED**）。

@@ -24,6 +24,10 @@ pub(crate) fn event_trace_metadata(ev: &UiEvent) -> Option<(String, String)> {
         UiEvent::Compose(text) => {
             Some(("compose".into(), format!("chars={}", text.chars().count())))
         }
+        UiEvent::ComposeSnapshot(preedit) => Some((
+            "compose".into(),
+            format!("chars={}", preedit.text().chars().count()),
+        )),
         UiEvent::FileDrop { paths, files, pos } => Some((
             "file_drop".into(),
             format!(

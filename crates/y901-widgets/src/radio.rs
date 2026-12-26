@@ -1,36 +1,13 @@
 //! RadioGroup：垂直排列的单选组，组内互斥。
 //!
-//! 视觉：每项左侧 16×16 圆框（边框 2px，用四段近似圆），选中时内部画直径 8 的实心圆点。
+//! 视觉：每项左侧圆框（尺寸/边框来自主题 token），选中时内部画实心圆点。
 
+use y901_ui::theme::ThemeTokens;
 use y901_ui::{
     Color, Command, Constraints, EventCtx, EventResult, FlexItem, Key, Modifiers, NodeInfo, Pos,
-    Rect, RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    Rect, RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, TypographyStyle,
+    UiEvent, Widget,
 };
-
-/// 圆框直径。
-const DOT_BOX: f32 = 16.0;
-
-/// 圆框尺寸（逻辑像素 × DPI 缩放）。
-/// **为何是函数**：框与文字并排，字在 125% 下从 16→20px，
-/// 而 16px 的框会变得比字小 —— 对齐关系被破坏。
-/// `Radio` 没有 `&self` 公开几何 API（`row_h` / `row_rect` / `dot_rect` 均私有）→ **不加缓存**。
-fn dot_box(scale: f32) -> f32 {
-    DOT_BOX * scale
-}
-
-/// 框与文字的间距（逻辑像素 × DPI 缩放）。
-fn gap(scale: f32) -> f32 {
-    GAP * scale
-}
-
-/// 行间距（逻辑像素 × DPI 缩放）。
-fn row_gap(scale: f32) -> f32 {
-    ROW_GAP * scale
-}
-/// 圆框与文字的间距。
-const GAP: f32 = 8.0;
-/// 每一项的垂直间距。
-const ROW_GAP: f32 = 4.0;
 
 /// 单选组。
 pub struct RadioGroup {
@@ -45,17 +22,26 @@ pub struct RadioGroup {
     change_command: Option<Command>,
     rect: Rect,
     focused: bool,
+    focus_visible: bool,
     hovered: Option<usize>,
     pressed: Option<usize>,
-    /// 最近一次布局的 DPI 缩放；虚拟单选项的几何必须与真实行一致。
-    scale: f32,
+    /// 单行内容高度（圆框与行高取较大者，物理像素）。
+    item_height: f32,
+    /// 相邻两项的垂直步距（内容高度 + 行间距，物理像素）。
+    row_height: f32,
     flex: FlexItem,
+    /// 可选的完整 Typography 样式；`None` 保持旧的 `TextStyle` 路径。
+    typography: Option<TypographyStyle>,
 }
 
 impl RadioGroup {
     /// 创建单选组。`selected` 越界时按 `None` 处理。
     pub fn new(id: impl Into<String>, options: Vec<String>, selected: Option<usize>) -> Self {
         let selected = selected.filter(|&i| i < options.len());
+        let default_tokens = ThemeTokens::DEFAULT;
+        let default_icon = default_tokens.control.icon_size.max(0.0);
+        let default_item = default_icon.max(default_tokens.typography.line_height.max(0.0));
+        let default_row = default_item + default_tokens.spacing.xs.max(0.0);
         Self {
             id: id.into(),
             label: String::new(),
@@ -66,10 +52,13 @@ impl RadioGroup {
             change_command: None,
             rect: Rect::ZERO,
             focused: false,
+            focus_visible: false,
             hovered: None,
             pressed: None,
-            scale: 1.0,
+            item_height: default_item,
+            row_height: default_row,
             flex: FlexItem::default(),
+            typography: None,
         }
     }
 
@@ -112,6 +101,15 @@ impl RadioGroup {
         self
     }
 
+    /// 设置完整 Typography 样式（family / weight / style / fallback / language / 行高）。
+    ///
+    /// 未设置时保持旧的 [`TextStyle`] 路径。设置后，选项度量、行高与绘制都绑定到
+    /// 该样式；文字颜色仍来自主题状态。与 `TextLabel::typography` 采用同一 opt-in 契约。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
+        self
+    }
+
     /// 设置 flex 约束。
     pub fn flex_item(mut self, item: FlexItem) -> Self {
         self.flex = item;
@@ -143,34 +141,56 @@ impl RadioGroup {
         true
     }
 
-    /// 单行高度（框尺寸 + 行间距，两者必须同源）。
-    fn row_h(&self, scale: f32) -> f32 {
-        dot_box(scale) + row_gap(scale)
+    /// 颜色仍由主题状态决定；字号、字重与斜体由 typography 决定。
+    fn styled_text_style(&self, typography: &TypographyStyle, fg: Color) -> TextStyle {
+        crate::style::typography_text_style(typography, fg)
+    }
+
+    /// 行高：opt-in Typography 时走 styled 度量，否则保持旧路径。
+    fn line_height_with(&self, metrics: &dyn TextMetrics) -> f32 {
+        match &self.typography {
+            Some(typography) => metrics.line_height_styled(typography),
+            None => metrics.line_height(&TextStyle::default()),
+        }
+    }
+
+    /// 由主题 token、DPI 与实际行高推导出的（圆框尺寸、内容高度、行步距）。
+    fn layout_metrics(tokens: ThemeTokens, scale: f32, line_height: f32) -> (f32, f32, f32) {
+        let scale = scale.max(0.0);
+        let icon = tokens.control.icon_size.max(0.0) * scale;
+        let line = if line_height.is_finite() {
+            line_height.max(0.0)
+        } else {
+            0.0
+        };
+        let item = icon.max(line);
+        let row = item + tokens.spacing.xs.max(0.0) * scale;
+        (icon, item, row)
     }
 
     /// 第 `i` 行的矩形。
-    fn row_rect(&self, i: usize, scale: f32) -> Rect {
+    fn row_rect(&self, i: usize, row_height: f32, item_height: f32) -> Rect {
         Rect::new(
             self.rect.x,
-            self.rect.y + i as f32 * self.row_h(scale),
+            self.rect.y + i as f32 * row_height,
             self.rect.w.max(0.0),
-            dot_box(scale),
+            item_height,
         )
     }
 
     /// 第 `i` 行的圆框矩形。
-    fn dot_rect(&self, i: usize, scale: f32) -> Rect {
-        let d = dot_box(scale);
-        let r = self.row_rect(i, scale);
+    fn dot_rect(&self, i: usize, row_height: f32, item_height: f32, icon: f32) -> Rect {
+        let d = icon;
+        let r = self.row_rect(i, row_height, item_height);
         Rect::new(r.x, r.y + (r.h - d) * 0.5, d, d)
     }
 
     /// 位置命中的行下标；越界或不在控件内返回 `None`。
-    fn row_at(&self, pos: Pos, scale: f32) -> Option<usize> {
-        if !self.rect.contains(pos) {
+    fn row_at(&self, pos: Pos) -> Option<usize> {
+        if !self.rect.contains(pos) || self.row_height <= 0.0 {
             return None;
         }
-        let row = ((pos.y - self.rect.y) / self.row_h(scale)).floor();
+        let row = ((pos.y - self.rect.y) / self.row_height).floor();
         if row < 0.0 {
             return None;
         }
@@ -227,13 +247,30 @@ impl Widget for RadioGroup {
         c: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        let style = TextStyle::default();
+        let tokens = m.theme_tokens();
+        let scale = m.scale();
+        let (icon, item_height, row_height) =
+            Self::layout_metrics(tokens, scale, self.line_height_with(m));
+        let gap = tokens.control.gap.max(0.0) * scale.max(0.0);
+        self.item_height = item_height;
+        self.row_height = row_height;
         let mut w: f32 = 0.0;
         for o in &self.options {
-            w = w.max(dot_box(m.scale()) + gap(m.scale()) + m.measure_text(o, &style).w);
+            let text_w = match &self.typography {
+                Some(typography) => m.measure_text_styled(o, typography).w,
+                None => m.measure_text(o, &TextStyle::default()).w,
+            };
+            w = w.max(icon + gap + text_w);
         }
-        let h = self.row_h(m.scale()) * self.options.len() as f32;
+        let h = row_height * self.options.len() as f32;
         c.constrain(Size::new(w, h))
+    }
+
+    /// opt-in Typography 下的墨迹溢出（脏区外扩用），与 `TextLabel` 等控件同一公式；
+    /// 未设置时保持默认 `None`。
+    fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        let typography = self.typography.as_ref()?;
+        Some(crate::style::typography_ink_overflow(metrics, typography))
     }
 
     fn arrange(
@@ -243,7 +280,10 @@ impl Widget for RadioGroup {
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
-        self.scale = m.scale();
+        let (_, item_height, row_height) =
+            Self::layout_metrics(m.theme_tokens(), m.scale(), self.line_height_with(m));
+        self.item_height = item_height;
+        self.row_height = row_height;
     }
 
     fn rect(&self) -> Rect {
@@ -264,7 +304,7 @@ impl Widget for RadioGroup {
                 button: y901_ui::MouseButton::Left,
                 ..
             } => {
-                let Some(index) = self.row_at(*pos, ctx.scale()) else {
+                let Some(index) = self.row_at(*pos) else {
                     return EventResult::Ignored;
                 };
                 ctx.request_focus(self.id.clone());
@@ -274,7 +314,7 @@ impl Widget for RadioGroup {
                 EventResult::Redraw
             }
             UiEvent::MouseMove { pos } => {
-                let hovered = self.row_at(*pos, ctx.scale());
+                let hovered = self.row_at(*pos);
                 if hovered == self.hovered {
                     EventResult::Ignored
                 } else {
@@ -294,25 +334,31 @@ impl Widget for RadioGroup {
                     EventResult::Ignored
                 }
             }
-            UiEvent::MouseUp { pos, button, .. } => {
+            UiEvent::MouseUp {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } => {
                 let Some(index) = self.pressed.take() else {
                     return EventResult::Ignored;
                 };
                 ctx.release_pointer_capture();
-                let scale = ctx.scale();
-                self.hovered = self.row_at(*pos, scale);
-                if *button == y901_ui::MouseButton::Left
-                    && self.hovered == Some(index)
-                    && self.select_from_input(ctx, index)
-                {
+                self.hovered = self.row_at(*pos);
+                if self.hovered == Some(index) && self.select_from_input(ctx, index) {
                     EventResult::Handled
                 } else {
                     EventResult::Redraw
                 }
             }
             UiEvent::Focus(focused) => {
-                self.focused = *focused;
-                EventResult::Redraw
+                let visible = *focused && ctx.is_focus_visible();
+                if self.focused == *focused && self.focus_visible == visible {
+                    EventResult::Ignored
+                } else {
+                    self.focused = *focused;
+                    self.focus_visible = visible;
+                    EventResult::Redraw
+                }
             }
             UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
                 if *modifiers != Modifiers::default() {
@@ -365,6 +411,11 @@ impl Widget for RadioGroup {
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
+        let tokens = *ctx.theme().tokens();
+        let scale = ctx.scale().max(0.0);
+        let radius = tokens.radius.sm.max(0.0) * scale;
+        let border_width = tokens.border.emphasis.max(0.0) * scale;
+        let gap = tokens.control.gap.max(0.0) * scale;
         let hover_bg = ctx.theme().style(Role::LIST_ITEM, State::Hovered).bg;
         let press_bg = ctx.theme().style(Role::LIST_ITEM, State::Pressed).bg;
         let state = if self.disabled {
@@ -377,29 +428,59 @@ impl Widget for RadioGroup {
         let normal = ctx.theme().style(Role::BUTTON, state);
         let border = if !self.disabled && self.focused {
             ctx.theme().style(Role::BUTTON, State::Focused).fg
-        } else {
+        } else if normal.border.a > 0.0 {
             normal.border
+        } else {
+            normal.fg
         };
-        let style = TextStyle::fg(normal.fg);
+        let (style, line_height) = match &self.typography {
+            Some(typography) => (
+                self.styled_text_style(typography, normal.fg),
+                ctx.line_height_styled(typography),
+            ),
+            None => {
+                let style = TextStyle::fg(normal.fg);
+                let line_height = ctx.line_height(&style);
+                (style, line_height)
+            }
+        };
+        let (icon, item_height, row_height) = Self::layout_metrics(tokens, scale, line_height);
+
+        if self.disabled {
+            ctx.push_opacity(tokens.disabled_alpha());
+        }
 
         for i in 0..self.options.len() {
-            let row = self.row_rect(i, ctx.scale());
+            let row = self.row_rect(i, row_height, item_height);
             if self.pressed == Some(i) {
-                ctx.fill_rect(row, press_bg);
+                ctx.fill_round_rect(row, press_bg, radius);
             } else if self.hovered == Some(i) {
-                ctx.fill_rect(row, hover_bg);
+                ctx.fill_round_rect(row, hover_bg, radius);
             }
-            let dot = self.dot_rect(i, ctx.scale());
-            Self::draw_ring(ctx, dot, border, normal.bg, 2.0);
+            let dot = self.dot_rect(i, row_height, item_height, icon);
+            Self::draw_ring(ctx, dot, border, normal.bg, border_width);
             if self.selected == Some(i) {
-                // 实心圆点：直径 8，居中
-                let d = 8.0_f32.min(dot.w * 0.5);
+                // 实心圆点：直径等于圆框的一半，居中
+                let d = (dot.w * 0.5).max(0.0);
                 let c = Rect::new(dot.x + (dot.w - d) * 0.5, dot.y + (dot.h - d) * 0.5, d, d);
                 ctx.fill_round_rect(c, normal.fg, d * 0.5);
             }
-            let tx = dot.right() + gap(ctx.scale());
-            let ty = row.y + (row.h - ctx.line_height(&style)) * 0.5;
-            ctx.draw_text(Pos::new(tx, ty), &self.options[i], &style);
+            let tx = dot.right() + gap;
+            let ty = row.y + (row.h - line_height) * 0.5;
+            match &self.typography {
+                Some(typography) => {
+                    ctx.draw_text_styled(Pos::new(tx, ty), &self.options[i], &style, typography);
+                }
+                None => {
+                    ctx.draw_text(Pos::new(tx, ty), &self.options[i], &style);
+                }
+            }
+        }
+        if self.focused && self.focus_visible && !self.disabled {
+            crate::style::paint_focus_ring(ctx, self.rect, radius);
+        }
+        if self.disabled {
+            ctx.pop_opacity();
         }
     }
 
@@ -423,7 +504,7 @@ impl Widget for RadioGroup {
                 NodeInfo {
                     id: format!("{}#opt{i}", self.id),
                     role: Role::RADIO,
-                    rect: self.row_rect(i, self.scale),
+                    rect: self.row_rect(i, self.row_height, self.item_height),
                     focused: false,
                     children: Vec::new(),
                     active_descendant: None,
@@ -475,6 +556,11 @@ mod tests {
     use y901_render::soft::SoftBackend;
     use y901_render::MyFontEngine;
     use y901_ui::layout::LayoutCache;
+    use y901_ui::Theme;
+
+    use crate::typography_test_support::{
+        probe_typography, StyledProbe, STYLED_ADVANCE, STYLED_HEIGHT,
+    };
 
     const W: u32 = 200;
     const H: u32 = 120;
@@ -507,8 +593,8 @@ mod tests {
 
     /// 第 i 行圆框中心是否亮（实心圆点）
     fn center_bright(s: &SoftBackend, i: usize) -> bool {
-        let cy = (i as f32 * ROW_GAP.max(DOT_BOX) + DOT_BOX * 0.5) as u32;
-        let cx = DOT_BOX as u32 / 2;
+        let cy = (i as f32 * 20.0 + 8.0) as u32;
+        let cx = 8;
         let c = px(s, cx, cy);
         c.0 > 120 && c.1 > 120 && c.2 > 120
     }
@@ -524,6 +610,72 @@ mod tests {
             Some(expected as f64),
             "命令参数必须携带真实索引"
         );
+    }
+
+    #[test]
+    fn non_left_release_does_not_cancel_active_radio_press() {
+        let mut g = RadioGroup::new("r", vec!["a".into(), "b".into()], Some(0)).change_command(
+            y901_ui::Command::app("radio:changed", y901_ui::json::Json::Null),
+        );
+        let mut cache = LayoutCache::new();
+        let backend = soft();
+        g.arrange(Rect::new(0.0, 0.0, 200.0, 100.0), &backend, &mut cache);
+        let row = Pos::new(20.0, 28.0);
+
+        let mut down_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            g.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: row,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(g.pressed, Some(1));
+        assert_eq!(
+            down_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture("r".to_string()))
+        );
+
+        let mut right_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            g.event(
+                &mut right_ctx,
+                &UiEvent::MouseUp {
+                    pos: row,
+                    button: y901_ui::MouseButton::Right,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(g.pressed, Some(1), "非左键抬起不得取消左键按压");
+        assert_eq!(g.selected(), Some(0), "非左键抬起不得提交选中");
+        assert!(right_ctx.pointer_capture.is_none());
+        assert!(right_ctx.commands.is_empty());
+
+        let mut up_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            g.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: row,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert_eq!(g.pressed, None);
+        assert_eq!(g.selected(), Some(1), "随后的左键抬起仍必须提交选中");
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+        assert_index_command(&up_ctx, 1);
     }
 
     #[test]
@@ -758,5 +910,427 @@ mod tests {
         assert!(ctx.commands.is_empty());
         assert!(g.is_disabled());
         assert!(g.semantics().disabled);
+    }
+
+    #[derive(Clone, Copy)]
+    struct RecordedFill {
+        rect: Rect,
+        color: Color,
+        radius: f32,
+        opacity: f32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct RecordedStroke {
+        rect: Rect,
+        color: Color,
+        width: f32,
+        radius: f32,
+        opacity: f32,
+    }
+
+    struct RecordedText {
+        origin: Pos,
+        text: String,
+        opacity: f32,
+    }
+
+    struct TokenRecorder {
+        theme: Theme,
+        scale: f32,
+        fills: Vec<RecordedFill>,
+        strokes: Vec<RecordedStroke>,
+        texts: Vec<RecordedText>,
+        opacity_stack: Vec<f32>,
+        opacity_pushes: Vec<f32>,
+        opacity_mismatch: bool,
+        clip_depth: i32,
+    }
+
+    impl TokenRecorder {
+        fn new(theme: Theme, scale: f32) -> Self {
+            Self {
+                theme,
+                scale,
+                fills: Vec::new(),
+                strokes: Vec::new(),
+                texts: Vec::new(),
+                opacity_stack: Vec::new(),
+                opacity_pushes: Vec::new(),
+                opacity_mismatch: false,
+                clip_depth: 0,
+            }
+        }
+
+        fn current_opacity(&self) -> f32 {
+            self.opacity_stack.last().copied().unwrap_or(1.0)
+        }
+    }
+
+    impl TextMetrics for TokenRecorder {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(
+                text.chars().count() as f32 * 7.0 * self.scale,
+                14.0 * self.scale,
+            )
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            14.0 * self.scale
+        }
+
+        fn scale(&self) -> f32 {
+            self.scale
+        }
+
+        fn theme_tokens(&self) -> ThemeTokens {
+            *self.theme.tokens()
+        }
+    }
+
+    impl RenderCtx for TokenRecorder {
+        fn size(&self) -> Size {
+            Size::new(200.0, 100.0)
+        }
+
+        fn fill_rect(&mut self, rect: Rect, color: Color) {
+            self.fills.push(RecordedFill {
+                rect,
+                color,
+                radius: 0.0,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn fill_round_rect(&mut self, rect: Rect, color: Color, radius: f32) {
+            self.fills.push(RecordedFill {
+                rect,
+                color,
+                radius,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
+            self.strokes.push(RecordedStroke {
+                rect,
+                color,
+                width,
+                radius: 0.0,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn stroke_round_rect(&mut self, rect: Rect, color: Color, width: f32, radius: f32) {
+            self.strokes.push(RecordedStroke {
+                rect,
+                color,
+                width,
+                radius,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn draw_text(&mut self, origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+            self.texts.push(RecordedText {
+                origin,
+                text: text.to_string(),
+                opacity: self.current_opacity(),
+            });
+            text.chars().count() as f32 * 7.0 * self.scale
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {
+            self.clip_depth += 1;
+        }
+
+        fn pop_clip(&mut self) {
+            self.clip_depth -= 1;
+        }
+
+        fn push_opacity(&mut self, opacity: f32) {
+            self.opacity_stack.push(opacity);
+            self.opacity_pushes.push(opacity);
+        }
+
+        fn pop_opacity(&mut self) {
+            if self.opacity_stack.pop().is_none() {
+                self.opacity_mismatch = true;
+            }
+        }
+
+        fn theme(&self) -> &Theme {
+            &self.theme
+        }
+    }
+
+    fn custom_tokens() -> ThemeTokens {
+        let mut tokens = ThemeTokens::DEFAULT;
+        tokens.spacing.xs = 5.0;
+        tokens.control.icon_size = 20.0;
+        tokens.control.gap = 9.0;
+        tokens.radius.sm = 5.0;
+        tokens.border.emphasis = 4.0;
+        tokens.focus_ring.width = 4.0;
+        tokens.focus_ring.offset = 3.0;
+        tokens.focus_ring.color = Color::rgba(1.0, 0.9, 0.2, 1.0);
+        tokens.disabled_opacity = 0.7;
+        tokens
+    }
+
+    #[test]
+    fn theme_tokens_drive_geometry_and_focus_ring_visibility() {
+        let tokens = custom_tokens();
+        let theme = Theme::DARK.with_tokens(tokens);
+        let metrics = TokenRecorder::new(theme, 1.0);
+        let mut cache = LayoutCache::new();
+        let mut group = RadioGroup::new("r", vec!["one".into(), "two".into()], Some(0));
+
+        let size = Widget::measure(
+            &mut group,
+            &metrics,
+            Constraints::loose(Size::new(200.0, 100.0)),
+            &mut cache,
+        );
+        assert_eq!(
+            size,
+            Size::new(
+                tokens.control.icon_size + tokens.control.gap + 3.0 * 7.0,
+                (tokens.control.icon_size.max(14.0) + tokens.spacing.xs) * 2.0
+            ),
+            "measure 必须由图标、间距、行高与行步距 token 决定"
+        );
+
+        let rect = Rect::new(5.0, 7.0, size.w, size.h);
+        Widget::arrange(&mut group, rect, &metrics, &mut cache);
+        let mut recorder = TokenRecorder::new(theme, 1.0);
+        Widget::render(&mut group, &mut recorder);
+
+        let normal = theme.style(Role::BUTTON, State::Normal);
+        let dot = Rect::new(
+            rect.x,
+            rect.y,
+            tokens.control.icon_size,
+            tokens.control.icon_size,
+        );
+        let outer = recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect == dot && fill.color == normal.fg)
+            .expect("透明主题边框应回退到可见前景色");
+        assert_eq!(outer.radius, tokens.control.icon_size * 0.5);
+        assert_eq!(outer.opacity, 1.0);
+        let inset = tokens.border.emphasis;
+        let inner = recorder
+            .fills
+            .iter()
+            .find(|fill| {
+                fill.rect
+                    == Rect::new(
+                        dot.x + inset,
+                        dot.y + inset,
+                        dot.w - inset * 2.0,
+                        dot.h - inset * 2.0,
+                    )
+            })
+            .expect("圆框内缘尺寸必须来自 border.emphasis");
+        assert_eq!(inner.radius, outer.radius - inset);
+
+        let text = recorder
+            .texts
+            .iter()
+            .find(|text| text.text == "one")
+            .expect("选项文本");
+        assert_eq!(
+            text.origin.x,
+            rect.x + tokens.control.icon_size + tokens.control.gap
+        );
+        assert_eq!(
+            text.origin.y,
+            rect.y + (tokens.control.icon_size - 14.0) * 0.5
+        );
+
+        let mut focus_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus_ctx.focus_visible = true;
+        assert_eq!(
+            Widget::event(&mut group, &mut focus_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            Widget::event(&mut group, &mut focus_ctx, &UiEvent::Focus(true)),
+            EventResult::Ignored,
+            "焦点与可见性均未变化时不得重复标脏"
+        );
+        let mut keyboard = TokenRecorder::new(theme, 1.0);
+        Widget::render(&mut group, &mut keyboard);
+        let rings: Vec<_> = keyboard
+            .strokes
+            .iter()
+            .filter(|stroke| stroke.color == tokens.focus_ring.color)
+            .collect();
+        assert_eq!(rings.len(), 1, "键盘焦点必须绘制唯一焦点环");
+        let ring = rings[0];
+        assert_eq!(ring.width, tokens.focus_ring.width);
+        assert_eq!(
+            ring.rect,
+            Rect::new(
+                rect.x + tokens.focus_ring.offset,
+                rect.y + tokens.focus_ring.offset,
+                rect.w - tokens.focus_ring.offset * 2.0,
+                rect.h - tokens.focus_ring.offset * 2.0,
+            )
+        );
+        assert_eq!(
+            ring.radius,
+            (tokens.radius.sm - tokens.focus_ring.offset).max(0.0)
+        );
+
+        let mut pointer_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        pointer_ctx.focus_visible = false;
+        assert_eq!(
+            Widget::event(&mut group, &mut pointer_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw,
+            "仅 focus-visible 变化也必须重绘"
+        );
+        let mut pointer = TokenRecorder::new(theme, 1.0);
+        Widget::render(&mut group, &mut pointer);
+        assert!(
+            pointer
+                .strokes
+                .iter()
+                .all(|stroke| stroke.color != tokens.focus_ring.color),
+            "指针来源聚焦不得绘制焦点环"
+        );
+    }
+
+    #[test]
+    fn disabled_radio_group_applies_disabled_opacity_token() {
+        let tokens = custom_tokens();
+        let theme = Theme::DARK.with_tokens(tokens);
+        let metrics = TokenRecorder::new(theme, 1.0);
+        let mut cache = LayoutCache::new();
+        let mut group =
+            RadioGroup::new("r", vec!["one".into(), "two".into()], Some(0)).disabled(true);
+        let size = Widget::measure(
+            &mut group,
+            &metrics,
+            Constraints::loose(Size::new(200.0, 100.0)),
+            &mut cache,
+        );
+        Widget::arrange(
+            &mut group,
+            Rect::new(0.0, 0.0, size.w, size.h),
+            &metrics,
+            &mut cache,
+        );
+
+        let mut recorder = TokenRecorder::new(theme, 1.0);
+        Widget::render(&mut group, &mut recorder);
+        assert_eq!(recorder.opacity_pushes, vec![tokens.disabled_opacity]);
+        assert!(recorder.opacity_stack.is_empty());
+        assert!(!recorder.opacity_mismatch);
+        assert!(!recorder.fills.is_empty());
+        assert!(!recorder.texts.is_empty());
+        assert!(recorder
+            .fills
+            .iter()
+            .all(|fill| fill.opacity == tokens.disabled_opacity));
+        assert!(recorder
+            .texts
+            .iter()
+            .all(|text| text.opacity == tokens.disabled_opacity));
+        assert!(recorder
+            .strokes
+            .iter()
+            .all(|stroke| stroke.opacity == tokens.disabled_opacity));
+        assert_eq!(recorder.clip_depth, 0);
+    }
+
+    #[test]
+    fn typography_radio_uses_styled_measure_and_render_hooks() {
+        let typography = probe_typography();
+        let mut group = RadioGroup::new(
+            "styled.radio",
+            vec!["One".into(), "Two".into(), "Three".into()],
+            Some(0),
+        )
+        .typography(typography.clone());
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = group.measure(
+            &probe,
+            Constraints::loose(Size::new(1000.0, 1000.0)),
+            &mut cache,
+        );
+        let tokens = y901_ui::theme::ThemeTokens::DEFAULT;
+        let icon = tokens.control.icon_size.max(0.0);
+        let gap = tokens.control.gap.max(0.0);
+        let row_height = STYLED_HEIGHT + tokens.spacing.xs.max(0.0);
+        assert_eq!(
+            size.h,
+            row_height * 3.0,
+            "styled 单选组行步距必须来自 styled 行高"
+        );
+        assert_eq!(
+            size.w,
+            icon + gap + 5.0 * STYLED_ADVANCE,
+            "styled 单选组宽度必须来自 measure_text_styled"
+        );
+        assert!(probe.measure_styled_calls.get() > 0);
+        assert!(probe.line_height_styled_calls.get() > 0);
+        assert_eq!(group.ink_overflow(&probe), Some(6.0));
+        assert!(probe.ink_bounds_styled_calls.get() > 0);
+
+        group.arrange(Rect::new(0.0, 0.0, size.w, size.h), &probe, &mut cache);
+        let mut probe = probe;
+        group.render(&mut probe);
+        assert_eq!(
+            probe.legacy_draws.get(),
+            0,
+            "styled 单选组不得调用 legacy 文本绘制"
+        );
+        let calls = probe.styled_calls.borrow();
+        assert_eq!(calls.len(), 3, "每个选项都必须走 styled 绘制");
+        for (call, expected) in calls.iter().zip(["One", "Two", "Three"]) {
+            assert_eq!(call.text, expected);
+            assert_eq!(call.typography, typography);
+            assert_eq!(call.style.size, Some(18.0));
+            assert!(call.style.italic);
+            assert!(!call.style.bold);
+        }
+    }
+
+    #[test]
+    fn legacy_radio_without_typography_never_uses_styled_hooks() {
+        let mut group = RadioGroup::new(
+            "legacy.radio",
+            vec!["One".into(), "Two".into(), "Three".into()],
+            None,
+        );
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = group.measure(
+            &probe,
+            Constraints::loose(Size::new(1000.0, 1000.0)),
+            &mut cache,
+        );
+        let tokens = y901_ui::theme::ThemeTokens::DEFAULT;
+        let icon = tokens.control.icon_size.max(0.0);
+        let gap = tokens.control.gap.max(0.0);
+        let row_height = 16.0 + tokens.spacing.xs.max(0.0);
+        assert_eq!(size.h, row_height * 3.0);
+        assert_eq!(size.w, icon + gap + 5.0 * 10.0);
+        assert_eq!(probe.measure_styled_calls.get(), 0);
+        assert_eq!(probe.line_height_styled_calls.get(), 0);
+        assert_eq!(group.ink_overflow(&probe), None);
+
+        group.arrange(Rect::new(0.0, 0.0, size.w, size.h), &probe, &mut cache);
+        let mut probe = probe;
+        group.render(&mut probe);
+        assert_eq!(probe.legacy_draws.get(), 3);
+        assert!(
+            probe.styled_calls.borrow().is_empty(),
+            "未 opt-in typography 的单选组不得进入 styled 绘制"
+        );
     }
 }

@@ -7,7 +7,7 @@
 use y901_ui::widget::FlexItem;
 use y901_ui::{
     Align, Constraints, EventCtx, EventResult, Pos, Rect, RenderCtx, Role, Semantics, Size, State,
-    TextMetrics, TextStyle, UiEvent, Widget,
+    TextMetrics, TypographyStyle, UiEvent, Widget,
 };
 
 /// 空状态占位。
@@ -21,6 +21,13 @@ pub struct EmptyState {
     /// DPI 缩放（`measure` 里唯一写入；未测过时 1.0）。
     scale: f32,
     action_rect: Rect,
+    disabled: bool,
+    hovered: bool,
+    pressed: bool,
+    focused: bool,
+    focus_visible: bool,
+    /// 可选的完整 Typography 样式；`None` 保持旧的 `TextStyle` 路径。
+    typography: Option<TypographyStyle>,
 }
 
 impl EmptyState {
@@ -35,6 +42,12 @@ impl EmptyState {
             item: FlexItem::default(),
             scale: 1.0,
             action_rect: Rect::ZERO,
+            disabled: false,
+            hovered: false,
+            pressed: false,
+            focused: false,
+            focus_visible: false,
+            typography: None,
         }
     }
 
@@ -56,6 +69,46 @@ impl EmptyState {
         self
     }
 
+    /// 设置完整 Typography 样式（family / weight / style / fallback / language / 行高）。
+    ///
+    /// 未设置时保持旧的 `TextStyle` 路径与固定垂直步距。设置后，标题、说明与
+    /// 操作按钮标签的度量与绘制绑定到该样式；文字颜色仍来自主题。
+    /// 与 `TextLabel::typography` 采用同一 opt-in 契约。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
+        self
+    }
+
+    /// 禁用操作区域。
+    ///
+    /// 禁用后：不进入 Tab 顺序、不响应指针/键盘、不响应无障碍动作，
+    /// 语义 `disabled=true`，渲染整体降低不透明度。
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        if disabled {
+            self.hovered = false;
+            self.pressed = false;
+            self.focused = false;
+            self.focus_visible = false;
+        }
+        self
+    }
+
+    /// 运行时切换禁用状态；返回 `true` 表示状态发生变化。
+    pub fn set_disabled(&mut self, disabled: bool) -> bool {
+        if self.disabled == disabled {
+            return false;
+        }
+        self.disabled = disabled;
+        if disabled {
+            self.hovered = false;
+            self.pressed = false;
+            self.focused = false;
+            self.focus_visible = false;
+        }
+        true
+    }
+
     /// 期望高度：图标 + 标题 +（说明）+（按钮）+ 间距。
     fn content_height(&self) -> f32 {
         super::state_layout::content_height(
@@ -73,6 +126,22 @@ impl Widget for EmptyState {
 
     fn role(&self) -> Role {
         Role::PANEL
+    }
+
+    fn focusable(&self) -> bool {
+        self.action.is_some() && !self.disabled
+    }
+
+    fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    fn cursor_at(&self, pos: Pos) -> y901_ui::Cursor {
+        if !self.disabled && self.action.is_some() && self.action_rect.contains(pos) {
+            y901_ui::Cursor::Pointer
+        } else {
+            y901_ui::Cursor::Default
+        }
     }
 
     fn measure(
@@ -103,9 +172,91 @@ impl Widget for EmptyState {
         self.rect
     }
 
+    /// opt-in Typography 下的墨迹溢出（脏区外扩用）；未设置时保持默认 `None`。
+    fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        let typography = self.typography.as_ref()?;
+        Some(crate::style::typography_ink_overflow(metrics, typography))
+    }
+
+    fn pointer_capture_lost(&mut self) {
+        self.pressed = false;
+    }
+
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        if let UiEvent::Focus(focused) = event {
+            let visible = *focused && ctx.is_focus_visible();
+            if self.focused == *focused && self.focus_visible == visible {
+                return EventResult::Ignored;
+            }
+            self.focused = *focused;
+            self.focus_visible = visible;
+            return EventResult::Redraw;
+        }
+        if self.disabled || self.action.is_none() {
+            return EventResult::Ignored;
+        }
         match event {
-            UiEvent::MouseUp { pos, .. } if self.action_rect.contains(*pos) => self.activate(ctx),
+            UiEvent::MouseMove { pos } => {
+                let was = self.hovered;
+                self.hovered = self.action_rect.contains(*pos);
+                if was != self.hovered {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            UiEvent::MouseLeave => {
+                let was_hovered = self.hovered;
+                let was_pressed = self.pressed;
+                self.hovered = false;
+                self.pressed = false;
+                if was_pressed {
+                    ctx.release_pointer_capture();
+                }
+                if was_hovered || was_pressed {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            UiEvent::MouseDown {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } if self.action_rect.contains(*pos) => {
+                self.pressed = true;
+                self.hovered = true;
+                ctx.request_focus(self.id.clone());
+                ctx.set_pointer_capture(self.id.clone());
+                EventResult::Redraw
+            }
+            UiEvent::MouseUp {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } => {
+                let was_pressed = self.pressed;
+                self.pressed = false;
+                if !was_pressed {
+                    return EventResult::Ignored;
+                }
+                ctx.release_pointer_capture();
+                let inside = self.action_rect.contains(*pos);
+                self.hovered = inside;
+                if inside {
+                    self.activate(ctx)
+                } else {
+                    EventResult::Redraw
+                }
+            }
+            UiEvent::Key {
+                key: y901_ui::Key::Enter | y901_ui::Key::Char(' '),
+                ..
+            } => self.activate(ctx),
+            UiEvent::KeyRepeat {
+                key: y901_ui::Key::Enter | y901_ui::Key::Char(' '),
+                ..
+            } => EventResult::Handled,
             UiEvent::Action { name, .. } if name == "action" => self.activate(ctx),
             _ => EventResult::Ignored,
         }
@@ -117,7 +268,19 @@ impl Widget for EmptyState {
         }
         // 先把颜色拷出来：`ctx.theme()` 持有 `&ctx` 的引用，
         // 后续 `ctx.fill_*` 需要 `&mut ctx`（否则 E0502）。
-        let (muted, text_fg, icon_bg, accent) = {
+        let state = if self.disabled {
+            State::Disabled
+        } else if self.pressed {
+            State::Pressed
+        } else if self.hovered {
+            State::Hovered
+        } else if self.focused {
+            State::Focused
+        } else {
+            State::Normal
+        };
+        let tokens = *ctx.theme().tokens();
+        let (muted, text_fg, icon_bg, button) = {
             let theme = ctx.theme();
             let panel = theme.style(Role::PANEL, State::Hovered).bg;
             let text = theme.style(Role::TEXT, State::Normal).fg;
@@ -134,9 +297,12 @@ impl Widget for EmptyState {
                 theme.muted_text_color(),
                 text,
                 icon_bg,
-                theme.style(Role::BUTTON, State::Pressed).bg,
+                theme.style(Role::BUTTON, state),
             )
         };
+        if self.disabled {
+            ctx.push_opacity(tokens.disabled_alpha());
+        }
 
         let mut y = self.rect.y + 8.0;
         // 图标占位：一个圆
@@ -154,31 +320,55 @@ impl Widget for EmptyState {
         y += (super::state_layout::ICON_D + 16.0) * self.scale;
 
         // 标题（居中）
-        let title_style = TextStyle::fg(text_fg);
-        let tw = ctx.measure_text(&self.title, &title_style).w;
-        ctx.draw_text(Pos::new(cx - tw * 0.5, y), &self.title, &title_style);
+        super::state_layout::paint_centered_line(
+            ctx,
+            cx,
+            y,
+            &self.title,
+            text_fg,
+            self.typography.as_ref(),
+        );
         y += 24.0 * self.scale;
 
         // 说明（居中）
         if let Some(desc) = self.description.as_ref() {
             y += 8.0 * self.scale;
-            let style = TextStyle::fg(muted);
-            let dw = ctx.measure_text(desc, &style).w;
-            ctx.draw_text(Pos::new(cx - dw * 0.5, y), desc, &style);
+            super::state_layout::paint_centered_line(
+                ctx,
+                cx,
+                y,
+                desc,
+                muted,
+                self.typography.as_ref(),
+            );
         }
 
         // 操作按钮（一个居中的圆角矩形 + 文字）
         if let Some((label, _)) = self.action.as_ref() {
-            ctx.fill_round_rect(self.action_rect, accent, 6.0);
-            let style = TextStyle::fg(y901_ui::Color::WHITE);
-            let lw = ctx.measure_text(label, &style).w;
-            let ly = self.action_rect.y
-                + (super::state_layout::ACTION_H * self.scale - ctx.line_height(&style)) * 0.5;
-            ctx.draw_text(
-                Pos::new(self.action_rect.x + (self.action_rect.w - lw) * 0.5, ly),
+            let radius = 6.0 * self.scale.max(0.0);
+            ctx.fill_round_rect(self.action_rect, button.bg, radius);
+            if button.border.a > 0.0 {
+                ctx.stroke_round_rect(
+                    self.action_rect,
+                    button.border,
+                    tokens.border.width.max(0.0) * self.scale.max(0.0),
+                    radius,
+                );
+            }
+            if self.focused && self.focus_visible && !self.disabled {
+                crate::style::paint_focus_ring(ctx, self.action_rect, radius);
+            }
+            super::state_layout::paint_action_label(
+                ctx,
+                self.action_rect,
+                self.scale,
                 label,
-                &style,
+                button.fg,
+                self.typography.as_ref(),
             );
+        }
+        if self.disabled {
+            ctx.pop_opacity();
         }
         let _ = Align::Center;
     }
@@ -187,8 +377,9 @@ impl Widget for EmptyState {
         let mut s = Semantics::default()
             .exposed(true)
             // 标题人话就是名字（不再拼 id）。
-            .label(self.title.clone());
-        if self.action.is_some() {
+            .label(self.title.clone())
+            .disabled(self.disabled);
+        if self.action.is_some() && !self.disabled {
             s = s.action("action");
         }
         if let Some(d) = self.description.as_ref() {
@@ -213,6 +404,9 @@ impl EmptyState {
 mod tests {
     use super::*;
     use y901_ui::layout::LayoutCache;
+    use y901_ui::TextStyle;
+
+    use crate::typography_test_support::{probe_typography, StyledProbe, STYLED_HEIGHT};
 
     struct Metrics;
     impl TextMetrics for Metrics {
@@ -225,6 +419,47 @@ mod tests {
         fn scale(&self) -> f32 {
             1.0
         }
+    }
+
+    #[test]
+    fn non_left_release_does_not_cancel_active_action_press() {
+        let mut e = EmptyState::new("e", "t").action(
+            "确定",
+            y901_ui::Command::app("empty_state:activate", y901_ui::json::Json::Null),
+        );
+        let mut cache = LayoutCache::new();
+        e.arrange(Rect::new(0.0, 0.0, 400.0, 200.0), &Metrics, &mut cache);
+        let c = e.action_rect;
+        let pos = Pos::new(c.x + 4.0, c.y + 4.0);
+
+        let mut down_ctx = EventCtx::new(None, Size::new(400.0, 200.0));
+        assert_eq!(e.event(&mut down_ctx, &left_down(pos)), EventResult::Redraw);
+        assert!(e.pressed);
+
+        let mut right_ctx = EventCtx::new(None, Size::new(400.0, 200.0));
+        assert_eq!(
+            e.event(
+                &mut right_ctx,
+                &UiEvent::MouseUp {
+                    pos,
+                    button: y901_ui::MouseButton::Right,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(e.pressed, "非左键抬起不得取消左键按压");
+        assert!(right_ctx.commands.is_empty(), "非左键抬起不得提交动作命令");
+        assert!(right_ctx.pointer_capture.is_none());
+
+        let mut up_ctx = EventCtx::new(None, Size::new(400.0, 200.0));
+        assert_eq!(e.event(&mut up_ctx, &left_up(pos)), EventResult::Redraw);
+        assert!(!e.pressed);
+        assert_eq!(up_ctx.commands.len(), 1, "随后的左键抬起仍必须提交动作命令");
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
     }
 
     #[test]
@@ -252,26 +487,15 @@ mod tests {
         let mut cache = LayoutCache::new();
         e.arrange(Rect::new(0.0, 0.0, 400.0, 200.0), &Metrics, &mut cache);
         let mut ctx = EventCtx::new(None, Size::new(400.0, 200.0));
-        // 在按钮外点一下：不触发
-        e.event(
-            &mut ctx,
-            &UiEvent::MouseUp {
-                pos: Pos::new(4.0, 4.0),
-                button: y901_ui::MouseButton::Left,
-                modifiers: Default::default(),
-            },
-        );
+        // 在按钮外按下再抬起：不触发
+        e.event(&mut ctx, &left_down(Pos::new(4.0, 4.0)));
+        e.event(&mut ctx, &left_up(Pos::new(4.0, 4.0)));
         assert!(ctx.commands.is_empty());
-        // 在按钮内点一下：触发
+        // 在按钮内按下并抬起：触发
         let c = e.action_rect;
-        e.event(
-            &mut ctx,
-            &UiEvent::MouseUp {
-                pos: Pos::new(c.x + 4.0, c.y + 4.0),
-                button: y901_ui::MouseButton::Left,
-                modifiers: Default::default(),
-            },
-        );
+        let pos = Pos::new(c.x + 4.0, c.y + 4.0);
+        e.event(&mut ctx, &left_down(pos));
+        e.event(&mut ctx, &left_up(pos));
         assert_eq!(ctx.commands.len(), 1);
     }
 
@@ -291,5 +515,250 @@ mod tests {
         );
         assert_eq!(result, EventResult::Redraw);
         assert_eq!(ctx.commands.len(), 1);
+    }
+
+    fn actionable() -> EmptyState {
+        let mut e = EmptyState::new("e", "暂无数据").action(
+            "创建",
+            y901_ui::Command::app("empty_state:activate", y901_ui::json::Json::Null),
+        );
+        let mut cache = LayoutCache::new();
+        e.arrange(Rect::new(0.0, 0.0, 400.0, 200.0), &Metrics, &mut cache);
+        e
+    }
+
+    fn center(r: Rect) -> Pos {
+        Pos::new(r.x + r.w * 0.5, r.y + r.h * 0.5)
+    }
+
+    fn left_down(pos: Pos) -> UiEvent {
+        UiEvent::MouseDown {
+            pos,
+            button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
+        }
+    }
+
+    fn left_up(pos: Pos) -> UiEvent {
+        UiEvent::MouseUp {
+            pos,
+            button: y901_ui::MouseButton::Left,
+            modifiers: Default::default(),
+        }
+    }
+
+    #[test]
+    fn pointer_press_and_release_inside_activate_exactly_once() {
+        let mut e = actionable();
+        let pos = center(e.action_rect);
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 200.0));
+
+        assert_eq!(e.event(&mut ctx, &left_down(pos)), EventResult::Redraw);
+        assert!(ctx.pointer_capture.is_some(), "按下必须请求指针捕获");
+        assert!(ctx.commands.is_empty(), "只按下不得提前触发");
+
+        assert_eq!(e.event(&mut ctx, &left_up(pos)), EventResult::Redraw);
+        assert_eq!(ctx.commands.len(), 1);
+        assert!(
+            matches!(ctx.pointer_capture, Some(y901_ui::PointerCapture::Release)),
+            "抬起必须请求释放指针捕获"
+        );
+
+        assert_eq!(e.event(&mut ctx, &left_up(pos)), EventResult::Ignored);
+        assert_eq!(ctx.commands.len(), 1, "没有按压态时抬起不得重复触发");
+    }
+
+    #[test]
+    fn release_outside_mouse_leave_and_capture_loss_cancel_press() {
+        let outside = Pos::new(4.0, 4.0);
+
+        let mut e = actionable();
+        let pos = center(e.action_rect);
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 200.0));
+        e.event(&mut ctx, &left_down(pos));
+        e.event(&mut ctx, &left_up(outside));
+        assert!(ctx.commands.is_empty(), "在按钮外抬起不得触发");
+
+        let mut e = actionable();
+        let pos = center(e.action_rect);
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 200.0));
+        e.event(&mut ctx, &left_down(pos));
+        assert_eq!(e.event(&mut ctx, &UiEvent::MouseLeave), EventResult::Redraw);
+        assert!(
+            matches!(ctx.pointer_capture, Some(y901_ui::PointerCapture::Release)),
+            "离开必须请求释放捕获"
+        );
+        e.event(&mut ctx, &left_up(pos));
+        assert!(ctx.commands.is_empty(), "MouseLeave 后不得再提交");
+
+        let mut e = actionable();
+        let pos = center(e.action_rect);
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 200.0));
+        e.event(&mut ctx, &left_down(pos));
+        e.pointer_capture_lost();
+        e.event(&mut ctx, &left_up(pos));
+        assert!(ctx.commands.is_empty(), "捕获丢失后不得再提交");
+    }
+
+    #[test]
+    fn keyboard_enter_and_space_activate_and_repeat_is_swallowed() {
+        let mut e = actionable();
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 200.0));
+
+        assert_eq!(
+            e.event(
+                &mut ctx,
+                &UiEvent::Key {
+                    key: y901_ui::Key::Enter,
+                    modifiers: Default::default(),
+                },
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(ctx.commands.len(), 1);
+
+        assert_eq!(
+            e.event(
+                &mut ctx,
+                &UiEvent::KeyRepeat {
+                    key: y901_ui::Key::Enter,
+                    modifiers: Default::default(),
+                },
+            ),
+            EventResult::Handled
+        );
+        assert_eq!(ctx.commands.len(), 1, "长按不得重复提交");
+
+        assert_eq!(
+            e.event(
+                &mut ctx,
+                &UiEvent::Key {
+                    key: y901_ui::Key::Char(' '),
+                    modifiers: Default::default(),
+                },
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(ctx.commands.len(), 2);
+    }
+
+    #[test]
+    fn disabled_state_rejects_pointer_keyboard_action_and_semantics() {
+        let mut e = actionable();
+        assert!(e.set_disabled(true));
+        assert!(e.is_disabled());
+        assert!(!e.focusable(), "禁用状态不得进入 Tab 顺序");
+
+        let semantics = e.semantics();
+        assert!(semantics.disabled);
+        assert!(semantics.actions.is_empty(), "禁用时不得暴露 action 动作");
+
+        let pos = center(e.action_rect);
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 200.0));
+        assert_eq!(e.event(&mut ctx, &left_down(pos)), EventResult::Ignored);
+        assert!(ctx.pointer_capture.is_none());
+        assert_eq!(
+            e.event(
+                &mut ctx,
+                &UiEvent::Key {
+                    key: y901_ui::Key::Enter,
+                    modifiers: Default::default(),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            e.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "action".to_string(),
+                    args: y901_ui::json::Json::Null,
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert!(ctx.commands.is_empty());
+
+        assert!(e.set_disabled(false));
+        assert!(e.focusable());
+    }
+
+    #[test]
+    fn typography_empty_state_uses_styled_measure_and_render_hooks() {
+        let typography = probe_typography();
+        let mut state = EmptyState::new("styled.empty", "Empty")
+            .description("No items")
+            .action(
+                "Retry",
+                y901_ui::Command::App {
+                    name: "retry".into(),
+                    args: y901_ui::json::Json::Null,
+                },
+            )
+            .typography(typography.clone());
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = state.measure(
+            &probe,
+            Constraints::loose(Size::new(300.0, 300.0)),
+            &mut cache,
+        );
+        assert_eq!(size.w, 300.0);
+        assert_eq!(size.h, 162.0, "垂直步距保持共享 state 几何");
+        assert_eq!(state.ink_overflow(&probe), Some(6.0));
+
+        state.arrange(Rect::new(0.0, 0.0, size.w, size.h), &probe, &mut cache);
+        let mut probe = probe;
+        state.render(&mut probe);
+        assert_eq!(probe.legacy_draws.get(), 0);
+        assert!(probe.measure_styled_calls.get() > 0);
+        assert!(probe.line_height_styled_calls.get() > 0);
+        let calls = probe.styled_calls.borrow();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].text, "Empty");
+        assert_eq!(calls[1].text, "No items");
+        assert_eq!(calls[2].text, "Retry");
+        for call in calls.iter() {
+            assert_eq!(call.typography, typography);
+            assert_eq!(call.style.size, Some(18.0));
+            assert!(call.style.italic);
+            assert!(!call.style.bold);
+        }
+        assert_eq!(calls[0].origin, Pos::new(150.0 - 5.0 * 7.0 * 0.5, 72.0));
+        assert_eq!(calls[1].origin, Pos::new(150.0 - 8.0 * 7.0 * 0.5, 104.0));
+        assert_eq!(
+            calls[2].origin,
+            Pos::new(132.5, 122.0 + (32.0 - STYLED_HEIGHT) * 0.5)
+        );
+    }
+
+    #[test]
+    fn legacy_empty_state_without_typography_never_uses_styled_hooks() {
+        let mut state = EmptyState::new("legacy.empty", "Empty")
+            .description("No items")
+            .action(
+                "Retry",
+                y901_ui::Command::App {
+                    name: "retry".into(),
+                    args: y901_ui::json::Json::Null,
+                },
+            );
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = state.measure(
+            &probe,
+            Constraints::loose(Size::new(300.0, 300.0)),
+            &mut cache,
+        );
+        assert_eq!(size.h, 162.0);
+        assert_eq!(probe.measure_styled_calls.get(), 0);
+        assert_eq!(probe.line_height_styled_calls.get(), 0);
+        assert_eq!(state.ink_overflow(&probe), None);
+
+        state.arrange(Rect::new(0.0, 0.0, size.w, size.h), &probe, &mut cache);
+        let mut probe = probe;
+        state.render(&mut probe);
+        assert_eq!(probe.legacy_draws.get(), 3);
+        assert!(probe.styled_calls.borrow().is_empty());
     }
 }

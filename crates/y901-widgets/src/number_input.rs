@@ -35,12 +35,13 @@ use std::time::Duration;
 
 use crate::clipboard::{Clipboard, NullClipboard};
 use web_time::Instant;
+use y901_ui::theme::ThemeTokens;
 use y901_ui::widget::FlexItem;
 use y901_ui::TextBuffer;
 use y901_ui::{
-    Color, Constraints, EventCtx, EventPhase, EventResult, InputKind, Key, Pos, Rect, RenderCtx,
-    Role, Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
-    DEFAULT_DOUBLE_CLICK_WINDOW,
+    Constraints, EventCtx, EventPhase, EventResult, FontGeneration, InputKind, Key, Pos, Rect,
+    RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, TypographyStyle, UiEvent,
+    Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
 };
 
 /// 数值变化 / 提交回调的统一签名。
@@ -64,10 +65,42 @@ enum CommitOutcome {
 /// 返回的 `offsets` 把原文字节偏移映射到净化后的偏移；非法字符区间折叠到同一
 /// 位置，因此快照里的选区不会指向半个字符或越界。负号沿用逐键规则：空缓冲
 /// 可直接插入，只有前导零时把负号移到最前面。
-fn sanitize_numeric_text(text: &str, decimals: usize) -> (String, Vec<usize>) {
+fn normalized_decimal_separator(separator: char) -> char {
+    if separator == ',' {
+        ','
+    } else {
+        '.'
+    }
+}
+
+fn is_decimal_input(ch: char, separator: char) -> bool {
+    ch == separator || (separator == ',' && ch == '.')
+}
+
+fn parse_numeric_text(text: &str, separator: char) -> Option<f64> {
+    let trimmed = text.trim();
+    let parsed = if separator == ',' {
+        trimmed.replace(',', ".").parse::<f64>()
+    } else {
+        trimmed.parse::<f64>()
+    };
+    parsed.ok().filter(|value| value.is_finite())
+}
+
+fn format_numeric_text(value: f64, decimals: usize, separator: char) -> String {
+    let text = format!("{:.*}", decimals, value);
+    if separator == ',' {
+        text.replace('.', ",")
+    } else {
+        text
+    }
+}
+
+fn sanitize_numeric_text(text: &str, decimals: usize, separator: char) -> (String, Vec<usize>) {
+    let separator = normalized_decimal_separator(separator);
     let mut out = String::new();
     let mut offsets = vec![0usize; text.len() + 1];
-    let mut seen_dot = false;
+    let mut seen_separator = false;
     let mut leading_minus = false;
     for (start, ch) in text.char_indices() {
         let end = start + ch.len_utf8();
@@ -77,9 +110,9 @@ fn sanitize_numeric_text(text: &str, decimals: usize) -> (String, Vec<usize>) {
         }
         match ch {
             '0'..='9' => out.push(ch),
-            '.' if decimals > 0 && !seen_dot => {
-                seen_dot = true;
-                out.push('.');
+            ch if is_decimal_input(ch, separator) && decimals > 0 && !seen_separator => {
+                seen_separator = true;
+                out.push(separator);
             }
             '-' if out.is_empty() => out.push('-'),
             '-' if !leading_minus && !out.contains('-') && out.chars().all(|c| c == '0') => {
@@ -127,6 +160,10 @@ pub struct NumberInput {
     clipboard: Box<dyn Clipboard>,
     /// 是否持有焦点。
     focused: bool,
+    /// 最近一次 `Focus(true)` 是否来自 `:focus-visible` 来源。
+    ///
+    /// 只在键盘/程序化聚焦时为真，用于决定是否绘制主题焦点环；指针聚焦不画。
+    focus_visible: bool,
     /// 步进值（↑↓ 的粒度）。
     step: f64,
     /// 最小值。
@@ -135,6 +172,8 @@ pub struct NumberInput {
     max: Option<f64>,
     /// 展示的小数位数（`0` = 整数）。
     decimals: usize,
+    /// 小数分隔符（只使用 `'.'` 或 `','`；默认 `'.'`）。
+    decimal_separator: char,
     /// 已提交值变化时发出的命令（历史 `.command()` 别名共用此槽位）。
     command: Option<y901_ui::Command>,
     /// 已提交值变化回调。
@@ -156,6 +195,8 @@ pub struct NumberInput {
     caret_stops_text: String,
     /// `caret_stops` 使用的 DPI 缩放；缩放变化时同一文本也必须重建。
     caret_stops_scale: f32,
+    /// `caret_stops` 使用的字体 generation；字体上下文或 revision 变化时必须重建。
+    caret_stops_generation: Option<FontGeneration>,
     /// 首次点击发生在 `Focus(true)` 之前时，先记住目标字节，等焦点真正
     /// 授予后再落到新建立的编辑缓冲上。
     pending_caret: Option<usize>,
@@ -172,6 +213,9 @@ pub struct NumberInput {
     double_click_window_explicit: bool,
     item: FlexItem,
     scale: f32,
+    tokens: ThemeTokens,
+    /// 可选的完整 Typography 样式；`None` 保持旧的 `TextStyle` 路径。
+    typography: Option<TypographyStyle>,
 }
 
 /// `NumberInput` 跨整树重建时保留的未提交编辑状态。
@@ -183,6 +227,8 @@ pub struct NumberInput {
 pub struct NumberInputState {
     buffer: Option<TextBuffer>,
     value: f64,
+    dragging: bool,
+    capture_owned: bool,
 }
 
 impl NumberInput {
@@ -201,10 +247,12 @@ impl NumberInput {
             buffer: None,
             clipboard: Box::new(NullClipboard),
             focused: false,
+            focus_visible: false,
             step: 1.0,
             min: None,
             max: None,
             decimals: 0,
+            decimal_separator: '.',
             command: None,
             on_change: None,
             on_submit: None,
@@ -214,6 +262,7 @@ impl NumberInput {
             caret_stops: Vec::new(),
             caret_stops_text: String::new(),
             caret_stops_scale: 0.0,
+            caret_stops_generation: None,
             pending_caret: None,
             pending_select_all: false,
             dragging: false,
@@ -223,6 +272,8 @@ impl NumberInput {
             double_click_window_explicit: false,
             item: FlexItem::default(),
             scale: 1.0,
+            tokens: ThemeTokens::DEFAULT,
+            typography: None,
         }
     }
 
@@ -258,6 +309,32 @@ impl NumberInput {
         // 改小数位后**立刻按新精度规范化**：`NumberInput::new("n", 1.23456).decimals(2)`
         // 旧实现里 `value()` 仍是 1.23456，而框里显示 1.23、`semantics` 也写 1.23。
         self.value = self.clamp(self.round(self.value));
+        self
+    }
+
+    /// 设置小数分隔符（只接受 `'.'` 或 `','`；默认 `'.'`）。
+    ///
+    /// 设为 `','` 后，展示文本、编辑缓冲与语义值都使用逗号；键入、粘贴与
+    /// 全文快照同时接受逗号或点号，并统一规范化为逗号。默认 `'.'` 保持旧行为
+    /// （逗号被过滤）。其他字符会被忽略并保留当前分隔符。
+    pub fn decimal_separator(mut self, separator: char) -> Self {
+        if !matches!(separator, '.' | ',') {
+            return self;
+        }
+        if self.decimal_separator == separator {
+            return self;
+        }
+        self.decimal_separator = separator;
+        if let Some(buf) = self.buffer.take() {
+            let raw = buf.text().to_string();
+            let raw_len = raw.len();
+            let anchor = buf.anchor().min(raw_len);
+            let cursor = buf.cursor().min(raw_len);
+            let (text, offsets) = sanitize_numeric_text(&raw, self.decimals, separator);
+            let mut next = TextBuffer::from_text(text);
+            next.set_selection(offsets[anchor], offsets[cursor]);
+            self.buffer = Some(next);
+        }
         self
     }
 
@@ -368,9 +445,10 @@ impl NumberInput {
         } else if self.focused {
             // 框架焦点仍在同 id 时，set_disabled(false) 的调用方通常不会
             // （也无法）再触发一次 Focus(true)；把编辑缓冲恢复到当前值。
-            self.buffer = Some(TextBuffer::from_text(format!(
-                "{:.*}",
-                self.decimals, self.value
+            self.buffer = Some(TextBuffer::from_text(format_numeric_text(
+                self.value,
+                self.decimals,
+                self.decimal_separator,
             )));
         }
         true
@@ -379,6 +457,15 @@ impl NumberInput {
     /// 设置 flex 约束。
     pub fn flex_item(mut self, item: FlexItem) -> Self {
         self.item = item;
+        self
+    }
+
+    /// 设置完整 Typography 样式（family / weight / style / fallback / language / 行高）。
+    ///
+    /// 数值文本、选区几何、光标停靠点与 caret 都走 styled 度量/绘制 hook；
+    /// 文字颜色仍来自控件主题状态。与 `TextLabel::typography` 采用同一 opt-in 契约。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
         self
     }
 
@@ -437,7 +524,7 @@ impl NumberInput {
     fn display_text(&self) -> String {
         match &self.buffer {
             Some(b) => b.text().to_string(),
-            None => format!("{:.*}", self.decimals, self.value),
+            None => format_numeric_text(self.value, self.decimals, self.decimal_separator),
         }
     }
 
@@ -447,9 +534,8 @@ impl NumberInput {
         let Some(raw) = self.buffer.take() else {
             return CommitOutcome::NoBuffer;
         };
-        let trimmed = raw.text().trim();
         // 空串 / 只有符号 / 只有点：视为非法输入，恢复旧值，不改数据。
-        let parsed = trimmed.parse::<f64>().ok().filter(|v| v.is_finite());
+        let parsed = parse_numeric_text(raw.text(), self.decimal_separator);
         let Some(v) = parsed else {
             return CommitOutcome::Invalid;
         };
@@ -491,9 +577,9 @@ impl NumberInput {
 
     /// 当前编辑缓冲；没有时用已提交值初始化，光标落在末尾。
     fn ensure_buffer(&mut self) -> &mut TextBuffer {
-        self.buffer.get_or_insert_with(|| {
-            TextBuffer::from_text(format!("{:.*}", self.decimals, self.value))
-        })
+        let text = format_numeric_text(self.value, self.decimals, self.decimal_separator);
+        self.buffer
+            .get_or_insert_with(|| TextBuffer::from_text(text))
     }
 
     /// 把光标/选区移到缓冲首尾。`extend` = Shift 扩展选区。
@@ -510,12 +596,15 @@ impl NumberInput {
         before != (buf.anchor(), buf.cursor())
     }
 
-    /// 在缓冲中插入一个字符（只接受数字 / 一个点 / 前导负号）。
-    fn push_char_into(buf: &mut TextBuffer, ch: char, decimals: usize) -> bool {
+    /// 在缓冲中插入一个字符（只接受数字 / 一个小数分隔符 / 前导负号）。
+    fn push_char_into(buf: &mut TextBuffer, ch: char, decimals: usize, separator: char) -> bool {
+        let separator = normalized_decimal_separator(separator);
         let text = buf.text().to_string();
         match ch {
             '0'..='9' => buf.insert_char(ch),
-            '.' if decimals > 0 && !text.contains('.') => buf.insert_char(ch),
+            ch if is_decimal_input(ch, separator) && decimals > 0 && !text.contains(separator) => {
+                buf.insert_char(separator)
+            }
             // **负号**：缓冲在聚焦时会被预填成当前值（例如 "0"），若只允许"空缓冲"
             // 才能输入负号，用户永远打不出负数（`-5` 变成 `05`）。
             // 规则：缓冲为空、或只有一个 '0'、或已经全是前导零时，把负号放到最前面。
@@ -560,6 +649,7 @@ impl NumberInput {
             return false;
         }
         let decimals = self.decimals;
+        let separator = self.decimal_separator;
         let (base, anchor, cursor) = {
             let buf = self.ensure_buffer();
             (buf.text().to_string(), buf.anchor(), buf.cursor())
@@ -568,7 +658,7 @@ impl NumberInput {
         scratch.set_selection(anchor, cursor);
         let mut accepted = false;
         for ch in text.chars() {
-            accepted |= Self::push_char_into(&mut scratch, ch, decimals);
+            accepted |= Self::push_char_into(&mut scratch, ch, decimals, separator);
         }
         if !accepted {
             return false;
@@ -582,9 +672,17 @@ impl NumberInput {
         true
     }
 
-    /// 重建点击定位表。`width_of` 必须与绘制使用同一套字体度量。
-    fn refresh_caret_stops(&mut self, text: &str, mut width_of: impl FnMut(&str) -> f32) {
-        if self.caret_stops_text == text && self.caret_stops_scale == self.scale {
+    /// 重建点击定位表。`caret_x_at` 必须与绘制消费同一份 shaped 行结果。
+    fn refresh_caret_stops(
+        &mut self,
+        text: &str,
+        generation: FontGeneration,
+        mut caret_x_at: impl FnMut(usize) -> f32,
+    ) {
+        if self.caret_stops_text == text
+            && self.caret_stops_scale == self.scale
+            && self.caret_stops_generation == Some(generation)
+        {
             return;
         }
         self.caret_stops.clear();
@@ -592,9 +690,9 @@ impl NumberInput {
         let mut previous = 0.0f32;
         for (start, ch) in text.char_indices() {
             let end = start + ch.len_utf8();
-            let measured = width_of(&text[..end]);
+            let measured = caret_x_at(end);
             let x = if measured.is_finite() {
-                measured.max(previous).max(0.0)
+                measured.max(0.0)
             } else {
                 previous
             };
@@ -604,6 +702,7 @@ impl NumberInput {
         self.caret_stops_text.clear();
         self.caret_stops_text.push_str(text);
         self.caret_stops_scale = self.scale;
+        self.caret_stops_generation = Some(generation);
     }
 
     /// 屏幕 X → 最近的字符边界（最终由 `TextBuffer` 吸附到字素簇）。
@@ -613,7 +712,7 @@ impl NumberInput {
         if self.caret_stops.is_empty() {
             return 0;
         }
-        let pad = 8.0 * self.scale;
+        let pad = self.tokens.control.padding_x.max(0.0) * self.scale;
         let local = x - (self.rect.x + pad);
         let mut best = self.caret_stops[0].0;
         let mut best_distance = f32::INFINITY;
@@ -675,7 +774,7 @@ impl NumberInput {
         let raw_len = raw.len();
         let anchor = anchor.min(raw_len);
         let cursor = cursor.min(raw_len);
-        let (text, offsets) = sanitize_numeric_text(raw, self.decimals);
+        let (text, offsets) = sanitize_numeric_text(raw, self.decimals, self.decimal_separator);
         let anchor = offsets[anchor];
         let cursor = offsets[cursor];
         let before = self.buffer.as_ref().map(|b| (b.anchor(), b.cursor()));
@@ -690,12 +789,7 @@ impl NumberInput {
         // 同一次按键里"提交缓冲 + 步进"必须合并成一条最终值通知，
         // 否则应用会先收到中间值、再收到最终值。
         let base = match self.buffer.take() {
-            Some(raw) => raw
-                .text()
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|v| v.is_finite())
+            Some(raw) => parse_numeric_text(raw.text(), self.decimal_separator)
                 .map(|v| self.clamp(self.round(v)))
                 .unwrap_or(self.value),
             None => self.value,
@@ -720,6 +814,8 @@ impl Widget for NumberInput {
         Some(Box::new(NumberInputState {
             buffer: self.buffer.clone(),
             value: self.value,
+            dragging: self.dragging,
+            capture_owned: self.capture_owned,
         }))
     }
 
@@ -732,14 +828,22 @@ impl Widget for NumberInput {
         let Ok(state) = state.downcast::<NumberInputState>() else {
             return;
         };
-        let NumberInputState { buffer, value } = *state;
+        let NumberInputState {
+            buffer,
+            value,
+            dragging,
+            capture_owned,
+        } = *state;
         if self.value != value {
             return;
         }
         self.buffer = buffer;
         self.clear_pointer_gesture();
+        self.dragging = dragging;
+        self.capture_owned = capture_owned;
         self.caret_stops.clear();
         self.caret_stops_text.clear();
+        self.caret_stops_generation = None;
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -786,20 +890,52 @@ impl Widget for NumberInput {
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
         self.scale = m.scale();
+        self.tokens = m.theme_tokens();
         let text = self.display_text();
         let style = TextStyle::default();
-        self.refresh_caret_stops(&text, |prefix| m.measure_text(prefix, &style).w);
-        let h = (m.line_height(&TextStyle::default()) + 8.0 * self.scale).max(28.0 * self.scale);
+        let typography = self.typography.clone();
+        let generation = m.font_generation();
+        match typography.as_ref() {
+            Some(typography) => {
+                self.refresh_caret_stops(&text, generation, |offset| {
+                    m.caret_x_styled(&text, offset, typography)
+                });
+            }
+            None => {
+                self.refresh_caret_stops(&text, generation, |offset| {
+                    m.caret_x(&text, offset, &style)
+                });
+            }
+        }
+        let scale = if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        };
+        let tokens = self.tokens;
+        let line_h = match &self.typography {
+            Some(typography) => m.line_height_styled(typography),
+            None => m.line_height(&style),
+        };
+        let padded_h = line_h + tokens.control.padding_y.max(0.0) * scale * 2.0;
+        let h = padded_h.max(tokens.control.height.max(0.0) * scale);
         c.constrain(Size::new(c.max.w, h))
+    }
+
+    /// opt-in Typography 下的墨迹溢出（脏区外扩用）；未设置时保持默认 `None`。
+    fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        let typography = self.typography.as_ref()?;
+        Some(crate::style::typography_ink_overflow(metrics, typography))
     }
 
     fn arrange(
         &mut self,
         rect: Rect,
-        _m: &dyn TextMetrics,
+        m: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
+        self.tokens = m.theme_tokens();
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
@@ -814,6 +950,7 @@ impl Widget for NumberInput {
             let was_focused = self.focused;
             self.clear_pointer_gesture();
             self.focused = false;
+            self.focus_visible = false;
             if self.disabled {
                 let had_buffer = self.buffer.take().is_some();
                 return if was_focused || had_buffer {
@@ -840,6 +977,7 @@ impl Widget for NumberInput {
             if matches!(event, UiEvent::Focus(true)) {
                 let changed = self.focused || self.buffer.is_some();
                 self.focused = false;
+                self.focus_visible = false;
                 self.buffer = None;
                 ctx.veto_focus();
                 return if changed {
@@ -905,7 +1043,10 @@ impl Widget for NumberInput {
                 buf.set_selection(anchor, byte);
                 EventResult::Redraw
             }
-            UiEvent::MouseUp { .. } => {
+            UiEvent::MouseUp {
+                button: y901_ui::MouseButton::Left,
+                ..
+            } => {
                 if !ctx.is_target() {
                     return EventResult::Ignored;
                 }
@@ -934,8 +1075,9 @@ impl Widget for NumberInput {
                             buffer.set_cursor(caret);
                         }
                     } else {
-                        let mut buffer =
-                            TextBuffer::from_text(format!("{:.*}", self.decimals, self.value));
+                        let text =
+                            format_numeric_text(self.value, self.decimals, self.decimal_separator);
+                        let mut buffer = TextBuffer::from_text(text);
                         if pending_select_all {
                             buffer.select_all();
                         } else if let Some(caret) = pending_caret {
@@ -948,6 +1090,7 @@ impl Widget for NumberInput {
                     self.pending_select_all = false;
                 }
                 self.focused = true;
+                self.focus_visible = ctx.is_focus_visible();
                 EventResult::Ignored
             }
             UiEvent::Wheel { delta, pos, mods } => {
@@ -1134,10 +1277,10 @@ impl Widget for NumberInput {
                     .get("text")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                let (text, _) = sanitize_numeric_text(raw, self.decimals);
+                let (text, _) = sanitize_numeric_text(raw, self.decimals, self.decimal_separator);
                 self.clear_pointer_gesture();
                 let had_buffer = self.buffer.take().is_some();
-                if let Ok(value) = text.trim().parse::<f64>() {
+                if let Some(value) = parse_numeric_text(&text, self.decimal_separator) {
                     let changed = self.set_value(value);
                     if changed {
                         self.notify_change(ctx);
@@ -1209,7 +1352,9 @@ impl Widget for NumberInput {
         if self.rect.w <= 0.0 || self.rect.h <= 0.0 {
             return;
         }
-        let (bg, fg, border, muted) = {
+        let tokens = *ctx.theme().tokens();
+        self.tokens = tokens;
+        let (bg, fg, border, muted, selection, caret) = {
             let theme = ctx.theme();
             let st = if self.disabled {
                 State::Disabled
@@ -1219,16 +1364,57 @@ impl Widget for NumberInput {
                 State::Normal
             };
             let s = theme.style(Role::TEXT_INPUT, st);
-            (s.bg, s.fg, s.fg, theme.muted_text_color())
+            let fallback_border = theme.style(Role::TEXT_INPUT, State::Normal).border;
+            let border = if s.border.a > 0.0 {
+                s.border
+            } else {
+                fallback_border
+            };
+            (
+                s.bg,
+                s.fg,
+                border,
+                theme.muted_text_color(),
+                s.selection,
+                s.caret,
+            )
         };
-        ctx.fill_rect(self.rect, bg);
-        ctx.stroke_round_rect(self.rect, border, 1.0, 0.0);
+        let radius = tokens.radius.md * self.scale;
+        let border_width = tokens.border.width * self.scale;
+        if self.disabled {
+            ctx.push_opacity(tokens.disabled_alpha());
+        }
+        ctx.fill_round_rect(self.rect, bg, radius);
+        ctx.stroke_round_rect(self.rect, border, border_width, radius);
+        if self.focused && self.focus_visible && !self.disabled {
+            crate::style::paint_focus_ring(ctx, self.rect, radius);
+        }
 
-        let pad = 8.0 * self.scale;
+        let pad = tokens.control.padding_x.max(0.0) * self.scale;
         let text = self.display_text();
-        let style = TextStyle::fg(if self.disabled { muted } else { fg });
-        self.refresh_caret_stops(&text, |prefix| ctx.measure_text(prefix, &style).w);
-        let line_h = ctx.line_height(&style);
+        let text_fg = if self.disabled { muted } else { fg };
+        let typography = self.typography.clone();
+        let style = match typography.as_ref() {
+            Some(typography) => crate::style::typography_text_style(typography, text_fg),
+            None => TextStyle::fg(text_fg),
+        };
+        let generation = ctx.font_generation();
+        match typography.as_ref() {
+            Some(typography) => {
+                self.refresh_caret_stops(&text, generation, |offset| {
+                    ctx.caret_x_styled(&text, offset, typography)
+                });
+            }
+            None => {
+                self.refresh_caret_stops(&text, generation, |offset| {
+                    ctx.caret_x(&text, offset, &style)
+                });
+            }
+        }
+        let line_h = match typography.as_ref() {
+            Some(typography) => ctx.line_height_styled(typography),
+            None => ctx.line_height(&style),
+        };
         let ty = self.rect.y + (self.rect.h - line_h) * 0.5;
         ctx.push_clip(Rect::new(
             self.rect.x + pad,
@@ -1239,27 +1425,47 @@ impl Widget for NumberInput {
         let origin_x = self.rect.x + pad;
         if let Some(buffer) = self.buffer.as_ref() {
             if let Some((start, end)) = buffer.selection() {
-                let x0 = ctx.measure_text(&text[..start], &style).w;
-                let x1 = ctx.measure_text(&text[..end], &style).w;
+                let (x0, x1) = match typography.as_ref() {
+                    Some(typography) => (
+                        ctx.caret_x_styled(&text, start, typography),
+                        ctx.caret_x_styled(&text, end, typography),
+                    ),
+                    None => (
+                        ctx.caret_x(&text, start, &style),
+                        ctx.caret_x(&text, end, &style),
+                    ),
+                };
                 ctx.fill_rect(
                     Rect::new(origin_x + x0, ty, (x1 - x0).max(0.0), line_h),
-                    Color::rgba(0.24, 0.45, 0.75, 0.55),
+                    selection,
                 );
             }
         }
-        ctx.draw_text(Pos::new(origin_x, ty), &text, &style);
+        match typography.as_ref() {
+            Some(typography) => {
+                ctx.draw_text_styled(Pos::new(origin_x, ty), &text, &style, typography);
+            }
+            None => {
+                ctx.draw_text(Pos::new(origin_x, ty), &text, &style);
+            }
+        }
         if self.focused && !self.disabled {
             let caret_byte = self
                 .buffer
                 .as_ref()
                 .map_or(text.len(), |buffer| buffer.cursor());
-            let w = ctx
-                .measure_text(&text[..caret_byte.min(text.len())], &style)
-                .w;
-            let caret_x = (origin_x + w).min(self.rect.right() - pad);
-            ctx.fill_rect(Rect::new(caret_x, ty, 1.0, line_h), fg);
+            let caret_byte = caret_byte.min(text.len());
+            let x = match typography.as_ref() {
+                Some(typography) => ctx.caret_x_styled(&text, caret_byte, typography),
+                None => ctx.caret_x(&text, caret_byte, &style),
+            };
+            let caret_x = (origin_x + x).min(self.rect.right() - pad);
+            ctx.fill_rect(Rect::new(caret_x, ty, 1.0, line_h), caret);
         }
         ctx.pop_clip();
+        if self.disabled {
+            ctx.pop_opacity();
+        }
     }
 
     fn semantics(&self) -> Semantics {
@@ -1314,7 +1520,12 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
     use y901_ui::layout::LayoutCache;
-    use y901_ui::{Command, Json, Modifiers, Size, TextStyle};
+    use y901_ui::theme::{
+        BorderTokens, ControlMetrics, FocusRing, RadiusTokens, ShadowTokens, SpacingTokens,
+        ThemeTokens, TypographyTokens,
+    };
+    use y901_ui::Theme;
+    use y901_ui::{Color, Command, Json, Modifiers, Size, TextStyle};
 
     struct Metrics;
     impl TextMetrics for Metrics {
@@ -1523,7 +1734,11 @@ mod tests {
         assert_eq!(buf_text(&w), Some("123.45"));
 
         ctrl_key(&mut w, &mut ctx, Key::Backspace, false);
-        assert_eq!(buf_text(&w), Some("123."));
+        assert_eq!(
+            buf_text(&w),
+            Some(""),
+            "UAX #29 把小数点连接的数值视为一个词段"
+        );
         ctrl_key(&mut w, &mut ctx, Key::Backspace, false);
         assert_eq!(buf_text(&w), Some(""));
 
@@ -1531,7 +1746,7 @@ mod tests {
         focus(&mut w, &mut ctx);
         ctrl_key(&mut w, &mut ctx, Key::Home, false);
         ctrl_key(&mut w, &mut ctx, Key::Delete, false);
-        assert_eq!(buf_text(&w), Some("45"));
+        assert_eq!(buf_text(&w), Some(""));
         ctrl_key(&mut w, &mut ctx, Key::Delete, false);
         assert_eq!(buf_text(&w), Some(""));
     }
@@ -1607,11 +1822,12 @@ mod tests {
         w.arrange(Rect::new(0.0, 0.0, 120.0, 32.0), &Metrics, &mut cache);
 
         let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
-        // 3 个字符各 7px，起始内边距 8px；x=19 落在第二个字符右半边。
+        let pad = ThemeTokens::DEFAULT.control.padding_x;
+        // 3 个字符各 7px；点击第二个字符右半边。
         w.event(
             &mut ctx,
             &UiEvent::MouseDown {
-                pos: Pos::new(19.0, 5.0),
+                pos: Pos::new(pad + 11.0, 5.0),
                 button: y901_ui::MouseButton::Left,
                 modifiers: Default::default(),
             },
@@ -1628,7 +1844,7 @@ mod tests {
         w.event(&mut ctx, &UiEvent::Text("9".to_string()));
         assert_eq!(buf_text(&w), Some("1293"));
 
-        // 编辑后重建点击表，再点第二格左半边：光标应落到该字符之前。
+        // 编辑后重建点击表，再点第二个字符左半边：光标应落到该字符之前。
         w.measure(
             &Metrics,
             Constraints::loose(Size::new(120.0, 40.0)),
@@ -1637,7 +1853,7 @@ mod tests {
         w.event(
             &mut ctx,
             &UiEvent::MouseDown {
-                pos: Pos::new(13.0, 5.0),
+                pos: Pos::new(pad + 5.0, 5.0),
                 button: y901_ui::MouseButton::Left,
                 modifiers: Default::default(),
             },
@@ -1680,11 +1896,12 @@ mod tests {
         let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
         focus(&mut w, &mut ctx);
 
-        // x=12 → 行内 4px，靠近第一个字符右边界（7px）→ byte 1。
+        let pad = ThemeTokens::DEFAULT.control.padding_x;
+        // 行内 4px，靠近第一个字符右边界（7px）→ byte 1。
         w.event(
             &mut ctx,
             &UiEvent::MouseDown {
-                pos: Pos::new(12.0, 5.0),
+                pos: Pos::new(pad + 4.0, 5.0),
                 button: y901_ui::MouseButton::Left,
                 modifiers: Default::default(),
             },
@@ -1726,6 +1943,165 @@ mod tests {
     }
 
     #[test]
+    fn non_left_release_does_not_end_drag_selection() {
+        let mut w = NumberInput::new("n", 12345.0);
+        let mut cache = LayoutCache::new();
+        w.measure(
+            &Metrics,
+            Constraints::loose(Size::new(120.0, 40.0)),
+            &mut cache,
+        );
+        w.arrange(Rect::new(0.0, 0.0, 120.0, 32.0), &Metrics, &mut cache);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+        let pad = ThemeTokens::DEFAULT.control.padding_x;
+
+        w.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos: Pos::new(pad + 4.0, 5.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert!(w.dragging);
+        w.event(
+            &mut ctx,
+            &UiEvent::MouseMove {
+                pos: Pos::new(1000.0, 500.0),
+            },
+        );
+        let selection_before = w.buffer.as_ref().and_then(TextBuffer::selection);
+        assert!(selection_before.is_some(), "拖拽应产生选区");
+
+        let mut right_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            w.event(
+                &mut right_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(1000.0, 500.0),
+                    button: y901_ui::MouseButton::Right,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(w.dragging, "非左键抬起不得结束左键拖拽选区");
+        assert!(w.capture_owned, "非左键抬起不得放弃指针捕获");
+        assert!(right_ctx.pointer_capture.is_none());
+        assert_eq!(
+            w.buffer.as_ref().and_then(TextBuffer::selection),
+            selection_before
+        );
+
+        let mut up_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            w.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(1000.0, 500.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert!(!w.dragging);
+        assert!(!w.capture_owned);
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+    }
+
+    #[test]
+    fn state_roundtrip_continues_active_drag_and_preserves_capture() {
+        let mut source = NumberInput::new("n", 12345.0);
+        let mut cache = LayoutCache::new();
+        source.measure(
+            &Metrics,
+            Constraints::loose(Size::new(120.0, 40.0)),
+            &mut cache,
+        );
+        source.arrange(Rect::new(0.0, 0.0, 120.0, 32.0), &Metrics, &mut cache);
+        let mut focus_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut source, &mut focus_ctx);
+        let mut down_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        let pad = ThemeTokens::DEFAULT.control.padding_x;
+        assert_eq!(
+            source.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(pad + 4.0, 5.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(source.dragging);
+        assert!(source.capture_owned);
+        let state = source.save_state().expect("number input state");
+
+        let mut restored = NumberInput::new("n", 12345.0);
+        restored.restore_state(state);
+        let mut cache = LayoutCache::new();
+        restored.measure(
+            &Metrics,
+            Constraints::loose(Size::new(120.0, 40.0)),
+            &mut cache,
+        );
+        restored.arrange(Rect::new(0.0, 0.0, 120.0, 32.0), &Metrics, &mut cache);
+        assert!(restored.dragging, "活动拖拽必须随快照迁移");
+        assert!(restored.capture_owned, "捕获归属必须随快照迁移");
+        let mut restored_focus_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        restored.event(&mut restored_focus_ctx, &UiEvent::Focus(true));
+
+        let mut move_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            restored.event(
+                &mut move_ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(1000.0, 500.0),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            restored.buffer.as_ref().and_then(TextBuffer::selection),
+            Some((1, 5)),
+            "恢复后的数值输入框必须继续扩展同一拖拽选区"
+        );
+
+        let mut up_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            restored.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(1000.0, 500.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert!(!restored.dragging);
+        assert!(!restored.capture_owned);
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+
+        let state = source.save_state().expect("number input state");
+        let mut changed_value = NumberInput::new("n", 999.0);
+        changed_value.restore_state(state);
+        assert!(
+            !changed_value.dragging && !changed_value.capture_owned,
+            "已提交值不一致拒绝快照时不得继承拖拽或捕获归属"
+        );
+    }
+
+    #[test]
     fn shift_click_extends_selection_without_seeding_double_click() {
         let mut w = NumberInput::new("n", 12345.0);
         let mut cache = LayoutCache::new();
@@ -1738,10 +2114,11 @@ mod tests {
         let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
         focus(&mut w, &mut ctx);
 
+        let pad = ThemeTokens::DEFAULT.control.padding_x;
         w.event(
             &mut ctx,
             &UiEvent::MouseDown {
-                pos: Pos::new(22.0, 5.0),
+                pos: Pos::new(pad + 12.0, 5.0),
                 button: y901_ui::MouseButton::Left,
                 modifiers: Modifiers::default(),
             },
@@ -1752,7 +2129,7 @@ mod tests {
         w.event(
             &mut ctx,
             &UiEvent::MouseDown {
-                pos: Pos::new(36.0, 5.0),
+                pos: Pos::new(pad + 26.0, 5.0),
                 button: y901_ui::MouseButton::Left,
                 modifiers: Modifiers {
                     shift: true,
@@ -1961,6 +2338,103 @@ mod tests {
         }
         int.event(&mut ctx2, &UiEvent::Text("1.5".to_string()));
         assert_eq!(buf_text(&int), Some("15"), "小数点为 0 时不接受点");
+    }
+
+    #[test]
+    fn comma_decimal_separator_formats_and_commits_without_changing_value() {
+        let mut w = NumberInput::new("n", 123.45)
+            .decimals(2)
+            .decimal_separator(',');
+        assert_eq!(w.value(), 123.45);
+        assert_eq!(w.display_text(), "123,45");
+        assert_eq!(w.semantics().value, "123,45");
+
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+        assert_eq!(buf_text(&w), Some("123,45"));
+        w.event(&mut ctx, &UiEvent::Text(".6".into()));
+        assert_eq!(
+            buf_text(&w),
+            Some("123,456"),
+            "dot is accepted as an alias but normalized to the configured separator"
+        );
+        key(&mut w, &mut ctx, Key::Enter);
+        assert_eq!(w.value(), 123.46);
+        assert_eq!(w.display_text(), "123,46");
+        assert_eq!(w.semantics().value, "123,46");
+    }
+
+    #[test]
+    fn comma_decimal_separator_filters_duplicate_separators_and_aliases() {
+        let mut w = NumberInput::new("n", 0.0)
+            .decimals(2)
+            .decimal_separator(',');
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+        assert_eq!(buf_text(&w), Some("0,00"));
+        ctrl_key(&mut w, &mut ctx, Key::Char('a'), false);
+        w.event(&mut ctx, &UiEvent::Text("1.2,3".into()));
+        assert_eq!(buf_text(&w), Some("1,23"));
+        key(&mut w, &mut ctx, Key::Enter);
+        assert_eq!(w.value(), 1.23);
+        assert_eq!(w.display_text(), "1,23");
+
+        let mut integer = NumberInput::new("i", 12.0).decimal_separator(',');
+        focus(&mut integer, &mut ctx);
+        assert_eq!(buf_text(&integer), Some("12"));
+        ctrl_key(&mut integer, &mut ctx, Key::Char('a'), false);
+        integer.event(&mut ctx, &UiEvent::Text("7,5".into()));
+        assert_eq!(
+            buf_text(&integer),
+            Some("75"),
+            "decimals(0) must reject the separator in both forms"
+        );
+
+        let invalid = NumberInput::new("x", 1.25)
+            .decimals(2)
+            .decimal_separator(';');
+        assert_eq!(
+            invalid.display_text(),
+            "1.25",
+            "unsupported separators must be ignored"
+        );
+    }
+
+    #[test]
+    fn comma_decimal_separator_maps_snapshots_caret_and_semantic_writes() {
+        let mut w = NumberInput::new("n", 0.0)
+            .decimals(2)
+            .decimal_separator(',');
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+        w.event(
+            &mut ctx,
+            &UiEvent::Action {
+                name: "set_text_selection".into(),
+                args: Json::obj()
+                    .set("text", "12a,5,6")
+                    .set("anchor", 8usize)
+                    .set("cursor", 8usize),
+            },
+        );
+        assert_eq!(buf_text(&w), Some("12,56"));
+        assert_eq!(w.buffer.as_ref().map(TextBuffer::cursor), Some(5));
+
+        w.event(
+            &mut ctx,
+            &UiEvent::Action {
+                name: "set_text".into(),
+                args: Json::obj().set("text", "1,25"),
+            },
+        );
+        assert_eq!(w.value(), 1.25);
+        assert_eq!(w.display_text(), "1,25");
+        assert_eq!(w.semantics().value, "1,25");
+
+        focus(&mut w, &mut ctx);
+        key(&mut w, &mut ctx, Key::Up);
+        assert_eq!(w.value(), 2.25);
+        assert_eq!(w.display_text(), "2,25");
     }
 
     #[test]
@@ -2663,5 +3137,743 @@ mod tests {
         assert!(acts.contains(&"set_text"));
         assert!(acts.contains(&"set_value"));
         assert!(acts.contains(&"step"));
+    }
+
+    #[derive(Clone, Copy)]
+    struct RecordedFill {
+        rect: Rect,
+        color: Color,
+        radius: f32,
+        opacity: f32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct RecordedStroke {
+        rect: Rect,
+        color: Color,
+        width: f32,
+        radius: f32,
+        opacity: f32,
+    }
+
+    struct RecordedText {
+        origin: Pos,
+        text: String,
+        opacity: f32,
+    }
+
+    struct TokenRecorder {
+        theme: Theme,
+        scale: f32,
+        fills: Vec<RecordedFill>,
+        strokes: Vec<RecordedStroke>,
+        texts: Vec<RecordedText>,
+        opacity_stack: Vec<f32>,
+        opacity_pushes: Vec<f32>,
+        opacity_mismatch: bool,
+        clip_depth: i32,
+    }
+
+    impl TokenRecorder {
+        fn new(theme: Theme, scale: f32) -> Self {
+            Self {
+                theme,
+                scale,
+                fills: Vec::new(),
+                strokes: Vec::new(),
+                texts: Vec::new(),
+                opacity_stack: Vec::new(),
+                opacity_pushes: Vec::new(),
+                opacity_mismatch: false,
+                clip_depth: 0,
+            }
+        }
+
+        fn current_opacity(&self) -> f32 {
+            self.opacity_stack.last().copied().unwrap_or(1.0)
+        }
+    }
+
+    impl TextMetrics for TokenRecorder {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(
+                text.chars().count() as f32 * 7.0 * self.scale,
+                14.0 * self.scale,
+            )
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            14.0 * self.scale
+        }
+
+        fn scale(&self) -> f32 {
+            self.scale
+        }
+
+        fn theme_tokens(&self) -> ThemeTokens {
+            *self.theme.tokens()
+        }
+    }
+
+    impl RenderCtx for TokenRecorder {
+        fn size(&self) -> Size {
+            Size::new(200.0, 100.0)
+        }
+
+        fn fill_rect(&mut self, rect: Rect, color: Color) {
+            self.fills.push(RecordedFill {
+                rect,
+                color,
+                radius: 0.0,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn fill_round_rect(&mut self, rect: Rect, color: Color, radius: f32) {
+            self.fills.push(RecordedFill {
+                rect,
+                color,
+                radius,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
+            self.strokes.push(RecordedStroke {
+                rect,
+                color,
+                width,
+                radius: 0.0,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn stroke_round_rect(&mut self, rect: Rect, color: Color, width: f32, radius: f32) {
+            self.strokes.push(RecordedStroke {
+                rect,
+                color,
+                width,
+                radius,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn draw_text(&mut self, origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+            self.texts.push(RecordedText {
+                origin,
+                text: text.to_string(),
+                opacity: self.current_opacity(),
+            });
+            text.chars().count() as f32 * 7.0 * self.scale
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {
+            self.clip_depth += 1;
+        }
+
+        fn pop_clip(&mut self) {
+            self.clip_depth -= 1;
+        }
+
+        fn push_opacity(&mut self, opacity: f32) {
+            self.opacity_stack.push(opacity);
+            self.opacity_pushes.push(opacity);
+        }
+
+        fn pop_opacity(&mut self) {
+            if self.opacity_stack.pop().is_none() {
+                self.opacity_mismatch = true;
+            }
+        }
+
+        fn theme(&self) -> &Theme {
+            &self.theme
+        }
+    }
+
+    fn custom_tokens() -> ThemeTokens {
+        ThemeTokens {
+            spacing: SpacingTokens {
+                xs: 5.0,
+                sm: 9.0,
+                md: 13.0,
+                lg: 18.0,
+                xl: 26.0,
+            },
+            radius: RadiusTokens {
+                sm: 3.0,
+                md: 6.0,
+                lg: 10.0,
+            },
+            border: BorderTokens {
+                width: 3.0,
+                emphasis: 5.0,
+            },
+            shadow: ShadowTokens {
+                offset_y: 1.0,
+                blur: 4.0,
+                alpha: 0.5,
+            },
+            control: ControlMetrics {
+                height: 30.0,
+                padding_x: 14.0,
+                padding_y: 7.0,
+                gap: 9.0,
+                icon_size: 20.0,
+            },
+            focus_ring: FocusRing {
+                width: 4.0,
+                offset: 3.0,
+                color: Color::rgba(1.0, 0.9, 0.2, 1.0),
+            },
+            typography: TypographyTokens::DEFAULT,
+            disabled_opacity: 0.7,
+        }
+    }
+
+    fn arrange_number_input(w: &mut NumberInput, metrics: &ScaledMetrics, rect: Rect) {
+        let mut cache = LayoutCache::new();
+        w.measure(
+            metrics,
+            Constraints::loose(Size::new(rect.w, rect.h)),
+            &mut cache,
+        );
+        w.arrange(rect, metrics, &mut cache);
+    }
+
+    fn focus_with_visibility(w: &mut NumberInput, visible: bool) {
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        ctx.focus_visible = visible;
+        w.event(&mut ctx, &UiEvent::Focus(true));
+    }
+
+    #[test]
+    fn render_consumes_theme_tokens_for_geometry_and_focus_ring() {
+        let tokens = custom_tokens();
+        let mut w = NumberInput::new("n", 12.0);
+        arrange_number_input(
+            &mut w,
+            &ScaledMetrics(1.0),
+            Rect::new(0.0, 0.0, 120.0, 32.0),
+        );
+
+        let mut recorder = TokenRecorder::new(Theme::DARK.with_tokens(tokens), 1.0);
+        w.render(&mut recorder);
+        let fill = recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect == w.rect)
+            .expect("输入框背景");
+        assert_eq!(fill.radius, tokens.radius.md, "输入框圆角必须来自令牌");
+        let stroke = recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.rect == w.rect)
+            .expect("输入框描边");
+        assert_eq!(stroke.width, tokens.border.width);
+        assert_eq!(stroke.radius, tokens.radius.md);
+        let text = recorder
+            .texts
+            .iter()
+            .find(|text| text.text == "12")
+            .expect("数值文本");
+        assert_eq!(
+            text.origin.x,
+            w.rect.x + tokens.control.padding_x,
+            "文本内距必须来自控件令牌"
+        );
+        assert_eq!(recorder.clip_depth, 0);
+        assert!(recorder.opacity_pushes.is_empty());
+
+        let mut default_recorder = TokenRecorder::new(Theme::DARK, 1.0);
+        w.render(&mut default_recorder);
+        let fill = default_recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect == w.rect)
+            .expect("默认输入框背景");
+        assert_eq!(fill.radius, ThemeTokens::DEFAULT.radius.md);
+        let stroke = default_recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.rect == w.rect)
+            .expect("默认输入框描边");
+        assert_eq!(stroke.width, ThemeTokens::DEFAULT.border.width);
+        assert_eq!(stroke.radius, ThemeTokens::DEFAULT.radius.md);
+
+        // 键盘/程序化聚焦绘制主题焦点环。
+        focus_with_visibility(&mut w, true);
+        assert!(w.focused);
+        let mut recorder = TokenRecorder::new(Theme::DARK.with_tokens(tokens), 1.0);
+        w.render(&mut recorder);
+        let ring = recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.color == tokens.focus_ring.color)
+            .expect("键盘聚焦必须绘制主题焦点环");
+        assert_eq!(ring.width, tokens.focus_ring.width);
+        assert_eq!(
+            ring.rect,
+            Rect::new(
+                w.rect.x + tokens.focus_ring.offset,
+                w.rect.y + tokens.focus_ring.offset,
+                w.rect.w - tokens.focus_ring.offset * 2.0,
+                w.rect.h - tokens.focus_ring.offset * 2.0,
+            )
+        );
+        assert_eq!(
+            ring.radius,
+            (tokens.radius.md - tokens.focus_ring.offset).max(0.0)
+        );
+        assert!(
+            recorder
+                .fills
+                .iter()
+                .any(|fill| (fill.rect.w - 1.0).abs() < 0.001 && fill.rect.h > 1.0),
+            "聚焦时既有光标绘制保持不变"
+        );
+
+        // 指针来源聚焦复用同一 Focus 事件路径，不得显示焦点环。
+        focus_with_visibility(&mut w, false);
+        let mut pointer_recorder = TokenRecorder::new(Theme::DARK.with_tokens(tokens), 1.0);
+        w.render(&mut pointer_recorder);
+        assert!(pointer_recorder
+            .strokes
+            .iter()
+            .all(|stroke| stroke.color != tokens.focus_ring.color));
+        assert!(pointer_recorder
+            .strokes
+            .iter()
+            .any(|stroke| stroke.rect == w.rect));
+
+        // 默认主题沿用默认焦点环令牌。
+        focus_with_visibility(&mut w, true);
+        let mut default_recorder = TokenRecorder::new(Theme::DARK, 1.0);
+        w.render(&mut default_recorder);
+        let ring = default_recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.color == ThemeTokens::DEFAULT.focus_ring.color)
+            .expect("默认焦点环");
+        assert_eq!(ring.width, ThemeTokens::DEFAULT.focus_ring.width);
+        assert_eq!(
+            ring.rect,
+            Rect::new(
+                w.rect.x + ThemeTokens::DEFAULT.focus_ring.offset,
+                w.rect.y + ThemeTokens::DEFAULT.focus_ring.offset,
+                w.rect.w - ThemeTokens::DEFAULT.focus_ring.offset * 2.0,
+                w.rect.h - ThemeTokens::DEFAULT.focus_ring.offset * 2.0,
+            )
+        );
+    }
+
+    #[test]
+    fn disabled_number_input_uses_disabled_opacity_token() {
+        let tokens = custom_tokens();
+        let mut w = NumberInput::new("n", 12.0).disabled(true);
+        arrange_number_input(
+            &mut w,
+            &ScaledMetrics(1.0),
+            Rect::new(0.0, 0.0, 120.0, 32.0),
+        );
+        let mut recorder = TokenRecorder::new(Theme::DARK.with_tokens(tokens), 1.0);
+        w.render(&mut recorder);
+        assert!(!recorder.fills.is_empty());
+        assert!(recorder
+            .fills
+            .iter()
+            .all(|fill| fill.opacity == tokens.disabled_opacity));
+        assert!(recorder
+            .strokes
+            .iter()
+            .all(|stroke| stroke.opacity == tokens.disabled_opacity));
+        assert!(recorder
+            .texts
+            .iter()
+            .all(|text| text.opacity == tokens.disabled_opacity));
+        assert_eq!(recorder.opacity_pushes, vec![tokens.disabled_opacity]);
+        assert!(recorder.opacity_stack.is_empty());
+        assert!(!recorder.opacity_mismatch);
+        assert_eq!(recorder.clip_depth, 0);
+        assert!(recorder
+            .strokes
+            .iter()
+            .all(|stroke| stroke.color != tokens.focus_ring.color));
+
+        let mut default_recorder = TokenRecorder::new(Theme::DARK, 1.0);
+        w.render(&mut default_recorder);
+        assert_eq!(
+            default_recorder.opacity_pushes,
+            vec![ThemeTokens::DEFAULT.disabled_opacity]
+        );
+    }
+
+    #[test]
+    fn render_scales_theme_tokens_by_dpi() {
+        let tokens = custom_tokens();
+        let mut w = NumberInput::new("n", 12.0);
+        arrange_number_input(
+            &mut w,
+            &ScaledMetrics(2.0),
+            Rect::new(0.0, 0.0, 240.0, 64.0),
+        );
+        focus_with_visibility(&mut w, true);
+        let mut recorder = TokenRecorder::new(Theme::DARK.with_tokens(tokens), 2.0);
+        w.render(&mut recorder);
+
+        let fill = recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect == w.rect)
+            .expect("输入框背景");
+        assert_eq!(fill.radius, tokens.radius.md * 2.0);
+        let stroke = recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.rect == w.rect)
+            .expect("输入框描边");
+        assert_eq!(stroke.width, tokens.border.width * 2.0);
+        let text = recorder
+            .texts
+            .iter()
+            .find(|text| text.text == "12")
+            .expect("数值文本");
+        assert_eq!(text.origin.x, w.rect.x + tokens.control.padding_x * 2.0);
+        let ring = recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.color == tokens.focus_ring.color)
+            .expect("焦点环");
+        assert_eq!(ring.width, tokens.focus_ring.width * 2.0);
+        assert_eq!(
+            ring.rect,
+            Rect::new(
+                w.rect.x + tokens.focus_ring.offset * 2.0,
+                w.rect.y + tokens.focus_ring.offset * 2.0,
+                w.rect.w - tokens.focus_ring.offset * 4.0,
+                w.rect.h - tokens.focus_ring.offset * 4.0,
+            )
+        );
+    }
+
+    #[test]
+    fn measure_and_hit_geometry_use_control_metrics() {
+        let tokens = ThemeTokens {
+            control: y901_ui::theme::ControlMetrics {
+                height: 44.0,
+                padding_x: 21.0,
+                padding_y: 9.0,
+                gap: 8.0,
+                icon_size: 16.0,
+            },
+            ..ThemeTokens::DEFAULT
+        };
+        let mut w = NumberInput::new("n", 42.0);
+        let recorder = TokenRecorder::new(Theme::DARK.with_tokens(tokens), 1.0);
+        let mut cache = LayoutCache::new();
+        let size = w.measure(
+            &recorder,
+            Constraints::loose(Size::new(120.0, 100.0)),
+            &mut cache,
+        );
+        assert_eq!(size.h, tokens.control.height, "控件高度必须来自令牌");
+        w.arrange(Rect::new(3.0, 5.0, 120.0, size.h), &recorder, &mut cache);
+
+        let mut rendered = TokenRecorder::new(Theme::DARK.with_tokens(tokens), 1.0);
+        w.render(&mut rendered);
+        let text = rendered
+            .texts
+            .iter()
+            .find(|text| text.text == "42")
+            .expect("数值文本");
+        assert_eq!(text.origin.x, w.rect.x + tokens.control.padding_x);
+
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        w.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos: Pos::new(w.rect.x + tokens.control.padding_x + 13.0, w.rect.y + 10.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert_eq!(w.pending_caret, Some(2), "点击定位必须与同一水平内距对齐");
+    }
+
+    #[derive(Default)]
+    struct StyledNumberRec {
+        fills: Vec<Rect>,
+        styled_draws: Vec<(Pos, String, TextStyle, TypographyStyle)>,
+        styled_measure_calls: std::cell::Cell<usize>,
+        styled_caret_x_calls: std::cell::Cell<usize>,
+        generation_revision: std::cell::Cell<u64>,
+        line_height_styled_calls: std::cell::Cell<usize>,
+        legacy_draws: usize,
+    }
+
+    impl StyledNumberRec {
+        fn shaped_caret_x(&self, text: &str, offset: usize) -> f32 {
+            let offset = offset.min(text.len());
+            let kerning = if self.generation_revision.get() == 0 {
+                3.0
+            } else {
+                2.0
+            };
+            let mut x = 0.0;
+            for (start, ch) in text.char_indices() {
+                let end = start + ch.len_utf8();
+                if end > offset {
+                    break;
+                }
+                x += 7.0;
+                if text[..end].ends_with("12") {
+                    x -= kerning;
+                }
+            }
+            x
+        }
+    }
+
+    impl TextMetrics for StyledNumberRec {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 10.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+
+        fn styled_metrics_supported(&self) -> bool {
+            true
+        }
+
+        fn measure_text_styled(&self, text: &str, _style: &TypographyStyle) -> Size {
+            self.styled_measure_calls
+                .set(self.styled_measure_calls.get() + 1);
+            Size::new(text.chars().count() as f32 * 7.0, 20.0)
+        }
+
+        fn line_height_styled(&self, _style: &TypographyStyle) -> f32 {
+            self.line_height_styled_calls
+                .set(self.line_height_styled_calls.get() + 1);
+            20.0
+        }
+
+        fn caret_x_styled(&self, text: &str, offset: usize, _style: &TypographyStyle) -> f32 {
+            self.styled_caret_x_calls
+                .set(self.styled_caret_x_calls.get() + 1);
+            self.shaped_caret_x(text, offset)
+        }
+
+        fn font_generation(&self) -> FontGeneration {
+            FontGeneration::legacy(self.generation_revision.get())
+        }
+
+        fn ink_bounds_styled(&self, _style: &TypographyStyle) -> (f32, f32) {
+            (0.0, 26.0)
+        }
+    }
+
+    impl RenderCtx for StyledNumberRec {
+        fn size(&self) -> Size {
+            Size::new(200.0, 100.0)
+        }
+
+        fn fill_rect(&mut self, rect: Rect, _color: Color) {
+            self.fills.push(rect);
+        }
+
+        fn fill_round_rect(&mut self, rect: Rect, _color: Color, _radius: f32) {
+            self.fills.push(rect);
+        }
+
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+        fn stroke_round_rect(&mut self, _rect: Rect, _color: Color, _width: f32, _radius: f32) {}
+
+        fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+            self.legacy_draws += 1;
+            text.chars().count() as f32 * 10.0
+        }
+
+        fn draw_text_styled(
+            &mut self,
+            origin: Pos,
+            text: &str,
+            style: &TextStyle,
+            typography: &TypographyStyle,
+        ) -> f32 {
+            self.styled_draws
+                .push((origin, text.to_string(), *style, typography.clone()));
+            self.shaped_caret_x(text, text.len())
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+    }
+
+    fn styled_probe_typography() -> TypographyStyle {
+        TypographyStyle::new("DejaVu Sans")
+            .with_weight(y901_ui::FontWeight::NORMAL)
+            .with_style(y901_ui::FontStyle::Italic)
+            .with_size(18.0)
+    }
+
+    #[test]
+    fn typography_number_input_uses_styled_metrics_for_text_selection_and_caret() {
+        let typography = styled_probe_typography();
+        let mut input = NumberInput::new("styled.num", 12.0).typography(typography.clone());
+        let mut rec = StyledNumberRec::default();
+        let mut cache = LayoutCache::new();
+        let size = input.measure(
+            &rec,
+            Constraints::loose(Size::new(120.0, 100.0)),
+            &mut cache,
+        );
+        assert_eq!(size.w, 120.0);
+        assert_eq!(
+            size.h, 32.0,
+            "styled 行高 20 + 上下内边距 12 与主题高度 32 一致"
+        );
+        assert_eq!(input.ink_overflow(&rec), Some(6.0));
+        assert!(rec.line_height_styled_calls.get() > 0);
+        assert_eq!(
+            input.caret_stops,
+            vec![(0, 0.0), (1, 7.0), (2, 11.0)],
+            "点击停靠点必须直接采用全串 shaped caret 位置"
+        );
+        assert_eq!(rec.styled_caret_x_calls.get(), 2);
+        input.arrange(Rect::new(0.0, 0.0, 120.0, 32.0), &rec, &mut cache);
+
+        input.focused = true;
+        let mut buffer = TextBuffer::from_text("12");
+        input.buffer = Some(buffer);
+        let mut event_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        input.event(
+            &mut event_ctx,
+            &UiEvent::MouseDown {
+                pos: Pos::new(21.5, 5.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert_eq!(
+            input.buffer.as_ref().map(TextBuffer::cursor),
+            Some(2),
+            "点击定位必须使用 shaped 停靠点，而不是前缀测量 0/7/14"
+        );
+        buffer = input.buffer.take().expect("buffer");
+        buffer.select_all();
+        input.buffer = Some(buffer);
+        input.render(&mut rec);
+
+        assert_eq!(rec.legacy_draws, 0);
+        assert_eq!(
+            rec.styled_measure_calls.get(),
+            0,
+            "选区与光标不得再通过前缀 measure_text_styled 反推位置"
+        );
+        assert_eq!(rec.styled_draws.len(), 1);
+        let (origin, text, style, drawn_typography) = &rec.styled_draws[0];
+        assert_eq!(text, "12");
+        assert_eq!(*origin, Pos::new(12.0, 6.0));
+        assert_eq!(style.size, Some(18.0));
+        assert!(style.italic);
+        assert!(!style.bold);
+        assert_eq!(*drawn_typography, typography);
+        // 背景 → 选区（全串 shaped 宽度 11）→ 光标（shaped x=11 → x=23）。
+        assert_eq!(rec.fills.len(), 3);
+        assert_eq!(rec.fills[1], Rect::new(12.0, 6.0, 11.0, 20.0));
+        assert_eq!(rec.fills[2], Rect::new(23.0, 6.0, 1.0, 20.0));
+    }
+
+    #[test]
+    fn typography_number_input_rebuilds_caret_stops_when_font_generation_changes() {
+        let typography = styled_probe_typography();
+        let mut input = NumberInput::new("styled.num.gen", 12.0).typography(typography);
+        let rec = StyledNumberRec::default();
+        let mut cache = LayoutCache::new();
+        input.measure(
+            &rec,
+            Constraints::loose(Size::new(120.0, 100.0)),
+            &mut cache,
+        );
+        assert_eq!(input.caret_stops, vec![(0, 0.0), (1, 7.0), (2, 11.0)]);
+        let calls_before = rec.styled_caret_x_calls.get();
+
+        rec.generation_revision.set(1);
+        input.measure(
+            &rec,
+            Constraints::loose(Size::new(120.0, 100.0)),
+            &mut cache,
+        );
+        assert_eq!(
+            input.caret_stops,
+            vec![(0, 0.0), (1, 7.0), (2, 12.0)],
+            "同一文本与 DPI 下字体 generation 变化也必须重建 shaped 点击表"
+        );
+        assert_eq!(rec.styled_caret_x_calls.get(), calls_before + 2);
+    }
+
+    #[test]
+    fn legacy_number_input_without_typography_never_uses_styled_hooks() {
+        let mut input = NumberInput::new("legacy.num", 12.0);
+        let mut rec = StyledNumberRec::default();
+        let mut cache = LayoutCache::new();
+        let size = input.measure(
+            &rec,
+            Constraints::loose(Size::new(120.0, 100.0)),
+            &mut cache,
+        );
+        assert_eq!(size.h, 32.0);
+        assert_eq!(input.ink_overflow(&rec), None);
+        input.arrange(Rect::new(0.0, 0.0, 120.0, 32.0), &rec, &mut cache);
+        input.render(&mut rec);
+        assert!(rec.styled_draws.is_empty());
+        assert_eq!(rec.legacy_draws, 1);
+        assert_eq!(rec.styled_measure_calls.get(), 0);
+        assert_eq!(rec.line_height_styled_calls.get(), 0);
+    }
+
+    #[test]
+    fn render_selection_and_caret_follow_theme_styles() {
+        let mut custom_style = Theme::LIGHT.style(Role::TEXT_INPUT, State::Focused);
+        custom_style.selection = Color::rgba(0.42, 0.52, 0.62, 0.5);
+        custom_style.caret = Color::rgba(0.22, 0.32, 0.42, 1.0);
+        let custom = Theme::LIGHT.with_role_style(Role::TEXT_INPUT, State::Focused, custom_style);
+
+        for theme in [Theme::DARK, Theme::LIGHT, Theme::HIGH_CONTRAST, custom] {
+            let themed = theme.style(Role::TEXT_INPUT, State::Focused);
+            let mut input = NumberInput::new("theme.number", 12.0);
+            arrange_number_input(
+                &mut input,
+                &ScaledMetrics(1.0),
+                Rect::new(0.0, 0.0, 120.0, 32.0),
+            );
+            focus_with_visibility(&mut input, false);
+            let mut buffer = TextBuffer::from_text("12");
+            buffer.set_selection(0, 1);
+            input.buffer = Some(buffer);
+
+            let mut rec = TokenRecorder::new(theme, 1.0);
+            input.render(&mut rec);
+            assert!(
+                rec.fills
+                    .iter()
+                    .any(|fill| fill.color == themed.selection && fill.rect.w > 0.0),
+                "数值框选区必须使用主题 Style::selection"
+            );
+            assert!(
+                rec.fills
+                    .iter()
+                    .any(|fill| { fill.color == themed.caret && (fill.rect.w - 1.0).abs() < 0.01 }),
+                "数值框光标必须使用主题 Style::caret"
+            );
+        }
     }
 }

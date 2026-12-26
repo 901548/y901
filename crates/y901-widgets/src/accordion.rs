@@ -2,16 +2,26 @@
 
 use y901_ui::{
     Command, Constraints, Cursor, EventCtx, EventResult, FlexItem, InputKind, Json, Key, Modifiers,
-    NodeInfo, Pos, Rect, RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, UiEvent,
-    Widget,
+    NodeInfo, Pos, Rect, RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle,
+    TypographyStyle, UiEvent, Widget,
 };
-
-const HEADER_PAD_X: f32 = 12.0;
-const HEADER_PAD_Y: f32 = 8.0;
-const BODY_PAD_X: f32 = 12.0;
-const BODY_PAD_Y: f32 = 8.0;
 const CHEVRON: f32 = 10.0;
-const GAP: f32 = 8.0;
+
+fn token_metric(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn normalized_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
 
 /// Accordion 的展开模式。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -89,6 +99,8 @@ pub struct Accordion {
     layout: Vec<SectionLayout>,
     item: FlexItem,
     style: Option<crate::style::WidgetStyle>,
+    /// 可选的完整 Typography 样式；`None` 保持旧的 `TextStyle` 路径。
+    typography: Option<TypographyStyle>,
     on_change: Option<Box<dyn Fn(usize, bool)>>,
     change_command: Option<Command>,
     version: u64,
@@ -120,6 +132,7 @@ impl Accordion {
             layout: Vec::new(),
             item: FlexItem::default(),
             style: None,
+            typography: None,
             on_change: None,
             change_command: None,
             version: 0,
@@ -175,6 +188,16 @@ impl Accordion {
     /// 注入容器背景/描边样式；头部与文字仍取主题色。
     pub fn style(mut self, style: crate::style::WidgetStyle) -> Self {
         self.style = Some(style);
+        self
+    }
+
+    /// 设置完整 Typography 样式（family / weight / style / fallback / language / 行高）。
+    ///
+    /// 分组标题与展开正文都会走 styled 度量、折行与绘制 hook（含头部/正文高度
+    /// 与 preferred width）；文字颜色仍来自控件主题状态。与 `TextLabel::typography`
+    /// 采用同一 opt-in 契约。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
         self
     }
 
@@ -362,6 +385,13 @@ impl Accordion {
         true
     }
 
+    fn action_toggle_desired(args: &Json) -> Option<Option<bool>> {
+        match args.get("expanded") {
+            None => Some(None),
+            Some(value) => value.as_bool().map(Some),
+        }
+    }
+
     fn set_from_input_state(
         &mut self,
         ctx: &mut EventCtx,
@@ -440,11 +470,28 @@ impl Accordion {
             .position(|layout| layout.header.contains(pos))
     }
 
+    fn line_height_for(&self, metrics: &dyn TextMetrics, style: &TextStyle) -> f32 {
+        match &self.typography {
+            Some(typography) => metrics.line_height_styled(typography),
+            None => metrics.line_height(style),
+        }
+    }
+
+    fn text_width_for(&self, metrics: &dyn TextMetrics, text: &str, style: &TextStyle) -> f32 {
+        match &self.typography {
+            Some(typography) => metrics.measure_text_styled(text, typography).w,
+            None => metrics.measure_text(text, style).w,
+        }
+    }
+
     fn header_height(&self, metrics: &dyn TextMetrics) -> f32 {
-        metrics.line_height(&TextStyle::default()) + 2.0 * HEADER_PAD_Y * metrics.scale()
+        let tokens = metrics.theme_tokens();
+        self.line_height_for(metrics, &TextStyle::default())
+            + 2.0 * token_metric(tokens.spacing.sm) * normalized_scale(metrics.scale())
     }
 
     fn wrap_text(
+        &self,
         text: &str,
         max_width: f32,
         metrics: &dyn TextMetrics,
@@ -464,7 +511,7 @@ impl Accordion {
             for ch in paragraph.chars() {
                 let mut candidate = line.clone();
                 candidate.push(ch);
-                if !line.is_empty() && metrics.measure_text(&candidate, style).w > max_width {
+                if !line.is_empty() && self.text_width_for(metrics, &candidate, style) > max_width {
                     lines.push(std::mem::take(&mut line));
                 }
                 line.push(ch);
@@ -479,8 +526,9 @@ impl Accordion {
         if section.content.is_empty() {
             return Vec::new();
         }
-        let max_width = (width - 2.0 * BODY_PAD_X * metrics.scale()).max(1.0);
-        Self::wrap_text(&section.content, max_width, metrics, &TextStyle::default())
+        let body_pad_x = token_metric(metrics.theme_tokens().spacing.md);
+        let max_width = (width - 2.0 * body_pad_x * normalized_scale(metrics.scale())).max(1.0);
+        self.wrap_text(&section.content, max_width, metrics, &TextStyle::default())
     }
 
     fn body_height(&self, index: usize, width: f32, metrics: &dyn TextMetrics) -> f32 {
@@ -488,25 +536,30 @@ impl Accordion {
         if lines.is_empty() {
             return 0.0;
         }
-        lines.len() as f32 * metrics.line_height(&TextStyle::default())
-            + 2.0 * BODY_PAD_Y * metrics.scale()
+        let body_pad_y = token_metric(metrics.theme_tokens().spacing.sm);
+        lines.len() as f32 * self.line_height_for(metrics, &TextStyle::default())
+            + 2.0 * body_pad_y * normalized_scale(metrics.scale())
     }
 
     fn preferred_width(&self, metrics: &dyn TextMetrics) -> f32 {
-        let scale = metrics.scale();
+        let scale = normalized_scale(metrics.scale());
         let style = TextStyle::default();
+        let tokens = metrics.theme_tokens();
+        let header_pad_x = token_metric(tokens.spacing.md);
+        let body_pad_x = token_metric(tokens.spacing.md);
+        let gap = token_metric(tokens.spacing.sm);
         let mut width: f32 = 0.0;
         for section in &self.sections {
-            let header = metrics.measure_text(&section.title, &style).w
+            let header = self.text_width_for(metrics, &section.title, &style)
                 + CHEVRON * scale
-                + GAP * scale
-                + 2.0 * HEADER_PAD_X * scale;
+                + gap * scale
+                + 2.0 * header_pad_x * scale;
             width = width.max(header);
             if !section.content.is_empty() {
                 for range in y901_ui::paragraph_ranges(&section.content) {
                     let line = &section.content[range];
-                    width =
-                        width.max(metrics.measure_text(line, &style).w + 2.0 * BODY_PAD_X * scale);
+                    width = width
+                        .max(self.text_width_for(metrics, line, &style) + 2.0 * body_pad_x * scale);
                 }
             }
         }
@@ -531,6 +584,7 @@ impl Accordion {
 
     fn rebuild_layout(&mut self, metrics: &dyn TextMetrics) {
         let header_h = self.header_height(metrics);
+        let body_pad_y = token_metric(metrics.theme_tokens().spacing.sm);
         let mut y = self.rect.y;
         let mut layout = Vec::with_capacity(self.sections.len());
         for index in 0..self.sections.len() {
@@ -541,8 +595,8 @@ impl Accordion {
                 let body_h = if lines.is_empty() {
                     0.0
                 } else {
-                    lines.len() as f32 * metrics.line_height(&TextStyle::default())
-                        + 2.0 * BODY_PAD_Y * metrics.scale()
+                    lines.len() as f32 * self.line_height_for(metrics, &TextStyle::default())
+                        + 2.0 * body_pad_y * normalized_scale(metrics.scale())
                 };
                 let body = Rect::new(self.rect.x, y, self.rect.w.max(0.0), body_h);
                 y += body_h;
@@ -634,7 +688,7 @@ impl Widget for Accordion {
         constraints: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        self.scale = metrics.scale();
+        self.scale = normalized_scale(metrics.scale());
         let width = if constraints.max.w.is_finite() {
             constraints.max.w
         } else {
@@ -651,7 +705,7 @@ impl Widget for Accordion {
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
-        self.scale = metrics.scale();
+        self.scale = normalized_scale(metrics.scale());
         self.rebuild_layout(metrics);
     }
 
@@ -659,8 +713,40 @@ impl Widget for Accordion {
         self.rect
     }
 
+    /// opt-in Typography 下的墨迹溢出（脏区外扩用）；未设置时保持默认 `None`。
+    fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        let typography = self.typography.as_ref()?;
+        Some(crate::style::typography_ink_overflow(metrics, typography))
+    }
+
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
-        if self.disabled {
+        if matches!(event, UiEvent::Focus(false)) {
+            let changed = self.focused
+                || self.focus_visible
+                || self.hovered.is_some()
+                || self.pressed.is_some();
+            self.focused = false;
+            self.focus_visible = false;
+            self.hovered = None;
+            if self.pressed.take().is_some() {
+                ctx.release_pointer_capture();
+            }
+            return if changed {
+                EventResult::Redraw
+            } else {
+                EventResult::Ignored
+            };
+        }
+
+        if !self.focusable() {
+            if matches!(event, UiEvent::Focus(true)) {
+                self.focused = false;
+                self.focus_visible = false;
+                self.hovered = None;
+                self.pressed = None;
+                ctx.veto_focus();
+                return EventResult::Handled;
+            }
             return EventResult::Ignored;
         }
         match event {
@@ -677,7 +763,11 @@ impl Widget for Accordion {
                     EventResult::Redraw
                 }
             }
-            UiEvent::MouseDown { pos, .. } => {
+            UiEvent::MouseDown {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } => {
                 let Some(index) = self.header_at(*pos) else {
                     return EventResult::Ignored;
                 };
@@ -690,10 +780,15 @@ impl Widget for Accordion {
                 self.pressed = Some(index);
                 EventResult::Redraw
             }
-            UiEvent::MouseUp { pos, .. } => {
+            UiEvent::MouseUp {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } => {
                 let Some(index) = self.pressed.take() else {
                     return EventResult::Ignored;
                 };
+                ctx.release_pointer_capture();
                 if self.header_at(*pos) != Some(index) {
                     return EventResult::Redraw;
                 }
@@ -706,6 +801,9 @@ impl Widget for Accordion {
             UiEvent::MouseLeave => {
                 let had_hover = self.hovered.take().is_some();
                 let had_press = self.pressed.take().is_some();
+                if had_press {
+                    ctx.release_pointer_capture();
+                }
                 if had_hover || had_press {
                     EventResult::Redraw
                 } else {
@@ -750,12 +848,17 @@ impl Widget for Accordion {
                 let Some(index) = Self::action_index(args) else {
                     return EventResult::Ignored;
                 };
+                let Some(desired) = Self::action_toggle_desired(args) else {
+                    return EventResult::Ignored;
+                };
+                let active_changed = self.active != index;
                 if !self.focus_section_from_input(ctx, index) {
                     return EventResult::Ignored;
                 }
-                let desired = args.get("expanded").and_then(Json::as_bool);
                 if self.set_from_input(ctx, index, desired) {
                     EventResult::Relayout
+                } else if active_changed {
+                    EventResult::Redraw
                 } else {
                     EventResult::Ignored
                 }
@@ -766,9 +869,6 @@ impl Widget for Accordion {
                 let Some(index) = Self::action_index(args) else {
                     return EventResult::Ignored;
                 };
-                if !self.focus_section_from_input(ctx, index) {
-                    return EventResult::Ignored;
-                }
                 let desired = if name == "expand" {
                     true
                 } else if name == "collapse" {
@@ -779,8 +879,14 @@ impl Widget for Accordion {
                     };
                     expanded
                 };
+                let active_changed = self.active != index;
+                if !self.focus_section_from_input(ctx, index) {
+                    return EventResult::Ignored;
+                }
                 if self.set_from_input(ctx, index, Some(desired)) {
                     EventResult::Relayout
+                } else if active_changed {
+                    EventResult::Redraw
                 } else {
                     EventResult::Ignored
                 }
@@ -793,31 +899,49 @@ impl Widget for Accordion {
         if self.rect.is_empty() {
             return;
         }
+        let tokens = *ctx.theme().tokens();
+        let header_pad_x = token_metric(tokens.spacing.md);
+        let body_pad_x = token_metric(tokens.spacing.md);
+        let pad_y = token_metric(tokens.spacing.sm);
+        let gap = token_metric(tokens.spacing.sm);
+        if self.disabled {
+            ctx.push_opacity(tokens.disabled_alpha());
+        }
         let container_state = if self.disabled {
             State::Disabled
         } else {
             State::Normal
         };
         let container = ctx.theme().style(Role::PANEL, container_state);
+        let container_radius = self
+            .style
+            .map(|style| style.radius)
+            .filter(|radius| radius.is_finite() && *radius > 0.0)
+            .unwrap_or(0.0);
         if let Some(style) = self.style {
             if style.has_bg() {
                 style.paint_bg(ctx, self.rect);
+            } else if container_radius > 0.0 {
+                ctx.fill_round_rect(self.rect, container.bg, container_radius);
             } else {
                 ctx.fill_rect(self.rect, container.bg);
             }
-            style.paint_border(ctx, self.rect);
         } else {
             ctx.fill_rect(self.rect, container.bg);
         }
         ctx.push_clip(self.rect);
         let divider = ctx.theme().divider_color();
-        let scale = ctx.scale();
+        let scale = normalized_scale(ctx.scale());
+        let divider_h = token_metric(tokens.border.width) * scale;
+        let typography = self.typography.clone();
         for index in 0..self.sections.len() {
             let section = &self.sections[index];
             let layout = &self.layout[index];
             let disabled = self.disabled || section.disabled;
             let state = if disabled {
                 State::Disabled
+            } else if self.pressed == Some(index) {
+                State::Pressed
             } else if self.focused && self.active == index {
                 State::Focused
             } else if self.hovered == Some(index) {
@@ -828,9 +952,9 @@ impl Widget for Accordion {
             let header_style = ctx.theme().style(Role::BUTTON, state);
             ctx.fill_rect(layout.header, header_style.bg);
             if self.focused && self.focus_visible && self.active == index && !disabled {
-                crate::style::paint_focus_ring(ctx, layout.header, 0.0);
+                crate::style::paint_focus_ring(ctx, layout.header, container_radius);
             }
-            let cx = layout.header.x + HEADER_PAD_X * scale + CHEVRON * scale * 0.5;
+            let cx = layout.header.x + header_pad_x * scale + CHEVRON * scale * 0.5;
             let cy = layout.header.y + (layout.header.h - CHEVRON * scale).max(0.0) * 0.5;
             crate::triangle::draw_triangle(
                 ctx,
@@ -840,25 +964,45 @@ impl Widget for Accordion {
                 self.expanded[index],
                 header_style.fg,
             );
-            let title_x = layout.header.x + HEADER_PAD_X * scale + CHEVRON * scale + GAP * scale;
+            let title_x = layout.header.x + header_pad_x * scale + CHEVRON * scale + gap * scale;
             let title_clip = Rect::new(
                 title_x,
                 layout.header.y,
-                (layout.header.right() - HEADER_PAD_X * scale - title_x).max(0.0),
+                (layout.header.right() - header_pad_x * scale - title_x).max(0.0),
                 layout.header.h,
             );
-            let title_style = TextStyle::fg(header_style.fg);
+            let title_style = match typography.as_ref() {
+                Some(typography) => {
+                    crate::style::typography_text_style(typography, header_style.fg)
+                }
+                None => TextStyle::fg(header_style.fg),
+            };
+            let title_line_h = match typography.as_ref() {
+                Some(typography) => ctx.line_height_styled(typography),
+                None => ctx.line_height(&title_style),
+            };
             ctx.push_clip(title_clip);
-            let title_y =
-                layout.header.y + (layout.header.h - ctx.line_height(&title_style)).max(0.0) * 0.5;
-            ctx.draw_text(Pos::new(title_x, title_y), &section.title, &title_style);
+            let title_y = layout.header.y + (layout.header.h - title_line_h).max(0.0) * 0.5;
+            match typography.as_ref() {
+                Some(typography) => {
+                    ctx.draw_text_styled(
+                        Pos::new(title_x, title_y),
+                        &section.title,
+                        &title_style,
+                        typography,
+                    );
+                }
+                None => {
+                    ctx.draw_text(Pos::new(title_x, title_y), &section.title, &title_style);
+                }
+            }
             ctx.pop_clip();
             ctx.fill_rect(
                 Rect::new(
                     layout.header.x,
-                    layout.header.bottom() - scale.max(1.0),
+                    layout.header.bottom() - divider_h,
                     layout.header.w,
-                    scale.max(1.0),
+                    divider_h,
                 ),
                 divider,
             );
@@ -876,33 +1020,57 @@ impl Widget for Accordion {
                     )
                     .bg;
                 ctx.fill_rect(layout.body, body_bg);
-                let body_style = TextStyle::fg(
-                    ctx.theme()
-                        .style(
-                            Role::TEXT,
-                            if disabled {
-                                State::Disabled
-                            } else {
-                                State::Normal
-                            },
-                        )
-                        .fg,
-                );
-                let line_h = ctx.line_height(&body_style);
+                let body_fg = ctx
+                    .theme()
+                    .style(
+                        Role::TEXT,
+                        if disabled {
+                            State::Disabled
+                        } else {
+                            State::Normal
+                        },
+                    )
+                    .fg;
+                let body_style = match typography.as_ref() {
+                    Some(typography) => crate::style::typography_text_style(typography, body_fg),
+                    None => TextStyle::fg(body_fg),
+                };
+                let line_h = match typography.as_ref() {
+                    Some(typography) => ctx.line_height_styled(typography),
+                    None => ctx.line_height(&body_style),
+                };
                 ctx.push_clip(layout.body);
-                let mut y = layout.body.y + BODY_PAD_Y * scale;
+                let mut y = layout.body.y + pad_y * scale;
                 for line in &layout.lines {
-                    ctx.draw_text(
-                        Pos::new(layout.body.x + BODY_PAD_X * scale, y),
-                        line,
-                        &body_style,
-                    );
+                    match typography.as_ref() {
+                        Some(typography) => {
+                            ctx.draw_text_styled(
+                                Pos::new(layout.body.x + body_pad_x * scale, y),
+                                line,
+                                &body_style,
+                                typography,
+                            );
+                        }
+                        None => {
+                            ctx.draw_text(
+                                Pos::new(layout.body.x + body_pad_x * scale, y),
+                                line,
+                                &body_style,
+                            );
+                        }
+                    }
                     y += line_h;
                 }
                 ctx.pop_clip();
             }
         }
         ctx.pop_clip();
+        if let Some(style) = self.style {
+            style.paint_border(ctx, self.rect);
+        }
+        if self.disabled {
+            ctx.pop_opacity();
+        }
     }
 
     fn semantics(&self) -> Semantics {
@@ -919,8 +1087,10 @@ impl Widget for Accordion {
                     .map(|index| index.to_string())
                     .collect::<Vec<_>>()
                     .join(","),
-            )
-            .action_spec_named("toggle", InputKind::Number, "index");
+            );
+        if self.focusable() {
+            semantics = semantics.action_spec_named("toggle", InputKind::Number, "index");
+        }
         if let Some(index) = self.active_index() {
             semantics = semantics.active_descendant(self.header_id(index));
         }
@@ -950,10 +1120,14 @@ impl Widget for Accordion {
                     .prop("index", index.to_string())
                     .prop("posinset", (index + 1).to_string())
                     .prop("setsize", self.sections.len().to_string())
-                    .disabled(disabled)
-                    .action("click")
-                    .action("toggle");
-                semantics = semantics.action(if open { "collapse" } else { "expand" });
+                    .disabled(disabled);
+                if !disabled {
+                    semantics = semantics.action("click").action("toggle").action(if open {
+                        "collapse"
+                    } else {
+                        "expand"
+                    });
+                }
                 NodeInfo {
                     id: self.header_id(index),
                     rect,
@@ -973,6 +1147,14 @@ impl Widget for Accordion {
 
     fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
         let index = self.virtual_header(target)?;
+        if self.disabled
+            || self
+                .sections
+                .get(index)
+                .is_none_or(|section| section.disabled)
+        {
+            return None;
+        }
         let UiEvent::Action { name, .. } = event else {
             return None;
         };
@@ -999,6 +1181,7 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
     use y901_ui::layout::LayoutCache;
+    use y901_ui::theme::ThemeTokens;
     use y901_ui::Color;
 
     struct Metrics(f32);
@@ -1010,6 +1193,22 @@ mod tests {
 
         fn line_height(&self, _style: &TextStyle) -> f32 {
             16.0 * self.0
+        }
+
+        fn scale(&self) -> f32 {
+            self.0
+        }
+    }
+
+    struct BadScaleMetrics(f32);
+
+    impl TextMetrics for BadScaleMetrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 7.0, 14.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
         }
 
         fn scale(&self) -> f32 {
@@ -1050,20 +1249,28 @@ mod tests {
         Pos::new(header.x + 4.0, header.y + header.h * 0.5)
     }
 
-    fn mouse_down(pos: Pos) -> UiEvent {
+    fn mouse_down_button(pos: Pos, button: y901_ui::MouseButton) -> UiEvent {
         UiEvent::MouseDown {
             pos,
-            button: y901_ui::MouseButton::Left,
+            button,
             modifiers: Modifiers::default(),
         }
     }
 
-    fn mouse_up(pos: Pos) -> UiEvent {
+    fn mouse_up_button(pos: Pos, button: y901_ui::MouseButton) -> UiEvent {
         UiEvent::MouseUp {
             pos,
-            button: y901_ui::MouseButton::Left,
+            button,
             modifiers: Modifiers::default(),
         }
+    }
+
+    fn mouse_down(pos: Pos) -> UiEvent {
+        mouse_down_button(pos, y901_ui::MouseButton::Left)
+    }
+
+    fn mouse_up(pos: Pos) -> UiEvent {
+        mouse_up_button(pos, y901_ui::MouseButton::Left)
     }
 
     fn mouse_leave() -> UiEvent {
@@ -1217,7 +1424,66 @@ mod tests {
             .find(|node| node.id == "a#header1")
             .expect("header");
         assert!(header.semantics.disabled);
+        assert!(header.semantics.actions.is_empty());
         assert_eq!(header.semantics.expanded, Some(false));
+        assert!(accordion
+            .a11y_virtual_event(
+                "a#header1",
+                &UiEvent::Action {
+                    name: "click".to_string(),
+                    args: Json::Null,
+                }
+            )
+            .is_none());
+        assert!(accordion
+            .semantics()
+            .actions
+            .iter()
+            .any(|action| action.name == "toggle"));
+    }
+
+    #[test]
+    fn disabled_accordion_vetoes_focus_and_omits_activation() {
+        let mut accordion = Accordion::new("a", sections()).disabled(true);
+        arrange(&mut accordion, 300.0, 1.0);
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 500.0));
+        ctx.focus_visible = true;
+        assert_eq!(
+            accordion.event(&mut ctx, &UiEvent::Focus(true)),
+            EventResult::Handled
+        );
+        assert!(ctx.focus_vetoed);
+        assert!(!accordion.focused);
+
+        let semantics = accordion.semantics();
+        assert!(semantics.disabled);
+        assert!(semantics.actions.is_empty());
+        assert!(accordion
+            .a11y_virtual_children()
+            .iter()
+            .all(|node| node.semantics.disabled && node.semantics.actions.is_empty()));
+        assert!(accordion
+            .a11y_virtual_event(
+                "a#header0",
+                &UiEvent::Action {
+                    name: "click".to_string(),
+                    args: Json::Null,
+                }
+            )
+            .is_none());
+
+        accordion.focused = true;
+        accordion.hovered = Some(0);
+        accordion.pressed = Some(0);
+        let mut blur = EventCtx::new(None, Size::new(300.0, 500.0));
+        assert_eq!(
+            accordion.event(&mut blur, &UiEvent::Focus(false)),
+            EventResult::Redraw
+        );
+        assert!(!accordion.focused && !accordion.focus_visible);
+        assert_eq!(accordion.hovered, None);
+        assert_eq!(accordion.pressed, None);
+        assert_eq!(blur.pointer_capture, Some(y901_ui::PointerCapture::Release));
     }
 
     #[test]
@@ -1247,7 +1513,109 @@ mod tests {
             ),
             EventResult::Ignored
         );
+        assert!(ctx.focus_request.is_none());
+        assert_eq!(accordion.active_index(), Some(0));
         assert_eq!(accordion.expanded_indices(), before);
+
+        assert_eq!(
+            accordion.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "toggle".to_string(),
+                    args: Json::obj().set("index", 1).set("expanded", "yes"),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert!(ctx.focus_request.is_none());
+        assert_eq!(accordion.active_index(), Some(0));
+        assert_eq!(accordion.expanded_indices(), before);
+
+        assert!(accordion.set_expanded(1, true));
+        let open = accordion.expanded_indices();
+        let mut satisfied_ctx = EventCtx::new(None, Size::new(300.0, 500.0));
+        assert_eq!(
+            accordion.event(
+                &mut satisfied_ctx,
+                &UiEvent::Action {
+                    name: "set_expanded".to_string(),
+                    args: Json::obj().set("index", 1).set("expanded", true),
+                },
+            ),
+            EventResult::Redraw,
+            "目标展开态已满足但活动项变化时仍应重绘"
+        );
+        assert_eq!(satisfied_ctx.focus_request.as_deref(), Some("a"));
+        assert_eq!(accordion.active_index(), Some(1));
+        assert_eq!(accordion.expanded_indices(), open);
+    }
+
+    #[test]
+    fn mouse_activation_requires_matching_left_press_and_capture() {
+        let mut accordion = Accordion::new("a", sections()).multiple();
+        arrange(&mut accordion, 300.0, 1.0);
+        let first = header_pos(&accordion, 0);
+        let second = header_pos(&accordion, 1);
+
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 500.0));
+        assert_eq!(
+            accordion.event(&mut ctx, &mouse_up(second)),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            accordion.event(
+                &mut ctx,
+                &mouse_down_button(second, y901_ui::MouseButton::Right)
+            ),
+            EventResult::Ignored
+        );
+        assert!(ctx.pointer_capture.is_none());
+
+        assert_eq!(
+            accordion.event(&mut ctx, &mouse_down(second)),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture("a".to_string()))
+        );
+        assert_eq!(accordion.pressed, Some(1));
+
+        let mut other_button = EventCtx::new(None, Size::new(300.0, 500.0));
+        assert_eq!(
+            accordion.event(
+                &mut other_button,
+                &mouse_up_button(second, y901_ui::MouseButton::Right)
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(accordion.pressed, Some(1));
+        assert!(!accordion.is_expanded(1));
+
+        let mut outside = EventCtx::new(None, Size::new(300.0, 500.0));
+        assert_eq!(
+            accordion.event(&mut outside, &mouse_up(first)),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            outside.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+        assert_eq!(accordion.pressed, None);
+        assert!(!accordion.is_expanded(1));
+
+        let mut down = EventCtx::new(None, Size::new(300.0, 500.0));
+        assert_eq!(
+            accordion.event(&mut down, &mouse_down(second)),
+            EventResult::Redraw
+        );
+        let mut up = EventCtx::new(None, Size::new(300.0, 500.0));
+        assert_eq!(
+            accordion.event(&mut up, &mouse_up(second)),
+            EventResult::Relayout
+        );
+        assert_eq!(up.pointer_capture, Some(y901_ui::PointerCapture::Release));
+        assert!(accordion.is_expanded(1));
     }
 
     #[test]
@@ -1402,6 +1770,30 @@ mod tests {
     }
 
     #[test]
+    fn non_finite_scale_falls_back_to_unit_geometry() {
+        let mut baseline = Accordion::new("base", sections());
+        arrange(&mut baseline, 300.0, 1.0);
+        let base_header = baseline.header_rect(0).expect("header");
+        let base_body = baseline.body_rect(0).expect("body");
+
+        for scale in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
+            let metrics = BadScaleMetrics(scale);
+            let mut accordion = Accordion::new("bad", sections());
+            let mut cache = LayoutCache::new();
+            let height = accordion
+                .measure(
+                    &metrics,
+                    Constraints::loose(Size::new(300.0, 10_000.0)),
+                    &mut cache,
+                )
+                .h;
+            accordion.arrange(Rect::new(0.0, 0.0, 300.0, height), &metrics, &mut cache);
+            assert_eq!(accordion.header_rect(0), Some(base_header));
+            assert_eq!(accordion.body_rect(0), Some(base_body));
+        }
+    }
+
+    #[test]
     fn programmatic_state_update_uses_same_path_without_ctx() {
         let changed = Rc::new(Cell::new((usize::MAX, false)));
         let sink = changed.clone();
@@ -1461,6 +1853,7 @@ mod tests {
             accordion.event(&mut ctx, &mouse_leave()),
             EventResult::Redraw
         );
+        assert_eq!(ctx.pointer_capture, Some(y901_ui::PointerCapture::Release));
         assert_eq!(accordion.hovered, None);
         assert_eq!(accordion.pressed, None);
         assert_eq!(
@@ -1604,5 +1997,345 @@ mod tests {
         let mut rec = RingRecorder::default();
         accordion.render(&mut rec);
         assert_eq!(rec.strokes, 0, "失焦后焦点环必须消失");
+    }
+
+    #[test]
+    fn pressed_header_and_radius_only_style_render_consistently() {
+        use y901_ui::Theme;
+
+        #[derive(Default)]
+        struct VisualRecorder {
+            fills: Vec<(Rect, Color)>,
+            round_fills: Vec<(Rect, Color, f32)>,
+            strokes: Vec<(Rect, Color, f32, f32)>,
+            texts: Vec<(Pos, String)>,
+            clip_pushes: usize,
+            clip_pops: usize,
+            opacity_pushes: Vec<f32>,
+            opacity_pops: usize,
+            theme: Option<Theme>,
+        }
+
+        impl TextMetrics for VisualRecorder {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 7.0, 14.0)
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+
+            fn theme_tokens(&self) -> ThemeTokens {
+                self.theme
+                    .as_ref()
+                    .map(|theme| *theme.tokens())
+                    .unwrap_or(ThemeTokens::DEFAULT)
+            }
+        }
+
+        impl RenderCtx for VisualRecorder {
+            fn size(&self) -> Size {
+                Size::new(300.0, 400.0)
+            }
+
+            fn fill_rect(&mut self, rect: Rect, color: Color) {
+                self.fills.push((rect, color));
+            }
+
+            fn fill_round_rect(&mut self, rect: Rect, color: Color, radius: f32) {
+                self.round_fills.push((rect, color, radius));
+            }
+
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+            fn stroke_round_rect(&mut self, rect: Rect, color: Color, width: f32, radius: f32) {
+                self.strokes.push((rect, color, width, radius));
+            }
+
+            fn draw_text(&mut self, origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+                self.texts.push((origin, text.to_string()));
+                text.chars().count() as f32 * 7.0
+            }
+
+            fn push_clip(&mut self, _rect: Rect) {
+                self.clip_pushes += 1;
+            }
+
+            fn pop_clip(&mut self) {
+                self.clip_pops += 1;
+            }
+
+            fn push_opacity(&mut self, opacity: f32) {
+                self.opacity_pushes.push(opacity);
+            }
+
+            fn pop_opacity(&mut self) {
+                self.opacity_pops += 1;
+            }
+
+            fn theme(&self) -> &Theme {
+                self.theme
+                    .as_ref()
+                    .expect("test recorder theme must be initialized")
+            }
+        }
+
+        let style = crate::style::WidgetStyle::default().radius(6.0);
+        let mut accordion = Accordion::new("a", sections()).style(style);
+        arrange(&mut accordion, 300.0, 1.0);
+        let pos = header_pos(&accordion, 0);
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 400.0));
+        ctx.focus_visible = true;
+        assert_eq!(
+            accordion.event(&mut ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            accordion.event(
+                &mut ctx,
+                &mouse_down_button(pos, y901_ui::MouseButton::Left)
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(accordion.pressed, Some(0));
+
+        let mut recorder = VisualRecorder {
+            theme: Some(Theme::DARK),
+            ..VisualRecorder::default()
+        };
+        accordion.render(&mut recorder);
+        let theme = Theme::DARK;
+        let panel = theme.style(Role::PANEL, State::Normal).bg;
+        assert!(recorder.round_fills.iter().any(|(rect, color, radius)| {
+            *rect == accordion.rect && *color == panel && *radius == 6.0
+        }));
+        let pressed_bg = theme.style(Role::BUTTON, State::Pressed).bg;
+        let header = accordion.header_rect(0).expect("header");
+        assert!(recorder
+            .fills
+            .iter()
+            .any(|(rect, color)| *rect == header && *color == pressed_bg));
+        let ring = theme.tokens().focus_ring;
+        assert!(recorder.strokes.iter().any(|(_, color, width, radius)| {
+            *color == ring.color
+                && (*width - ring.width).abs() < 0.001
+                && (*radius - (6.0 - ring.offset).max(0.0)).abs() < 0.001
+        }));
+        assert!(recorder.clip_pushes >= 2);
+    }
+
+    #[test]
+    fn accordion_geometry_render_and_disabled_opacity_consume_theme_tokens() {
+        use y901_ui::Theme;
+
+        #[derive(Default)]
+        struct TokenRecorder {
+            fills: Vec<(Rect, Color)>,
+            texts: Vec<(Pos, String)>,
+            clip_pushes: usize,
+            clip_pops: usize,
+            opacity_pushes: Vec<f32>,
+            opacity_pops: usize,
+            theme: Option<Theme>,
+        }
+
+        impl TextMetrics for TokenRecorder {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 7.0, 14.0)
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+
+            fn theme_tokens(&self) -> ThemeTokens {
+                self.theme
+                    .as_ref()
+                    .map(|theme| *theme.tokens())
+                    .unwrap_or(ThemeTokens::DEFAULT)
+            }
+        }
+
+        impl RenderCtx for TokenRecorder {
+            fn size(&self) -> Size {
+                Size::new(300.0, 200.0)
+            }
+
+            fn fill_rect(&mut self, rect: Rect, color: Color) {
+                self.fills.push((rect, color));
+            }
+
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+            fn draw_text(&mut self, origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+                self.texts.push((origin, text.to_string()));
+                text.chars().count() as f32 * 7.0
+            }
+
+            fn push_clip(&mut self, _rect: Rect) {
+                self.clip_pushes += 1;
+            }
+
+            fn pop_clip(&mut self) {
+                self.clip_pops += 1;
+            }
+
+            fn push_opacity(&mut self, opacity: f32) {
+                self.opacity_pushes.push(opacity);
+            }
+
+            fn pop_opacity(&mut self) {
+                self.opacity_pops += 1;
+            }
+
+            fn theme(&self) -> &Theme {
+                self.theme
+                    .as_ref()
+                    .expect("test recorder theme must be initialized")
+            }
+        }
+
+        let mut tokens = ThemeTokens::DEFAULT;
+        tokens.spacing.md = 10.0;
+        tokens.spacing.sm = 5.0;
+        tokens.border.width = 3.0;
+        tokens.disabled_opacity = 0.5;
+        let theme = Theme::DARK.with_tokens(tokens);
+        let metrics = TokenRecorder {
+            theme: Some(theme),
+            ..TokenRecorder::default()
+        };
+        let mut cache = LayoutCache::new();
+        let mut accordion =
+            Accordion::new("a", vec![AccordionSection::with_content("Title", "Body")])
+                .disabled(true);
+        let measured = accordion.measure(
+            &metrics,
+            Constraints::loose(Size::new(300.0, 500.0)),
+            &mut cache,
+        );
+        assert_eq!(
+            measured.h, 52.0,
+            "标题 16+10、正文 16+10 必须消费 spacing 令牌"
+        );
+        accordion.arrange(Rect::new(0.0, 0.0, 300.0, 52.0), &metrics, &mut cache);
+
+        let mut recorder = TokenRecorder {
+            theme: Some(theme),
+            ..TokenRecorder::default()
+        };
+        accordion.render(&mut recorder);
+        assert_eq!(
+            recorder
+                .texts
+                .iter()
+                .find(|(_, text)| text == "Title")
+                .map(|(origin, _)| *origin),
+            Some(Pos::new(25.0, 5.0)),
+            "标题内距与箭头间距必须消费 spacing.md/spacing.sm"
+        );
+        assert_eq!(
+            recorder
+                .texts
+                .iter()
+                .find(|(_, text)| text == "Body")
+                .map(|(origin, _)| *origin),
+            Some(Pos::new(10.0, 31.0))
+        );
+        assert!(recorder.fills.iter().any(|(rect, color)| {
+            *color == theme.divider_color()
+                && (rect.y - 23.0).abs() < 0.01
+                && (rect.h - 3.0).abs() < 0.01
+        }));
+        assert_eq!(recorder.opacity_pushes, vec![0.5]);
+        assert_eq!(recorder.opacity_pops, 1);
+        assert_eq!(recorder.clip_pushes, recorder.clip_pops);
+    }
+
+    #[test]
+    fn typography_accordion_uses_styled_measure_wrap_and_render_hooks() {
+        use crate::typography_test_support::{probe_typography, StyledProbe, STYLED_HEIGHT};
+
+        let typography = probe_typography();
+        let mut acc = Accordion::new(
+            "styled.acc",
+            vec![AccordionSection::with_content("Title", "Body")],
+        )
+        .typography(typography.clone());
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = acc.measure(
+            &probe,
+            Constraints::loose(Size::new(200.0, 200.0)),
+            &mut cache,
+        );
+        let tokens = ThemeTokens::DEFAULT;
+        let header_h = STYLED_HEIGHT + 2.0 * tokens.spacing.sm;
+        let body_h = STYLED_HEIGHT + 2.0 * tokens.spacing.sm;
+        assert_eq!(size.w, 200.0);
+        assert_eq!(
+            size.h,
+            header_h + body_h,
+            "styled 行高必须同时驱动头部与正文高度"
+        );
+        assert_eq!(acc.ink_overflow(&probe), Some(6.0));
+        assert!(probe.measure_styled_calls.get() > 0);
+        acc.arrange(Rect::new(0.0, 0.0, 200.0, size.h), &probe, &mut cache);
+
+        let mut render_probe = StyledProbe::default();
+        acc.render(&mut render_probe);
+        assert_eq!(render_probe.legacy_draws.get(), 0);
+        let calls = render_probe.styled_calls.borrow();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].text, "Title");
+        assert_eq!(calls[1].text, "Body");
+        let title_x = tokens.spacing.md + CHEVRON + tokens.spacing.sm;
+        let expected_title_y = (header_h - STYLED_HEIGHT) * 0.5;
+        let body_x = tokens.spacing.md;
+        let body_y = header_h + tokens.spacing.sm;
+        assert!((calls[0].origin.x - title_x).abs() < 1e-4);
+        assert!((calls[0].origin.y - expected_title_y).abs() < 1e-4);
+        assert!((calls[1].origin.x - body_x).abs() < 1e-4);
+        assert!((calls[1].origin.y - body_y).abs() < 1e-4);
+        for call in calls.iter() {
+            assert_eq!(call.typography, typography);
+            assert_eq!(call.style.size, Some(18.0));
+            assert!(call.style.italic);
+            assert!(!call.style.bold);
+        }
+    }
+
+    #[test]
+    fn legacy_accordion_without_typography_never_uses_styled_hooks() {
+        use crate::typography_test_support::StyledProbe;
+
+        let mut acc = Accordion::new(
+            "legacy.acc",
+            vec![AccordionSection::with_content("Title", "Body")],
+        );
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = acc.measure(
+            &probe,
+            Constraints::loose(Size::new(200.0, 200.0)),
+            &mut cache,
+        );
+        assert_eq!(size.h, 64.0, "legacy 16px 行高保持既有 64px 高度");
+        assert_eq!(acc.ink_overflow(&probe), None);
+        assert_eq!(probe.measure_styled_calls.get(), 0);
+        assert_eq!(probe.line_height_styled_calls.get(), 0);
+        acc.arrange(Rect::new(0.0, 0.0, 200.0, size.h), &probe, &mut cache);
+        let mut render_probe = StyledProbe::default();
+        acc.render(&mut render_probe);
+        assert!(render_probe.styled_calls.borrow().is_empty());
+        assert_eq!(render_probe.legacy_draws.get(), 2);
     }
 }

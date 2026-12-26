@@ -66,7 +66,7 @@ pub mod atom_name {
 pub struct EnterInfo {
     /// 拖放源窗口（后续 `XdndStatus` / `XdndFinished` 都发给它）。
     pub source: u32,
-    /// 源使用的协议版本（低 8 位有效）。
+    /// 源使用的协议版本（`data[1]` 高 8 位）。
     pub version: u32,
     /// 是否有 `XdndTypeList` 属性（`true` = 格式列表在属性里，`data[2..4]` 不可信）。
     pub has_type_list: bool,
@@ -74,13 +74,13 @@ pub struct EnterInfo {
 
 /// 解析 `XdndEnter` 的 `data[5]`。
 ///
-/// 规范布局：`data[0]` = 源窗口，`data[1]` = 版本（高 24 位保留），
-/// `data[2..4]` = 最多三个格式原子，`data[4]` 最高位 = 是否有 type list 属性。
+/// 规范布局：`data[0]` = 源窗口，`data[1]` 高 8 位 = 协议版本、bit 0 =
+/// `XdndTypeList` 标志，其余位保留；`data[2..=4]` = 最多三个格式原子。
 pub fn parse_enter(data: [u32; 5]) -> EnterInfo {
     EnterInfo {
         source: data[0],
-        version: data[1] & 0xFF,
-        has_type_list: (data[4] & 0x8000_0000) != 0,
+        version: (data[1] >> 24) & 0xFF,
+        has_type_list: (data[1] & 1) != 0,
     }
 }
 
@@ -88,13 +88,38 @@ pub fn parse_enter(data: [u32; 5]) -> EnterInfo {
 ///
 /// 有 type list 属性时这三个值不可信，调用方应改读属性（见 [`crate::xdnd`] 的模块文档）。
 pub fn inline_types(data: [u32; 5]) -> Vec<u32> {
-    data[2..5 - 1]
-        .iter()
-        .chain(std::iter::once(&data[4]))
-        .copied()
-        .take(3)
+    [data[2], data[3], data[4]]
+        .into_iter()
         .filter(|a| *a != 0)
         .collect()
+}
+
+/// `XdndPosition` 的解析结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) struct PositionInfo {
+    /// 拖放源窗口。
+    pub source: u32,
+    /// 根窗口坐标（`data[2]` 高 16 位 = x，低 16 位 = y）。
+    pub root: (i16, i16),
+    /// 取数据用的时间戳。
+    pub time: u32,
+    /// 源请求的 action 原子。
+    pub action: u32,
+}
+
+/// 解析 `XdndPosition` 的 `data[5]`。
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn parse_position(data: [u32; 5]) -> PositionInfo {
+    PositionInfo {
+        source: data[0],
+        root: (
+            (data[2] >> 16) as u16 as i16,
+            (data[2] & 0xFFFF) as u16 as i16,
+        ),
+        time: data[3],
+        action: data[4],
+    }
 }
 
 /// 一组格式原子里有没有我们想要的（`text/uri-list`）。
@@ -105,11 +130,13 @@ pub fn supports_uri_list(types: &[u32], uri_list_atom: u32) -> bool {
 /// 构造 32 字节的 `XdndStatus`（目标 → 源）。
 ///
 /// `accept` 决定源是否显示"可放下"光标；`rect` 是"占位矩形"（
-/// `w`/`h` 为 0 表示不关心），源会据此避免光标闪烁。
+/// `w`/`h` 为 0 表示不关心），源会据此避免光标闪烁。该兼容入口不携带
+/// action 原子；实际 XDND 会话使用 [`encode_status_with_action`]。
 ///
 /// 布局（规范 §XdndStatus）：`data[0]` = 目标窗口（我们），
-/// `data[1]` = flags（bit0 = 接受，bit1 = 提供了占位矩形），
-/// `data[2..3]` = 矩形 x/y，`data[4]` = 宽高各 16 位。
+/// `data[1]` = flags（bit0 = 接受，bit1 = 继续接收 position），
+/// `data[2]` = `(x << 16) | y`，`data[3]` = `(w << 16) | h`，`data[4]` =
+/// 接受的动作原子。
 pub fn encode_status(
     message_type: u32,
     source: u32,
@@ -117,29 +144,47 @@ pub fn encode_status(
     accept: bool,
     rect: Option<(i32, i32, u16, u16)>,
 ) -> [u8; 32] {
+    encode_status_with_action(message_type, source, target, accept, accept, rect, 0)
+}
+
+/// 构造带显式 action 与 position 偏好的 `XdndStatus`。
+///
+/// 空矩形 `(0, 0, 0, 0)` 表示源在鼠标移动时可以继续发送 `XdndPosition`；
+/// 拒绝时应把 `action` 设为 0（`None`）。
+pub fn encode_status_with_action(
+    message_type: u32,
+    source: u32,
+    target: u32,
+    accept: bool,
+    want_position: bool,
+    rect: Option<(i32, i32, u16, u16)>,
+    action: u32,
+) -> [u8; 32] {
     let mut flags = 0u32;
     if accept {
         flags |= 1;
     }
-    if rect.is_some() {
+    if want_position {
         flags |= 2;
     }
     let (x, y, w, h) = rect.unwrap_or((0, 0, 0, 0));
+    let position = (((x as i16 as u16) as u32) << 16) | (y as i16 as u16) as u32;
     let size = ((w as u32) << 16) | (h as u32);
     crate::encode::client_message_event(
         source,
         message_type,
-        [target, flags, x as u32, y as u32, size],
+        [target, flags, position, size, action],
     )
 }
 
 /// 构造 32 字节的 `XdndFinished`（目标 → 源）。
 ///
 /// 布局（规范 §XdndFinished）：`data[0]` = 目标窗口（我们），
-/// `data[1]` = bit0 表示成功，`data[2]` = 执行的动作原子（`XdndActionCopy`）。
+/// `data[1]` = bit0 表示成功，`data[2]` = 执行的动作原子；失败时动作必须是
+/// `None`（0）。
 ///
-/// **版本 < 5 的源不会发 `XdndFinished` 也不会等它**：那时多回一条消息没有副作用
-/// （源不认识自己的协议之外的消息，会忽略）。
+/// 该入口按 v5 布局编码；v2..=4 的旧源会忽略新增字段，见
+/// `encode_finished_for_version`。
 pub fn encode_finished(
     message_type: u32,
     source: u32,
@@ -147,11 +192,44 @@ pub fn encode_finished(
     success: bool,
     action_copy: u32,
 ) -> [u8; 32] {
+    let action = if success { action_copy } else { 0 };
     crate::encode::client_message_event(
         source,
         message_type,
-        [target, u32::from(success), action_copy, 0, 0],
+        [target, u32::from(success), action, 0, 0],
     )
+}
+
+/// 按源协议版本编码 `XdndFinished`。
+///
+/// `XdndFinished` 从 v2 开始存在；v5 才定义 success/action 字段，因此旧源
+/// 只收到全零的保留字段。v0/v1 没有完成回执，返回 `None`。
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn encode_finished_for_version(
+    message_type: u32,
+    source: u32,
+    target: u32,
+    version: u32,
+    success: bool,
+    action_copy: u32,
+) -> Option<[u8; 32]> {
+    if version < 2 {
+        return None;
+    }
+    if version < 5 {
+        return Some(crate::encode::client_message_event(
+            source,
+            message_type,
+            [target, 0, 0, 0, 0],
+        ));
+    }
+    Some(encode_finished(
+        message_type,
+        source,
+        target,
+        success,
+        action_copy,
+    ))
 }
 
 /// **百分号解码**（URI → 字节）。
@@ -235,19 +313,23 @@ mod tests {
 
     #[test]
     fn enter_reports_source_version_and_type_list_flag() {
-        // data[1] 高 24 位是保留位：解析时必须只取低 8 位。
-        let info = parse_enter([0x0abc, 0x00FF_0005, 0, 0, 0x8000_0000]);
+        // data[1] 高 8 位 = 版本，bit 0 = XdndTypeList，其余位保留。
+        let info = parse_enter([0x0abc, (5 << 24) | 1, 0x11, 0x22, 0x33]);
         assert_eq!(info.source, 0x0abc);
-        assert_eq!(info.version, 5, "版本只取低 8 位");
-        assert!(info.has_type_list, "data[4] 最高位 = 有 type list 属性");
+        assert_eq!(info.version, 5, "版本必须取自 data[1] 高 8 位");
+        assert!(info.has_type_list, "data[1] bit 0 = 有 type list 属性");
+
+        let info = parse_enter([0x0abc, (4 << 24) | 0x00FF_FFFE, 0, 0, 0]);
+        assert_eq!(info.version, 4);
+        assert!(!info.has_type_list, "保留位不得被误判为 type list 标志");
     }
 
     #[test]
     fn enter_without_type_list_keeps_inline_types() {
-        let info = parse_enter([1, 5, 0x11, 0x22, 0x33]);
+        let info = parse_enter([1, 5 << 24, 0x11, 0x22, 0x33]);
         assert!(!info.has_type_list);
         assert_eq!(
-            inline_types([1, 5, 0x11, 0x22, 0x33]),
+            inline_types([1, 5 << 24, 0x11, 0x22, 0x33]),
             vec![0x11, 0x22, 0x33]
         );
     }
@@ -255,8 +337,8 @@ mod tests {
     #[test]
     fn inline_types_drop_zero_slots() {
         // 少于 3 种格式时，空槽是 0，不能被当成有效原子。
-        assert_eq!(inline_types([1, 5, 0x11, 0, 0]), vec![0x11]);
-        assert!(inline_types([1, 5, 0, 0, 0]).is_empty());
+        assert_eq!(inline_types([1, 5 << 24, 0x11, 0, 0]), vec![0x11]);
+        assert!(inline_types([1, 5 << 24, 0, 0, 0]).is_empty());
     }
 
     #[test]
@@ -271,34 +353,71 @@ mod tests {
 
     #[test]
     fn status_encodes_accept_and_rect() {
-        let ev = encode_status(0x5000, 0xAAAA, 0xBBBB, true, Some((10, -20, 300, 200)));
+        let ev = encode_status_with_action(
+            0x5000,
+            0xAAAA,
+            0xBBBB,
+            true,
+            true,
+            Some((10, -20, 300, 200)),
+            0xC0DE,
+        );
         assert_eq!(ev[0], 33, "事件类型必须是 ClientMessage");
         assert_eq!(ev[1], 32, "format 必须是 32");
         let word = |o: usize| u32::from_ne_bytes([ev[o], ev[o + 1], ev[o + 2], ev[o + 3]]);
         assert_eq!(word(4), 0xAAAA, "destination = 源窗口");
         assert_eq!(word(8), 0x5000, "message_type");
         assert_eq!(word(12), 0xBBBB, "data[0] = 目标窗口（我们）");
-        assert_eq!(word(16) & 0b11, 0b11, "flags: 接受 + 提供占位矩形");
-        assert_eq!(word(20) as i32, 10, "矩形 x");
-        assert_eq!(word(24) as i32, -20, "矩形 y（可为负）");
-        assert_eq!(word(28) >> 16, 300, "矩形宽");
-        assert_eq!(word(28) & 0xFFFF, 200, "矩形高");
+        assert_eq!(word(16) & 0b11, 0b11, "flags: 接受 + 继续接收 position");
+        assert_eq!(word(20) >> 16, 10, "data[2] 高 16 位 = 矩形 x");
+        assert_eq!(
+            (word(20) & 0xFFFF) as u16 as i16,
+            -20,
+            "data[2] 低 16 位 = 矩形 y"
+        );
+        assert_eq!(word(24) >> 16, 300, "data[3] 高 16 位 = 矩形宽");
+        assert_eq!(word(24) & 0xFFFF, 200, "data[3] 低 16 位 = 矩形高");
+        assert_eq!(word(28), 0xC0DE, "data[4] = 接受的动作原子");
     }
 
     #[test]
-    fn status_without_rect_only_sets_accept_flag() {
-        let ev = encode_status(1, 2, 3, true, None);
+    fn status_without_rect_uses_empty_rect_and_accept_action() {
+        let ev = encode_status_with_action(1, 2, 3, true, true, None, 0xC0DE);
         let flags = u32::from_ne_bytes([ev[16], ev[17], ev[18], ev[19]]);
-        assert_eq!(flags, 1, "只置 bit0");
-        let size = u32::from_ne_bytes([ev[28], ev[29], ev[30], ev[31]]);
-        assert_eq!(size, 0, "不提供矩形时宽高必须为 0");
+        assert_eq!(flags, 3, "接受并希望继续接收 position");
+        let position = u32::from_ne_bytes([ev[20], ev[21], ev[22], ev[23]]);
+        let size = u32::from_ne_bytes([ev[24], ev[25], ev[26], ev[27]]);
+        let action = u32::from_ne_bytes([ev[28], ev[29], ev[30], ev[31]]);
+        assert_eq!((position, size), (0, 0), "不提供矩形时必须是空矩形");
+        assert_eq!(action, 0xC0DE);
     }
 
     #[test]
     fn status_reject_clears_accept_flag() {
-        let ev = encode_status(1, 2, 3, false, None);
+        let ev = encode_status_with_action(1, 2, 3, false, true, None, 0);
         let flags = u32::from_ne_bytes([ev[16], ev[17], ev[18], ev[19]]);
-        assert_eq!(flags, 0, "拒绝时 flags 必须是 0");
+        assert_eq!(flags, 2, "拒绝时不置 accept，但仍可请求后续 position");
+        let action = u32::from_ne_bytes([ev[28], ev[29], ev[30], ev[31]]);
+        assert_eq!(action, 0, "拒绝时 action 必须是 None");
+    }
+
+    #[test]
+    fn legacy_status_wrapper_packs_fields_without_action() {
+        let ev = encode_status(1, 2, 3, true, None);
+        let flags = u32::from_ne_bytes([ev[16], ev[17], ev[18], ev[19]]);
+        let action = u32::from_ne_bytes([ev[28], ev[29], ev[30], ev[31]]);
+        assert_eq!(flags, 3);
+        assert_eq!(action, 0);
+    }
+
+    #[test]
+    fn position_parses_root_coordinates_timestamp_and_action() {
+        let packed = ((1234u32) << 16) | (-56i16 as u16 as u32);
+        let info = parse_position([0x1234, 0, packed, 0xDEAD_BEEF, 0xC0DE]);
+        assert_eq!(info.source, 0x1234);
+        assert_eq!(info.root, (1234, -56));
+        assert_eq!(info.time, 0xDEAD_BEEF);
+        assert_eq!(info.action, 0xC0DE);
     }
 
     // ---- XdndFinished ----
@@ -319,6 +438,23 @@ mod tests {
         let ev = encode_finished(1, 2, 3, false, 0);
         let word = |o: usize| u32::from_ne_bytes([ev[o], ev[o + 1], ev[o + 2], ev[o + 3]]);
         assert_eq!(word(16), 0);
+        assert_eq!(word(20), 0, "失败时 action 必须是 None");
+    }
+
+    #[test]
+    fn finished_is_version_gated_and_clears_v5_fields_for_old_sources() {
+        assert!(encode_finished_for_version(1, 2, 3, 1, true, 0xC0DE).is_none());
+
+        let legacy = encode_finished_for_version(1, 2, 3, 2, true, 0xC0DE).unwrap();
+        let word =
+            |ev: &[u8; 32], o: usize| u32::from_ne_bytes([ev[o], ev[o + 1], ev[o + 2], ev[o + 3]]);
+        assert_eq!(word(&legacy, 12), 3);
+        assert_eq!(word(&legacy, 16), 0);
+        assert_eq!(word(&legacy, 20), 0);
+
+        let modern = encode_finished_for_version(1, 2, 3, 5, false, 0xC0DE).unwrap();
+        assert_eq!(word(&modern, 16), 0);
+        assert_eq!(word(&modern, 20), 0);
     }
 
     // ---- 百分号解码 ----

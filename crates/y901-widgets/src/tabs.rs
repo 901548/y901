@@ -22,16 +22,9 @@ use web_time::Instant;
 use y901_ui::{
     animation::{Animate, Easing},
     Command, Constraints, EventCtx, EventResult, FlexItem, Key, Modifiers, Pos, Rect, RenderCtx,
-    Role, Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    Role, Semantics, Size, State, TextMetrics, TextStyle, TypographyStyle, UiEvent, Widget,
 };
 
-/// 标签栏高度（逻辑像素 × DPI 缩放）。
-///
-/// **为何是函数**：125% DPI 下正文字从 16→20px，
-/// 32px 的标签栏只剩 12px 余量，而标签文字是垂直居中的 —— 字会顶边。
-fn bar_h(scale: f32) -> f32 {
-    32.0 * scale
-}
 /// 切换过渡时长。
 const SWITCH_MS: u64 = 200;
 /// 过渡时内容区的水平位移（像素）。
@@ -63,6 +56,8 @@ pub struct Tabs {
     last_tick: Option<Instant>,
     /// 是否持有键盘焦点
     focused: bool,
+    /// 当前焦点是否来自需要显示焦点环的来源（键盘/程序化）。
+    focus_visible: bool,
     /// 外部布局偏好（默认 `FlexItem::default()`，**不自动 fill**）。
     flex: FlexItem,
     /// 内容区高度；`None` = 使用最小高度 `BAR_H + 1.0`。
@@ -77,6 +72,10 @@ pub struct Tabs {
     pressed: Option<usize>,
     /// 最近一次布局的 DPI 缩放；无障碍虚拟页签几何与真实布局同源。
     cached_scale: f32,
+    /// 最近一次布局的主题令牌快照；栏高、指示条等几何与事件/无障碍命中同源。
+    cached_tokens: y901_ui::theme::ThemeTokens,
+    /// 可选的完整 Typography 样式；`None` 保持旧的 `TextStyle` 路径。
+    typography: Option<TypographyStyle>,
 }
 
 impl Tabs {
@@ -101,6 +100,7 @@ impl Tabs {
             anim: None,
             last_tick: None,
             focused: false,
+            focus_visible: false,
             flex: FlexItem::default(),
             content_height: None,
             label: String::new(),
@@ -108,6 +108,8 @@ impl Tabs {
             hovered: None,
             pressed: None,
             cached_scale: 1.0,
+            cached_tokens: y901_ui::theme::ThemeTokens::DEFAULT,
+            typography: None,
         }
     }
 
@@ -196,11 +198,12 @@ impl Tabs {
     /// `Tabs` 没有 `&self` 公开几何 API（`bar_rect` / `content_rect` 都是私有），
     /// 所以不存在"拿不到 ctx 的调用方"。
     fn bar_rect(&self, scale: f32) -> Rect {
+        let bar_h = self.cached_tokens.control.height.max(0.0) * scale;
         Rect::new(
             self.rect.x,
             self.rect.y,
             self.rect.w,
-            bar_h(scale).min(self.rect.h),
+            bar_h.min(self.rect.h),
         )
     }
 
@@ -295,6 +298,16 @@ impl Tabs {
         self.disabled = disabled;
         self
     }
+
+    /// 设置完整 Typography 样式（family / weight / style / fallback / language / 行高）。
+    ///
+    /// 未设置时保持旧的 [`TextStyle`] 路径。设置后，标签文字的度量、行高与绘制
+    /// 都绑定到该样式；标签栏高度与等分布局保持主题/控件既有几何。文字颜色仍
+    /// 来自每个页签的交互状态。与 `TextLabel::typography` 采用同一 opt-in 契约。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
+        self
+    }
 }
 
 impl Widget for Tabs {
@@ -309,7 +322,8 @@ impl Widget for Tabs {
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
         // 有显式 `content_height` 就用它；否则保留**最小高度** `bar_h + 1.0`（保证内容区≥ 1px）。
-        let bar = bar_h(m.scale());
+        self.cached_tokens = m.theme_tokens();
+        let bar = self.cached_tokens.control.height.max(0.0) * m.scale();
         let h = match self.content_height {
             Some(ch) => bar + ch.max(0.0),
             None => bar + 1.0,
@@ -325,10 +339,17 @@ impl Widget for Tabs {
     ) {
         self.rect = rect;
         self.cached_scale = m.scale();
+        self.cached_tokens = m.theme_tokens();
     }
 
     fn rect(&self) -> Rect {
         self.rect
+    }
+
+    /// opt-in Typography 下的墨迹溢出（脏区外扩用）；未设置时保持默认 `None`。
+    fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        let typography = self.typography.as_ref()?;
+        Some(crate::style::typography_ink_overflow(metrics, typography))
     }
 
     fn flex(&self) -> FlexItem {
@@ -366,6 +387,23 @@ impl Widget for Tabs {
             } else {
                 EventResult::Ignored
             };
+        }
+        if let UiEvent::Focus(focused) = event {
+            if self.disabled {
+                if self.focused || self.focus_visible {
+                    self.focused = false;
+                    self.focus_visible = false;
+                    return EventResult::Redraw;
+                }
+                return EventResult::Ignored;
+            }
+            let visible = *focused && ctx.is_focus_visible();
+            if self.focused == *focused && self.focus_visible == visible {
+                return EventResult::Ignored;
+            }
+            self.focused = *focused;
+            self.focus_visible = visible;
+            return EventResult::Redraw;
         }
         if self.disabled {
             return EventResult::Ignored;
@@ -416,14 +454,18 @@ impl Widget for Tabs {
                     EventResult::Ignored
                 }
             }
-            UiEvent::MouseUp { pos, button, .. } => {
+            UiEvent::MouseUp {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } => {
                 let Some(index) = self.pressed.take() else {
                     return EventResult::Ignored;
                 };
                 ctx.release_pointer_capture();
                 let scale = ctx.scale();
                 let bar = self.bar_rect(scale);
-                let released_on = if *button == y901_ui::MouseButton::Left && bar.contains(*pos) {
+                let released_on = if bar.contains(*pos) {
                     (0..self.items.len()).find(|i| self.tab_rect(*i, scale).contains(*pos))
                 } else {
                     None
@@ -439,10 +481,6 @@ impl Widget for Tabs {
                     EventResult::Redraw
                 }
             }
-            UiEvent::Focus(focused) => {
-                self.focused = *focused;
-                EventResult::Redraw
-            }
             UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
                 // 不靠 `self.focused` 判断：树只会把 Key 发给**焦点节点**，
                 // 而 `request_focus` 是在事件里发生的，本控件的 `focused` 字段
@@ -451,10 +489,11 @@ impl Widget for Tabs {
                 if *modifiers != Modifiers::default() {
                     return EventResult::Ignored;
                 }
+                let current = self.selected();
                 match key {
                     Key::Left => {
-                        let next = (self.selected.get() + self.items.len().max(1) - 1)
-                            % self.items.len().max(1);
+                        let next =
+                            (current + self.items.len().max(1) - 1) % self.items.len().max(1);
                         if self.select_from_input(ctx, next) {
                             EventResult::Redraw
                         } else {
@@ -462,7 +501,7 @@ impl Widget for Tabs {
                         }
                     }
                     Key::Right => {
-                        let next = (self.selected.get() + 1) % self.items.len().max(1);
+                        let next = (current + 1) % self.items.len().max(1);
                         if self.select_from_input(ctx, next) {
                             EventResult::Redraw
                         } else {
@@ -506,6 +545,10 @@ impl Widget for Tabs {
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
         let bar = self.bar_rect(ctx.scale());
+        let tokens = self.cached_tokens;
+        if self.disabled {
+            ctx.push_opacity(tokens.disabled_alpha());
+        }
         let hover_style = ctx.theme().style(Role::BUTTON, State::Hovered);
         let press_style = ctx.theme().style(Role::BUTTON, State::Pressed);
         let (selected_style, normal_style) = if self.disabled {
@@ -542,33 +585,54 @@ impl Widget for Tabs {
             if active || (!self.disabled && (self.hovered == Some(i) || self.pressed == Some(i))) {
                 ctx.fill_rect(r, s.bg);
             }
-            let ts = TextStyle::fg(s.fg);
-            let tw = ctx.measure_text(&self.items[i], &ts).w;
-            let x = r.x + (r.w - tw) * 0.5;
-            let y = r.y + (r.h - ctx.line_height(&ts)) * 0.5;
+            let ts = match &self.typography {
+                Some(typography) => crate::style::typography_text_style(typography, s.fg),
+                None => TextStyle::fg(s.fg),
+            };
             labels.push((self.items[i].clone(), r, ts));
-            let _ = (x, y);
         }
 
         // 选中标签的下划线（过渡时随进度从 0 长到满宽）
         let p = self.progress();
-        let sel_rect = self.tab_rect(self.selected.get().min(n - 1), ctx.scale());
-        ctx.fill_rect(
-            Rect::new(
-                sel_rect.x,
-                sel_rect.bottom() - 2.0,
-                sel_rect.w * p.clamp(0.0, 1.0),
-                2.0,
-            ),
-            selected_style.fg,
-        );
+        let sel_rect = self.tab_rect(self.selected(), ctx.scale());
+        let indicator_h = tokens.border.emphasis.max(0.0) * ctx.scale();
+        let indicator_w = sel_rect.w * p.clamp(0.0, 1.0);
+        if indicator_h > 0.0 && indicator_w > 0.0 {
+            ctx.fill_rect(
+                Rect::new(
+                    sel_rect.x,
+                    sel_rect.bottom() - indicator_h,
+                    indicator_w,
+                    indicator_h,
+                ),
+                selected_style.fg,
+            );
+        }
 
         // 标签文字最后画，保证盖在下划线上方
         for (text, r, ts) in labels {
-            let tw = ctx.measure_text(&text, &ts).w;
+            let (tw, line_h) = match &self.typography {
+                Some(typography) => (
+                    ctx.measure_text_styled(&text, typography).w,
+                    ctx.line_height_styled(typography),
+                ),
+                None => (ctx.measure_text(&text, &ts).w, ctx.line_height(&ts)),
+            };
             let x = r.x + (r.w - tw) * 0.5;
-            let y = r.y + (r.h - ctx.line_height(&ts)) * 0.5;
-            ctx.draw_text(Pos::new(x, y), &text, &ts);
+            let y = r.y + (r.h - line_h) * 0.5;
+            match &self.typography {
+                Some(typography) => {
+                    ctx.draw_text_styled(Pos::new(x, y), &text, &ts, typography);
+                }
+                None => {
+                    ctx.draw_text(Pos::new(x, y), &text, &ts);
+                }
+            }
+        }
+        if self.focused && self.focus_visible && !self.disabled {
+            let scale = ctx.scale();
+            let radius = tokens.radius.sm.max(0.0) * scale;
+            crate::style::paint_focus_ring(ctx, sel_rect, radius);
         }
 
         // 内容区：只在激活页上调用 painter，并施加过渡（淡入 + 右移）。
@@ -591,6 +655,9 @@ impl Widget for Tabs {
                     y901_ui::Color::rgba(bg.r, bg.g, bg.b, eased.clamp(0.0, 1.0)),
                 );
             }
+        }
+        if self.disabled {
+            ctx.pop_opacity();
         }
     }
 
@@ -621,7 +688,7 @@ impl Widget for Tabs {
         (0..self.items.len())
             .map(|i| {
                 let r = self.tab_rect(i, scale);
-                let sel = i == self.selected.get();
+                let sel = i == self.selected();
                 y901_ui::NodeInfo {
                     id: format!("{}#tab{i}", self.id),
                     rect: r,
@@ -675,8 +742,92 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
+    use crate::typography_test_support::{probe_typography, StyledProbe};
+
     type Selection = Rc<Cell<usize>>;
     type Changes = Rc<RefCell<Vec<usize>>>;
+
+    struct StrokeRec {
+        theme: y901_ui::Theme,
+        scale: f32,
+        strokes: Vec<(Rect, y901_ui::Color, f32, f32)>,
+        fills: Vec<(Rect, y901_ui::Color)>,
+        opacities: Vec<f32>,
+        opacity_pops: usize,
+    }
+
+    impl StrokeRec {
+        fn new(theme: y901_ui::Theme) -> Self {
+            Self::new_scaled(theme, 1.0)
+        }
+
+        fn new_scaled(theme: y901_ui::Theme, scale: f32) -> Self {
+            Self {
+                theme,
+                scale,
+                strokes: Vec::new(),
+                fills: Vec::new(),
+                opacities: Vec::new(),
+                opacity_pops: 0,
+            }
+        }
+    }
+
+    impl TextMetrics for StrokeRec {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 7.0, 14.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            14.0
+        }
+
+        fn scale(&self) -> f32 {
+            self.scale
+        }
+    }
+
+    impl RenderCtx for StrokeRec {
+        fn size(&self) -> Size {
+            Size::new(300.0, 100.0)
+        }
+
+        fn fill_rect(&mut self, rect: Rect, color: y901_ui::Color) {
+            self.fills.push((rect, color));
+        }
+
+        fn stroke_rect(&mut self, _rect: Rect, _color: y901_ui::Color, _width: f32) {}
+
+        fn stroke_round_rect(
+            &mut self,
+            rect: Rect,
+            color: y901_ui::Color,
+            width: f32,
+            radius: f32,
+        ) {
+            self.strokes.push((rect, color, width, radius));
+        }
+
+        fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+            text.chars().count() as f32 * 7.0
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+
+        fn theme(&self) -> &y901_ui::Theme {
+            &self.theme
+        }
+
+        fn push_opacity(&mut self, opacity: f32) {
+            self.opacities.push(opacity);
+        }
+
+        fn pop_opacity(&mut self) {
+            self.opacity_pops += 1;
+        }
+    }
 
     fn build() -> (Tabs, Selection, Changes) {
         let changes = Rc::new(RefCell::new(Vec::new()));
@@ -704,6 +855,65 @@ mod tests {
             Some(expected as f64),
             "命令参数必须携带真实索引"
         );
+    }
+
+    #[test]
+    fn non_left_release_does_not_cancel_active_tab_press() {
+        let (mut tabs, selected, changes) = build();
+        let pos = Pos::new(250.0, 10.0);
+
+        let mut down_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            tabs.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(tabs.pressed, Some(2));
+
+        let mut right_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            tabs.event(
+                &mut right_ctx,
+                &UiEvent::MouseUp {
+                    pos,
+                    button: y901_ui::MouseButton::Right,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(tabs.pressed, Some(2), "非左键抬起不得取消左键按压");
+        assert_eq!(selected.get(), 0, "非左键抬起不得提交切换");
+        assert!(changes.borrow().is_empty());
+        assert!(right_ctx.pointer_capture.is_none());
+        assert!(right_ctx.commands.is_empty());
+
+        let mut up_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            tabs.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(tabs.pressed, None);
+        assert_eq!(selected.get(), 2, "随后的左键抬起仍必须提交切换");
+        assert_eq!(*changes.borrow(), vec![2]);
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+        assert_index_command(&up_ctx, 2);
     }
 
     #[test]
@@ -826,6 +1036,51 @@ mod tests {
     }
 
     #[test]
+    fn out_of_range_selection_handle_is_clamped_for_keys_and_a11y() {
+        let (mut tabs, selected, changes) = build();
+        selected.set(usize::MAX);
+        assert_eq!(tabs.selected(), 2);
+        let children = tabs.a11y_virtual_children();
+        assert_eq!(
+            children
+                .iter()
+                .map(|child| child.semantics.selected)
+                .collect::<Vec<_>>(),
+            vec![Some(false), Some(false), Some(true)],
+            "越界共享句柄下只有最后一个虚拟页签可报告为选中"
+        );
+
+        let mut left_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            tabs.event(
+                &mut left_ctx,
+                &UiEvent::Key {
+                    key: Key::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(selected.get(), 1);
+        assert_eq!(*changes.borrow(), vec![1]);
+
+        selected.set(usize::MAX);
+        let mut right_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            tabs.event(
+                &mut right_ctx,
+                &UiEvent::Key {
+                    key: Key::Right,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(selected.get(), 0);
+        assert_eq!(*changes.borrow(), vec![1, 0]);
+    }
+
+    #[test]
     fn tab_drag_out_and_capture_loss_cancel_selection() {
         let (mut tabs, selected, changes) = build();
         let mut down_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
@@ -918,6 +1173,111 @@ mod tests {
     }
 
     #[test]
+    fn tabs_geometry_indicator_and_disabled_opacity_consume_theme_tokens() {
+        struct Metrics {
+            scale: f32,
+            tokens: y901_ui::theme::ThemeTokens,
+        }
+        impl TextMetrics for Metrics {
+            fn measure_text(&self, text: &str, _s: &y901_ui::TextStyle) -> Size {
+                Size::new(
+                    text.chars().count() as f32 * 7.0 * self.scale,
+                    14.0 * self.scale,
+                )
+            }
+            fn line_height(&self, _s: &y901_ui::TextStyle) -> f32 {
+                14.0 * self.scale
+            }
+            fn scale(&self) -> f32 {
+                self.scale
+            }
+            fn theme_tokens(&self) -> y901_ui::theme::ThemeTokens {
+                self.tokens
+            }
+        }
+
+        let mut tokens = y901_ui::theme::ThemeTokens::DEFAULT;
+        tokens.control.height = 44.0;
+        tokens.border.emphasis = 5.0;
+        tokens.disabled_opacity = 0.25;
+        tokens.radius.sm = 8.0;
+        let theme = y901_ui::Theme::DARK.with_tokens(tokens);
+        let metrics = Metrics { scale: 2.0, tokens };
+
+        let (tabs, _, _) = build();
+        let mut tabs = tabs.content_height(0.0);
+        let mut cache = y901_ui::layout::LayoutCache::new();
+        let size = tabs.measure(
+            &metrics,
+            Constraints::loose(Size::new(300.0, 200.0)),
+            &mut cache,
+        );
+        assert_eq!(size.h, 88.0, "栏高 = control.height * DPI");
+        tabs.arrange(Rect::new(0.0, 0.0, 300.0, size.h), &metrics, &mut cache);
+        assert_eq!(tabs.bar_rect(2.0), Rect::new(0.0, 0.0, 300.0, 88.0));
+        assert_eq!(tabs.tab_rect(1, 2.0), Rect::new(100.0, 0.0, 100.0, 88.0));
+
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 88.0));
+        ctx.scale = 2.0;
+        assert_eq!(
+            tabs.event(
+                &mut ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(250.0, 50.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(tabs.pressed, Some(2), "命中区域必须使用令牌栏高");
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 88.0));
+        ctx.scale = 2.0;
+        assert_eq!(
+            tabs.event(
+                &mut ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(250.0, 90.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored,
+            "超过令牌栏高的位置不得命中"
+        );
+        tabs.pointer_capture_lost();
+
+        tabs.anim = None;
+        let mut rec = StrokeRec::new_scaled(theme, 2.0);
+        tabs.render(&mut rec);
+        let normal = theme.style(Role::BUTTON, State::Normal);
+        let selected_style = theme.style(Role::BUTTON, State::Selected);
+        assert!(
+            rec.fills
+                .contains(&(Rect::new(0.0, 0.0, 300.0, 88.0), normal.bg)),
+            "标签栏底色高度必须来自 control.height 令牌"
+        );
+        assert!(
+            rec.fills
+                .contains(&(Rect::new(0.0, 78.0, 100.0, 10.0), selected_style.fg)),
+            "选中指示条高度必须来自 border.emphasis 令牌"
+        );
+        assert!(rec.opacities.is_empty(), "启用态不得压入禁用透明度");
+
+        let (disabled, _, _) = build();
+        let mut disabled = disabled.disabled(true).content_height(0.0);
+        disabled.arrange(Rect::new(0.0, 0.0, 300.0, 88.0), &metrics, &mut cache);
+        let mut rec = StrokeRec::new_scaled(theme, 2.0);
+        disabled.render(&mut rec);
+        assert_eq!(
+            rec.opacities,
+            vec![0.25],
+            "禁用态必须使用 disabled_opacity 令牌"
+        );
+        assert_eq!(rec.opacity_pops, 1, "透明度栈必须配对弹出");
+    }
+
+    #[test]
     fn disabled_tabs_ignore_pointer_keyboard_and_selection_action() {
         let (tabs, selected, changes) = build();
         let mut tabs = tabs.disabled(true);
@@ -956,5 +1316,149 @@ mod tests {
         assert!(ctx.commands.is_empty());
         assert!(tabs.is_disabled());
         assert!(tabs.semantics().disabled);
+    }
+
+    #[test]
+    fn focus_ring_only_shows_for_focus_visible_sources() {
+        let (mut tabs, _, _) = build();
+
+        let mut pointer_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        pointer_ctx.focus_visible = false;
+        assert_eq!(
+            tabs.event(&mut pointer_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert!(tabs.focused && !tabs.focus_visible);
+        let theme = y901_ui::Theme::DARK;
+        let mut rec = StrokeRec::new(theme);
+        tabs.render(&mut rec);
+        assert!(rec.strokes.is_empty(), "指针聚焦不得绘制焦点环");
+
+        let mut keyboard_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        keyboard_ctx.focus_visible = true;
+        assert_eq!(
+            tabs.event(&mut keyboard_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw,
+            "同一焦点节点从指针来源切到键盘来源也必须更新焦点可见性"
+        );
+        assert!(tabs.focused && tabs.focus_visible);
+        assert_eq!(
+            tabs.event(&mut keyboard_ctx, &UiEvent::Focus(true)),
+            EventResult::Ignored
+        );
+
+        let ring = theme.tokens().focus_ring;
+        let mut rec = StrokeRec::new(theme);
+        tabs.render(&mut rec);
+        assert_eq!(
+            rec.strokes,
+            vec![(
+                Rect::new(2.0, 2.0, 96.0, 28.0),
+                ring.color,
+                ring.width,
+                (theme.tokens().radius.sm.max(0.0) - ring.offset).max(0.0),
+            )],
+            "焦点环必须围绕当前活动页签并按主题令牌内缩"
+        );
+
+        let mut blur_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            tabs.event(&mut blur_ctx, &UiEvent::Focus(false)),
+            EventResult::Redraw
+        );
+        assert!(!tabs.focused && !tabs.focus_visible);
+        let mut rec = StrokeRec::new(theme);
+        tabs.render(&mut rec);
+        assert!(rec.strokes.is_empty());
+    }
+
+    #[test]
+    fn disabled_tabs_clear_focus_visibility() {
+        let (mut tabs, _, _) = build();
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        ctx.focus_visible = true;
+        assert_eq!(
+            tabs.event(&mut ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert!(tabs.focus_visible);
+
+        let mut disabled = tabs.disabled(true);
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        ctx.focus_visible = true;
+        assert_eq!(
+            disabled.event(&mut ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert!(!disabled.focused && !disabled.focus_visible);
+        let mut rec = StrokeRec::new(y901_ui::Theme::DARK);
+        disabled.render(&mut rec);
+        assert!(rec.strokes.is_empty());
+    }
+
+    #[test]
+    fn typography_tabs_use_styled_measure_and_render_hooks() {
+        let typography = probe_typography();
+        let mut tabs = Tabs::new(
+            "styled.tabs",
+            vec!["One".into(), "Two".into()],
+            Box::new(|_, _, _, _| {}),
+        )
+        .content_height(80.0)
+        .typography(typography.clone());
+        let probe = StyledProbe::default();
+        let mut cache = y901_ui::layout::LayoutCache::new();
+        let size = tabs.measure(
+            &probe,
+            Constraints::loose(Size::new(200.0, 200.0)),
+            &mut cache,
+        );
+        assert_eq!(size.h, 112.0, "标签栏高度保持既有 32px 几何");
+        assert_eq!(tabs.ink_overflow(&probe), Some(6.0));
+
+        tabs.arrange(Rect::new(0.0, 0.0, size.w, size.h), &probe, &mut cache);
+        let mut probe = probe;
+        tabs.render(&mut probe);
+        assert_eq!(probe.legacy_draws.get(), 0);
+        assert!(probe.measure_styled_calls.get() > 0);
+        assert!(probe.line_height_styled_calls.get() > 0);
+        let calls = probe.styled_calls.borrow();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].text, "One");
+        assert_eq!(calls[1].text, "Two");
+        for call in calls.iter() {
+            assert_eq!(call.typography, typography);
+            assert_eq!(call.style.size, Some(18.0));
+            assert!(call.style.italic);
+            assert!(!call.style.bold);
+        }
+        assert!((calls[0].origin.x - 39.5).abs() < 1e-4);
+        assert!((calls[0].origin.y - 6.0).abs() < 1e-4);
+        assert!((calls[1].origin.x - 139.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn legacy_tabs_without_typography_never_use_styled_hooks() {
+        let mut tabs = Tabs::new(
+            "legacy.tabs",
+            vec!["One".into(), "Two".into()],
+            Box::new(|_, _, _, _| {}),
+        )
+        .content_height(80.0);
+        let probe = StyledProbe::default();
+        let mut cache = y901_ui::layout::LayoutCache::new();
+        let size = tabs.measure(
+            &probe,
+            Constraints::loose(Size::new(200.0, 200.0)),
+            &mut cache,
+        );
+        assert_eq!(tabs.ink_overflow(&probe), None);
+        tabs.arrange(Rect::new(0.0, 0.0, size.w, size.h), &probe, &mut cache);
+        let mut probe = probe;
+        tabs.render(&mut probe);
+        assert_eq!(probe.legacy_draws.get(), 2);
+        assert_eq!(probe.measure_styled_calls.get(), 0);
+        assert_eq!(probe.line_height_styled_calls.get(), 0);
+        assert!(probe.styled_calls.borrow().is_empty());
     }
 }

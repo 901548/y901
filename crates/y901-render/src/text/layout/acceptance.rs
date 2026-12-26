@@ -155,7 +155,7 @@ fn assert_no_diagnostics(build: &ShapedLayoutBuild) {
         "unexpected diagnostics: {:?}",
         build.diagnostics.diagnostics
     );
-    assert_eq!(build.diagnostics.dropped, 0);
+    assert_eq!(build.diagnostics.dropped_events, 0);
 }
 
 fn assert_build_contract(
@@ -1004,7 +1004,7 @@ fn emoji_matrix_uses_sequences_fallback_and_reports_missing_evidence() {
     );
     assert_layout_matches_raw(&missing, &raw_missing, 0);
     assert_eq!(missing.diagnostics.diagnostics.len(), 1);
-    assert_eq!(missing.diagnostics.dropped, 0);
+    assert_eq!(missing.diagnostics.dropped_events, 0);
     let diagnostic = &missing.diagnostics.diagnostics[0];
     assert_eq!(diagnostic.source_range.as_range(), 0..family_text.len());
     assert_eq!(
@@ -1289,7 +1289,7 @@ fn context_unsafe_reports_diagnostic_and_never_switches_face_mid_context() {
         build.layout.glyphs
     );
     assert_eq!(build.diagnostics.diagnostics.len(), 1);
-    assert_eq!(build.diagnostics.dropped, 0);
+    assert_eq!(build.diagnostics.dropped_events, 0);
     let diagnostic = &build.diagnostics.diagnostics[0];
     assert_eq!(diagnostic.source_range.as_range(), 2..4);
     assert_eq!(diagnostic.fragment_id, Some(FragmentId(0)));

@@ -4,7 +4,11 @@
 //! - `MyFontEngine`（自研 TTF）在本 crate 的 [`crate::font_engine`]；
 //! - `TextEngine`（DirectWrite）在 `y901-backend-win32`（它依赖 windows-sys）。
 
-use crate::backend_font::{FaceSlotError, FontContextIdentity, ResolvedFaceId};
+use std::sync::Arc;
+
+use crate::backend_font::{
+    FaceSlot, FaceSlotError, FontContextIdentity, FontSelectionRequest, ResolvedFaceId,
+};
 
 /// 参与 shaped-text cache 的引擎侧身份。
 ///
@@ -455,6 +459,20 @@ pub trait FontEngine {
             .map(crate::text::ShapingFace::face_zero)
     }
 
+    /// 按调用级字体选择请求返回参与 shaping 的精确 face。
+    ///
+    /// 默认忽略请求并转发 [`Self::shaping_face`]，保持 legacy 引擎兼容。
+    /// 支持请求级 face 链的引擎必须返回请求候选链内第 `face` 个槽，
+    /// 并把请求语言带入 shaping 上下文。
+    #[doc(hidden)]
+    fn shaping_face_styled(
+        &self,
+        _request: &FontSelectionRequest,
+        face: u16,
+    ) -> Option<crate::text::ShapingFace<'_>> {
+        self.shaping_face(face)
+    }
+
     /// 把引擎内已加载的 face slots 重新绑定到 backend 的字体上下文身份。
     ///
     /// 这是一次受控的所有权迁移：资源快照、collection face index 与 metrics
@@ -475,6 +493,104 @@ pub trait FontEngine {
     #[doc(hidden)]
     fn shaping_identity(&self) -> ShapingIdentity {
         ShapingIdentity::default()
+    }
+
+    /// 当前引擎是否支持按调用级 [`FontSelectionRequest`] 重排 face 链。
+    ///
+    /// 默认 `false`：legacy 引擎与测试替身继续使用构造期固定字体链。
+    /// 从完整 [`crate::backend_font::FontContext`] 构造的自研引擎返回 `true`。
+    #[doc(hidden)]
+    fn styled_font_selection_supported(&self) -> bool {
+        false
+    }
+
+    /// 按完整字体选择请求解析有序候选 face 链。
+    ///
+    /// 返回的列表按 fallback slot 下标排列（主面在 0），每项保留完整
+    /// [`ResolvedFaceId`]。默认 `None` 表示引擎没有可逐调用重排的上下文。
+    #[doc(hidden)]
+    fn font_selection_faces(&self, _request: &FontSelectionRequest) -> Option<Vec<Arc<FaceSlot>>> {
+        None
+    }
+
+    /// 在完整文本上下文中按调用级请求解析 grapheme cluster。
+    ///
+    /// 默认忽略请求并转发旧 [`Self::resolve_cluster_in_text`]，保持兼容。
+    #[doc(hidden)]
+    fn resolve_cluster_in_text_styled(
+        &self,
+        _request: &FontSelectionRequest,
+        text: &str,
+        range: std::ops::Range<usize>,
+    ) -> Option<ClusterResolution> {
+        self.resolve_cluster_in_text(text, range)
+    }
+
+    /// 在调用方视觉 run 上下文中按调用级请求解析 grapheme cluster。
+    #[cfg(feature = "shaping")]
+    #[doc(hidden)]
+    fn resolve_cluster_in_text_with_runs_styled(
+        &self,
+        _request: &FontSelectionRequest,
+        text: &str,
+        runs: &[crate::text::ShapingRun],
+        range: std::ops::Range<usize>,
+    ) -> Option<ClusterResolution> {
+        self.resolve_cluster_in_text_with_runs(text, runs, range)
+    }
+
+    /// 按显式基础方向与调用级请求解析 grapheme cluster。
+    #[cfg(feature = "shaping")]
+    #[doc(hidden)]
+    fn resolve_cluster_in_text_directional_styled(
+        &self,
+        _request: &FontSelectionRequest,
+        text: &str,
+        direction: y901_ui::TextDirection,
+        range: std::ops::Range<usize>,
+    ) -> Option<ClusterResolution> {
+        self.resolve_cluster_in_text_directional(text, direction, range)
+    }
+
+    /// 按调用级请求取 shaped 字形（`face` 是请求候选链内的 fallback 槽下标）。
+    ///
+    /// 默认忽略请求并转发旧 [`Self::glyph_keyed_at`]。
+    #[doc(hidden)]
+    fn glyph_keyed_at_styled(
+        &mut self,
+        _request: &FontSelectionRequest,
+        key: crate::text::GlyphKey,
+        phase: u8,
+        px: f32,
+    ) -> Option<&GlyphInfo> {
+        self.glyph_keyed_at(key, phase, px)
+    }
+
+    /// 按调用级请求返回主 face 的规范逻辑像素度量。
+    #[doc(hidden)]
+    fn primary_font_metrics_styled(
+        &self,
+        _request: &FontSelectionRequest,
+        size_px: f32,
+    ) -> Option<y901_ui::FontMetrics> {
+        self.primary_font_metrics(size_px)
+    }
+
+    /// 按调用级请求返回请求候选链内某个 fallback 槽的规范度量。
+    #[doc(hidden)]
+    fn font_metrics_for_face_styled(
+        &self,
+        _request: &FontSelectionRequest,
+        face: u16,
+        size_px: f32,
+    ) -> Option<y901_ui::FontMetrics> {
+        self.font_metrics_for_face(face, size_px)
+    }
+
+    /// 按调用级请求返回参与 shaped cache 的引擎侧身份。
+    #[doc(hidden)]
+    fn shaping_identity_styled(&self, _request: &FontSelectionRequest) -> ShapingIdentity {
+        self.shaping_identity()
     }
 
     /// 主 face 的规范逻辑像素度量。
@@ -736,7 +852,9 @@ pub fn ascent_at_size(base_ascent: f32, base_size: f32, target_size: f32) -> f32
 /// 多 face 混排几何契约：`height = max_ascent + max_descent + primary_line_gap`，
 /// `baseline = max_ascent`。主字体的 `line_gap` 始终由 `primary` 提供，避免回退
 /// 面切换导致行距随机变化。文本按 UAX #29 扩展字素簇切分，每个簇使用与 shaping
-/// 相同的 [`FontEngine::resolve_cluster`] 渲染面；只有 `face 0` 与 `face 1` 都
+/// 相同的 [`FontEngine::resolve_cluster_in_text`]（Auto）渲染面；显式方向与
+/// 已解析视觉 run 分别由 `line_font_metrics_for_engine_directional` /
+/// `line_font_metrics_for_engine_with_runs` 处理。只有 `face 0` 与 `face 1` 都
 /// 提供规范度量时才启用聚合，legacy / 单字体引擎原样返回 `primary`。
 #[doc(hidden)]
 pub fn line_font_metrics_for_engine(
@@ -745,9 +863,125 @@ pub fn line_font_metrics_for_engine(
     primary: y901_ui::FontMetrics,
     size_px: f32,
 ) -> y901_ui::FontMetrics {
-    if engine.font_metrics_for_face(0, size_px).is_none()
-        || engine.font_metrics_for_face(1, size_px).is_none()
-    {
+    line_font_metrics_for_engine_with_resolution(engine, text, primary, size_px, |range| {
+        engine.resolve_cluster_in_text(text, range)
+    })
+}
+
+/// 按显式基础方向解析每个簇的渲染面，再聚合行字体度量。
+///
+/// 与 [`FontEngine::resolve_cluster_in_text_directional`] 共用同一套 Bidi
+/// visual runs，保证行高/基线与方向化 shaping 的选面结果一致。`line_gap`
+/// 始终来自 `primary`。
+#[cfg(feature = "shaping")]
+#[doc(hidden)]
+pub fn line_font_metrics_for_engine_directional(
+    engine: &dyn FontEngine,
+    text: &str,
+    primary: y901_ui::FontMetrics,
+    size_px: f32,
+    direction: y901_ui::TextDirection,
+) -> y901_ui::FontMetrics {
+    line_font_metrics_for_engine_with_resolution(engine, text, primary, size_px, |range| {
+        engine.resolve_cluster_in_text_directional(text, direction, range)
+    })
+}
+
+/// 按调用方已解析的视觉 run 解析每个簇的渲染面，再聚合行字体度量。
+///
+/// 与 [`FontEngine::resolve_cluster_in_text_with_runs`] 共用同一组视觉 run，
+/// 保证行高/基线与 runs shaping 的选面结果一致。`line_gap` 始终来自 `primary`。
+#[cfg(feature = "shaping")]
+#[doc(hidden)]
+pub fn line_font_metrics_for_engine_with_runs(
+    engine: &dyn FontEngine,
+    text: &str,
+    primary: y901_ui::FontMetrics,
+    size_px: f32,
+    runs: &[crate::text::ShapingRun],
+) -> y901_ui::FontMetrics {
+    line_font_metrics_for_engine_with_resolution(engine, text, primary, size_px, |range| {
+        engine.resolve_cluster_in_text_with_runs(text, runs, range)
+    })
+}
+
+/// 按调用级字体选择请求与显式基础方向聚合多 face 行度量。
+#[cfg(feature = "shaping")]
+#[doc(hidden)]
+pub fn line_font_metrics_for_engine_styled_directional(
+    engine: &dyn FontEngine,
+    request: &FontSelectionRequest,
+    text: &str,
+    primary: y901_ui::FontMetrics,
+    size_px: f32,
+    direction: y901_ui::TextDirection,
+) -> y901_ui::FontMetrics {
+    line_font_metrics_for_engine_with_parts(
+        text,
+        primary,
+        |face| engine.font_metrics_for_face_styled(request, face, size_px),
+        |range| engine.resolve_cluster_in_text_directional_styled(request, text, direction, range),
+    )
+}
+
+/// 按调用级字体选择请求与已解析视觉 run 聚合多 face 行度量。
+#[cfg(feature = "shaping")]
+#[doc(hidden)]
+pub fn line_font_metrics_for_engine_styled_with_runs(
+    engine: &dyn FontEngine,
+    request: &FontSelectionRequest,
+    text: &str,
+    primary: y901_ui::FontMetrics,
+    size_px: f32,
+    runs: &[crate::text::ShapingRun],
+) -> y901_ui::FontMetrics {
+    line_font_metrics_for_engine_with_parts(
+        text,
+        primary,
+        |face| engine.font_metrics_for_face_styled(request, face, size_px),
+        |range| engine.resolve_cluster_in_text_with_runs_styled(request, text, runs, range),
+    )
+}
+
+/// 按调用级字体选择请求（Auto 方向）聚合多 face 行度量。
+#[doc(hidden)]
+pub fn line_font_metrics_for_engine_styled(
+    engine: &dyn FontEngine,
+    request: &FontSelectionRequest,
+    text: &str,
+    primary: y901_ui::FontMetrics,
+    size_px: f32,
+) -> y901_ui::FontMetrics {
+    line_font_metrics_for_engine_with_parts(
+        text,
+        primary,
+        |face| engine.font_metrics_for_face_styled(request, face, size_px),
+        |range| engine.resolve_cluster_in_text_styled(request, text, range),
+    )
+}
+
+fn line_font_metrics_for_engine_with_resolution(
+    engine: &dyn FontEngine,
+    text: &str,
+    primary: y901_ui::FontMetrics,
+    size_px: f32,
+    mut resolve: impl FnMut(std::ops::Range<usize>) -> Option<ClusterResolution>,
+) -> y901_ui::FontMetrics {
+    line_font_metrics_for_engine_with_parts(
+        text,
+        primary,
+        |face| engine.font_metrics_for_face(face, size_px),
+        &mut resolve,
+    )
+}
+
+fn line_font_metrics_for_engine_with_parts(
+    text: &str,
+    primary: y901_ui::FontMetrics,
+    mut face_metrics: impl FnMut(u16) -> Option<y901_ui::FontMetrics>,
+    mut resolve: impl FnMut(std::ops::Range<usize>) -> Option<ClusterResolution>,
+) -> y901_ui::FontMetrics {
+    if face_metrics(0).is_none() || face_metrics(1).is_none() {
         return primary;
     }
     let mut ascent = primary.ascent();
@@ -755,11 +989,10 @@ pub fn line_font_metrics_for_engine(
     let boundaries = crate::text::cluster_boundaries(text);
     for pair in boundaries.windows(2) {
         let range = pair[0]..pair[1];
-        let face = engine
-            .resolve_cluster_in_text(text, range)
+        let face = resolve(range)
             .map(|resolution| resolution.render_slot())
             .unwrap_or(0);
-        let Some(metrics) = engine.font_metrics_for_face(face, size_px) else {
+        let Some(metrics) = face_metrics(face) else {
             continue;
         };
         ascent = ascent.max(metrics.ascent());

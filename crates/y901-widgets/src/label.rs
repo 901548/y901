@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use y901_ui::{
     Color, Constraints, EventCtx, EventResult, FlexItem, LaidOutText, LiveRegion, MountCtx, Pos,
-    Rect, RenderCtx, Role, Semantics, Size, TextAlign, TextLayoutCache, TextLayoutOptions,
-    TextMetrics, TextStyle, UiEvent, Widget,
+    Rect, RenderCtx, Role, Semantics, Size, State, TextAlign, TextLayoutCache, TextLayoutOptions,
+    TextMetrics, TextStyle, TypographyStyle, UiEvent, Widget,
 };
 
 /// 静态文本；挂上 `Signal` 后由数据源驱动更新。
@@ -19,6 +19,9 @@ pub struct TextLabel {
     /// 可选的响应式来源：挂载后由 Signal 驱动文本。
     signal: Option<y901_ui::Signal<String>>,
     color: Color,
+    /// `true` = 应用显式调用过 `.color(..)` 或 `set_color` 动作；
+    /// 未显式设置时正文前景色跟随主题 `TEXT` 槽。
+    color_explicit: bool,
     /// 是否加粗（UI 字重层级）。
     ///
     /// **为何只加粗不加字号**：`TextStyle` 目前没有 `size` 字段
@@ -31,6 +34,12 @@ pub struct TextLabel {
     /// 与 `bold` 一样，它同时影响**度量**与**绘制** —— 两处必须同源
     /// （见 `to_text_style()`），否则宽度按默认算、绘制按实际字号画，布局错位。
     size: Option<f32>,
+    /// 可选的完整 Typography 样式。
+    ///
+    /// 未设置时继续走旧 `TextStyle` 路径；设置后字体轴（family / weight / style /
+    /// fallback / language / line-height）以此为准，颜色、背景与装饰仍来自
+    /// `TextLabel` 的既有字段。
+    typography: Option<TypographyStyle>,
     item: FlexItem,
     rect: Rect,
     /// **是否按可用宽度折行**。
@@ -60,6 +69,9 @@ pub struct TextLabel {
     layout_cache: TextLayoutCache,
     /// 上一次截断显示文本的缓存（源文本 / 宽度 / 样式 / 行数上限都不变时复用）。
     display_cache: Option<DisplayCache>,
+    /// 最近一次排版得到的自然高度与首基线（供父 Flex 的 baseline 对齐换算）。
+    natural_layout_height: f32,
+    first_baseline: Option<f32>,
 }
 
 /// 截断显示文本的缓存键与结果。
@@ -71,6 +83,7 @@ struct DisplayCache {
     max_lines: Option<usize>,
     ellipsis: bool,
     wrap_mode: y901_ui::WrapMode,
+    typography: Option<TypographyStyle>,
     output: String,
 }
 
@@ -89,8 +102,10 @@ impl TextLabel {
             text: text.into(),
             signal: None,
             color: Color::WHITE,
+            color_explicit: false,
             bold: false,
             size: None,
+            typography: None,
             item: FlexItem::default(),
             rect: Rect::ZERO,
             wrap: false,
@@ -103,6 +118,8 @@ impl TextLabel {
             layout_options: TextLayoutOptions::new(),
             layout_cache: TextLayoutCache::new(),
             display_cache: None,
+            natural_layout_height: 0.0,
+            first_baseline: None,
         }
     }
 
@@ -127,6 +144,7 @@ impl TextLabel {
     /// 因此单独改颜色需要调用方自行 `invalidate`）。
     pub fn color(mut self, color: Color) -> Self {
         self.color = color;
+        self.color_explicit = true;
         self
     }
 
@@ -146,6 +164,18 @@ impl TextLabel {
     /// 字号变大会使 `measure()` 返回的宽高都变大。
     pub fn size(mut self, px: f32) -> Self {
         self.size = Some(px);
+        self
+    }
+
+    /// 设置完整 Typography 样式。
+    ///
+    /// 返回：自身。副作用：无（下次布局/绘制生效）。
+    /// 字体轴以 `style` 为准；颜色、背景、下划线与删除线继续由本控件的既有设置
+    /// 提供。未调用本方法时保持默认旧 `TextStyle` 路径逐像素不变。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
+        self.layout_cache.clear();
+        self.display_cache = None;
         self
     }
 
@@ -297,20 +327,51 @@ impl TextLabel {
         ts
     }
 
+    fn styled_text_style(&self, typography: &TypographyStyle) -> TextStyle {
+        let mut style = self.to_text_style();
+        style.size = typography.size();
+        style.bold = typography.weight().get() >= 600;
+        style.italic = matches!(
+            typography.style(),
+            y901_ui::FontStyle::Italic | y901_ui::FontStyle::Oblique
+        );
+        style
+    }
+
     /// 取（或更新）当前宽度下的比例排版结果。
     ///
     /// 宽度按 `wrap` 语义规范化：非有限或非正数等价于"不自动折行"，
     /// 与 `y901_ui::wrap` 及 `ProportionalEngine` 保持一致。
     fn layout_for_width(&mut self, metrics: &dyn TextMetrics, width: f32) -> Arc<LaidOutText> {
         let text = self.display_text(metrics, width);
-        let style = self.to_text_style();
-        self.layout_cache.layout_shared_with_options(
-            metrics,
-            &text,
-            &style,
-            self.layout_options,
-            width,
-        )
+        let typography = self.typography.clone();
+        let layout = match &typography {
+            Some(typography) => self.layout_cache.layout_shared_typography_with_options(
+                metrics,
+                &text,
+                typography,
+                self.layout_options,
+                width,
+            ),
+            None => {
+                let style = self.to_text_style();
+                self.layout_cache.layout_shared_with_options(
+                    metrics,
+                    &text,
+                    &style,
+                    self.layout_options,
+                    width,
+                )
+            }
+        };
+        let measurement = layout.measurement();
+        self.natural_layout_height = measurement.height;
+        self.first_baseline = layout
+            .lines
+            .first()
+            .map(|line| line.baseline)
+            .filter(|baseline| baseline.is_finite());
+        layout
     }
 
     /// 当前应参与排版的显示文本（应用 `max_lines` / `ellipsis`）。
@@ -326,6 +387,7 @@ impl TextLabel {
         };
         let width_bits = width.to_bits();
         let size_bits = self.size.map(f32::to_bits);
+        let typography = self.typography.clone();
         if let Some(cache) = &self.display_cache {
             if cache.source == source
                 && cache.width_bits == width_bits
@@ -334,19 +396,35 @@ impl TextLabel {
                 && cache.max_lines == self.max_lines
                 && cache.ellipsis == self.ellipsis
                 && cache.wrap_mode == self.layout_options.wrap_mode
+                && cache.typography == typography
             {
                 return cache.output.clone();
             }
         }
-        let output = truncate_display_text(
-            metrics,
-            &source,
-            &self.to_text_style(),
-            width,
-            limit,
-            self.ellipsis,
-            self.layout_options.wrap_mode,
-        );
+        let output = match &typography {
+            Some(typography) => truncate_display_text_with(
+                &source,
+                |candidate| {
+                    metrics
+                        .measure_text_styled(candidate, typography)
+                        .w
+                        .max(0.0)
+                },
+                width,
+                limit,
+                self.ellipsis,
+                self.layout_options.wrap_mode,
+            ),
+            None => truncate_display_text(
+                metrics,
+                &source,
+                &self.to_text_style(),
+                width,
+                limit,
+                self.ellipsis,
+                self.layout_options.wrap_mode,
+            ),
+        };
         self.display_cache = Some(DisplayCache {
             source,
             width_bits,
@@ -355,6 +433,7 @@ impl TextLabel {
             max_lines: self.max_lines,
             ellipsis: self.ellipsis,
             wrap_mode: self.layout_options.wrap_mode,
+            typography,
             output: output.clone(),
         });
         output
@@ -382,7 +461,19 @@ impl TextLabel {
 
     /// 绘制正文（不含裁剪；裁剪由 `Widget::render` 统一压栈）。
     fn render_unclipped(&mut self, ctx: &mut dyn RenderCtx) {
-        let style = self.to_text_style();
+        let typography = self.typography.clone();
+        let style = match &typography {
+            Some(typography) => self.styled_text_style(typography),
+            None => self.to_text_style(),
+        };
+        let style = if self.color_explicit {
+            style
+        } else {
+            TextStyle {
+                fg: ctx.theme().style(Role::TEXT, State::Normal).fg,
+                ..style
+            }
+        };
         let width = if self.wrap { self.rect.w } else { 0.0 };
         // 与 `layout_for_width` 用**同一份**显示文本：`max_lines`/`ellipsis`
         // 截断后行范围属于截断串，若这里再取原文，切出来的会是错位的字符。
@@ -403,9 +494,10 @@ impl TextLabel {
                 continue;
             }
             // **Soft hyphen 只在断行点可见**：U+00AD 是零宽格式字符，
-            // 行中间的必须完全不可见；只有行尾且后面还有文本（确实发生了
-            // 软断行）时才替换成可见 `-`。
-            let broken = line.end < text.len() && line_text.ends_with('\u{00AD}');
+            // 行中间的必须完全不可见；只有行尾且后面还有同段文本时，才替换
+            // 成可见 `-`。段落分隔符前的 U+00AD 是段落末尾格式字符，不得
+            // 在换行前多画一条连字符。
+            let broken = soft_hyphen_break_at(&text, line.start, line.end);
             let soft_hyphen_line = line_text.contains('\u{00AD}').then(|| {
                 let mut visible = String::with_capacity(line_text.len());
                 for (index, ch) in line_text.char_indices() {
@@ -423,15 +515,57 @@ impl TextLabel {
             // 对齐/首行缩进已体现在行盒的 caret/glyph X 上；
             // `content_left` 就是这一行真实绘制起点（左对齐缩进行不为 0）。
             let pos = Pos::new(self.rect.x + line.content_left(), top + line.top);
+            let baseline_offset = {
+                let offset = line.baseline - line.top;
+                if offset.is_finite() {
+                    offset.max(0.0)
+                } else {
+                    0.0
+                }
+            };
             // 行尾软连字符已被替换成 `-`，原 run 范围不再匹配绘制文本；
             // 这条短行只有一个方向，直接按行方向绘制，避免把 run 裁到半个码点。
             if visible_end == line.end && !broken {
-                ctx.draw_text_line(pos, line_text, &style, &line.runs, line.direction);
+                if let Some(typography) = &typography {
+                    ctx.draw_text_line_styled(
+                        pos,
+                        baseline_offset,
+                        line_text,
+                        &style,
+                        typography,
+                        &line.runs,
+                        line.direction,
+                    );
+                } else {
+                    ctx.draw_text_line(pos, line_text, &style, &line.runs, line.direction);
+                }
             } else if broken && line_text.ends_with('-') {
-                ctx.draw_text_directional(pos, line_text, &style, line.direction);
+                if let Some(typography) = &typography {
+                    ctx.draw_text_directional_styled(
+                        pos,
+                        line_text,
+                        &style,
+                        typography,
+                        line.direction,
+                    );
+                } else {
+                    ctx.draw_text_directional(pos, line_text, &style, line.direction);
+                }
             } else {
                 let runs = y901_ui::clip_line_runs(&line.runs, visible_end - line.start);
-                ctx.draw_text_line(pos, line_text, &style, &runs, line.direction);
+                if let Some(typography) = &typography {
+                    ctx.draw_text_line_styled(
+                        pos,
+                        baseline_offset,
+                        line_text,
+                        &style,
+                        typography,
+                        &runs,
+                        line.direction,
+                    );
+                } else {
+                    ctx.draw_text_line(pos, line_text, &style, &runs, line.direction);
+                }
             }
         }
     }
@@ -451,11 +585,40 @@ impl Widget for TextLabel {
     /// 必须按**自身** `style` 算：`.size(48)` 的溢出是 13.9px，而框架树级默认
     /// （16px）只有 4.63px —— 用默认值标脏时大字号文本的局部重绘会留残影。
     fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        if let Some(typography) = &self.typography {
+            let (_, ink_depth) = metrics.ink_bounds_styled(typography);
+            let line_h = metrics.line_height_styled(typography);
+            let ink_depth = if ink_depth.is_finite() {
+                ink_depth.max(0.0)
+            } else {
+                0.0
+            };
+            let line_h = if line_h.is_finite() {
+                line_h.max(0.0)
+            } else {
+                0.0
+            };
+            return Some((ink_depth - line_h).max(2.0).min(line_h));
+        }
         Some(y901_ui::ink_margin_for(metrics, &self.to_text_style()))
     }
 
     fn flex(&self) -> FlexItem {
         self.item
+    }
+
+    fn baseline_offset(&self, metrics: &dyn TextMetrics, height: f32) -> Option<f32> {
+        if !height.is_finite() {
+            return None;
+        }
+        let style = self.to_text_style();
+        let fallback_baseline = match &self.typography {
+            Some(typography) => metrics.baseline_offset_styled(typography),
+            None => metrics.baseline_offset(&style),
+        };
+        let baseline = self.first_baseline.unwrap_or(fallback_baseline).max(0.0);
+        let natural_height = self.natural_layout_height.max(0.0);
+        Some(((height - natural_height) * 0.5).max(0.0) + baseline)
     }
 
     fn measure(
@@ -503,8 +666,13 @@ impl Widget for TextLabel {
             return self.max_content_size(metrics, cache);
         }
         let text = self.current_text();
-        let style = self.to_text_style();
-        let width = y901_ui::min_content_width(metrics, &text, &style);
+        let width = match &self.typography {
+            Some(typography) => y901_ui::min_content_width_typography(metrics, &text, typography),
+            None => {
+                let style = self.to_text_style();
+                y901_ui::min_content_width(metrics, &text, &style)
+            }
+        };
         let layout = self.layout_for_width(metrics, width);
         Size::new(width, layout.size.h)
     }
@@ -553,6 +721,7 @@ impl Widget for TextLabel {
                     return EventResult::Ignored;
                 };
                 self.color = color;
+                self.color_explicit = true;
                 return EventResult::Redraw;
             }
         }
@@ -615,6 +784,31 @@ fn trim_trailing_whitespace(text: &str, start: usize, end: usize) -> usize {
     end
 }
 
+fn soft_hyphen_break_at(text: &str, start: usize, end: usize) -> bool {
+    if end <= start || end > text.len() {
+        return false;
+    }
+    let Some(line) = text.get(start..end) else {
+        return false;
+    };
+    if !line.ends_with('\u{00AD}') {
+        return false;
+    }
+    let Some(rest) = text.get(end..) else {
+        return false;
+    };
+    let Some(next) = rest.chars().next() else {
+        return false;
+    };
+    if y901_ui::is_paragraph_separator(next) {
+        return false;
+    }
+    let before = &line[..line.len() - '\u{00AD}'.len_utf8()];
+    before
+        .chars()
+        .any(|ch| ch != '\u{00AD}' && !ch.is_whitespace())
+}
+
 /// 按 `max_lines` / `ellipsis` 截断显示文本。
 ///
 /// 用与控件排版同源的 `y901_ui::wrap_with_options` 计算行数：先按完整宽度
@@ -630,14 +824,31 @@ fn truncate_display_text(
     ellipsis: bool,
     mode: y901_ui::WrapMode,
 ) -> String {
+    truncate_display_text_with(
+        text,
+        |candidate| metrics.measure_text(candidate, style).w.max(0.0),
+        width,
+        limit,
+        ellipsis,
+        mode,
+    )
+}
+
+fn truncate_display_text_with(
+    text: &str,
+    measure: impl Fn(&str) -> f32,
+    width: f32,
+    limit: usize,
+    ellipsis: bool,
+    mode: y901_ui::WrapMode,
+) -> String {
     if limit == 0 || width <= 0.0 || !width.is_finite() {
         return text.to_string();
     }
-    let measure = |candidate: &str| metrics.measure_text(candidate, style).w.max(0.0);
     let lines = y901_ui::wrap_with_options(
         text,
         width,
-        measure,
+        &measure,
         y901_ui::WrapOptions {
             mode,
             max_lines: None,
@@ -720,6 +931,7 @@ pub fn parse_color(raw: &str) -> Result<Color, String> {
 mod wrap_tests {
     use super::*;
     use y901_ui::layout::LayoutCache;
+    use y901_ui::{FontLanguage, FontMetrics, FontStyle, FontWeight, TextDirection, TextRun};
 
     struct Mono;
     impl TextMetrics for Mono {
@@ -781,6 +993,142 @@ mod wrap_tests {
         fn push_clip(&mut self, _rect: Rect) {}
 
         fn pop_clip(&mut self) {}
+    }
+
+    const STYLED_ADVANCE: f32 = 7.0;
+    const STYLED_HEIGHT: f32 = 20.0;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct StyledLineCall {
+        origin: Pos,
+        baseline_offset: f32,
+        text: String,
+        style: TextStyle,
+        typography: TypographyStyle,
+        runs: Vec<TextRun>,
+        direction: TextDirection,
+    }
+
+    #[derive(Default)]
+    struct StyledRecorder {
+        styled_lines: Vec<StyledLineCall>,
+        legacy_draws: usize,
+    }
+
+    impl StyledRecorder {
+        fn styled_metrics() -> FontMetrics {
+            FontMetrics::new(12.0, 4.0, 4.0, 18.0, 1000)
+        }
+    }
+
+    impl TextMetrics for StyledRecorder {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 10.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+
+        fn font_metrics(&self, _style: &TextStyle) -> FontMetrics {
+            FontMetrics::new(8.0, 4.0, 0.0, 16.0, 0)
+        }
+
+        fn styled_metrics_supported(&self) -> bool {
+            true
+        }
+
+        fn measure_text_styled(&self, text: &str, _style: &TypographyStyle) -> Size {
+            Size::new(text.chars().count() as f32 * STYLED_ADVANCE, STYLED_HEIGHT)
+        }
+
+        fn line_height_styled(&self, _style: &TypographyStyle) -> f32 {
+            STYLED_HEIGHT
+        }
+
+        fn baseline_offset_styled(&self, _style: &TypographyStyle) -> f32 {
+            12.0
+        }
+
+        fn ink_bounds_styled(&self, _style: &TypographyStyle) -> (f32, f32) {
+            (0.0, 26.0)
+        }
+
+        fn font_metrics_styled(&self, _style: &TypographyStyle) -> FontMetrics {
+            Self::styled_metrics()
+        }
+
+        fn line_font_metrics_directional_styled(
+            &self,
+            _text: &str,
+            _style: &TypographyStyle,
+            _direction: TextDirection,
+        ) -> FontMetrics {
+            Self::styled_metrics()
+        }
+
+        fn line_font_metrics_with_runs_styled(
+            &self,
+            _text: &str,
+            _style: &TypographyStyle,
+            _runs: &[TextRun],
+        ) -> FontMetrics {
+            Self::styled_metrics()
+        }
+    }
+
+    impl RenderCtx for StyledRecorder {
+        fn size(&self) -> Size {
+            Size::new(400.0, 200.0)
+        }
+
+        fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+        fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+            self.legacy_draws += 1;
+            text.chars().count() as f32 * 10.0
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn draw_text_line_styled(
+            &mut self,
+            origin: Pos,
+            baseline_offset: f32,
+            text: &str,
+            style: &TextStyle,
+            typography: &TypographyStyle,
+            runs: &[TextRun],
+            direction: TextDirection,
+        ) -> f32 {
+            self.styled_lines.push(StyledLineCall {
+                origin,
+                baseline_offset,
+                text: text.to_owned(),
+                style: *style,
+                typography: typography.clone(),
+                runs: runs.to_vec(),
+                direction,
+            });
+            text.chars().count() as f32 * STYLED_ADVANCE
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+    }
+
+    fn typography_test_style() -> TypographyStyle {
+        TypographyStyle::new("DejaVu Sans")
+            .with_weight(FontWeight::NORMAL)
+            .with_style(FontStyle::Italic)
+            .with_size(18.0)
+            .with_language(FontLanguage::parse("tr").expect("Turkish language tag"))
     }
 
     #[test]
@@ -1175,6 +1523,112 @@ mod wrap_tests {
     }
 
     #[test]
+    fn typography_label_measure_and_metrics_use_styled_hooks() {
+        let style = typography_test_style();
+        let metrics = StyledRecorder::default();
+        let mut label = TextLabel::new("m", "abc").typography(style.clone());
+        let mut cache = LayoutCache::new();
+        let measured = label.measure(
+            &metrics,
+            Constraints::loose(Size::new(200.0, 100.0)),
+            &mut cache,
+        );
+        assert_eq!(measured, Size::new(21.0, 20.0));
+        assert_eq!(label.ink_overflow(&metrics), Some(6.0));
+        assert_eq!(label.baseline_offset(&metrics, 60.0), Some(32.0));
+
+        let mut wrapped = TextLabel::new("mc", "aa superlongword")
+            .wrap(true)
+            .typography(style);
+        let mut cache = LayoutCache::new();
+        let min = wrapped.min_content_size(&metrics, &mut cache);
+        let max = wrapped.max_content_size(&metrics, &mut cache);
+        assert_eq!(min, Size::new(91.0, 40.0));
+        assert_eq!(max, Size::new(112.0, 20.0));
+        assert!(min.w < max.w);
+    }
+
+    #[test]
+    fn typography_label_render_forwards_exact_styled_line_call() {
+        let style = typography_test_style();
+        let fg = Color::rgba(0.25, 0.5, 0.75, 1.0);
+        let mut label = TextLabel::new("r", "ab")
+            .color(fg)
+            .bold()
+            .size(11.0)
+            .underline()
+            .strike_through()
+            .typography(style.clone());
+        let metrics = StyledRecorder::default();
+        let mut cache = LayoutCache::new();
+        label.arrange(Rect::new(10.0, 5.0, 100.0, 20.0), &metrics, &mut cache);
+
+        let mut recorder = StyledRecorder::default();
+        label.render(&mut recorder);
+        assert_eq!(
+            recorder.legacy_draws, 0,
+            "styled label must not use draw_text"
+        );
+        assert_eq!(recorder.styled_lines.len(), 1);
+        let call = &recorder.styled_lines[0];
+        assert_eq!(call.origin, Pos::new(10.0, 5.0));
+        assert_eq!(call.baseline_offset, 12.0);
+        assert_eq!(call.text, "ab");
+
+        let mut expected_style = TextStyle::fg(fg);
+        expected_style.underline = true;
+        expected_style.strike_through = true;
+        expected_style.size = Some(18.0);
+        expected_style.bold = false;
+        expected_style.italic = true;
+        assert_eq!(call.style, expected_style);
+        assert_eq!(call.typography, style);
+        assert_eq!(
+            call.runs,
+            vec![TextRun {
+                range: 0..2,
+                direction: TextDirection::Ltr,
+            }]
+        );
+        assert_eq!(call.direction, TextDirection::Ltr);
+    }
+
+    #[test]
+    fn typography_label_ellipsis_uses_styled_measurement() {
+        let style = typography_test_style();
+        let metrics = StyledRecorder::default();
+        let mut label = TextLabel::new("e", "aaaaa bbbbb")
+            .wrap(true)
+            .max_lines(1)
+            .ellipsis(true)
+            .typography(style.clone());
+        let mut cache = LayoutCache::new();
+        let measured = label.measure(
+            &metrics,
+            Constraints::loose(Size::new(40.0, 100.0)),
+            &mut cache,
+        );
+        assert_eq!(measured, Size::new(35.0, 20.0));
+
+        label.arrange(Rect::new(0.0, 0.0, 40.0, 20.0), &metrics, &mut cache);
+        let mut recorder = StyledRecorder::default();
+        label.render(&mut recorder);
+        assert_eq!(recorder.legacy_draws, 0);
+        assert_eq!(recorder.styled_lines.len(), 1);
+        let call = &recorder.styled_lines[0];
+        assert_eq!(call.text, "aaaa…");
+        assert_eq!(
+            metrics.measure_text_styled(&call.text, &style),
+            Size::new(35.0, 20.0)
+        );
+        assert!(
+            metrics.measure_text_styled(&call.text, &style).w <= 40.0,
+            "ellipsis line must fit inside the available styled width"
+        );
+        assert_eq!(call.typography, style);
+    }
+
+    #[test]
     fn infinite_width_never_wraps_even_when_enabled() {
         let mut l = TextLabel::new("a", "aaaaa bbbbb ccccc").wrap(true);
         let mut cache = LayoutCache::new();
@@ -1244,6 +1698,46 @@ mod wrap_tests {
     }
 
     #[test]
+    fn label_does_not_break_at_soft_hyphen_when_visible_hyphen_would_overflow() {
+        let mut label = TextLabel::new("a", "hy\u{00ad}phen").wrap(true);
+        let size = measure(&mut label, 20.0);
+        assert_eq!(size.h, 48.0, "宽度 20 时需拆成三行");
+        assert!(size.w <= 20.0, "绘制宽度不得超出可用宽度：{}", size.w);
+        let mut cache = LayoutCache::new();
+        label.arrange(Rect::new(0.0, 0.0, 20.0, size.h), &Mono, &mut cache);
+
+        let mut recorder = LineRecorder::default();
+        label.render(&mut recorder);
+        assert_eq!(
+            recorder.lines,
+            vec!["hy", "ph", "en"],
+            "`hy-` 需要 30px，不能在 20px 容器里断出超宽连字符行"
+        );
+    }
+
+    #[test]
+    fn label_keeps_soft_hyphen_invisible_before_all_paragraph_separators() {
+        for separator in [
+            "\n", "\r\n", "\r", "\u{001C}", "\u{001D}", "\u{001E}", "\u{0085}", "\u{2028}",
+            "\u{2029}",
+        ] {
+            let text = format!("hy\u{00AD}{separator}next");
+            let mut label = TextLabel::new("p", text).wrap(true);
+            let size = measure(&mut label, 200.0);
+            let mut cache = LayoutCache::new();
+            label.arrange(Rect::new(0.0, 0.0, 200.0, size.h), &Mono, &mut cache);
+
+            let mut recorder = LineRecorder::default();
+            label.render(&mut recorder);
+            assert_eq!(
+                recorder.lines,
+                vec!["hy", "next"],
+                "分隔符 {separator:?} 前的 U+00AD 不得显示为连字符"
+            );
+        }
+    }
+
+    #[test]
     fn live_region_is_off_by_default_and_can_be_enabled() {
         let plain = TextLabel::new("plain", "状态");
         assert_eq!(
@@ -1257,6 +1751,113 @@ mod wrap_tests {
             status.semantics().live,
             LiveRegion::Polite,
             "状态行应能显式标记为 polite live region"
+        );
+    }
+
+    #[test]
+    fn baseline_offset_tracks_vertical_centering_of_first_line() {
+        let mut label = TextLabel::new("baseline", "Ag");
+        let size = measure(&mut label, 200.0);
+        assert_eq!(size.h, 16.0);
+        assert_eq!(
+            label.baseline_offset(&Mono, size.h),
+            Some(16.0),
+            "自然高度下首基线应等于首行排版基线"
+        );
+        assert_eq!(
+            label.baseline_offset(&Mono, 60.0),
+            Some(38.0),
+            "拉高后内部行盒垂直居中，基线应同步下移 22px"
+        );
+    }
+
+    #[test]
+    fn default_color_follows_theme_unless_explicit() {
+        struct ThemeRecorder {
+            theme: y901_ui::Theme,
+            fgs: Vec<Color>,
+        }
+
+        impl TextMetrics for ThemeRecorder {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 10.0, 16.0)
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        impl RenderCtx for ThemeRecorder {
+            fn size(&self) -> Size {
+                Size::new(200.0, 40.0)
+            }
+
+            fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+            fn draw_text(&mut self, _pos: Pos, text: &str, style: &TextStyle) -> f32 {
+                self.fgs.push(style.fg);
+                text.chars().count() as f32 * 10.0
+            }
+
+            fn push_clip(&mut self, _rect: Rect) {}
+
+            fn pop_clip(&mut self) {}
+
+            fn theme(&self) -> &y901_ui::Theme {
+                &self.theme
+            }
+        }
+
+        for theme in [
+            y901_ui::Theme::DARK,
+            y901_ui::Theme::LIGHT,
+            y901_ui::Theme::HIGH_CONTRAST,
+        ] {
+            let mut label = TextLabel::new("theme.label", "abc");
+            let size = measure(&mut label, 100.0);
+            label.arrange(
+                Rect::new(0.0, 0.0, 100.0, size.h),
+                &Mono,
+                &mut LayoutCache::new(),
+            );
+            let mut rec = ThemeRecorder {
+                theme,
+                fgs: Vec::new(),
+            };
+            label.render(&mut rec);
+            let expected = theme.style(Role::TEXT, State::Normal).fg;
+            assert!(!rec.fgs.is_empty());
+            assert!(
+                rec.fgs.iter().all(|fg| *fg == expected),
+                "默认标签前景色必须跟随主题：{:?} vs {expected:?}",
+                rec.fgs
+            );
+        }
+
+        let explicit = Color::rgba(0.9, 0.2, 0.1, 1.0);
+        let mut label = TextLabel::new("explicit.label", "abc").color(explicit);
+        let size = measure(&mut label, 100.0);
+        label.arrange(
+            Rect::new(0.0, 0.0, 100.0, size.h),
+            &Mono,
+            &mut LayoutCache::new(),
+        );
+        let mut rec = ThemeRecorder {
+            theme: y901_ui::Theme::LIGHT,
+            fgs: Vec::new(),
+        };
+        label.render(&mut rec);
+        assert!(!rec.fgs.is_empty());
+        assert!(
+            rec.fgs.iter().all(|fg| *fg == explicit),
+            "显式 .color(...) 必须保持优先"
         );
     }
 }

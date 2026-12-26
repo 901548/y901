@@ -15,7 +15,8 @@
 //! Tab / Escape / 方向键（+ Delete/Home/End/PageUp/PageDown/F1~F24）。
 //!
 //! dead-key / Compose 状态机在同 crate 的私有 `compose` 模块中；本模块
-//! 只负责识别死键前缀并解释 keysym。完整 XKB 多 group 切换仍不在本层。
+//! 只负责识别死键前缀并解释 keysym。多 group 布局由同 crate 的 `xkb` 模块
+//! 处理，本层保留 core keyboard mapping 的列选择与回退。
 
 #[cfg(any(unix, test))]
 use std::collections::HashMap;
@@ -103,7 +104,7 @@ impl Keymap {
     ///
     /// 单 group 布局会把 G1 镜像进 G2 槽位（列 2/3 与 0/1 相同）；
     /// 多个 group 且存在宽于两级的 group 时，G1 的扩展列也位于 4/5。
-    /// 完整 group 切换需要 XKB 协议，不在本层范围内。
+    /// 完整 group 切换由同 crate 的 `xkb` 模块处理，不在本层范围内。
     fn has_xkb_level3_columns(&self) -> bool {
         let per = self.keysyms_per_keycode as usize;
         if per < 4 {
@@ -124,8 +125,8 @@ impl Keymap {
     /// 按完整 X11 `state` 选 keysym：Shift / AltGr 之外还应用 CapsLock。
     ///
     /// CapsLock 只翻转可打印字母键的大小写，不把 `1` 变成 `!`；这与
-    /// XKB 的语义一致。完整 group（布局）切换仍由 XKB 协议负责，不在
-    /// core keyboard mapping 的这一列选择中。
+    /// XKB 的语义一致。完整 group（布局）切换由同 crate 的 `xkb` 模块负责，
+    /// 不在 core keyboard mapping 的这一列选择中。
     #[cfg(any(unix, test))]
     pub(crate) fn keysym_for_state(&self, keycode: u8, state: u16) -> Option<u32> {
         let shift = state & 0x01 != 0;

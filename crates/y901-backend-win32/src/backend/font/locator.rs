@@ -184,8 +184,11 @@ impl DirectWriteFontLocator {
         context: FontContextIdentity,
         selected_families: Option<&[FontFamily]>,
     ) -> Result<FontCatalog, FontLocatorError> {
+        type FaceExpansionMap = HashMap<(FontResourceId, u32), Arc<[(FontWeight, Arc<FaceSlot>)]>>;
+
         let mut builder = FontCatalog::builder(context);
         let mut seen = HashSet::new();
+        let mut expansions: FaceExpansionMap = HashMap::new();
         let family_count = unsafe { collection.family_count() };
 
         for family_index in 0..family_count {
@@ -243,16 +246,57 @@ impl DirectWriteFontLocator {
                     Err(_) => continue,
                 };
 
-                if !seen.insert((ui_family.clone(), weight, style, slot.id().clone())) {
-                    continue;
+                let key = (slot.id().resource(), slot.face_index());
+                let candidates = if let Some(cached) = expansions.get(&key) {
+                    Arc::clone(cached)
+                } else {
+                    // DirectWrite 会把可变字体的命名实例当作独立 IDWriteFont
+                    // 返回，且这些对象共享同一文件与 face index。先按物理 face
+                    // 展开一次；默认槽的字重取自 fvar 默认轴，而不是平台对
+                    // 某个命名实例报告的 weight。
+                    let base_weight = slot.default_variation_weight().unwrap_or(weight);
+                    let mut entries: Vec<(FontWeight, Arc<FaceSlot>)> =
+                        vec![(base_weight, Arc::clone(&slot))];
+                    // 命名实例元数据损坏时只保留已经验证的默认 face；不让单个
+                    // 系统字体的可选实例表错误污染整个目录，也不提交任何载荷实例。
+                    let named_slots = slot.named_instance_slots().unwrap_or_default();
+                    for instance in named_slots {
+                        let instance_weight = match instance.variation_weight() {
+                            Some(weight) => weight,
+                            None if instance
+                                .id()
+                                .variation()
+                                .iter()
+                                .any(|(tag, _)| tag == *b"wght") =>
+                            {
+                                continue;
+                            }
+                            None => base_weight,
+                        };
+                        entries.push((instance_weight, Arc::new(instance)));
+                    }
+                    let candidates: Arc<[(FontWeight, Arc<FaceSlot>)]> = entries.into();
+                    expansions.insert(key, Arc::clone(&candidates));
+                    candidates
+                };
+                for (slot_weight, slot) in candidates.iter() {
+                    let slot_style = slot.variation_style().unwrap_or(style);
+                    if !seen.insert((
+                        ui_family.clone(),
+                        *slot_weight,
+                        slot_style,
+                        slot.id().clone(),
+                    )) {
+                        continue;
+                    }
+                    builder.add_face_with_metadata(
+                        ui_family.clone(),
+                        *slot_weight,
+                        slot_style,
+                        FontSource::System,
+                        Arc::clone(slot),
+                    )?;
                 }
-                builder.add_face_with_metadata(
-                    ui_family.clone(),
-                    weight,
-                    style,
-                    FontSource::System,
-                    slot,
-                )?;
             }
         }
 
@@ -608,6 +652,123 @@ mod tests {
                 FontStyle::Normal
             )
             .is_none());
+    }
+
+    #[test]
+    fn fixture_catalog_expands_variable_named_instances_and_resolves_weight_axes() {
+        let mut locator = locator_from_fixture(&[FixtureFace::Variable]);
+        let context = FontContext::new().expect("context");
+        locator.rebuild(&context).expect("variable catalog");
+        let catalog = context.catalog();
+        let family = FontFamily::new("Noto Sans");
+
+        assert_eq!(
+            catalog.len(),
+            10,
+            "DirectWrite's per-instance font objects must collapse to one default face \
+             plus nine named instances"
+        );
+        assert_eq!(catalog.face_table().len(), 10);
+        assert!(
+            catalog
+                .faces()
+                .filter(|slot| slot.id().variation().is_empty())
+                .count()
+                == 1,
+            "the validated default face must be cataloged exactly once"
+        );
+        let mut named_weights: Vec<u16> = catalog
+            .faces()
+            .filter_map(|slot| slot.variation_weight())
+            .map(FontWeight::get)
+            .collect();
+        named_weights.sort_unstable();
+        assert_eq!(
+            named_weights,
+            vec![100, 200, 300, 400, 500, 600, 700, 800, 900],
+            "all nine fixture named instances must be published exactly once"
+        );
+
+        let policy = FontPolicy::new();
+        let resolver = FontResolver::new(catalog.as_ref(), &policy);
+        let thin_weight = FontWeight::new(100).expect("thin weight");
+        let thin_variation = VariationKey::new([(*b"wdth", 100.0), (*b"wght", 100.0)]);
+        let bold_variation = VariationKey::new([(*b"wdth", 100.0), (*b"wght", 700.0)]);
+        let (thin, thin_source) = resolver
+            .resolve_with_metadata(&family, thin_weight, FontStyle::Normal, FontStretch::NORMAL)
+            .expect("resolved Thin named instance");
+        let (bold, bold_source) = resolver
+            .resolve_with_metadata(
+                &family,
+                FontWeight::BOLD,
+                FontStyle::Normal,
+                FontStretch::NORMAL,
+            )
+            .expect("resolved Bold named instance");
+        let (regular, regular_source) = resolver
+            .resolve_with_metadata(
+                &family,
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                FontStretch::NORMAL,
+            )
+            .expect("resolved default face");
+
+        assert_eq!(thin_source, FontSource::System);
+        assert_eq!(bold_source, FontSource::System);
+        assert_eq!(regular_source, FontSource::System);
+        assert!(
+            regular.face_id().variation().is_empty(),
+            "the default face must carry the fvar default weight, not a DirectWrite \
+             per-instance weight"
+        );
+        assert_eq!(thin.face_id().variation(), &thin_variation);
+        assert_eq!(bold.face_id().variation(), &bold_variation);
+        assert_eq!(thin.data().as_ref(), crate::test_fonts::VARIABLE);
+        assert_eq!(bold.data().as_ref(), crate::test_fonts::VARIABLE);
+        assert_eq!(thin.face_id().face_index(), 0);
+        assert_eq!(bold.face_id().face_index(), 0);
+        assert_eq!(thin.face_id().resource(), bold.face_id().resource());
+        let thin_slot = thin.face_slot().expect("thin face slot");
+        let bold_slot = bold.face_slot().expect("bold face slot");
+        assert!(Arc::ptr_eq(thin_slot.resource(), bold_slot.resource()));
+        assert_ne!(thin.face_id(), bold.face_id());
+
+        let (cell_width, cell_height) = y901_render::cell_metrics_for(16.0);
+        let cell = y901_ui::Size::new(cell_width, cell_height);
+        let mut thin_engine = MyFontEngine::from_font_context(
+            &context,
+            &family,
+            thin_weight,
+            FontStyle::Normal,
+            16.0,
+            cell,
+        )
+        .expect("engine for Thin named instance");
+        let mut bold_engine = MyFontEngine::from_font_context(
+            &context,
+            &family,
+            FontWeight::BOLD,
+            FontStyle::Normal,
+            16.0,
+            cell,
+        )
+        .expect("engine for Bold named instance");
+        assert_eq!(
+            thin_engine.face_slot(0).expect("thin primary").id(),
+            thin.face_id()
+        );
+        assert_eq!(
+            bold_engine.face_slot(0).expect("bold primary").id(),
+            bold.face_id()
+        );
+        let thin_advance = thin_engine.glyph('H').expect("Thin H glyph").advance;
+        let bold_advance = bold_engine.glyph('H').expect("Bold H glyph").advance;
+        assert!(
+            thin_advance < bold_advance,
+            "weight-driven named-instance selection must rasterize distinct HVAR advances \
+             (thin={thin_advance}, bold={bold_advance})"
+        );
     }
 
     #[test]

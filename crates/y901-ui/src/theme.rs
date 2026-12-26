@@ -565,8 +565,8 @@ impl Theme {
         if str_eq(name, "combobox") {
             return Some(2); // text_input 槽（下拉框一直按输入框配色）
         }
-        if str_eq(name, "number_input") {
-            return Some(2); // text_input 槽（数值框与文本框共用配色）
+        if str_eq(name, "number_input") || str_eq(name, "search_input") {
+            return Some(2); // text_input 槽（数值框、搜索框与文本框共用配色）
         }
         if str_eq(name, "progress")
             || str_eq(name, "menu")
@@ -783,21 +783,33 @@ impl Theme {
                 }
                 .with_padding(Edges::symmetric(8.0, 4.0))
                 .with_radius(4.0),
-                Style::new(
-                    Color::rgba(0.90, 0.92, 0.96, 1.0),
-                    Color::rgba(0.13, 0.14, 0.18, 1.0),
-                )
-                .with_padding(Edges::symmetric(8.0, 4.0)),
-                Style::new(
-                    Color::rgba(0.96, 0.98, 1.0, 1.0),
-                    Color::rgba(0.10, 0.11, 0.14, 1.0),
-                )
-                .with_padding(Edges::symmetric(8.0, 4.0)),
-                Style::new(
-                    Color::rgba(0.55, 0.56, 0.60, 1.0),
-                    Color::rgba(0.08, 0.08, 0.10, 1.0),
-                )
-                .with_padding(Edges::symmetric(8.0, 4.0)),
+                Style {
+                    border: Color::rgba(0.40, 0.40, 0.40, 1.0),
+                    ..Style::new(
+                        Color::rgba(0.90, 0.92, 0.96, 1.0),
+                        Color::rgba(0.13, 0.14, 0.18, 1.0),
+                    )
+                }
+                .with_padding(Edges::symmetric(8.0, 4.0))
+                .with_radius(4.0),
+                Style {
+                    border: Color::rgba(0.48, 0.52, 0.62, 1.0),
+                    ..Style::new(
+                        Color::rgba(0.96, 0.98, 1.0, 1.0),
+                        Color::rgba(0.10, 0.11, 0.14, 1.0),
+                    )
+                }
+                .with_padding(Edges::symmetric(8.0, 4.0))
+                .with_radius(4.0),
+                Style {
+                    border: Color::rgba(0.22, 0.22, 0.24, 1.0),
+                    ..Style::new(
+                        Color::rgba(0.55, 0.56, 0.60, 1.0),
+                        Color::rgba(0.08, 0.08, 0.10, 1.0),
+                    )
+                }
+                .with_padding(Edges::symmetric(8.0, 4.0))
+                .with_radius(4.0),
             ],
             // text
             [
@@ -892,6 +904,26 @@ impl Theme {
     };
 }
 
+/// 为整张样式表统一设置文本选区/光标色（`selection` 与 `caret` 不在
+/// `Style::new` 的首参里，浅色主题需要覆盖暗色默认值）。
+const fn with_text_selection(
+    mut table: [[Style; State::COUNT]; Theme::SLOTS],
+    selection: Color,
+    caret: Color,
+) -> [[Style; State::COUNT]; Theme::SLOTS] {
+    let mut slot = 0;
+    while slot < Theme::SLOTS {
+        let mut state = 0;
+        while state < State::COUNT {
+            table[slot][state].selection = selection;
+            table[slot][state].caret = caret;
+            state += 1;
+        }
+        slot += 1;
+    }
+    table
+}
+
 /// 浅色主题：证明"换肤"是真的（组件不持有任何颜色）。
 pub const LIGHT: Theme = Theme {
     slots: [
@@ -904,173 +936,177 @@ pub const LIGHT: Theme = Theme {
         "list_item",
         "window",
     ],
-    table: [
+    table: with_text_selection(
         [
-            Style::new(
-                Color::rgba(0.10, 0.10, 0.12, 1.0),
-                Color::rgba(0.96, 0.96, 0.97, 1.0),
-            ),
-            Style::new(
-                Color::rgba(0.10, 0.10, 0.12, 1.0),
-                Color::rgba(0.94, 0.94, 0.96, 1.0),
-            ),
-            Style::new(
-                Color::rgba(0.10, 0.10, 0.12, 1.0),
-                Color::rgba(0.92, 0.92, 0.94, 1.0),
-            ),
-            Style::new(
-                Color::rgba(0.10, 0.10, 0.12, 1.0),
-                Color::rgba(0.95, 0.95, 0.96, 1.0),
-            ),
-            Style::new(
-                Color::rgba(0.45, 0.45, 0.48, 1.0),
-                Color::rgba(0.96, 0.96, 0.97, 1.0),
-            ),
+            [
+                Style::new(
+                    Color::rgba(0.10, 0.10, 0.12, 1.0),
+                    Color::rgba(0.96, 0.96, 0.97, 1.0),
+                ),
+                Style::new(
+                    Color::rgba(0.10, 0.10, 0.12, 1.0),
+                    Color::rgba(0.94, 0.94, 0.96, 1.0),
+                ),
+                Style::new(
+                    Color::rgba(0.10, 0.10, 0.12, 1.0),
+                    Color::rgba(0.92, 0.92, 0.94, 1.0),
+                ),
+                Style::new(
+                    Color::rgba(0.10, 0.10, 0.12, 1.0),
+                    Color::rgba(0.95, 0.95, 0.96, 1.0),
+                ),
+                Style::new(
+                    Color::rgba(0.45, 0.45, 0.48, 1.0),
+                    Color::rgba(0.96, 0.96, 0.97, 1.0),
+                ),
+            ],
+            [
+                Style::new(
+                    Color::rgba(0.12, 0.12, 0.14, 1.0),
+                    Color::rgba(0.88, 0.89, 0.92, 1.0),
+                )
+                .with_padding(Edges::symmetric(12.0, 6.0))
+                .with_radius(4.0),
+                Style::new(
+                    Color::rgba(0.12, 0.12, 0.14, 1.0),
+                    Color::rgba(0.82, 0.85, 0.92, 1.0),
+                )
+                .with_padding(Edges::symmetric(12.0, 6.0))
+                .with_radius(4.0),
+                Style::new(
+                    Color::rgba(1.0, 1.0, 1.0, 1.0),
+                    Color::rgba(0.30, 0.45, 0.75, 1.0),
+                )
+                .with_padding(Edges::symmetric(12.0, 6.0))
+                .with_radius(4.0),
+                Style::new(
+                    Color::rgba(1.0, 1.0, 1.0, 1.0),
+                    Color::rgba(0.35, 0.50, 0.80, 1.0),
+                )
+                .with_padding(Edges::symmetric(12.0, 6.0))
+                .with_radius(4.0),
+                Style::new(
+                    Color::rgba(0.55, 0.55, 0.58, 1.0),
+                    Color::rgba(0.90, 0.90, 0.92, 1.0),
+                )
+                .with_padding(Edges::symmetric(12.0, 6.0))
+                .with_radius(4.0),
+            ],
+            [
+                Style::new(
+                    Color::rgba(0.10, 0.10, 0.12, 1.0),
+                    Color::rgba(0.99, 0.99, 1.0, 1.0),
+                )
+                .with_padding(Edges::symmetric(8.0, 4.0)),
+                Style::new(
+                    Color::rgba(0.10, 0.10, 0.12, 1.0),
+                    Color::rgba(0.97, 0.97, 0.99, 1.0),
+                )
+                .with_padding(Edges::symmetric(8.0, 4.0)),
+                Style::new(
+                    Color::rgba(0.10, 0.10, 0.12, 1.0),
+                    Color::rgba(0.95, 0.96, 0.99, 1.0),
+                )
+                .with_padding(Edges::symmetric(8.0, 4.0)),
+                Style::new(
+                    Color::rgba(0.05, 0.05, 0.08, 1.0),
+                    Color::rgba(0.99, 0.99, 1.0, 1.0),
+                )
+                .with_padding(Edges::symmetric(8.0, 4.0)),
+                Style::new(
+                    Color::rgba(0.60, 0.60, 0.62, 1.0),
+                    Color::rgba(0.94, 0.94, 0.95, 1.0),
+                )
+                .with_padding(Edges::symmetric(8.0, 4.0)),
+            ],
+            [
+                Style::new(Color::rgba(0.14, 0.14, 0.16, 1.0), Color::TRANSPARENT),
+                Style::new(Color::rgba(0.14, 0.14, 0.16, 1.0), Color::TRANSPARENT),
+                Style::new(Color::rgba(0.14, 0.14, 0.16, 1.0), Color::TRANSPARENT),
+                Style::new(Color::rgba(0.05, 0.05, 0.08, 1.0), Color::TRANSPARENT),
+                Style::new(Color::rgba(0.60, 0.60, 0.62, 1.0), Color::TRANSPARENT),
+            ],
+            [
+                Style::new(
+                    Color::rgba(0.16, 0.16, 0.18, 1.0),
+                    Color::rgba(0.95, 0.95, 0.96, 1.0),
+                ),
+                Style::new(
+                    Color::rgba(0.16, 0.16, 0.18, 1.0),
+                    Color::rgba(0.88, 0.90, 0.95, 1.0),
+                ),
+                Style::new(
+                    Color::rgba(1.0, 1.0, 1.0, 1.0),
+                    Color::rgba(0.72, 0.80, 0.95, 1.0),
+                ),
+                Style::new(
+                    Color::rgba(0.05, 0.05, 0.08, 1.0),
+                    Color::rgba(0.97, 0.97, 0.99, 1.0),
+                ),
+                Style::new(
+                    Color::rgba(0.60, 0.60, 0.62, 1.0),
+                    Color::rgba(0.95, 0.95, 0.96, 1.0),
+                ),
+            ],
+            [
+                Style::new(Color::TRANSPARENT, Color::rgba(0.80, 0.81, 0.85, 1.0)),
+                Style::new(Color::TRANSPARENT, Color::rgba(0.72, 0.74, 0.80, 1.0)),
+                Style::new(Color::TRANSPARENT, Color::rgba(0.60, 0.64, 0.75, 1.0)),
+                Style::new(Color::TRANSPARENT, Color::rgba(0.80, 0.81, 0.85, 1.0)),
+                Style::new(Color::TRANSPARENT, Color::rgba(0.88, 0.88, 0.90, 1.0)),
+            ],
+            // list_item —— A1：暂与 panel 同色（零视觉变化）
+            // list_item —— A2a：逐字复制 list 槽位（列表项的 hover/selected 本就是项语义）
+            [
+                Style::new(
+                    Color::rgba(0.16, 0.16, 0.18, 1.0),
+                    Color::rgba(0.95, 0.95, 0.96, 1.0),
+                ),
+                Style::new(
+                    Color::rgba(0.16, 0.16, 0.18, 1.0),
+                    Color::rgba(0.88, 0.90, 0.95, 1.0),
+                ),
+                Style::new(
+                    Color::rgba(1.0, 1.0, 1.0, 1.0),
+                    Color::rgba(0.72, 0.80, 0.95, 1.0),
+                ),
+                Style::new(
+                    Color::rgba(0.05, 0.05, 0.08, 1.0),
+                    Color::rgba(0.97, 0.97, 0.99, 1.0),
+                ),
+                Style::new(
+                    Color::rgba(0.60, 0.60, 0.62, 1.0),
+                    Color::rgba(0.95, 0.95, 0.96, 1.0),
+                ),
+            ],
+            // window —— A1：暂与 panel 同色（零视觉变化）
+            // window —— A2b：窗口底色（比 panel 亮一档）
+            [
+                Style::new(
+                    Color::rgba(0.10, 0.10, 0.12, 1.0),
+                    Color::rgba(0.99, 0.99, 0.995, 1.0),
+                ),
+                Style::new(
+                    Color::rgba(0.10, 0.10, 0.12, 1.0),
+                    Color::rgba(0.99, 0.99, 0.995, 1.0),
+                ),
+                Style::new(
+                    Color::rgba(0.10, 0.10, 0.12, 1.0),
+                    Color::rgba(0.99, 0.99, 0.995, 1.0),
+                ),
+                Style::new(
+                    Color::rgba(0.10, 0.10, 0.12, 1.0),
+                    Color::rgba(0.99, 0.99, 0.995, 1.0),
+                ),
+                Style::new(
+                    Color::rgba(0.10, 0.10, 0.12, 1.0),
+                    Color::rgba(0.99, 0.99, 0.995, 1.0),
+                ),
+            ],
         ],
-        [
-            Style::new(
-                Color::rgba(0.12, 0.12, 0.14, 1.0),
-                Color::rgba(0.88, 0.89, 0.92, 1.0),
-            )
-            .with_padding(Edges::symmetric(12.0, 6.0))
-            .with_radius(4.0),
-            Style::new(
-                Color::rgba(0.12, 0.12, 0.14, 1.0),
-                Color::rgba(0.82, 0.85, 0.92, 1.0),
-            )
-            .with_padding(Edges::symmetric(12.0, 6.0))
-            .with_radius(4.0),
-            Style::new(
-                Color::rgba(1.0, 1.0, 1.0, 1.0),
-                Color::rgba(0.30, 0.45, 0.75, 1.0),
-            )
-            .with_padding(Edges::symmetric(12.0, 6.0))
-            .with_radius(4.0),
-            Style::new(
-                Color::rgba(1.0, 1.0, 1.0, 1.0),
-                Color::rgba(0.35, 0.50, 0.80, 1.0),
-            )
-            .with_padding(Edges::symmetric(12.0, 6.0))
-            .with_radius(4.0),
-            Style::new(
-                Color::rgba(0.55, 0.55, 0.58, 1.0),
-                Color::rgba(0.90, 0.90, 0.92, 1.0),
-            )
-            .with_padding(Edges::symmetric(12.0, 6.0))
-            .with_radius(4.0),
-        ],
-        [
-            Style::new(
-                Color::rgba(0.10, 0.10, 0.12, 1.0),
-                Color::rgba(0.99, 0.99, 1.0, 1.0),
-            )
-            .with_padding(Edges::symmetric(8.0, 4.0)),
-            Style::new(
-                Color::rgba(0.10, 0.10, 0.12, 1.0),
-                Color::rgba(0.97, 0.97, 0.99, 1.0),
-            )
-            .with_padding(Edges::symmetric(8.0, 4.0)),
-            Style::new(
-                Color::rgba(0.10, 0.10, 0.12, 1.0),
-                Color::rgba(0.95, 0.96, 0.99, 1.0),
-            )
-            .with_padding(Edges::symmetric(8.0, 4.0)),
-            Style::new(
-                Color::rgba(0.05, 0.05, 0.08, 1.0),
-                Color::rgba(0.99, 0.99, 1.0, 1.0),
-            )
-            .with_padding(Edges::symmetric(8.0, 4.0)),
-            Style::new(
-                Color::rgba(0.60, 0.60, 0.62, 1.0),
-                Color::rgba(0.94, 0.94, 0.95, 1.0),
-            )
-            .with_padding(Edges::symmetric(8.0, 4.0)),
-        ],
-        [
-            Style::new(Color::rgba(0.14, 0.14, 0.16, 1.0), Color::TRANSPARENT),
-            Style::new(Color::rgba(0.14, 0.14, 0.16, 1.0), Color::TRANSPARENT),
-            Style::new(Color::rgba(0.14, 0.14, 0.16, 1.0), Color::TRANSPARENT),
-            Style::new(Color::rgba(0.05, 0.05, 0.08, 1.0), Color::TRANSPARENT),
-            Style::new(Color::rgba(0.60, 0.60, 0.62, 1.0), Color::TRANSPARENT),
-        ],
-        [
-            Style::new(
-                Color::rgba(0.16, 0.16, 0.18, 1.0),
-                Color::rgba(0.95, 0.95, 0.96, 1.0),
-            ),
-            Style::new(
-                Color::rgba(0.16, 0.16, 0.18, 1.0),
-                Color::rgba(0.88, 0.90, 0.95, 1.0),
-            ),
-            Style::new(
-                Color::rgba(1.0, 1.0, 1.0, 1.0),
-                Color::rgba(0.72, 0.80, 0.95, 1.0),
-            ),
-            Style::new(
-                Color::rgba(0.05, 0.05, 0.08, 1.0),
-                Color::rgba(0.97, 0.97, 0.99, 1.0),
-            ),
-            Style::new(
-                Color::rgba(0.60, 0.60, 0.62, 1.0),
-                Color::rgba(0.95, 0.95, 0.96, 1.0),
-            ),
-        ],
-        [
-            Style::new(Color::TRANSPARENT, Color::rgba(0.80, 0.81, 0.85, 1.0)),
-            Style::new(Color::TRANSPARENT, Color::rgba(0.72, 0.74, 0.80, 1.0)),
-            Style::new(Color::TRANSPARENT, Color::rgba(0.60, 0.64, 0.75, 1.0)),
-            Style::new(Color::TRANSPARENT, Color::rgba(0.80, 0.81, 0.85, 1.0)),
-            Style::new(Color::TRANSPARENT, Color::rgba(0.88, 0.88, 0.90, 1.0)),
-        ],
-        // list_item —— A1：暂与 panel 同色（零视觉变化）
-        // list_item —— A2a：逐字复制 list 槽位（列表项的 hover/selected 本就是项语义）
-        [
-            Style::new(
-                Color::rgba(0.16, 0.16, 0.18, 1.0),
-                Color::rgba(0.95, 0.95, 0.96, 1.0),
-            ),
-            Style::new(
-                Color::rgba(0.16, 0.16, 0.18, 1.0),
-                Color::rgba(0.88, 0.90, 0.95, 1.0),
-            ),
-            Style::new(
-                Color::rgba(1.0, 1.0, 1.0, 1.0),
-                Color::rgba(0.72, 0.80, 0.95, 1.0),
-            ),
-            Style::new(
-                Color::rgba(0.05, 0.05, 0.08, 1.0),
-                Color::rgba(0.97, 0.97, 0.99, 1.0),
-            ),
-            Style::new(
-                Color::rgba(0.60, 0.60, 0.62, 1.0),
-                Color::rgba(0.95, 0.95, 0.96, 1.0),
-            ),
-        ],
-        // window —— A1：暂与 panel 同色（零视觉变化）
-        // window —— A2b：窗口底色（比 panel 亮一档）
-        [
-            Style::new(
-                Color::rgba(0.10, 0.10, 0.12, 1.0),
-                Color::rgba(0.99, 0.99, 0.995, 1.0),
-            ),
-            Style::new(
-                Color::rgba(0.10, 0.10, 0.12, 1.0),
-                Color::rgba(0.99, 0.99, 0.995, 1.0),
-            ),
-            Style::new(
-                Color::rgba(0.10, 0.10, 0.12, 1.0),
-                Color::rgba(0.99, 0.99, 0.995, 1.0),
-            ),
-            Style::new(
-                Color::rgba(0.10, 0.10, 0.12, 1.0),
-                Color::rgba(0.99, 0.99, 0.995, 1.0),
-            ),
-            Style::new(
-                Color::rgba(0.10, 0.10, 0.12, 1.0),
-                Color::rgba(0.99, 0.99, 0.995, 1.0),
-            ),
-        ],
-    ],
+        Color::rgba(0.20, 0.45, 0.85, 0.32),
+        Color::rgba(0.06, 0.15, 0.42, 1.0),
+    ),
     tokens: ThemeTokens::DEFAULT,
     variant: ThemeVariant::Light,
 };
@@ -1244,6 +1280,18 @@ mod tests {
     }
 
     #[test]
+    fn search_input_uses_text_input_slot_but_keeps_its_own_role() {
+        assert_eq!(Theme::slot(Role::SEARCH_INPUT), 2);
+        assert_eq!(Theme::DARK.slot_index(Role::SEARCH_INPUT), 2);
+        assert_eq!(
+            Theme::DARK.style(Role::SEARCH_INPUT, State::Normal),
+            Theme::DARK.style(Role::TEXT_INPUT, State::Normal)
+        );
+        assert_ne!(Role::SEARCH_INPUT, Role::TEXT_INPUT);
+        assert!(Role::SEARCH_INPUT.is_text_editing());
+    }
+
+    #[test]
     fn const_and_instance_slot_mapping_agree_for_all_semantic_aliases() {
         let roles = [
             Role::SWITCH,
@@ -1262,6 +1310,7 @@ mod tests {
             Role::COLUMN_HEADER,
             Role::COMBOBOX,
             Role::NUMBER_INPUT,
+            Role::SEARCH_INPUT,
             Role::PROGRESS,
             Role::MENU,
             Role::SPLITTER,
@@ -1437,6 +1486,51 @@ mod tests {
                 .partial_cmp(&Theme::DARK.tokens().focus_ring.width),
             Some(std::cmp::Ordering::Greater),
             "高对比主题必须使用更宽的焦点环"
+        );
+    }
+
+    #[test]
+    fn text_selection_and_caret_are_theme_specific_and_readable() {
+        let dark = Theme::DARK.style(Role::TEXT_INPUT, State::Normal);
+        let light = LIGHT.style(Role::TEXT_INPUT, State::Normal);
+        let high = HIGH_CONTRAST.style(Role::TEXT_INPUT, State::Focused);
+
+        assert_ne!(
+            dark.selection, light.selection,
+            "浅色主题必须覆盖暗色默认选区色"
+        );
+        assert_ne!(
+            dark.caret, light.caret,
+            "浅色主题不能沿用近白色光标（在浅底上不可见）"
+        );
+        assert!(
+            contrast_ratio(light.caret, light.bg) >= 4.5,
+            "浅色光标对输入框背景对比度不足：{} vs {}",
+            light.caret.r,
+            light.bg.r
+        );
+        assert!(
+            contrast_ratio(dark.caret, dark.bg) >= 4.5,
+            "暗色光标对输入框背景对比度不足"
+        );
+        assert!(
+            contrast_ratio(high.caret, high.bg) >= 4.5,
+            "高对比光标对输入框背景对比度不足"
+        );
+
+        let custom = Style {
+            selection: Color::rgba(0.1, 0.2, 0.3, 0.5),
+            caret: Color::rgba(0.4, 0.5, 0.6, 1.0),
+            ..light
+        };
+        let themed = Theme::LIGHT.with_role_style(Role::TEXT_INPUT, State::Normal, custom);
+        assert_eq!(
+            themed.style(Role::TEXT_INPUT, State::Normal).selection,
+            custom.selection
+        );
+        assert_eq!(
+            themed.style(Role::TEXT_INPUT, State::Normal).caret,
+            custom.caret
         );
     }
 }

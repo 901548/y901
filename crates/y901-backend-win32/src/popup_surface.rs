@@ -26,9 +26,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_ERASEBKGND, WM_GETOBJECT, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_NCDESTROY, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_NCDESTROY, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER,
+    WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_POWERBROADCAST, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use y901_runtime::{FontConfig, RawEvent};
@@ -672,6 +673,7 @@ unsafe extern "system" fn popup_wndproc(
                     if !deactivation_target_is_internal(owner, next_active) {
                         crate::window::set_window_active(owner, false);
                         crate::window::request_native_popup_dismiss(owner);
+                        crate::window::cancel_pointer_input_all(owner);
                         crate::window::request_pointer_capture_lost(owner);
                     } else {
                         crate::window::set_window_active(owner, true);
@@ -689,6 +691,7 @@ unsafe extern "system" fn popup_wndproc(
                 if let Some(owner) = owner_for_window(hwnd) {
                     crate::window::set_window_active(owner, false);
                     crate::window::request_native_popup_dismiss(owner);
+                    crate::window::cancel_pointer_input_all(owner);
                     crate::window::request_pointer_capture_lost(owner);
                 }
             }
@@ -808,6 +811,21 @@ unsafe extern "system" fn popup_wndproc(
             }
             0
         }
+        WM_POINTERDOWN
+        | WM_POINTERUPDATE
+        | WM_POINTERUP
+        | WM_POINTERCAPTURECHANGED
+        | WM_POINTERENTER
+        | WM_POINTERLEAVE => {
+            let Some(owner) = owner_for_window(hwnd) else {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            };
+            if crate::window::dispatch_pointer_input_message(owner, hwnd, msg, wparam) {
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
         WM_CAPTURECHANGED => {
             if let Some(owner) = owner_for_window(hwnd) {
                 crate::window::handle_pointer_capture_changed(hwnd, owner, lparam as HWND);
@@ -818,17 +836,12 @@ unsafe extern "system" fn popup_wndproc(
             let Some(owner) = owner_for_window(hwnd) else {
                 return 0;
             };
-            let Some(pt) = cursor_in_owner(owner) else {
+            let Some(pt) = crate::window::wheel_client_pos(owner, lparam) else {
                 return 0;
             };
             crate::window::push(
                 owner,
-                crate::window::wheel_event(
-                    pt.x as f32,
-                    pt.y as f32,
-                    wparam as u64,
-                    crate::window::modifiers(),
-                ),
+                crate::window::wheel_event(pt.x, pt.y, wparam as u64, crate::window::modifiers()),
             );
             0
         }
@@ -873,6 +886,7 @@ unsafe extern "system" fn popup_wndproc(
             let token = window_token(hwnd);
             if let Some(owner) = owner_for_window(hwnd) {
                 clear_popup_ime_source(hwnd, owner);
+                crate::window::cancel_pointer_input_for_source(owner, hwnd);
             }
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);

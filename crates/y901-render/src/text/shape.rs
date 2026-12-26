@@ -1,7 +1,8 @@
 //! 用 `rustybuzz` 做实际 shaping（仅在 `shaping` feature 下编译）。
 
 use super::{GlyphKey, ShapedGlyph, ShapedRun};
-use rustybuzz::{Face, UnicodeBuffer};
+use crate::backend_font::VariationKey;
+use rustybuzz::{Face, UnicodeBuffer, Variation};
 use unicode_script::Script;
 
 /// shaping 时必须由 Bidi/脚本切分提供的上下文。
@@ -54,7 +55,18 @@ pub fn shape_run(
     size_px: f32,
     fallback_slot: u16,
 ) -> Result<ShapedRun, ShaperError> {
-    shape_impl(font_data, 0, text, size_px, fallback_slot, None)
+    shape_impl(
+        font_data,
+        0,
+        text,
+        size_px,
+        fallback_slot,
+        ShapeImplOptions {
+            context: None,
+            variation: None,
+            language: None,
+        },
+    )
 }
 
 /// 使用显式 collection face index 做 shaping。
@@ -68,7 +80,18 @@ pub fn shape_run_in_face(
     size_px: f32,
     fallback_slot: u16,
 ) -> Result<ShapedRun, ShaperError> {
-    shape_impl(font_data, face_index, text, size_px, fallback_slot, None)
+    shape_impl(
+        font_data,
+        face_index,
+        text,
+        size_px,
+        fallback_slot,
+        ShapeImplOptions {
+            context: None,
+            variation: None,
+            language: None,
+        },
+    )
 }
 
 /// 使用**显式 Bidi/脚本上下文**做 shaping。
@@ -82,7 +105,18 @@ pub fn shape_run_with_context(
     fallback_slot: u16,
     context: ShapeContext,
 ) -> Result<ShapedRun, ShaperError> {
-    shape_impl(font_data, 0, text, size_px, fallback_slot, Some(context))
+    shape_impl(
+        font_data,
+        0,
+        text,
+        size_px,
+        fallback_slot,
+        ShapeImplOptions {
+            context: Some(context),
+            variation: None,
+            language: None,
+        },
+    )
 }
 
 /// 使用显式 collection face index 与 Bidi/脚本上下文的 shaping 入口。
@@ -100,8 +134,45 @@ pub fn shape_run_in_face_with_context(
         text,
         size_px,
         fallback_slot,
-        Some(context),
+        ShapeImplOptions {
+            context: Some(context),
+            variation: None,
+            language: None,
+        },
     )
+}
+
+/// 生产 shaping 入口：把 [`super::ShapingFace`] 携带的
+/// `ResolvedFaceId.variation` 应用到 rustybuzz face。
+///
+/// 该函数只供 `y901-render` 内部的 shaped layout 调用；公开的 `shape_run*`
+/// 入口继续保持默认实例（空 variation）行为。
+pub(crate) fn shape_run_with_shaping_face_context(
+    face: &super::ShapingFace<'_>,
+    text: &str,
+    size_px: f32,
+    fallback_slot: u16,
+    context: ShapeContext,
+) -> Result<ShapedRun, ShaperError> {
+    let variation = face.resolved_face().map(|id| id.variation());
+    shape_impl(
+        face.data(),
+        face.face_index(),
+        text,
+        size_px,
+        fallback_slot,
+        ShapeImplOptions {
+            context: Some(context),
+            variation,
+            language: face.language(),
+        },
+    )
+}
+
+struct ShapeImplOptions<'a> {
+    context: Option<ShapeContext>,
+    variation: Option<&'a VariationKey>,
+    language: Option<&'a str>,
 }
 
 fn shape_impl(
@@ -110,15 +181,31 @@ fn shape_impl(
     text: &str,
     size_px: f32,
     fallback_slot: u16,
-    context: Option<ShapeContext>,
+    options: ShapeImplOptions<'_>,
 ) -> Result<ShapedRun, ShaperError> {
-    let face = Face::from_slice(font_data, face_index).ok_or_else(|| {
+    let mut face = Face::from_slice(font_data, face_index).ok_or_else(|| {
         ShaperError::BadFont(format!(
             "Face::from_slice 返回 None（字体字节 {} 字节，collection face index {}）",
             font_data.len(),
             face_index
         ))
     })?;
+    // 变体实例必须与 rasterization 使用同一份轴值。`FaceSlot` 已按 fvar 验证
+    // 过这些轴；这里再验证一次以 fail closed，避免未来出现绕过 slot 的调用。
+    if let Some(variation) = options.variation {
+        if !variation.is_empty() {
+            crate::backend_font::validate_variation(&face, variation)
+                .map_err(|error| ShaperError::BadFont(error.to_string()))?;
+            let variations: Vec<Variation> = variation
+                .iter()
+                .map(|(bytes, value)| Variation {
+                    tag: rustybuzz::ttf_parser::Tag::from_bytes(&bytes),
+                    value,
+                })
+                .collect();
+            face.set_variations(&variations);
+        }
+    }
     let upem = face.units_per_em() as f32;
     let scale = if upem > 0.0 { size_px / upem } else { 1.0 };
 
@@ -129,7 +216,14 @@ fn shape_impl(
     // 一定是 grapheme 起点。
     buffer.set_cluster_level(rustybuzz::BufferClusterLevel::MonotoneGraphemes);
     buffer.push_str(text);
-    if let Some(context) = context {
+    if let Some(language) = options.language {
+        if let Ok(language) = language.parse::<rustybuzz::Language>() {
+            buffer.set_language(language);
+        } else {
+            debug_assert!(false, "validated FontLanguage must parse for rustybuzz");
+        }
+    }
+    if let Some(context) = options.context {
         buffer.set_direction(if context.rtl {
             rustybuzz::Direction::RightToLeft
         } else {
@@ -382,5 +476,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn language_system_changes_the_shaped_glyph_id_not_only_cache_identity() {
+        use unicode_script::Script;
+
+        let font = crate::test_fonts::locale();
+        let context = ShapeContext {
+            rtl: false,
+            script: Script::Latin,
+        };
+        let neutral = shape_impl(
+            &font,
+            0,
+            "a",
+            16.0,
+            0,
+            ShapeImplOptions {
+                context: Some(context),
+                variation: None,
+                language: None,
+            },
+        )
+        .expect("neutral locale shaping");
+        let turkish = shape_impl(
+            &font,
+            0,
+            "a",
+            16.0,
+            0,
+            ShapeImplOptions {
+                context: Some(context),
+                variation: None,
+                language: Some("tr"),
+            },
+        )
+        .expect("Turkish locale shaping");
+
+        assert_eq!(neutral.glyphs.len(), 1);
+        assert_eq!(turkish.glyphs.len(), 1);
+        assert_eq!(neutral.glyphs[0].cluster, 0);
+        assert_eq!(turkish.glyphs[0].cluster, 0);
+        assert_eq!(
+            neutral.glyphs[0].key.glyph, 1,
+            "neutral shaping must keep the cmap glyph for 'a'"
+        );
+        assert_eq!(
+            turkish.glyphs[0].key.glyph, 2,
+            "TRK locl must replace 'a' with 'b' by exact glyph id"
+        );
+        assert_ne!(
+            neutral.glyphs[0].key.glyph, turkish.glyphs[0].key.glyph,
+            "language must affect real shaping output"
+        );
     }
 }

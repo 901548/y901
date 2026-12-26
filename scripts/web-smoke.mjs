@@ -9,12 +9,16 @@
 // Prerequisites:
 //   pwsh scripts/web-build.ps1 -Profile dev -DevTools
 //   pwsh scripts/web-build.ps1 -Profile dev -DevTools -WebGl
-//   Node.js 22+ for the `--page a11y-form` CDP/AXTree check.
+//   pwsh scripts/web-build.ps1 -Profile dev -A11y
+//   pwsh scripts/web-build.ps1 -Profile dev -DevTools -A11y
+//   Node.js 22+ for `--page a11y-form` and `--interaction` CDP checks.
 //
 // Usage:
 //   node scripts/web-smoke.mjs
 //   node scripts/web-smoke.mjs --pkg-dir www/pkg-webgl --expect-backend webgl2
+//   node scripts/web-smoke.mjs --interaction
 //   node scripts/web-smoke.mjs --page a11y-form
+//   node scripts/web-smoke.mjs --page a11y-form --interaction
 //   node scripts/web-smoke.mjs --chrome "C:\Program Files\Google\Chrome\Application\chrome.exe"
 //   node scripts/web-smoke.mjs --font crates/y901-render/testdata/fonts/DejaVuSans.ttf
 
@@ -39,6 +43,9 @@ Options:
   --pkg-dir <path>         Built wasm-bindgen bundle to serve (default: www/pkg)
   --a11y-pkg-dir <path>    a11y-form bundle served as /pkg-a11y (default: www/pkg-a11y)
   --expect-backend <name>  Expected renderer backend: 2d or webgl2 (default: 2d)
+  --interaction            Drive real browser pointer, keyboard, IME, clipboard,
+                           DPR, focus and lifecycle checks through CDP
+                           (requires a -DevTools build)
   --out-dir <path>         Screenshot/profile output directory (default: target/web-smoke)
   --dump-dom <path>        Write the serialized DOM to this file (debugging aid)
   --dump-ax <path>         Write the Chrome accessibility tree to this file (a11y-form only)
@@ -62,6 +69,7 @@ function parseArgs(argv) {
     pkgDir: path.join(wwwDir, 'pkg'),
     a11yPkgDir: path.join(wwwDir, 'pkg-a11y'),
     expectBackend: '2d',
+    interaction: false,
     outDir: path.join(root, 'target', 'web-smoke'),
     dumpDom: '',
     dumpAx: '',
@@ -98,6 +106,8 @@ function parseArgs(argv) {
       if (options.expectBackend !== '2d' && options.expectBackend !== 'webgl2') {
         fail('--expect-backend must be `2d` or `webgl2`');
       }
+    } else if (arg === '--interaction') {
+      options.interaction = true;
     } else if (arg === '--out-dir') {
       options.outDir = value();
     } else if (arg === '--dump-dom') {
@@ -407,6 +417,11 @@ function runChromeCdp(chrome, url, options, screenshotPath) {
       let socket = null;
       let sequence = 0;
       const pending = new Map();
+      const diagnostics = {
+        exceptions: [],
+        consoleErrors: [],
+        consoleWarnings: [],
+      };
       const send = (method, params = {}) => {
         const id = ++sequence;
         socket.send(JSON.stringify({ id, method, params }));
@@ -420,6 +435,21 @@ function runChromeCdp(chrome, url, options, screenshotPath) {
           timer.unref?.();
           pending.set(id, { resolve, reject, timer });
         });
+      };
+      const evaluate = async (expression) => {
+        const result = await send('Runtime.evaluate', {
+          expression,
+          awaitPromise: true,
+          returnByValue: true,
+        });
+        if (result.exceptionDetails) {
+          const description =
+            result.exceptionDetails.exception?.description ||
+            result.exceptionDetails.text ||
+            JSON.stringify(result.exceptionDetails);
+          throw new Error(`Runtime.evaluate failed: ${description}`);
+        }
+        return result.result?.value;
       };
       try {
         const debugPort = await waitForDevToolsPort(profileDir, Math.min(20_000, options.timeoutMs));
@@ -437,7 +467,31 @@ function runChromeCdp(chrome, url, options, screenshotPath) {
         });
         socket.addEventListener('message', (event) => {
           const message = JSON.parse(event.data);
-          if (!message.id) return;
+          if (!message.id) {
+            if (message.method === 'Runtime.exceptionThrown') {
+              const details = message.params?.exceptionDetails;
+              diagnostics.exceptions.push(
+                details?.exception?.description || details?.text || 'unknown exception',
+              );
+            } else if (message.method === 'Runtime.consoleAPICalled') {
+              const text = (message.params?.args || [])
+                .map((arg) =>
+                  arg.value !== undefined
+                    ? String(arg.value)
+                    : arg.description || arg.type || '',
+                )
+                .join(' ');
+              if (message.params?.type === 'error') {
+                diagnostics.consoleErrors.push(text);
+              } else if (
+                message.params?.type === 'warning' &&
+                text.includes('[y901]')
+              ) {
+                diagnostics.consoleWarnings.push(text);
+              }
+            }
+            return;
+          }
           const handler = pending.get(message.id);
           if (!handler) return;
           pending.delete(message.id);
@@ -458,33 +512,61 @@ function runChromeCdp(chrome, url, options, screenshotPath) {
 
         let title = '';
         let mirrorNodes = 0;
+        let ready = false;
         const deadline = Date.now() + options.timeoutMs;
         while (Date.now() < deadline) {
-          const state = await send('Runtime.evaluate', {
-            expression:
-              "({title: document.title, " +
-              "mirrorNodes: document.querySelectorAll('#y901-a11y [data-y901-id]').length})",
-            returnByValue: true,
-          });
-          title = state.result?.value?.title || '';
-          mirrorNodes = state.result?.value?.mirrorNodes || 0;
-          if (title === 'Y901 a11y form ready' && mirrorNodes >= 10) break;
-          if (title.startsWith('Y901 a11y form FAIL')) {
+          const state =
+            options.page === 'a11y-form'
+              ? await evaluate(
+                  "({title: document.title, " +
+                    "mirrorNodes: document.querySelectorAll('#y901-a11y [data-y901-id]').length})",
+                )
+              : await evaluate(
+                  '({title: document.title, ready: Boolean(window.y901Dev && window.y901Dev.ready)})',
+                );
+          title = state?.title || '';
+          mirrorNodes = state?.mirrorNodes || 0;
+          if (options.page === 'a11y-form') {
+            ready = title === 'Y901 a11y form ready' && mirrorNodes >= 10;
+          } else {
+            ready = title === 'Y901 debug ready' && state?.ready === true;
+          }
+          if (ready) break;
+          if (title.includes(' FAIL ')) {
             throw new Error(`page reported failure: ${title}`);
           }
           await sleep(100);
         }
-        if (title !== 'Y901 a11y form ready' || mirrorNodes < 10) {
+        if (!ready) {
+          const buildHint =
+            options.page === 'a11y-form'
+              ? 'build www/pkg-a11y with `-Profile dev -DevTools -A11y` for --interaction'
+              : 'did you build www/pkg with `-Profile dev -DevTools`?';
           throw new Error(
-            `page did not become ready (title=${JSON.stringify(title)}, mirrorNodes=${mirrorNodes})`,
+            `page did not become ready (title=${JSON.stringify(title)}, ` +
+              `mirrorNodes=${mirrorNodes}); ${buildHint}`,
           );
         }
 
-        const dom = await send('Runtime.evaluate', {
-          expression: 'document.documentElement.outerHTML',
-          returnByValue: true,
-        });
+        const dom = await evaluate('document.documentElement.outerHTML');
         const axTree = await send('Accessibility.getFullAXTree');
+        let interaction = null;
+        if (options.interaction) {
+          const driver = createInteractionDriver(send, evaluate, options);
+          try {
+            if (options.page === 'a11y-form') {
+              await runA11yInteraction(driver);
+            } else {
+              await runDebugInteraction(driver);
+            }
+          } catch (error) {
+            driver.failures.push(`interaction aborted: ${error?.message || error}`);
+          }
+          interaction = {
+            failures: driver.failures,
+            summary: driver.summary,
+          };
+        }
         const screenshot = await send('Page.captureScreenshot', {
           format: 'png',
           fromSurface: true,
@@ -505,8 +587,10 @@ function runChromeCdp(chrome, url, options, screenshotPath) {
           error: null,
           stderr,
           timedOut: false,
-          stdout: dom.result?.value || '',
+          stdout: dom || '',
           axTree,
+          diagnostics,
+          interaction,
         };
       } catch (error) {
         child.kill();
@@ -517,6 +601,8 @@ function runChromeCdp(chrome, url, options, screenshotPath) {
           timedOut: false,
           stdout: '',
           axTree: null,
+          diagnostics,
+          interaction: null,
           cdpError: String(error?.stack || error),
         };
       } finally {
@@ -589,6 +675,673 @@ function findAxNode(tree, role, name) {
   return axNodes(tree, role).find((node) => node.name?.value === name) || null;
 }
 
+function flattenUiTree(node, out = []) {
+  if (!node || typeof node !== 'object') return out;
+  out.push(node);
+  for (const child of node.children || []) flattenUiTree(child, out);
+  return out;
+}
+
+function findUiNode(tree, id) {
+  return flattenUiTree(tree).find((node) => node.id === id) || null;
+}
+
+function focusedUiIdentifier(tree) {
+  return flattenUiTree(tree).find((node) => node.focused)?.id || '';
+}
+
+function createInteractionDriver(send, evaluate, options) {
+  const failures = [];
+  const summary = {};
+
+  const check = (condition, message) => {
+    if (!condition) failures.push(message);
+    return Boolean(condition);
+  };
+
+  const flush = async () => {
+    await evaluate(
+      'new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))',
+    );
+    await sleep(25);
+  };
+
+  const waitFor = async (label, probe, timeoutMs = Math.min(options.timeoutMs, 20_000)) => {
+    const deadline = Date.now() + timeoutMs;
+    let lastError = null;
+    while (Date.now() < deadline) {
+      try {
+        const value = await probe();
+        if (value) return value;
+      } catch (error) {
+        lastError = error;
+      }
+      await sleep(100);
+    }
+    throw new Error(
+      `timed out waiting for ${label}` +
+        (lastError ? `: ${lastError.message || lastError}` : ''),
+    );
+  };
+
+  const dispatchMouse = (type, x, y, extra = {}) =>
+    send('Input.dispatchMouseEvent', {
+      type,
+      x,
+      y,
+      button: 'none',
+      buttons: 0,
+      ...extra,
+    });
+
+  const dispatchKey = (type, key, code, vk, modifiers = 0, text) => {
+    const params = {
+      type,
+      key,
+      code,
+      windowsVirtualKeyCode: vk,
+      nativeVirtualKeyCode: vk,
+      modifiers,
+    };
+    if (text !== undefined) {
+      params.text = text;
+      params.unmodifiedText = text;
+    }
+    return send('Input.dispatchKeyEvent', params);
+  };
+
+  const pressKey = async (key, code, vk, modifiers = 0) => {
+    await dispatchKey('keyDown', key, code, vk, modifiers);
+    await dispatchKey('keyUp', key, code, vk, modifiers);
+    await flush();
+  };
+
+  const pointForNode = async (treeExpression, canvasId, nodeId) => {
+    const tree = await evaluate(treeExpression);
+    const node = findUiNode(tree, nodeId);
+    if (!node || !node.rect) {
+      throw new Error(`UI node ${nodeId} was not found in the semantic tree`);
+    }
+    const geometry = await evaluate(`(() => {
+      const canvas = document.getElementById(${JSON.stringify(canvasId)});
+      if (!canvas) return null;
+      const rect = canvas.getBoundingClientRect();
+      return {
+        left: rect.left + canvas.clientLeft,
+        top: rect.top + canvas.clientTop,
+        dpr: window.devicePixelRatio,
+      };
+    })()`);
+    if (!geometry) throw new Error(`canvas #${canvasId} was not found`);
+    const dpr = Number(geometry.dpr) > 0 ? Number(geometry.dpr) : 1;
+    const x = geometry.left + (node.rect.x + node.rect.w / 2) / dpr;
+    const y = geometry.top + (node.rect.y + node.rect.h / 2) / dpr;
+    return { x, y, dpr, node, geometry };
+  };
+
+  const clickNode = async (treeExpression, canvasId, nodeId) => {
+    const point = await pointForNode(treeExpression, canvasId, nodeId);
+    await dispatchMouse('mouseMoved', point.x, point.y);
+    await dispatchMouse('mousePressed', point.x, point.y, {
+      button: 'left',
+      buttons: 1,
+      clickCount: 1,
+    });
+    await dispatchMouse('mouseReleased', point.x, point.y, {
+      button: 'left',
+      buttons: 0,
+      clickCount: 1,
+    });
+    await flush();
+    return point;
+  };
+
+  return {
+    send,
+    evaluate,
+    options,
+    failures,
+    summary,
+    check,
+    flush,
+    waitFor,
+    dispatchMouse,
+    dispatchKey,
+    pressKey,
+    pointForNode,
+    clickNode,
+  };
+}
+
+function readActiveElementExpression() {
+  return `(() => {
+    const active = document.activeElement;
+    return {
+      id: active?.id || '',
+      tag: active?.tagName || '',
+      type: active?.type || '',
+    };
+  })()`;
+}
+
+async function runDebugInteraction(driver) {
+  const {
+    evaluate,
+    check,
+    flush,
+    waitFor,
+    send,
+    pressKey,
+    dispatchMouse,
+    pointForNode,
+    clickNode,
+    summary,
+  } = driver;
+  const treeExpression = 'window.y901Dev.tree()';
+  const stateExpression = `(() => {
+    const canvas = document.getElementById('dev-canvas');
+    const rect = canvas.getBoundingClientRect();
+    return {
+      title: document.title,
+      dpr: window.devicePixelRatio,
+      innerWidth: window.innerWidth,
+      innerHeight: window.innerHeight,
+      canvas: {
+        clientWidth: canvas.clientWidth,
+        clientHeight: canvas.clientHeight,
+        width: canvas.width,
+        height: canvas.height,
+        rectWidth: rect.width,
+        rectHeight: rect.height,
+      },
+      snapshot: window.y901Dev.snapshot(),
+    };
+  })()`;
+
+  const initial = await evaluate(stateExpression);
+  const initialCanvas = initial.canvas;
+  const initialSnap = initial.snapshot;
+  const initialFrame = initialSnap.debug?.lastFrame || {};
+  const initialInput = initialSnap.debug?.input || {};
+  const expectedWidth = Math.round(initialCanvas.clientWidth * initial.dpr);
+  const expectedHeight = Math.round(initialCanvas.clientHeight * initial.dpr);
+  const imeId = initialSnap.instance?.imeId || 'y901-ime-dev';
+
+  check(initial.title === 'Y901 debug ready', `debug page title is \`${initial.title}\``);
+  check(
+    initialSnap.renderer?.renderer === driver.options.expectBackend,
+    `debug renderer is \`${initialSnap.renderer?.renderer || '<missing>'}\`, ` +
+      `expected \`${driver.options.expectBackend}\``,
+  );
+  check(!initialFrame.error, `initial frame reported an error: \`${initialFrame.error}\``);
+  check(initialCanvas.width > 0 && initialCanvas.height > 0, 'initial canvas backing size is zero');
+  check(
+    Math.abs(initialCanvas.width - expectedWidth) <= 1 &&
+      Math.abs(initialCanvas.height - expectedHeight) <= 1,
+    `initial canvas backing size ${initialCanvas.width}x${initialCanvas.height} does not match ` +
+      `CSS ${initialCanvas.clientWidth}x${initialCanvas.clientHeight} at DPR ${initial.dpr}`,
+  );
+  check(
+    Math.abs((initialSnap.renderer?.canvasWidth ?? -1) - initialCanvas.width) <= 1 &&
+      Math.abs((initialSnap.renderer?.canvasHeight ?? -1) - initialCanvas.height) <= 1,
+    'renderer canvas identity does not match the DOM canvas backing size',
+  );
+  check(
+    initialSnap.tree?.viewport?.width === initialCanvas.width &&
+      initialSnap.tree?.viewport?.height === initialCanvas.height,
+    'semantic tree viewport does not match the DOM canvas backing size',
+  );
+  check(
+    Math.abs((initialSnap.renderer?.dpr ?? -1) - initial.dpr) <= 0.01,
+    'renderer DPR does not match window.devicePixelRatio',
+  );
+  check(Number(initialInput.resize) >= 1, 'initial layout did not observe a resize event');
+  summary.initial = {
+    backend: initialSnap.renderer?.renderer,
+    dpr: initial.dpr,
+    canvas: `${initialCanvas.width}x${initialCanvas.height}`,
+  };
+
+  const beforeClick = initialSnap;
+  await clickNode(treeExpression, 'dev-canvas', 'user-in');
+  const afterClickTree = await evaluate(treeExpression);
+  const activeAfterClick = await evaluate(readActiveElementExpression());
+  const afterClick = await evaluate('window.y901Dev.snapshot()');
+  check(
+    focusedUiIdentifier(afterClickTree) === 'user-in',
+    'clicking user-in did not move semantic focus to user-in',
+  );
+  check(
+    activeAfterClick.id === imeId &&
+      activeAfterClick.tag === 'INPUT' &&
+      activeAfterClick.type === 'text',
+    `clicking user-in did not focus hidden text proxy ${imeId} ` +
+      `(got id=${activeAfterClick.id}, tag=${activeAfterClick.tag}, type=${activeAfterClick.type})`,
+  );
+  check(
+    afterClick.debug?.input?.mouseDown === beforeClick.debug.input.mouseDown + 1 &&
+      afterClick.debug?.input?.mouseUp === beforeClick.debug.input.mouseUp + 1,
+    'real pointer click did not produce exactly one pointer down/up pair',
+  );
+  check(
+    afterClick.hostEvents?.mouseDown === beforeClick.hostEvents.mouseDown + 1,
+    'real pointer click did not reach the host event probe',
+  );
+
+  await pressKey('Tab', 'Tab', 9);
+  const tabTree = await evaluate(treeExpression);
+  const activeAfterTab = await evaluate(readActiveElementExpression());
+  check(
+    focusedUiIdentifier(tabTree) === 'pass-in',
+    'Tab did not move focus from user-in to pass-in',
+  );
+  check(
+    activeAfterTab.id === imeId && activeAfterTab.type === 'text',
+    'focusing the non-sensitive pass-in field did not keep the text IME proxy',
+  );
+
+  await pressKey('Tab', 'Tab', 9, 8);
+  const backTabTree = await evaluate(treeExpression);
+  const activeAfterShiftTab = await evaluate(readActiveElementExpression());
+  check(
+    focusedUiIdentifier(backTabTree) === 'user-in',
+    'Shift+Tab did not move focus back to user-in',
+  );
+  check(
+    activeAfterShiftTab.id === imeId && activeAfterShiftTab.type === 'text',
+    'returning to the non-sensitive input did not restore the hidden text proxy',
+  );
+
+  await pressKey('a', 'KeyA', 65, 2);
+  await send('Input.insertText', { text: 'clipboard 往返' });
+  await flush();
+  let node = findUiNode(await evaluate(treeExpression), 'user-in');
+  check(
+    node?.value === 'clipboard 往返',
+    `inserting text did not update user-in (got ${JSON.stringify(node?.value)})`,
+  );
+
+  await pressKey('a', 'KeyA', 65, 2);
+  await pressKey('c', 'KeyC', 67, 2);
+  await pressKey('Backspace', 'Backspace', 8);
+  node = findUiNode(await evaluate(treeExpression), 'user-in');
+  check(node?.value === '', 'Backspace after Ctrl+A did not clear the selected text');
+  await pressKey('v', 'KeyV', 86, 2);
+  node = findUiNode(await evaluate(treeExpression), 'user-in');
+  check(
+    node?.value === 'clipboard 往返',
+    `Ctrl+C/Ctrl+V roundtrip did not restore the text (got ${JSON.stringify(node?.value)})`,
+  );
+
+  const beforeSave = await evaluate('window.y901Dev.snapshot()');
+  await pressKey('s', 'KeyS', 83, 2);
+  const afterSave = await evaluate('window.y901Dev.snapshot()');
+  check(
+    afterSave.hostEvents?.commandCount === beforeSave.hostEvents.commandCount + 1 &&
+      afterSave.hostEvents?.lastCommand === 'save',
+    'Ctrl+S did not dispatch exactly one `save` command',
+  );
+
+  const beforeScale = await evaluate(stateExpression);
+  await send('Emulation.setDeviceMetricsOverride', {
+    width: 960,
+    height: 720,
+    deviceScaleFactor: 2,
+    mobile: false,
+  });
+  const scaled = await waitFor('DPR=2 canvas resize', async () => {
+    const state = await evaluate(stateExpression);
+    if (state.dpr !== 2 || state.snapshot?.renderer?.dpr !== 2) return null;
+    const expectedW = Math.round(state.canvas.clientWidth * 2);
+    const expectedH = Math.round(state.canvas.clientHeight * 2);
+    if (Math.abs(state.canvas.width - expectedW) > 1) return null;
+    if (Math.abs(state.canvas.height - expectedH) > 1) return null;
+    return state;
+  });
+  check(
+    scaled.innerWidth === 960 && scaled.innerHeight === 720,
+    `CDP viewport override is ${scaled.innerWidth}x${scaled.innerHeight}, expected 960x720`,
+  );
+  check(
+    scaled.snapshot.renderer?.canvasWidth === scaled.canvas.width &&
+      scaled.snapshot.renderer?.canvasHeight === scaled.canvas.height,
+    'renderer canvas size is stale after DPR change',
+  );
+  check(
+    scaled.snapshot.tree?.viewport?.width === scaled.canvas.width &&
+      scaled.snapshot.tree?.viewport?.height === scaled.canvas.height,
+    'semantic tree viewport is stale after DPR change',
+  );
+  check(
+    scaled.snapshot.debug?.input?.resize > beforeScale.snapshot.debug.input.resize,
+    'DPR change did not produce a Resize event',
+  );
+  check(
+    scaled.snapshot.debug?.input?.windowEvents > beforeScale.snapshot.debug.input.windowEvents,
+    'DPR change did not produce a ScaleChanged window event',
+  );
+
+  await clickNode(treeExpression, 'dev-canvas', 'pass-in');
+  const dprClickTree = await evaluate(treeExpression);
+  const dprActive = await evaluate(readActiveElementExpression());
+  check(
+    focusedUiIdentifier(dprClickTree) === 'pass-in',
+    'hit testing failed after DPR=2 resize (clicking pass-in)',
+  );
+  check(
+    dprActive.id === imeId && dprActive.type === 'text',
+    'DPR=2 click did not focus pass-in through the text IME proxy',
+  );
+  await clickNode(treeExpression, 'dev-canvas', 'user-in');
+  const dprReturnTree = await evaluate(treeExpression);
+  const dprReturnActive = await evaluate(readActiveElementExpression());
+  check(
+    focusedUiIdentifier(dprReturnTree) === 'user-in' &&
+      dprReturnActive.id === imeId &&
+      dprReturnActive.type === 'text',
+    'DPR=2 click did not restore focus to user-in and the text proxy',
+  );
+  summary.scale = {
+    dpr: scaled.dpr,
+    viewport: `${scaled.innerWidth}x${scaled.innerHeight}`,
+    canvas: `${scaled.canvas.width}x${scaled.canvas.height}`,
+  };
+
+  const pointerStart = await evaluate('window.y901Dev.snapshot()');
+  const point = await pointForNode(treeExpression, 'dev-canvas', 'user-in');
+  await dispatchMouse('mouseMoved', point.x, point.y);
+  await dispatchMouse('mousePressed', point.x, point.y, {
+    button: 'left',
+    buttons: 1,
+    clickCount: 1,
+  });
+  await flush();
+  const pointerDown = await evaluate('window.y901Dev.snapshot()');
+  check(
+    pointerDown.debug?.input?.mouseDown === pointerStart.debug.input.mouseDown + 1 &&
+      pointerDown.debug?.input?.mouseUp === pointerStart.debug.input.mouseUp,
+    'press without release did not register exactly one pointer down',
+  );
+  check(
+    pointerDown.debug?.input?.pointerCancel === pointerStart.debug.input.pointerCancel,
+    'pointer was cancelled before the lifecycle event',
+  );
+
+  await evaluate("window.dispatchEvent(new Event('blur'))");
+  await flush();
+  const blurred = await evaluate('window.y901Dev.snapshot()');
+  check(
+    blurred.debug?.input?.pointerCancel === pointerDown.debug.input.pointerCancel + 1,
+    'window blur did not cancel the active pointer exactly once',
+  );
+  check(
+    blurred.debug?.input?.mouseUp === pointerDown.debug.input.mouseUp,
+    'window blur fabricated a mouse-up event',
+  );
+  check(
+    blurred.debug?.input?.lifecycle === pointerDown.debug.input.lifecycle + 1,
+    'window blur did not emit a lifecycle event',
+  );
+
+  await dispatchMouse('mouseReleased', point.x, point.y, {
+    button: 'left',
+    buttons: 0,
+    clickCount: 1,
+  });
+  await flush();
+  const released = await evaluate('window.y901Dev.snapshot()');
+  check(
+    released.debug?.input?.mouseUp === blurred.debug.input.mouseUp &&
+      released.debug?.input?.pointerCancel === blurred.debug.input.pointerCancel,
+    'late mouse release after blur cancellation was not ignored',
+  );
+
+  await evaluate("window.dispatchEvent(new Event('focus'))");
+  await flush();
+  const focused = await evaluate('window.y901Dev.snapshot()');
+  const activeAfterFocus = await evaluate(readActiveElementExpression());
+  check(
+    focused.debug?.input?.lifecycle === blurred.debug.input.lifecycle + 1,
+    'window focus did not emit an activation lifecycle event',
+  );
+  check(
+    activeAfterFocus.id === imeId && activeAfterFocus.type === 'text',
+    'window focus did not restore the hidden text proxy after returning to the page',
+  );
+  summary.pointer = {
+    pointerCancel: blurred.debug.input.pointerCancel - pointerDown.debug.input.pointerCancel,
+    blurMouseUp: blurred.debug.input.mouseUp - pointerDown.debug.input.mouseUp,
+    lifecycle: focused.debug.input.lifecycle - blurred.debug.input.lifecycle,
+  };
+
+  const beforeVisibility = await evaluate('window.y901Dev.snapshot()');
+  const hiddenValue = await evaluate(`(() => {
+    window.__y901HiddenForSmoke = true;
+    Object.defineProperty(document, 'hidden', {
+      configurable: true,
+      get: () => window.__y901HiddenForSmoke,
+    });
+    document.dispatchEvent(new Event('visibilitychange'));
+    return document.hidden;
+  })()`);
+  check(hiddenValue === true, 'visibility override did not report document.hidden=true');
+  await flush();
+  const hidden = await evaluate('window.y901Dev.snapshot()');
+  check(
+    hidden.debug?.input?.lifecycle === beforeVisibility.debug.input.lifecycle + 1,
+    'hiding the document did not emit a suspend lifecycle event',
+  );
+
+  const visibleValue = await evaluate(`(() => {
+    window.__y901HiddenForSmoke = false;
+    document.dispatchEvent(new Event('visibilitychange'));
+    return document.hidden;
+  })()`);
+  check(visibleValue === false, 'visibility override did not report document.hidden=false');
+  await flush();
+  const visible = await evaluate('window.y901Dev.snapshot()');
+  check(
+    visible.debug?.input?.lifecycle === hidden.debug.input.lifecycle + 1,
+    'showing the document did not emit a resume lifecycle event',
+  );
+  const restoredHidden = await evaluate(`(() => {
+    delete document.hidden;
+    delete window.__y901HiddenForSmoke;
+    return document.hidden;
+  })()`);
+  check(restoredHidden === false, 'document.hidden override was not restored');
+  summary.lifecycle = {
+    blur: 1,
+    focus: 1,
+    hidden: 1,
+    visible: 1,
+  };
+
+  await evaluate('window.y901Dev.refresh()');
+  const finalSnap = await evaluate('window.y901Dev.snapshot()');
+  check(
+    !finalSnap.debug?.lastFrame?.error,
+    `final frame reported an error: \`${finalSnap.debug?.lastFrame?.error}\``,
+  );
+  check(
+    finalSnap.debug?.frames > initialSnap.debug.frames,
+    'debug runtime did not advance frames during interaction',
+  );
+}
+
+async function runA11yInteraction(driver) {
+  const {
+    evaluate,
+    check,
+    flush,
+    send,
+    clickNode,
+    summary,
+  } = driver;
+  const treeExpression = 'JSON.parse(window.y901TreeProbe())';
+  const probes = await evaluate(`({
+    tree: typeof window.y901TreeProbe,
+    text: typeof window.y901TextInputProbe,
+    event: typeof window.y901EventProbe,
+    clipboard: typeof window.y901ClipboardProbe,
+  })`);
+  const missingProbes = Object.entries(probes)
+    .filter(([, kind]) => kind !== 'function')
+    .map(([name]) => name);
+  check(
+    missingProbes.length === 0,
+    'a11y --interaction requires a `-DevTools -A11y` build; missing probes: ' +
+      missingProbes.join(', '),
+  );
+  if (missingProbes.length > 0) return;
+  summary.probes = Object.keys(probes).join('+');
+
+  await clickNode(treeExpression, 'y901-canvas', 'form.email.input');
+  const emailTree = await evaluate(treeExpression);
+  const emailActive = await evaluate(readActiveElementExpression());
+  check(
+    focusedUiIdentifier(emailTree) === 'form.email.input',
+    'clicking the email field did not focus form.email.input',
+  );
+  check(
+    emailActive.id === 'y901-ime' &&
+      emailActive.tag === 'INPUT' &&
+      emailActive.type === 'text',
+    `email focus proxy is wrong (id=${emailActive.id}, tag=${emailActive.tag}, type=${emailActive.type})`,
+  );
+  const emailMirrorFocused = await evaluate(`(() => {
+    const node = document.querySelector('#y901-a11y [data-y901-id="form.email.input"]');
+    return node?.getAttribute('data-y901-focused') || '';
+  })()`);
+  check(
+    emailMirrorFocused === 'true',
+    'ARIA mirror did not mark form.email.input as focused',
+  );
+
+  await send('Input.insertText', { text: 'abc@example.com' });
+  await flush();
+  const emailProbe = JSON.parse(await evaluate("window.y901TextInputProbe('form.email.input')"));
+  check(
+    emailProbe.text === 'abc@example.com' && emailProbe.focused === true,
+    `email TextInput probe did not observe the inserted text: ${JSON.stringify(emailProbe)}`,
+  );
+  check(emailProbe.preedit === '', 'email TextInput probe reported stale preedit');
+  const emailMirrorText = await evaluate(`(() => {
+    const node = document.querySelector('#y901-a11y [data-y901-id="form.email.input"]');
+    return node?.textContent?.trim() || '';
+  })()`);
+  check(
+    emailMirrorText === 'abc@example.com',
+    `ARIA mirror email value is \`${emailMirrorText}\`, expected \`abc@example.com\``,
+  );
+  const emailAxTree = await send('Accessibility.getFullAXTree');
+  const emailBoxes = axNodes(emailAxTree, 'textbox').filter((node) => node.name?.value === '邮箱');
+  check(emailBoxes.length >= 1, 'Chrome AXTree has no `邮箱` textbox after interaction');
+  check(
+    emailBoxes.every((node) => node.value?.value === 'abc@example.com'),
+    'Chrome AXTree email value did not update after text insertion',
+  );
+  check(
+    emailBoxes.some((node) => axProperty(node, 'focused') === true),
+    'Chrome AXTree did not report the focused email textbox',
+  );
+  summary.email = 'typed+mirror+AXTree';
+
+  await clickNode(treeExpression, 'y901-canvas', 'form.password.input');
+  const passwordTree = await evaluate(treeExpression);
+  const passwordActive = await evaluate(readActiveElementExpression());
+  check(
+    focusedUiIdentifier(passwordTree) === 'form.password.input',
+    'clicking the password field did not focus form.password.input',
+  );
+  check(
+    passwordActive.id === 'y901-ime' &&
+      passwordActive.tag === 'INPUT' &&
+      passwordActive.type === 'password',
+    `password focus proxy is wrong (id=${passwordActive.id}, tag=${passwordActive.tag}, type=${passwordActive.type})`,
+  );
+  const passwordMirrorBefore = await evaluate(`(() => {
+    const node = document.querySelector('#y901-a11y [data-y901-id="form.password.input"]');
+    return {
+      text: node?.textContent?.trim() || '',
+      focused: node?.getAttribute('data-y901-focused') || '',
+    };
+  })()`);
+  check(
+    passwordMirrorBefore.focused === 'true' &&
+      passwordMirrorBefore.text === '敏感内容已隐藏',
+    'password ARIA mirror did not stay focused and redacted',
+  );
+
+  await send('Input.insertText', { text: 'typedsecret' });
+  await flush();
+  const passwordProbe = JSON.parse(
+    await evaluate("window.y901TextInputProbe('form.password.input')"),
+  );
+  check(
+    passwordProbe.text.includes('typedsecret') && passwordProbe.focused === true,
+    'password TextInput probe did not observe the inserted text',
+  );
+  const passwordMirrorAfter = await evaluate(`(() => {
+    const node = document.querySelector('#y901-a11y [data-y901-id="form.password.input"]');
+    const mirror = document.getElementById('y901-a11y');
+    return {
+      text: node?.textContent?.trim() || '',
+      html: mirror?.outerHTML || '',
+    };
+  })()`);
+  check(
+    passwordMirrorAfter.text === '敏感内容已隐藏',
+    'password ARIA mirror text is not redacted after typing',
+  );
+  check(
+    !passwordMirrorAfter.html.includes('typedsecret') &&
+      !passwordMirrorAfter.html.includes('SENSITIVE_FORM_SECRET_901'),
+    'typed or initial sensitive password leaked into the ARIA mirror',
+  );
+  const passwordAxTree = await send('Accessibility.getFullAXTree');
+  const serializedPasswordAx = JSON.stringify(passwordAxTree);
+  check(
+    !serializedPasswordAx.includes('typedsecret') &&
+      !serializedPasswordAx.includes('SENSITIVE_FORM_SECRET_901'),
+    'typed or initial sensitive password leaked into the Chrome AXTree',
+  );
+  const passwordBoxes = axNodes(passwordAxTree, 'textbox').filter(
+    (node) => node.name?.value === '敏感密码',
+  );
+  check(
+    passwordBoxes.some((node) => node.value?.value === '敏感内容已隐藏'),
+    'Chrome AXTree lost the redacted password placeholder after typing',
+  );
+  summary.password = 'type=password+mirror-redacted+AXTree-redacted';
+
+  const clipboard = await evaluate(`(() => {
+    const data = new DataTransfer();
+    data.setData('text/plain', 'CLIP_BRIDGE_OK');
+    const event = new ClipboardEvent('paste', {
+      clipboardData: data,
+      bubbles: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(event);
+    return {
+      value: typeof window.y901ClipboardProbe === 'function'
+        ? window.y901ClipboardProbe()
+        : null,
+      defaultPrevented: event.defaultPrevented,
+    };
+  })()`);
+  check(
+    clipboard.defaultPrevented === true,
+    'window paste bridge did not consume the ClipboardEvent',
+  );
+  check(
+    clipboard.value === 'CLIP_BRIDGE_OK',
+    `workspace clipboard cache is ${JSON.stringify(clipboard.value)}, expected \`CLIP_BRIDGE_OK\``,
+  );
+  summary.clipboard = 'paste-bridge';
+}
+
 const options = parseArgs(process.argv.slice(2));
 const page =
   options.page === 'a11y-form'
@@ -639,14 +1392,15 @@ console.log(`[web-smoke] serving ${wwwDir} + ${page.pkgDir} at ${url}`);
 console.log(`[web-smoke] chrome: ${chrome}`);
 console.log(
   `[web-smoke] page: ${options.page}` +
-    (options.page === 'debug' ? ` (expect backend: ${options.expectBackend})` : ''),
+    (options.page === 'debug' ? ` (expect backend: ${options.expectBackend})` : '') +
+    (options.interaction ? ' (interaction checks enabled)' : ''),
 );
 
 let result;
 let profileDir = '';
 try {
   const run =
-    options.page === 'a11y-form'
+    options.page === 'a11y-form' || options.interaction
       ? runChromeCdp(chrome, url, options, screenshotPath)
       : runChrome(chrome, url, options, screenshotPath);
   profileDir = run.profileDir;
@@ -668,6 +1422,22 @@ if (result.code !== 0) {
 }
 if (result.timedOut) failures.push(`Chrome exceeded --timeout-ms ${options.timeoutMs}`);
 if (result.cdpError) failures.push(`Chrome DevTools failure: ${result.cdpError}`);
+if (result.diagnostics) {
+  for (const exception of result.diagnostics.exceptions) {
+    failures.push(`browser exception: ${exception}`);
+  }
+  for (const error of result.diagnostics.consoleErrors) {
+    failures.push(`browser console error: ${error}`);
+  }
+  for (const warning of result.diagnostics.consoleWarnings) {
+    failures.push(`browser console warning: ${warning}`);
+  }
+}
+if (result.interaction) {
+  for (const failure of result.interaction.failures) {
+    failures.push(`interaction: ${failure}`);
+  }
+}
 
 const dom = result.stdout;
 if (options.dumpDom) {
@@ -1067,4 +1837,7 @@ if (options.page === 'debug') {
       `live=alert sensitive=redacted screenshot=${screenshotPath} (${screenshotBytes} bytes)`,
   );
   console.log('[web-smoke] assets: html=200 js=200 wasm=200');
+}
+if (result.interaction) {
+  console.log(`[web-smoke] interaction: ${JSON.stringify(result.interaction.summary)}`);
 }

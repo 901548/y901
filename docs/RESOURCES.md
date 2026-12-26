@@ -127,7 +127,11 @@
   的 fallback chain 槽位。
 - `FaceSlot` 保存共享资源 bytes、已验证的 face index 和由同一 bytes/face
   解析出的 metrics。shaping 与 rasterization 显式使用同一份 bytes 与
-  face index；`VariationKey` 非空时当前拒绝。
+  face index；非空 `VariationKey` 会按 `fvar` 轴范围验证后在构造时绑定，
+  未知轴、越界值或解析器坐标耗尽 fail closed（不 clamp）。平台 locator
+  会把已验证的 `fvar` 命名实例展开进 catalog：实例共享资源与 face index，
+  由独立 `VariationKey`/`ResolvedFaceId` 区分，并按 `wght`/`wdth`/`ital`/`slnt`
+  投影 weight/stretch/style；损坏的命名实例表只保留默认 face。
 - `FontCatalog`/`FontPolicy`/`FontResolver` 负责确定性候选选择和 fallback
   声明顺序；Win32/Linux 自研引擎通过平台 locator 发布只含请求字族与策略回退
   字族的 catalog（失败回退旧路径），详见 [I18N.md](I18N.md) 与
@@ -139,7 +143,9 @@
 
 - TTC face index 1 与 CFF OTC face 0/1 已验证（后者使用固定
   `Y901Cff-test.otc`）；平台 locator 发现真实系统 CFF OTC 仍未验收；
-  variable font 的非空 `VariationKey` 未实现。
+  显式 bytes 的 variable font 轴实例化已由 `NotoSansVar-test.ttf` 验证；
+  平台 locator 命名实例展开已由同一 fixture 在 Win32/X11 locator 单测验证，
+  真实系统 variable font 运行验收仍未完成（**NOT VERIFIED**）。
 - 彩色字形不完全支持：COLR/CPAL/SVG 不展开，CBDT/sbix 位图只作为单色剪影。
 - Windows DirectWrite 测试字体注入使用固定 fixture bytes/测试 collection，
   不安装系统字体；Web/WASM 只使用显式注册字体；这些是测试/平台基础设施，
@@ -161,7 +167,8 @@ WASM 不枚举系统字体、不使用 CSS `FontFace` 获取系统字体、不�
 - `FontRegistryError`：注册/替换/上下文不匹配/耗尽等错误；
 - `ExplicitFontRegistry` 公开 `new(context)`、`context()`、`len()`、`is_empty()`、
   `register`、`replace`、`unregister`、`clear`、`set_primary`、`add_fallback`、
-  `sync_to`。
+  `register_with_variation`、`replace_with_variation`、
+  `set_primary_with_variation`、`add_fallback_with_variation`、`sync_to`。
 
 行为边界：
 
@@ -170,6 +177,10 @@ WASM 不枚举系统字体、不使用 CSS `FontFace` 获取系统字体、不�
   区分 face。不同 bytes 不会因 hash/路径自动合并。
 - `set_primary`/注册新的 primary 会替换旧 primary；fallback 按注册顺序参与
   候选链。
+- 显式注册允许把 `VariationKey` 绑定到 variable font 实例；非 variable 字体、
+  未知轴、越界值与非有限值 fail closed。仅 variation 变化会生成新的
+  `ResolvedFaceId`，但复用原 `FontResourceId`，catalog/engine 变化只推进一次
+  revision。
 - 没有 primary 时只暂存 fallback，不发布 catalog/engine 变更；`sync_to`
   在 catalog 或引擎链实际变化时原子发布并至多递增一次 revision；
   没有变化时不递增 revision，失败时保留旧 catalog/engine/revision。
@@ -189,6 +200,8 @@ WASM 不枚举系统字体、不使用 CSS `FontFace` 获取系统字体、不�
   `y901_font_fallback_loaded_with_face_for`
 - `y901_font_register` / `y901_font_register_for`
 - `y901_font_replace` / `y901_font_replace_for`
+- `y901_font_register_with_variation` / `y901_font_register_with_variation_for`
+- `y901_font_replace_with_variation` / `y901_font_replace_with_variation_for`
 - `y901_font_unregister` / `y901_font_unregister_for`
 - `y901_font_clear` / `y901_font_clear_for`
 
@@ -252,7 +265,8 @@ WASM 不枚举系统字体、不使用 CSS `FontFace` 获取系统字体、不�
 - 图片格式覆盖（JPEG/WebP/SVG/动画等）、图片缩放/裁剪后的高质量重采样
   策略和浏览器/平台特定的资源加载策略。
 - 系统字体热更新、真实设备上的生产 catalog 验收与完整跨平台 fallback；
-  平台 locator 发现真实系统 CFF OTC、variable font 实例和完整彩色字形绘制。
+  平台 locator 发现真实系统 CFF OTC、真实系统 variable font 命名实例运行验收
+  和完整彩色字形绘制。
 - WASM 多 Worker/共享内存场景下的全局资源身份（当前线程局部 ID 不可跨
   Worker 视作全局唯一）以及浏览器端完整资源生命周期验收。
 - 上述项目的验证结果必须在目标平台上单独执行并记录；本文件不把未执行验证

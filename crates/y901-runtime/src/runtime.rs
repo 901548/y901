@@ -8,8 +8,8 @@
 //! 3. `needs_relayout()` → 标记需要重排
 //! 4. `tree.drain_commands()` → `host.command()`（事件后与 idle 后各清一轮）
 //! 5. `host.idle()`；随后再处理它产生的命令
-//! 6. `drain_external_invalidations()` + `take_layout_request()` → 重排
-//! 7. `host.take_theme_request()` → 切主题 → 全量失效
+//! 6. 应用主题请求 / 系统主题更新（必须在布局前，因为 `ThemeTokens` 影响几何）
+//! 7. `drain_external_invalidations()` + `take_layout_request()` → 重排
 //! 8. 脏区非空 → 渲染
 //! 9. `Y901_PROFILE` 统计
 //! 10. 空闲且无脏区 → 一次 `Tick`
@@ -365,8 +365,12 @@ fn frame_step_inner<W: WindowBackend>(
     // 统计关闭时 `mark(false)` 返回 `None`，**不读时钟**。
     let t_events = render_stats::mark(stats.is_some());
     for raw in events {
-        if let RawEvent::Ime { epoch, .. } = raw {
-            if *epoch != 0 && !window.ime_event_is_current(*epoch) {
+        let ime_epoch = match raw {
+            RawEvent::Ime { epoch, .. } | RawEvent::ImePreedit { epoch, .. } => Some(*epoch),
+            _ => None,
+        };
+        if let Some(epoch) = ime_epoch {
+            if epoch != 0 && !window.ime_event_is_current(epoch) {
                 continue;
             }
         }
@@ -381,6 +385,14 @@ fn frame_step_inner<W: WindowBackend>(
                 continue;
             }
             RawEvent::Lifecycle { event } => {
+                if matches!(
+                    event,
+                    crate::LifecycleEvent::Deactivated | crate::LifecycleEvent::Suspended
+                ) {
+                    // 平台收回前台/运行权后不再保证继续投递 Move/Up，
+                    // 由 runtime 统一结束树内指针手势，避免依赖某个 Host 实现。
+                    tree.notify_pointer_capture_lost();
+                }
                 host.on_lifecycle(tree, *event);
                 had_work = true;
                 continue;
@@ -395,8 +407,12 @@ fn frame_step_inner<W: WindowBackend>(
         }
         had_work = true;
         if let Some(ev) = translate(raw, viewport) {
-            // Host 先处理；已处理则不再往下分发。
-            if !host.event(tree, &ev).is_handled() && tree.dispatch(&ev).needs_relayout() {
+            // Host 先观察事件，但每个事件仍须进入控件树；两侧结果合并后
+            // 由任一侧请求触发重排。Host 返回 Handled 只表示应用已处理，
+            // 不应吞掉控件的焦点、输入或手势更新。
+            let host_result = host.event(tree, &ev);
+            let tree_result = tree.dispatch(&ev);
+            if host_result.merge(tree_result).needs_relayout() {
                 need_layout = true;
             }
         }
@@ -463,17 +479,8 @@ fn frame_step_inner<W: WindowBackend>(
         });
     }
 
-    // ---- 3. 重排判定 ----
-    let external = tree.drain_external_invalidations();
-    let structural = tree.take_layout_request();
-    if need_layout || external > 0 || structural {
-        // 只有真的重排才读时钟：没重排的帧该阶段保持 `None`（"本帧未经过"）。
-        let t_layout = render_stats::mark(stats.is_some());
-        window.relayout(tree);
-        rec(&mut stats, StageId::Layout, t_layout);
-    }
-
-    // ---- 4. 主题 ----
+    // ---- 3. 主题 ----
+    // 主题必须在布局之前应用：`ThemeTokens` 会改变控件高度、内距与间距。
     // 应用显式请求优先；后端检测到的系统主题更新即使被覆盖也必须在本帧取走，
     // 否则它会在下一帧反过来覆盖应用刚设置的主题。
     let requested_theme = host.take_theme_request();
@@ -488,10 +495,21 @@ fn frame_step_inner<W: WindowBackend>(
             eprintln!("[y901] 切换主题失败: {err}");
         } else {
             tree.invalidate_all();
+            need_layout = true;
             if from_system {
                 host.on_system_theme_changed(theme);
             }
         }
+    }
+
+    // ---- 4. 重排判定 ----
+    let external = tree.drain_external_invalidations();
+    let structural = tree.take_layout_request();
+    if need_layout || external > 0 || structural {
+        // 只有真的重排才读时钟：没重排的帧该阶段保持 `None`（"本帧未经过"）。
+        let t_layout = render_stats::mark(stats.is_some());
+        window.relayout(tree);
+        rec(&mut stats, StageId::Layout, t_layout);
     }
 
     // ---- 5. 后端收尾（IME / 光标 / 快照 / 字体）----
@@ -996,6 +1014,12 @@ fn run_loop_inner<W: WindowBackend>(
                                         "会话已中止，聚焦请求未执行".to_string(),
                                     );
                                 }
+                                WindowControlAction::SetState(state) => {
+                                    control.record_window_state_failure(
+                                        *state,
+                                        "会话已中止，状态切换请求未执行".to_string(),
+                                    );
+                                }
                                 WindowControlAction::Close | WindowControlAction::Abort => {}
                             }
                         }
@@ -1009,6 +1033,26 @@ fn run_loop_inner<W: WindowBackend>(
                                 if let Err(error) = window.request_focus() {
                                     eprintln!("[y901] 聚焦窗口失败：{error}");
                                     control.record_focus_failure(error);
+                                }
+                            }
+                            WindowControlAction::SetState(state) => {
+                                let result =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        window.set_window_state(state)
+                                    }));
+                                match result {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(error)) => {
+                                        eprintln!("[y901] 切换窗口状态失败：{error}");
+                                        control.record_window_state_failure(state, error);
+                                    }
+                                    Err(payload) => {
+                                        control.record_window_state_failure(
+                                            state,
+                                            "窗口状态切换后端发生 panic".to_string(),
+                                        );
+                                        std::panic::resume_unwind(payload);
+                                    }
                                 }
                             }
                             WindowControlAction::ApplyWindowAttributes { attributes, token } => {
@@ -1577,6 +1621,8 @@ mod guard_tests {
             fn event(&mut self, _tree: &mut UiTree, ev: &UiEvent) -> EventResult {
                 if let UiEvent::Compose(text) = ev {
                     self.texts.push(text.clone());
+                } else if let UiEvent::ComposeSnapshot(preedit) = ev {
+                    self.texts.push(preedit.text().to_owned());
                 }
                 EventResult::Handled
             }
@@ -1588,15 +1634,27 @@ mod guard_tests {
         };
         let mut tree = UiTree::new(Box::new(Flex::column("root")));
         let mut host = CaptureHost::default();
+        let mut stale_preedit = y901_ui::Composition::empty();
+        stale_preedit.set("stale-preedit", None, Some("stale-".len()));
+        let mut current_preedit = y901_ui::Composition::empty();
+        current_preedit.set("current-preedit", None, Some("current-".len()));
         let events = [
             RawEvent::Ime {
                 text: "stale".into(),
                 composition: true,
                 epoch: 1,
             },
+            RawEvent::ImePreedit {
+                preedit: stale_preedit,
+                epoch: 1,
+            },
             RawEvent::Ime {
                 text: "current".into(),
                 composition: true,
+                epoch: 2,
+            },
+            RawEvent::ImePreedit {
+                preedit: current_preedit,
                 epoch: 2,
             },
         ];
@@ -1606,10 +1664,10 @@ mod guard_tests {
 
         assert_eq!(
             host.texts,
-            ["current"],
+            ["current", "current-preedit"],
             "旧 IME 世代必须在 Host/控件派发前被丢弃"
         );
-        assert_eq!(window.after_events, 1, "被过滤的事件不应冒充已分发事件");
+        assert_eq!(window.after_events, 2, "被过滤的事件不应冒充已分发事件");
     }
 
     #[test]
@@ -2473,6 +2531,9 @@ mod window_event_tests {
                 event: WindowEvent::StateChanged(WindowState::Maximized),
             },
             RawEvent::Window {
+                event: WindowEvent::DisplayChanged,
+            },
+            RawEvent::Window {
                 event: WindowEvent::ScaleChanged(1.5),
             },
         ];
@@ -2485,6 +2546,7 @@ mod window_event_tests {
             vec![
                 WindowEvent::Moved { x: 12, y: 34 },
                 WindowEvent::StateChanged(WindowState::Maximized),
+                WindowEvent::DisplayChanged,
                 WindowEvent::ScaleChanged(1.5),
             ],
             "窗口事件必须按顺序原样交给 Host::on_window_event"
@@ -2597,5 +2659,563 @@ mod window_event_tests {
             vec![Theme::LIGHT],
             "被显式请求覆盖的自动更新不得冒充已通知"
         );
+    }
+
+    #[test]
+    fn explicit_theme_request_is_applied_before_layout_in_the_same_frame() {
+        use super::frame_step;
+        use crate::window::{RenderOutcome, WindowBackend};
+        use crate::{Host, RawEvent};
+        use std::time::Duration;
+        use y901_ui::layout::LayoutCache;
+        use y901_ui::theme::{Theme, ThemeTokens};
+        use y901_ui::{
+            Align, Command, Constraints, EventCtx, EventResult, Flex, Rect, RenderCtx, Semantics,
+            Size, TextMetrics, TextStyle, UiEvent, UiTree, Widget,
+        };
+
+        struct ThemeSizedWidget {
+            id: &'static str,
+            rect: Rect,
+        }
+
+        impl ThemeSizedWidget {
+            fn new(id: &'static str) -> Self {
+                Self {
+                    id,
+                    rect: Rect::ZERO,
+                }
+            }
+        }
+
+        impl Widget for ThemeSizedWidget {
+            fn id(&self) -> &str {
+                self.id
+            }
+
+            fn measure(
+                &mut self,
+                metrics: &dyn TextMetrics,
+                constraints: Constraints,
+                _cache: &mut LayoutCache,
+            ) -> Size {
+                let tokens = metrics.theme_tokens();
+                constraints.constrain(Size::new(tokens.spacing.md, tokens.control.height))
+            }
+
+            fn arrange(
+                &mut self,
+                rect: Rect,
+                _metrics: &dyn TextMetrics,
+                _cache: &mut LayoutCache,
+            ) {
+                self.rect = rect;
+            }
+
+            fn rect(&self) -> Rect {
+                self.rect
+            }
+
+            fn event(&mut self, _ctx: &mut EventCtx, _event: &UiEvent) -> EventResult {
+                EventResult::Ignored
+            }
+
+            fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+            fn semantics(&self) -> Semantics {
+                Semantics::default()
+            }
+        }
+
+        struct ThemeLayoutWindow {
+            theme: Theme,
+            relayouts: usize,
+            relayout_rect: Option<Rect>,
+            rendered_rect: Option<Rect>,
+        }
+
+        impl TextMetrics for ThemeLayoutWindow {
+            fn measure_text(&self, _text: &str, _style: &TextStyle) -> Size {
+                Size::new(8.0, 16.0)
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+
+            fn theme_tokens(&self) -> ThemeTokens {
+                *self.theme.tokens()
+            }
+        }
+
+        impl WindowBackend for ThemeLayoutWindow {
+            fn wait_events(&mut self, _wait_ms: u32) -> Option<Vec<RawEvent>> {
+                Some(Vec::new())
+            }
+
+            fn viewport(&self) -> (u32, u32) {
+                (200, 100)
+            }
+
+            fn relayout(&mut self, tree: &mut UiTree) {
+                self.relayouts += 1;
+                tree.layout(Size::new(200.0, 100.0), &*self);
+                self.relayout_rect = tree.rect_of("theme-sized");
+            }
+
+            fn render(&mut self, tree: &mut UiTree) -> Result<RenderOutcome, String> {
+                self.rendered_rect = tree.rect_of("theme-sized");
+                Ok(RenderOutcome::Skipped)
+            }
+
+            fn set_theme(&mut self, theme: Theme) -> Result<(), String> {
+                self.theme = theme;
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct ThemeRequestHost {
+            requested: Option<Theme>,
+        }
+
+        impl Host for ThemeRequestHost {
+            fn idle(&mut self, _tree: &mut UiTree) {}
+
+            fn command(&mut self, _tree: &mut UiTree, _cmd: Command) -> bool {
+                false
+            }
+
+            fn take_theme_request(&mut self) -> Option<Theme> {
+                self.requested.take()
+            }
+        }
+
+        let mut window = ThemeLayoutWindow {
+            theme: Theme::DARK,
+            relayouts: 0,
+            relayout_rect: None,
+            rendered_rect: None,
+        };
+        let mut tree = UiTree::new(Box::new(
+            Flex::column("theme-root")
+                .align(Align::Start)
+                .push(Box::new(ThemeSizedWidget::new("theme-sized"))),
+        ));
+        tree.layout(Size::new(200.0, 100.0), &window);
+        assert_eq!(
+            tree.rect_of("theme-sized").map(|rect| rect.size()),
+            Some(Size::new(
+                Theme::DARK.tokens().spacing.md,
+                Theme::DARK.tokens().control.height
+            ))
+        );
+
+        let mut tokens = ThemeTokens::DEFAULT;
+        tokens.spacing.md = 28.0;
+        tokens.control.height = 52.0;
+        let custom = Theme::DARK.with_tokens(tokens);
+        let mut host = ThemeRequestHost {
+            requested: Some(custom),
+        };
+
+        let frame = frame_step(&mut window, &mut tree, &mut host, &[], Duration::ZERO)
+            .expect("theme layout frame");
+
+        assert!(frame.need_layout, "主题切换必须在同帧请求重排");
+        assert_eq!(window.theme, custom);
+        assert_eq!(window.relayouts, 1, "同帧必须先切主题再重排一次");
+        assert_eq!(
+            window.relayout_rect.map(|rect| rect.size()),
+            Some(Size::new(28.0, 52.0)),
+            "relayout 必须读取新主题令牌"
+        );
+        assert_eq!(
+            window.rendered_rect.map(|rect| rect.size()),
+            Some(Size::new(28.0, 52.0)),
+            "同帧渲染必须使用新主题下的布局"
+        );
+        assert_eq!(
+            tree.rect_of("theme-sized").map(|rect| rect.size()),
+            Some(Size::new(28.0, 52.0))
+        );
+    }
+}
+
+#[cfg(test)]
+mod event_routing_tests {
+    use super::{frame_step, FrameStats};
+    use crate::window::{RenderOutcome, WindowBackend};
+    use crate::{EventResult, Host, RawEvent};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+    use y901_ui::layout::LayoutCache;
+    use y901_ui::theme::Theme;
+    use y901_ui::{
+        Command, Constraints, EventCtx, Key, Modifiers, Rect, RenderCtx, Semantics, Size,
+        TextMetrics, UiEvent, UiTree, Widget,
+    };
+
+    struct RoutingWindow {
+        relayouts: usize,
+    }
+
+    impl WindowBackend for RoutingWindow {
+        fn wait_events(&mut self, _wait_ms: u32) -> Option<Vec<RawEvent>> {
+            None
+        }
+
+        fn viewport(&self) -> (u32, u32) {
+            (100, 100)
+        }
+
+        fn relayout(&mut self, _tree: &mut UiTree) {
+            self.relayouts += 1;
+        }
+
+        fn render(&mut self, _tree: &mut UiTree) -> Result<RenderOutcome, String> {
+            Ok(RenderOutcome::Skipped)
+        }
+
+        fn set_theme(&mut self, _theme: Theme) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct RoutingHost {
+        result: EventResult,
+        seen: Vec<UiEvent>,
+    }
+
+    impl Host for RoutingHost {
+        fn idle(&mut self, _tree: &mut UiTree) {}
+
+        fn command(&mut self, _tree: &mut UiTree, _cmd: Command) -> bool {
+            false
+        }
+
+        fn event(&mut self, _tree: &mut UiTree, ev: &UiEvent) -> EventResult {
+            self.seen.push(ev.clone());
+            self.result
+        }
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct WidgetProbeState {
+        seen: usize,
+        relayout: bool,
+    }
+
+    struct KeyProbe {
+        state: Rc<RefCell<WidgetProbeState>>,
+    }
+
+    impl Widget for KeyProbe {
+        fn id(&self) -> &str {
+            "event-routing-probe"
+        }
+
+        fn focusable(&self) -> bool {
+            true
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(100.0, 100.0))
+        }
+
+        fn arrange(&mut self, _rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {}
+
+        fn rect(&self) -> Rect {
+            Rect::new(0.0, 0.0, 100.0, 100.0)
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+            if matches!(event, UiEvent::Key { .. }) {
+                let mut state = self.state.borrow_mut();
+                state.seen += 1;
+                if state.relayout {
+                    return EventResult::Relayout;
+                }
+            }
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+        }
+    }
+
+    fn key_down() -> RawEvent {
+        RawEvent::KeyDown {
+            key: Key::Char('a'),
+            mods: Modifiers::default(),
+            repeat: false,
+        }
+    }
+
+    fn run_frame(
+        host_result: EventResult,
+        widget_relayout: bool,
+    ) -> (
+        FrameStats,
+        RoutingWindow,
+        RoutingHost,
+        Rc<RefCell<WidgetProbeState>>,
+    ) {
+        let state = Rc::new(RefCell::new(WidgetProbeState {
+            seen: 0,
+            relayout: widget_relayout,
+        }));
+        let mut window = RoutingWindow { relayouts: 0 };
+        let mut tree = UiTree::new(Box::new(KeyProbe {
+            state: Rc::clone(&state),
+        }));
+        tree.set_focus(Some("event-routing-probe".into()))
+            .expect("probe focus");
+        let mut host = RoutingHost {
+            result: host_result,
+            seen: Vec::new(),
+        };
+
+        let frame = frame_step(
+            &mut window,
+            &mut tree,
+            &mut host,
+            &[key_down()],
+            Duration::ZERO,
+        )
+        .expect("routing frame");
+        (frame, window, host, state)
+    }
+
+    #[test]
+    fn host_handled_event_still_reaches_widget_tree() {
+        let (frame, window, host, state) = run_frame(EventResult::Handled, false);
+
+        assert_eq!(host.seen.len(), 1, "Host 必须观察事件");
+        assert!(matches!(host.seen[0], UiEvent::Key { .. }));
+        assert_eq!(state.borrow().seen, 1, "Host 返回 Handled 不得吞掉控件事件");
+        assert!(!frame.need_layout, "两侧都未请求重排");
+        assert_eq!(window.relayouts, 0, "未请求重排时不得调用后端重排");
+    }
+
+    #[test]
+    fn host_relayout_and_widget_dispatch_are_merged() {
+        let (frame, window, host, state) = run_frame(EventResult::Relayout, false);
+
+        assert_eq!(host.seen.len(), 1);
+        assert_eq!(state.borrow().seen, 1, "Host 请求重排后控件仍须收到事件");
+        assert!(frame.need_layout, "Host 的 Relayout 必须进入本帧布局判定");
+        assert_eq!(window.relayouts, 1, "Host 请求 Relayout 时必须调用后端重排");
+    }
+
+    #[test]
+    fn widget_relayout_is_observed_even_when_host_handles_event() {
+        let (frame, window, host, state) = run_frame(EventResult::Handled, true);
+
+        assert_eq!(host.seen.len(), 1);
+        assert_eq!(state.borrow().seen, 1);
+        assert!(frame.need_layout, "控件返回 Relayout 必须合并进本帧结果");
+        assert_eq!(window.relayouts, 1, "控件请求 Relayout 时必须调用后端重排");
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_pointer_tests {
+    use super::frame_step;
+    use crate::window::{RenderOutcome, WindowBackend};
+    use crate::{EventResult, Host, LifecycleEvent, RawEvent};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+    use y901_ui::layout::LayoutCache;
+    use y901_ui::theme::Theme;
+    use y901_ui::{
+        Command, Constraints, EventCtx, Modifiers, MouseButton, Rect, RenderCtx, Semantics, Size,
+        TextMetrics, UiEvent, UiTree, Widget,
+    };
+
+    struct CaptureWindow;
+
+    impl WindowBackend for CaptureWindow {
+        fn wait_events(&mut self, _wait_ms: u32) -> Option<Vec<RawEvent>> {
+            None
+        }
+
+        fn viewport(&self) -> (u32, u32) {
+            (100, 100)
+        }
+
+        fn relayout(&mut self, _tree: &mut UiTree) {}
+
+        fn render(&mut self, _tree: &mut UiTree) -> Result<RenderOutcome, String> {
+            Ok(RenderOutcome::Skipped)
+        }
+
+        fn set_theme(&mut self, _theme: Theme) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct CaptureHost;
+
+    impl Host for CaptureHost {
+        fn idle(&mut self, _tree: &mut UiTree) {}
+
+        fn command(&mut self, _tree: &mut UiTree, _cmd: Command) -> bool {
+            false
+        }
+
+        fn event(&mut self, _tree: &mut UiTree, _ev: &UiEvent) -> EventResult {
+            EventResult::Ignored
+        }
+    }
+
+    struct CaptureMetrics;
+
+    impl TextMetrics for CaptureMetrics {
+        fn measure_text(&self, text: &str, _style: &y901_ui::TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &y901_ui::TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    struct CaptureProbe {
+        rect: Rect,
+        lost: Rc<Cell<usize>>,
+        moves: Rc<Cell<usize>>,
+    }
+
+    impl Widget for CaptureProbe {
+        fn id(&self) -> &str {
+            "lifecycle-capture-probe"
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(100.0, 100.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+            match event {
+                UiEvent::MouseMove { pos } if self.rect.contains(*pos) => {
+                    self.moves.set(self.moves.get() + 1);
+                    EventResult::Handled
+                }
+                UiEvent::MouseDown { pos, .. } if self.rect.contains(*pos) => {
+                    ctx.set_pointer_capture(self.id().to_string());
+                    EventResult::Handled
+                }
+                _ => EventResult::Ignored,
+            }
+        }
+
+        fn pointer_capture_lost(&mut self) {
+            self.lost.set(self.lost.get() + 1);
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+        }
+    }
+
+    fn assert_lifecycle_cancels_capture(event: LifecycleEvent) {
+        let lost = Rc::new(Cell::new(0));
+        let moves = Rc::new(Cell::new(0));
+        let mut tree = UiTree::new(Box::new(CaptureProbe {
+            rect: Rect::ZERO,
+            lost: Rc::clone(&lost),
+            moves: Rc::clone(&moves),
+        }));
+        tree.layout(Size::new(100.0, 100.0), &CaptureMetrics);
+
+        let mut window = CaptureWindow;
+        let mut host = CaptureHost;
+        let frame = frame_step(
+            &mut window,
+            &mut tree,
+            &mut host,
+            &[
+                RawEvent::MouseMove { x: 10.0, y: 10.0 },
+                RawEvent::MouseDown {
+                    x: 10.0,
+                    y: 10.0,
+                    button: MouseButton::Left,
+                    mods: Modifiers::default(),
+                },
+            ],
+            Duration::ZERO,
+        )
+        .expect("pointer-down frame");
+        assert!(frame.had_work);
+        assert_eq!(moves.get(), 1, "按下前应先完成一次有效命中");
+        assert_eq!(tree.hovered(), Some("lifecycle-capture-probe"));
+        assert_eq!(lost.get(), 0, "有效捕获不得在生命周期事件前丢失");
+
+        let frame = frame_step(
+            &mut window,
+            &mut tree,
+            &mut host,
+            &[RawEvent::Lifecycle { event }, RawEvent::Lifecycle { event }],
+            Duration::ZERO,
+        )
+        .expect("lifecycle frame");
+        assert!(frame.had_work);
+        assert_eq!(lost.get(), 1, "生命周期取消捕获必须回调控件恰好一次");
+        assert_eq!(tree.hovered(), None, "捕获丢失后不得残留 hover");
+
+        frame_step(
+            &mut window,
+            &mut tree,
+            &mut host,
+            &[RawEvent::Lifecycle { event }],
+            Duration::ZERO,
+        )
+        .expect("repeated lifecycle frame");
+        assert_eq!(lost.get(), 1, "后续重复生命周期事件必须幂等");
+        assert_eq!(moves.get(), 1, "生命周期事件不得合成指针移动");
+    }
+
+    #[test]
+    fn deactivation_cancels_active_pointer_capture() {
+        assert_lifecycle_cancels_capture(LifecycleEvent::Deactivated);
+    }
+
+    #[test]
+    fn suspension_cancels_active_pointer_capture() {
+        assert_lifecycle_cancels_capture(LifecycleEvent::Suspended);
     }
 }

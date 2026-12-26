@@ -1,6 +1,6 @@
 # 文本编辑指南（TEXT EDITING）
 
-> 事实基线：workspace `0.15.0` 为**已发布**（crates.io `0.15.0`）。本文描述当前源码的文本编辑、光标、选区、撤销与 IME 契约；
+> 事实基线：crates.io 最新已发布版本为 `0.15.0`；当前工作树是未发布的 `0.16.0` 候选。本文描述当前源码的文本编辑、光标、选区、撤销与 IME 契约；
 > 文本 shaping 与字体见 [TEXT_PIPELINE.md](TEXT_PIPELINE.md)，国际化见
 > [I18N.md](I18N.md)，平台验收边界见 [PLATFORMS.md](PLATFORMS.md)。
 
@@ -39,8 +39,11 @@ TextMetrics / shaped layout（y901-ui + y901-render）
 - `move_left/right(extend)`、`move_word_left/right(extend)`、
   `move_line_start/end(extend)` 与 `select_word_at(byte)`；
 - `selected_text()`、`has_selection()`；
-- 词边界规则刻意简单、可预期：字母/数字/下划线成词，其余字符成界；不做
-  语言相关词典分词，因此中文/无空格语言的 Ctrl+←/→ 行为是保守的。
+- 词移动与按词删除采用 UAX #29 `split_word_bounds` 词段：相邻词段保持独立
+  （例如中文逐字词、`don't` 缩写以及 `29.3` 这类小数数值），连续空白、标点
+  与 emoji 等非词段合并为一个分隔段；Ctrl+←/→ 与 Ctrl+Backspace/Delete
+  会跨过紧邻分隔段。双击落在分隔段上时优先选择右侧词。仍不做语言相关词典
+  分词或连字符断词。
 - 逻辑行边界与 `wrap::paragraph_ranges` 共用同一组段落分隔符：LF、CR、CRLF、
   U+001C..=U+001E、U+0085、U+2028、U+2029。
 
@@ -90,9 +93,12 @@ TextMetrics / shaped layout（y901-ui + y901-render）
   垂直/水平滚动、`rows` 影响默认高度；
 - `tab_indents(bool)` 默认关闭：开启后 Tab 插入空格（`tab_width`），焦点离开
   改由 `Ctrl+Tab`；这是显式让权，应用需自行保证键盘可达性；
-- 含字面 `\t` 的行按**行内像素位置**对齐到 `tab_width × cell_w` 的整数倍制表位，
-  命中、选区、折行与绘制共用同一推进；`\t` 本身不交给后端绘制。这类行不做
-  shaped/Bidi 排版（走 cell 路径），这是已知限制；
+- 含字面 `\t` 的行按制表符拆成多个 shaped 分段：每个分段仍使用**段落级
+  Bidi 解析**与真实 shaping，分段之间按**行内像素位置**推进到
+  `tab_width × cell_w` 的整数倍制表位；命中、选区、折行与绘制共用同一组
+  分段与制表位几何，`\t` 本身不交给后端绘制。换行后的续行会从可视行左缘
+  重新计算制表位。只有不支持 shaped 契约的兼容度量后端才回退到逐字符
+  cell 的制表位路径；
 - `line_numbers(bool)`：左侧行号槽，续行不重复编号；点击/拖拽行号槽按完整
   逻辑行选择；
 - `auto_indent(bool)`：回车继承当前行前导空格/制表符，不做语言感知缩进；
@@ -103,8 +109,10 @@ TextMetrics / shaped layout（y901-ui + y901-render）
 
 两个控件都支持保存/恢复控件状态（选区、滚动、撤销历史等），通过
 `UiTree::save_widget_states` / `restore_widget_states` 与
-`replace_root_with_widget_states` 接入。**进行中的 IME 组合串不保存**：整树
-重建会取消组合态，这是应用层 v1 的已知限制，不伪造恢复 preedit。
+`replace_root_with_widget_states` 接入。进行中的 IME `preedit` 现在随同一份
+控件快照迁移，包括可选的预编辑光标与选区偏移；新控件会用恢复后的文本/组合串
+和当前几何重新计算候选窗锚点。后端是否保持平台 composition 生命周期仍由平台
+实现决定，不能把该迁移等同于真实 IME 验收。
 
 ## 3. 视觉映射、Bidi 与选区几何
 
@@ -119,6 +127,9 @@ TextMetrics / shaped layout（y901-ui + y901-render）
   “按右键光标向左跳”的错误。Shift+方向键同样按视觉移动扩展选区。
 - 点击命中遵循 shaped caret 位置；鼠标落在单词/行号槽时按控件规则扩展为
   词/行选区；Shift+点击不会错误地种下双击状态。
+- 真实 Typography 后端发生严格 shaped 结构失败时，控件保持安全空布局与零宽
+  几何，不回退 cell 度量或位置猜测；纯 ASCII legacy 与测试替身路径保持原
+  兼容行为。失败布局不写入控件缓存。
 - 近似排版只用于同帧编辑后的事件兜底；下一次 `render` 必须用真实
   `TextMetrics` 重新校准。布局表缓存的 DPI scale 与 `FontGeneration` 任一
   变化都会强制重排。
@@ -142,38 +153,112 @@ TextMetrics / shaped layout（y901-ui + y901-render）
 
 ```rust
 RawEvent::Ime { text, composition, epoch }
+RawEvent::ImePreedit { preedit: Composition, epoch }
 ```
 
 - `composition = true` → 运行时转成 `UiEvent::Compose(text)`：**预编辑**，控件
   只画临时覆盖层并更新候选窗锚点，不写入正文；
 - `composition = false` → 运行时转成 `UiEvent::Text(text)`：**提交**，沿用正常
   插入路径并进入撤销历史；
+- `ImePreedit` → 运行时转成 `UiEvent::ComposeSnapshot(preedit)`：**完整预编辑
+  快照**，同时携带文本、可选 UTF-8 选区/光标以及可选的属性/子句区间；空快照表示结束并清除覆盖层与
+  待处理候选窗请求。旧后端可继续使用只带文本的 `Ime { composition: true }`；
 - `epoch` 是平台 IME 事实源的世代；运行时在分发前丢弃与当前世代不匹配的迟到
-  事件，避免旧组合串落到刚获得焦点的新控件。
+  事件（`Ime` 与 `ImePreedit` 都检查），避免旧组合串落到刚获得焦点的新控件。
 
 ### 4.2 控件行为
 
-- 空 `Compose` 字符串结束组合；提交时清空 `preedit` 再写入 buffer；
+- `TextInput`/`TextArea` 的 `preedit` 使用公开值类型 `y901_ui::Composition`：
+  它分离保存未提交文本、可选 UTF-8 选区、可选光标偏移以及规范化的
+  `CompositionAttributeRange` / `CompositionClauseRange` 区间，并在
+  `set` / `set_with_metadata` / `update` 时钳制、按 UAX #29 字素边界吸附；
+  不会进入 `TextBuffer` 或撤销历史。区间端点统一为 UTF-8 字节偏移，写入时
+  去掉空区间、确定性排序并去重；属性允许重叠，未知平台属性保守丢弃。
+  `set` / `clear` 清空旧元数据，`update` 因文本可能变化也清空旧元数据；
+  `set_with_metadata` 提供完整快照。`ComposeSnapshot` 按完整快照替换状态
+  （`TextInput` / `TextArea` 经 `TextEdit::set_composition_with_metadata`
+  写入，显式 `None` 会清空旧偏移），`TextInput` 在 CRLF/段落分隔符归一化成单行
+  空格时把光标/选区/属性/子句都重映射到新串；状态快照会保留整个
+  `Composition`。旧 `Compose(text)` 路径保持文本兼容，并把偏移置为 `None`。
+- 空 `Compose` 字符串或空 `ComposeSnapshot` 结束组合并清除候选窗请求；提交时
+  清空 `preedit` 再写入 buffer；
 - 组合期间忽略导航、选区编辑与鼠标操作，防止在未提交字符串上移动光标；
 - `preedit()` 只读预览；密码模式下显示为等长 `*`，语义也打码；
-- preedit 以完整组合串做方向化 shaping，再画下划线；
+- preedit 以完整组合串做方向化 shaping；属性为空时保持整段绘制与统一 1.5px
+  下划线，有属性时按 UAX #29 字素边界与 Bidi 视觉 run 分段：`Background` 填
+  背景、`Foreground` 通过对同一 shaped 结果的剪辑分区重绘上色（不重新
+  shaping/重排），`InputError`/`UnderlineError` 画主题错误色 2px 下划线，
+  `TargetConverted`/`TargetNotConverted` 画 2px，`Converted`/`FixedConverted`
+  画 1px。RTL 段按视觉 X 定位；密码模式先把属性端点重映射到等长 `*` 显示串，
+  非法或越过字符边界的区间保守丢弃；
+- 候选窗锚点与绘制的 caret 跟随 preedit 可选光标；未提供光标时保持历史行为
+  （落在完整 preedit 的视觉末端）。真实 shaped caret 不可用时退回同一份
+  bidi/字宽近似几何，而不是跳到串尾；
 - 候选窗位置通过 `EventCtx::set_ime_candidate(pos)` 暴露；需要显式清空时调用
   `clear_ime_candidate()`（仅 `ime_candidate = None` 不会清除树中待处理请求）。
   树层用 `UiTree::take_pending_ime()` 取走并交给平台后端；
 - 控件的 `ime_anchor()` 使用与当前 DPI 一致的行高与 shaped caret 位置。
+- 控件的 `ime_caret_rect()` 返回同一次布局确认的完整 caret 矩形（宽度为插入符
+  宽度、高度为当前行高），未聚焦、未布局或几何无效时返回 `None`；滚动、换行、
+  横向滚动与活动 preedit 光标变化都会更新矩形，且其底部与 `ime_anchor()` 的 y
+  坐标一致。
+- `TextInput` / `TextArea` 提供控制级只读 `TextStoreRevision` 与
+  `text_store_snapshot(window, capabilities)`：窗口端点必须落在完整文档的 UTF-8
+  与字素边界，选区必须完整落在窗口内；密码框、禁用态、活动组合态、非完整线性
+  选区（TextArea 矩形选区）与越界请求一律返回 `None`。修订号在正文、选区、
+  组合生命周期与格式化状态变化时递增，供未来平台适配器丢弃过期异步请求。
+- `Widget::ime_text_store_snapshot(capabilities)` 是默认 `None` 的只读钩子，
+  `UiTree::focused_ime_text_store_snapshot(capabilities)` 只查询当前焦点控件。
+  `TextInput`、`TextArea`、`Table` 的编辑单元格与 `CommandPalette` 查询框均返回
+  包含完整选区（无选区时为末尾插入点）、两端吸附到字素簇边界、围绕选区截取且
+  不超过 4000 UTF-8 字节的窗口；完整选区本身超过 4000 字节、无法构成合法窗口、
+  密码/禁用态或活动组合态均返回 `None`，不裁剪、不猜测。四个控件也都在同一帧
+  发布与 `ime_anchor()` 底边一致的完整 `ime_caret_rect()`；单元格或查询内容、
+  光标与组合生命周期变化会推进修订号并使旧几何失效。
 
 ### 4.3 平台接线与边界
 
+平台元数据支持并不完整，边界如下：
+
 - **Windows**：手写 IMM 绑定，覆盖组合/提交、候选窗定位、失焦取消与来源
-  世代隔离；真实输入法验收未在本轮重跑（**NOT VERIFIED**）。
+  世代隔离；`WM_IME_COMPOSITION` / `GCS_CURSORPOS` 把 UTF-16 光标位置换算为
+  UTF-8 字节偏移并通过 `ImePreedit` 发出，代理对内部/越界值会安全吸附或钳制；
+  `GCS_COMPATTR`（`Input`/转换/目标/错误等语义）与 `GCS_COMPCLAUSE`（UTF-16
+  子句边界）转换为 UTF-8 属性/子句区间，空串、新组合、提交和结束组合都会清掉
+  旧区间。控制级只读 snapshot 与完整 caret rectangle 已实现，但平台 TextStore /
+  TSF surrounding-text 协议仍未接线。真实输入法验收未在本轮重跑
+  （**NOT VERIFIED**）。
 - **Linux/X11**：`ime` 模块基于 D-Bus 的 IBus 客户端（独立线程 + 非阻塞
-  `try_recv`），失焦/切换 owner 时 reset；IBus 不可用或 D-Bus 不可达时降级为
-  `NoIme`，按键原样放行，行为与无 IME 完全一致。真实中文输入法运行验收为
-  **NOT VERIFIED**；X11 已支持死键/Compose（系统 Compose 表 + 内置西欧后备，
-  IME 仍优先），完整 XKB group 切换与真实布局验收仍未完成。
+  `try_recv`），失焦/切换 owner 时 reset；`UpdatePreeditText` 的字符光标位置
+  换算为 UTF-8 字节偏移后通过 `ImePreedit` 发出，`HidePreeditText` 发出空快照；
+  IBus 不可用或 D-Bus 不可达时降级为 `NoIme`，按键原样放行，行为与无 IME
+  完全一致。`UpdatePreeditText` 与 `UpdatePreeditTextWithMode` 都会解析
+  `IBusAttrList`：下划线/错误与前景/背景色按 Unicode 标量索引换算为 UTF-8
+  区间；IBus 无独立子句表，子句保持为空。IBus 能力位已声明
+  `SURROUNDING_TEXT`，帧边界把焦点控件的有界只读快照换算为相对窗口起点的
+  Unicode 标量索引并通过 `SetSurroundingText` 提交；相同载荷去重、组合态保留
+  旧上下文、焦点切换/FocusIn/FocusOut 清缓存后重发，非组合态失去快照时清空旧
+  上下文。候选窗 `SetCursorLocation` 在锚点与焦点控件完整 caret 矩形底边一致
+  且主窗口为 owner 时提交完整矩形（取整至少 1×1），宿主改写或几何非法时退回
+  1×1 锚点。真实中文输入法运行验收为 **NOT VERIFIED**；X11 已支持死键/Compose
+  （系统 Compose 表 + 内置西欧后备，IME 仍优先）与私有 XKB 多 group 布局切换
+  （Xvfb 测试通过），真实桌面布局验收仍未完成。
+- **Linux/Wayland（实验性）**：`zwp_text_input_v3` 在 `enable` 的同一批
+  double-buffered 请求中提交 `set_surrounding_text`（窗口内 UTF-8 字节偏移、
+  4000 字节上限、NUL 拒绝）、`set_cursor_rectangle` 与
+  `set_text_change_cause`；IME 提交后的变化标记为 `InputMethod`，其他编辑/选区
+  变化标记为 `Other`。`set_cursor_rectangle` 把物理像素锚点/完整 caret 矩形
+  按窗口 scale 换算为 surface-local 逻辑坐标，宽高至少 1；锚点不匹配或几何
+  非法时保留 1×1 锚点。活动组合态保留组合前上下文，组合完成后再发送新正文；焦点
+  移到密码/禁用/非文本控件且无活动组合时清除旧上下文，`disable`/`Enter`/`Leave`
+  丢弃缓存。真实 compositor 与输入法运行验收为 **NOT VERIFIED**。
 - **Web**：隐藏 `input`/`textarea` 承接浏览器 IME，支持 `composition` 与
-  `web-editable-mirror` 下的可编辑镜像；真实浏览器 IME 与读屏器验收为
-  **NOT VERIFIED**。
+  `web-editable-mirror` 下的可编辑镜像；`compositionupdate` 在组合串于当前
+  代理值中唯一可定位且 DOM 选区端点有效时，把 UTF-16 选区换算为 preedit 相对
+  UTF-8 偏移并通过 `ImePreedit`/`ComposeSnapshot` 发出。重复且无法由选区消歧
+  的组合串、越界选区、代理对内部偏移或选区落在组合串之外时，只保留 preedit
+  文本，不猜测光标/选区。提交/取消/失焦仍沿用既有生命周期。真实浏览器 IME
+  选区语义、跨浏览器行为与读屏器验收为 **NOT VERIFIED**。
 
 ## 5. 无障碍与平台缺口
 
@@ -192,6 +277,10 @@ RawEvent::Ime { text, composition, epoch }
 | 范围 | 源码/测试 |
 |---|---|
 | 缓冲区不变量、字素删除、撤销/事务 | `crates/y901-ui/src/text.rs` `tests` |
+| IME `Composition` 吸附、更新与清零 | `crates/y901-ui/src/text.rs` `tests` |
+| Win32 IMM 属性/子句转换 | `crates/y901-backend-win32/src/ime.rs` `ime_source_tests` |
+| IBus 属性列表解析 | `crates/y901-backend-x11/src/ime/ibus.rs` `tests` |
+| preedit 属性分段绘制、RTL 视觉顺序与密码重映射 | `text_input.rs` `ime_preedit_attributes_*`、`masked_preedit_remaps_*`；`text_area.rs` `ime_preedit_attributes_*` |
 | 折行、kinsoku、软换行几何 | `crates/y901-ui/src/wrap.rs`、`crates/y901-widgets/src/text_area.rs` `tests` |
 | shaping/Bidi 光标、命中、选区 | `text_input.rs` / `text_area.rs` 的 `shaped_*`、`mixed_bidi_*`、`ime_*` 测试 |
 | mapping 与布局验证 | `crates/y901-render/src/text/layout.rs`、`crates/y901-render/src/text/mapping.rs` |
@@ -211,7 +300,15 @@ cargo test -p y901-ui --test robustness
 - 不提供富文本/多样式 inline 编辑；`RichText` 只做显示与方向排版。
 - 没有语言词典分词、拼写检查、语法高亮或代码补全。
 - `TextBuffer` 本身不折行、不做 Bidi 重排；视觉结果依赖控件的 shaped 布局。
-- 没有独立的 IME 组合安全事务层：应用层整树重建仍可能取消未提交组合串。
+- 控件状态快照会迁移进行中的 `preedit`，但尚无独立的 IME composition
+  事务层；后端取消/重启 composition 的平台语义仍需真实验收。
+- Win32/X11 已产生 `Composition` 的光标/选区以及属性/子句区间，Web 仅在 DOM
+  组合数据一致时投影文本/光标/选区；控制级只读 `TextStoreSnapshot` 与完整
+  `ime_caret_rect()` 已实现；X11 IBus 与实验性 Wayland 已接入有界只读
+  surrounding-text，并在锚点与 caret 底边匹配时投影完整 caret 矩形（Win32 IMM
+  仍只提交锚点）；Win32 TSF 文本服务/平台 TextStore 仍未接入，仍缺真实平台
+  运行时验收。详见
+  [design/ime-composition-metadata.md](design/ime-composition-metadata.md)。
 - Web 只读 ARIA 镜像不提供字符级选区几何；真实平台读屏器验收未完成。
 
 相关文档：[TEXT_PIPELINE.md](TEXT_PIPELINE.md)、[I18N.md](I18N.md)、

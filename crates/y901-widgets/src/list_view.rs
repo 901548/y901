@@ -11,6 +11,8 @@
 //! 为什么不存数据：早期的 `ListView` 存 `RowData { cells, icon }`，
 //! 那是"文件表格"这一个业务的形状。聊天气泡、图片流、日志行
 //! 都装不进去。现在框架只提供"**第 i 行在这个矩形里，你自己画**"。
+//! 例外是 [`ListView::from_strings`] 便利构造：它保存用于默认文本行的字符串，
+//! 以便在 opt-in `.typography(...)` 下走 styled 绘制；设置 `painter` 会覆盖它。
 //!
 //! 多选：`.multi_select(true)` 开启后，指针支持 `Ctrl+单击` 切换、
 //! `Shift+单击` 选择锚点范围、`Ctrl+Shift+单击` 追加范围；键盘支持
@@ -26,8 +28,9 @@
 use std::collections::BTreeSet;
 
 use y901_ui::{
-    Constraints, EventCtx, EventPhase, EventResult, FlexItem, InputKind, Modifiers, Pos, Rect,
-    RenderCtx, Role, Semantics, Size, State, TextMetrics, UiEvent, Widget,
+    Constraints, EventCtx, EventPhase, EventResult, FlexItem, FontGeneration, InputKind, Modifiers,
+    Pos, Rect, RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, TypographyStyle,
+    UiEvent, Widget,
 };
 
 use crate::scroll::Scrollbar;
@@ -40,7 +43,28 @@ pub type RowPainter = Box<dyn FnMut(usize, Rect, &mut dyn RenderCtx)>;
 /// 选择集合变化回调的内部存储类型。
 type SelectionChanged = Box<dyn FnMut(Option<usize>, Vec<usize>)>;
 
-const BAR_WIDTH: f32 = 6.0;
+/// 滚动条槽宽。
+///
+/// 主题没有独立的 scrollbar thickness 令牌；用最小间距与小圆角组合出 6px
+/// 默认槽宽，并随紧凑密度和 DPI 一起缩放。默认值保持历史几何不变。
+fn scrollbar_width(tokens: y901_ui::theme::ThemeTokens, scale: f32) -> f32 {
+    let logical =
+        (tokens.spacing.xs.max(0.0) + tokens.radius.sm.max(0.0)).max(tokens.border.width.max(0.0));
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    (logical * scale).max(scale)
+}
+
+fn normalize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
 
 /// 虚拟化列表（数据由回调提供）。
 pub struct ListView {
@@ -72,6 +96,12 @@ pub struct ListView {
     anchor: Option<usize>,
     /// 是否允许一次选择多行。
     multi_select: bool,
+    /// 禁用后拒绝全部输入，并从 Tab 顺序和可执行无障碍动作中退出。
+    disabled: bool,
+    /// 是否持有键盘焦点（由 `UiEvent::Focus` 镜像）。
+    focused: bool,
+    /// 焦点环是否可见：键盘/程序化聚焦为 true，指针聚焦为 false。
+    focus_visible: bool,
     hovered: Option<usize>,
     on_select: Option<Box<dyn FnMut(usize)>>,
     /// 选择集合变化回调：`(活动行, 完整集合)`。活动行可以不在集合里
@@ -90,6 +120,16 @@ pub struct ListView {
     row_labeler: Option<Box<dyn Fn(usize) -> String>>,
     /// 动态行高（可选）；未设置时用 `row_height`。
     row_height_provider: Option<Box<dyn Fn(usize) -> f32>>,
+    /// 可选的完整 Typography 样式；`None` 保持旧的 `TextStyle` 路径与行高。
+    typography: Option<TypographyStyle>,
+    /// `from_strings` 保存的默认文本行数据；设置 `painter` 时清空。
+    strings: Option<Vec<String>>,
+    /// opt-in Typography 下每行至少容纳的 styled 行高（含 4px 余量）。
+    styled_min_row_h: f32,
+    /// 最近一次同步 styled 行几何时使用的缩放。
+    layout_scale: f32,
+    /// 最近一次同步 styled 行高时消费的字体 generation。
+    layout_generation: Option<FontGeneration>,
     /// 行顶部累加高度（长度 `len + 1`）；用于 O(log n) 查行。
     prefix: Vec<f32>,
     /// `prefix` 是否已失效（len/提供者变了）。
@@ -108,6 +148,38 @@ impl ListView {
     pub fn label(mut self, text: impl Into<String>) -> Self {
         self.label = text.into();
         self
+    }
+
+    /// 禁用列表（构建器版）。
+    ///
+    /// 禁用列表保留内容与当前选择用于展示，但拒绝键盘、指针、滚轮和无障碍
+    /// 动作，不再参与 Tab 顺序，并用主题的 `disabled_opacity` 统一弱化绘制。
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.apply_disabled(disabled);
+        self
+    }
+
+    /// 运行时切换禁用状态。
+    ///
+    /// 返回状态是否真的变化。变为禁用时会立即清除悬停、焦点环与滚动条拖拽
+    /// 的瞬时状态；选择集合和滚动偏移保持不变。调用方仍应触发一次布局，让
+    /// `UiTree` 撤销既有焦点与指针捕获并刷新结构索引。
+    pub fn set_disabled(&mut self, disabled: bool) -> bool {
+        if self.disabled == disabled {
+            return false;
+        }
+        self.apply_disabled(disabled);
+        true
+    }
+
+    fn apply_disabled(&mut self, disabled: bool) {
+        self.disabled = disabled;
+        if disabled {
+            self.focused = false;
+            self.focus_visible = false;
+            self.hovered = None;
+            self.bar.dragging = false;
+        }
     }
 
     /// 新建空列表。
@@ -137,6 +209,9 @@ impl ListView {
             selection: BTreeSet::new(),
             anchor: None,
             multi_select: false,
+            disabled: false,
+            focused: false,
+            focus_visible: false,
             hovered: None,
             on_select: None,
             on_selection_changed: None,
@@ -146,9 +221,25 @@ impl ListView {
             painter: None,
             row_labeler: None,
             row_height_provider: None,
+            typography: None,
+            strings: None,
+            styled_min_row_h: 0.0,
+            layout_scale: 1.0,
+            layout_generation: None,
             prefix: vec![0.0],
             prefix_dirty: true,
         }
+    }
+
+    /// 设置完整 Typography 样式（family / weight / style / fallback / language / 行高）。
+    ///
+    /// 设置后：`from_strings` 文本行走 styled 度量/绘制 hook，行高至少为 styled
+    /// 行高加 4px 余量；自定义 `painter` 仍自行绘制，但行几何同样按 styled 行高
+    /// 增高。未设置时保持 legacy 行高与文本路径不变。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
+        self.prefix_dirty = true;
+        self
     }
 
     /// 设置动态行高提供者（例：聊天气泡高低不一）。
@@ -168,12 +259,88 @@ impl ListView {
 
     /// 第 `index` 行的高度（动态提供者优先，否则固定值）。
     ///
-    /// 返回：至少 1。
+    /// opt-in Typography 下不低于 styled 行高加 4px 余量；返回：至少 1。
     pub fn row_height_at(&self, index: usize) -> f32 {
-        match &self.row_height_provider {
+        let base = match &self.row_height_provider {
             Some(p) => p(index).max(1.0),
             None => self.row_height,
+        };
+        base.max(self.styled_min_row_h)
+    }
+
+    /// 让 styled 行几何始终与当前度量身份一致。
+    ///
+    /// `measure` / `arrange` 之后可能只发生 DPI 或字体 generation 变化，而下一帧
+    /// 直接进入 `render`；若不重算 styled 最小行高，行矩形、命中与文字会混用两套
+    /// 几何。未设置 typography 时保持 legacy 行高不变。
+    fn sync_typography_metrics(&mut self, metrics: &dyn TextMetrics) -> bool {
+        let Some(typography) = self.typography.as_ref() else {
+            return false;
+        };
+        let scale = normalize_scale(metrics.scale());
+        let generation = metrics.font_generation();
+        let mut changed = false;
+        if self.layout_generation != Some(generation)
+            || (self.layout_scale - scale).abs() > f32::EPSILON
+        {
+            let line_h = metrics.line_height_styled(typography);
+            let line_h = if line_h.is_finite() {
+                line_h.max(0.0)
+            } else {
+                0.0
+            };
+            let min_row_h = if line_h > 0.0 {
+                line_h + 4.0 * scale
+            } else {
+                0.0
+            };
+            if (self.styled_min_row_h - min_row_h).abs() > f32::EPSILON {
+                self.styled_min_row_h = min_row_h;
+                self.prefix_dirty = true;
+            }
+            self.layout_scale = scale;
+            self.layout_generation = Some(generation);
+            changed = true;
         }
+        if self.prefix_dirty {
+            self.ensure_prefix();
+            self.offset = self.offset.clamp(0.0, self.max_offset());
+            changed = true;
+        }
+        changed
+    }
+
+    /// 按当前视口与行高重建内部区域、滚动条和可见行数。
+    fn relayout_scroll_geometry(&mut self, m: &dyn TextMetrics) {
+        let rect = self.viewport;
+        self.show_bar = self.content_height() > rect.h;
+        let bar_w = if self.show_bar {
+            scrollbar_width(m.theme_tokens(), m.scale())
+        } else {
+            0.0
+        };
+        self.inner = Rect::new(rect.x, rect.y, (rect.w - bar_w).max(0.0), rect.h);
+        self.offset = self.offset.clamp(0.0, self.max_offset());
+        if self.stick_armed {
+            self.offset = self.max_offset();
+        }
+        self.arranged_rows = self.visible_range().len();
+
+        self.bar.set_scale(m.scale());
+        self.bar.arrange_at(
+            Rect::new(rect.right() - bar_w, rect.y, bar_w, rect.h),
+            if self.content_height() > 0.0 {
+                (rect.h / self.content_height()).min(1.0)
+            } else {
+                1.0
+            },
+            if self.max_offset() > 0.0 {
+                self.offset / self.max_offset()
+            } else {
+                0.0
+            },
+            self.show_bar,
+        );
     }
 
     /// 重算显示顺序与前缀和（`prefix` 长度 `visible_count + 1`）。
@@ -406,6 +573,7 @@ impl ListView {
     /// 设置行绘制回调（构建器版）。
     pub fn painter(mut self, f: impl FnMut(usize, Rect, &mut dyn RenderCtx) + 'static) -> Self {
         self.painter = Some(Box::new(f));
+        self.strings = None;
         self
     }
 
@@ -427,23 +595,18 @@ impl ListView {
         f: impl FnMut(usize, Rect, &mut dyn RenderCtx) + 'static,
     ) -> bool {
         self.painter = Some(Box::new(f));
+        self.strings = None;
         true
     }
 
     /// 便利构造：纯文本行（每行居左画一行字）。
     ///
-    /// 数据被捕获在回调里，**不进** `ListView` 的字段——
-    /// 所以它依然是通用的虚拟列表。
+    /// 文本保存在 `ListView` 的私有字段里，仅用于默认文本行的 legacy / styled
+    /// 绘制；调用 `.painter(...)` 会用应用回调覆盖该默认文本路径。
     pub fn from_strings(id: impl Into<String>, items: Vec<String>) -> Self {
-        Self::new(id, 20.0)
-            .len(items.len())
-            .painter(move |i, rect, ctx| {
-                if let Some(text) = items.get(i) {
-                    let fg = ctx.theme().style(Role::TEXT, State::Normal).fg;
-                    let style = y901_ui::TextStyle::fg(fg);
-                    ctx.draw_text(Pos::new(rect.x + 8.0, rect.y + 2.0), text, &style);
-                }
-            })
+        let mut list = Self::new(id, 20.0).len(items.len());
+        list.strings = Some(items);
+        list
     }
 
     /// 开启/关闭粘底（日志/聊天场景）。
@@ -487,22 +650,26 @@ impl ListView {
         true
     }
 
-    /// 某行当前的屏幕矩形（不可见返回 `None`）。
+    /// 某行在滚动内容中的完整屏幕矩形（不裁到可见区）。
     ///
-    /// 用于配合 `UiTree::invalidate_rect()` 做**单行**标脏。
-    pub fn row_rect(&self, index: usize) -> Option<Rect> {
+    /// 绘制回调与无障碍虚拟行需要完整行矩形，真正的可视裁剪由
+    /// `render` 的 `push_clip(self.inner)` / 树级 clip 完成；否则部分露出的
+    /// 行会被压成半高，内容布局随之跳变。
+    fn full_row_rect(&self, index: usize) -> Option<Rect> {
         if !self.row_visible(index) {
             return None;
         }
         let y = self.inner.y + self.row_top(index) - self.offset;
         let h = self.row_height_at(index);
-        let r = Rect::new(self.inner.x, y, self.inner.w, h);
-        let visible = r.intersect(self.inner);
-        if visible.is_empty() {
-            None
-        } else {
-            Some(visible)
-        }
+        Some(Rect::new(self.inner.x, y, self.inner.w, h))
+    }
+
+    /// 某行当前的屏幕矩形（已裁到可见区；不可见返回 `None`）。
+    ///
+    /// 用于配合 `UiTree::invalidate_rect()` 做**单行**标脏。
+    pub fn row_rect(&self, index: usize) -> Option<Rect> {
+        let visible = self.full_row_rect(index)?.intersect(self.inner);
+        (!visible.is_empty()).then_some(visible)
     }
 
     /// 单行标脏矩形（已裁到可见区）。
@@ -729,15 +896,19 @@ impl ListView {
             self.prefix.last().copied().unwrap_or(0.0)
         } else if let Some(p) = &self.row_height_provider {
             if self.order.len() == self.visible_count {
-                self.order.iter().copied().map(|row| p(row).max(1.0)).sum()
+                self.order
+                    .iter()
+                    .copied()
+                    .map(|row| p(row).max(1.0).max(self.styled_min_row_h))
+                    .sum()
             } else {
                 (0..self.len)
                     .filter(|row| self.row_visible(*row))
-                    .map(|row| p(row).max(1.0))
+                    .map(|row| p(row).max(1.0).max(self.styled_min_row_h))
                     .sum()
             }
         } else {
-            self.visible_count as f32 * self.row_height
+            self.visible_count as f32 * self.row_height.max(self.styled_min_row_h)
         }
     }
 
@@ -775,6 +946,27 @@ impl ListView {
         }
         let y = pos.y - self.inner.y + self.offset;
         self.index_at_content_y(y)
+    }
+
+    fn page_target_display(&self, selected_display: usize, down: bool) -> usize {
+        let last = self.visible_count.saturating_sub(1);
+        let current = selected_display.min(last);
+        let top = self.prefix.get(current).copied().unwrap_or(0.0);
+        let goal = if down {
+            top + self.inner.h.max(0.0)
+        } else {
+            (top - self.inner.h).max(0.0)
+        };
+        let landed = self
+            .prefix
+            .partition_point(|position| *position <= goal)
+            .saturating_sub(1)
+            .min(last);
+        if down {
+            landed.max((current + 1).min(last))
+        } else {
+            landed.min(current.saturating_sub(1))
+        }
     }
 
     /// 修复选择集合、活动行与锚点之间的派生关系。
@@ -944,9 +1136,11 @@ impl ListView {
 
 /// ListView 跨整树重建时保留的用户驱动状态。
 ///
-/// 选择、配置与悬停/拖拽等瞬态状态由应用层或新树负责，刻意不在快照里。
+/// 选择、配置与悬停态由应用层或新树负责，刻意不在快照里；仍在进行的滚动条
+/// 拖拽随活动指针捕获一起迁移，以便重建后的列表继续消费后续移动与松手。
 struct ListViewSnapshot {
     offset: f32,
+    bar_dragging: bool,
 }
 
 impl Widget for ListView {
@@ -954,16 +1148,18 @@ impl Widget for ListView {
         Some(self.key)
     }
 
-    /// 保存用户驱动的滚动偏移；不保存选择或瞬态交互状态。
+    /// 保存用户驱动的滚动偏移与活动滚动条拖拽；不保存选择或悬停态。
     fn save_state(&self) -> Option<Box<dyn std::any::Any>> {
         Some(Box::new(ListViewSnapshot {
             offset: self.offset,
+            bar_dragging: self.bar.dragging,
         }))
     }
 
     /// 只恢复滚动偏移，并夹取到当前内容范围。
     ///
-    /// 选择集合、活动行、过滤、配置与交互瞬态均保持新列表当前值。
+    /// 选择集合、活动行、过滤、配置与悬停态均保持新列表当前值；活动滚动条
+    /// 拖拽会恢复。
     fn restore_state(&mut self, state: Box<dyn std::any::Any>) {
         let Ok(state) = state.downcast::<ListViewSnapshot>() else {
             return;
@@ -971,6 +1167,7 @@ impl Widget for ListView {
         if state.offset.is_finite() {
             self.offset = state.offset.clamp(0.0, self.max_offset());
         }
+        self.bar.dragging = state.bar_dragging;
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -985,7 +1182,29 @@ impl Widget for ListView {
     ///
     /// 之前是默认 `false` —— 键盘用户 Tab 不到列表，也就选不了任何一行。
     fn focusable(&self) -> bool {
-        self.visible_count > 0
+        self.visible_count > 0 && !self.disabled
+    }
+
+    fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    fn cursor(&self) -> y901_ui::Cursor {
+        if self.disabled {
+            y901_ui::Cursor::Default
+        } else {
+            y901_ui::Cursor::Pointer
+        }
+    }
+
+    fn cursor_at(&self, pos: Pos) -> y901_ui::Cursor {
+        if !self.disabled
+            && (self.row_at(pos).is_some() || (self.show_bar && self.bar.rect.contains(pos)))
+        {
+            y901_ui::Cursor::Pointer
+        } else {
+            y901_ui::Cursor::Default
+        }
     }
 
     fn role(&self) -> Role {
@@ -998,10 +1217,11 @@ impl Widget for ListView {
 
     fn measure(
         &mut self,
-        _m: &dyn TextMetrics,
+        m: &dyn TextMetrics,
         c: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
+        self.sync_typography_metrics(m);
         self.normalize_selection();
         // 动态行高需要在布局前就知道内容高度
         self.ensure_prefix();
@@ -1011,35 +1231,14 @@ impl Widget for ListView {
     fn arrange(
         &mut self,
         rect: Rect,
-        _m: &dyn TextMetrics,
+        m: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
+        self.sync_typography_metrics(m);
         self.normalize_selection();
         self.ensure_prefix();
         self.viewport = rect;
-        self.show_bar = self.content_height() > rect.h;
-        let bar_w = if self.show_bar { BAR_WIDTH } else { 0.0 };
-        self.inner = Rect::new(rect.x, rect.y, (rect.w - bar_w).max(0.0), rect.h);
-        self.offset = self.offset.clamp(0.0, self.max_offset());
-        if self.stick_armed {
-            self.offset = self.max_offset();
-        }
-        self.arranged_rows = self.visible_range().len();
-
-        self.bar.arrange_at(
-            Rect::new(rect.right() - BAR_WIDTH, rect.y, BAR_WIDTH, rect.h),
-            if self.content_height() > 0.0 {
-                (rect.h / self.content_height()).min(1.0)
-            } else {
-                1.0
-            },
-            if self.max_offset() > 0.0 {
-                self.offset / self.max_offset()
-            } else {
-                0.0
-            },
-            self.show_bar,
-        );
+        self.relayout_scroll_geometry(m);
     }
 
     fn rect(&self) -> Rect {
@@ -1047,7 +1246,13 @@ impl Widget for ListView {
     }
 
     fn clip(&self) -> Option<Rect> {
-        Some(self.inner)
+        Some(self.viewport)
+    }
+
+    /// opt-in Typography 下的墨迹溢出（脏区外扩用）；未设置时保持默认 `None`。
+    fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        let typography = self.typography.as_ref()?;
+        Some(crate::style::typography_ink_overflow(metrics, typography))
     }
 
     fn pointer_capture_lost(&mut self) {
@@ -1055,15 +1260,41 @@ impl Widget for ListView {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        // 焦点是状态镜像，即使控件刚变为禁用也要先消费失焦，避免旧的
+        // `focused` / `focus_visible` 残留在组件内部。
+        if let UiEvent::Focus(focused) = event {
+            if self.disabled {
+                if self.focused || self.focus_visible {
+                    self.focused = false;
+                    self.focus_visible = false;
+                    return EventResult::Redraw;
+                }
+                return EventResult::Ignored;
+            }
+            let visible = *focused && ctx.is_focus_visible();
+            if self.focused == *focused && self.focus_visible == visible {
+                return EventResult::Ignored;
+            }
+            self.focused = *focused;
+            self.focus_visible = visible;
+            return EventResult::Redraw;
+        }
+        if self.disabled {
+            return EventResult::Ignored;
+        }
         if ctx.phase == EventPhase::Capture {
             return EventResult::Ignored;
         }
         // 顺序即优先级：滚动条必须抢在行点击之前
         match event {
-            UiEvent::MouseDown { pos, .. } if self.show_bar && self.bar.rect.contains(*pos) => {
+            UiEvent::MouseDown {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                ..
+            } if self.show_bar && self.bar.rect.contains(*pos) => {
                 ctx.set_pointer_capture(self.id.clone());
                 self.bar.dragging = true;
-                let ratio = self.bar.ratio_at(pos.y) - self.bar.thumb_ratio * 0.5;
+                let ratio = self.bar.start_ratio_at(pos.y);
                 if self.set_offset(ratio * self.max_offset()) {
                     EventResult::Relayout
                 } else {
@@ -1071,20 +1302,30 @@ impl Widget for ListView {
                 }
             }
             UiEvent::MouseMove { pos } if self.bar.dragging => {
-                let ratio = self.bar.ratio_at(pos.y) - self.bar.thumb_ratio * 0.5;
+                let ratio = self.bar.start_ratio_at(pos.y);
                 if self.set_offset(ratio * self.max_offset()) {
                     EventResult::Relayout
                 } else {
                     EventResult::Handled
                 }
             }
-            UiEvent::MouseUp { .. } if self.bar.dragging => {
+            UiEvent::MouseUp {
+                button: y901_ui::MouseButton::Left,
+                ..
+            } if self.bar.dragging => {
                 self.bar.dragging = false;
                 ctx.release_pointer_capture();
                 EventResult::Redraw
             }
-            UiEvent::MouseDown { pos, modifiers, .. } => {
+            UiEvent::MouseDown {
+                pos,
+                button: y901_ui::MouseButton::Left,
+                modifiers,
+            } => {
                 if let Some(index) = self.row_at(*pos) {
+                    // 指针激活把键盘焦点交给列表本身；`UiTree` 会把焦点来源标为
+                    // Pointer，因此 `Focus(true)` 不会点亮 `:focus-visible` 环。
+                    ctx.request_focus(self.id.clone());
                     let changed = self.apply_pointer_selection(index, *modifiers);
                     self.notify_active(index);
                     self.notify_selection_changed(ctx, changed);
@@ -1129,7 +1370,6 @@ impl Widget for ListView {
                 let last = self.visible_count - 1;
                 let first_visible = self.order[0];
                 let selected_display = self.selected.and_then(|row| self.display_of(row));
-                let page = ((self.inner.h / self.row_height).floor() as usize).max(1);
 
                 // Ctrl+A 全选。长按不能反复触发。
                 if self.multi_select && modifiers.ctrl && matches!(key, Key::Char('a' | 'A')) {
@@ -1199,11 +1439,11 @@ impl Widget for ListView {
                     Key::Home => Some(0),
                     Key::End => Some(last),
                     Key::PageDown => Some(match selected_display {
-                        Some(i) => (i + page).min(last),
+                        Some(i) => self.page_target_display(i, true),
                         None => 0,
                     }),
                     Key::PageUp => Some(match selected_display {
-                        Some(i) => i.saturating_sub(page),
+                        Some(i) => self.page_target_display(i, false),
                         None => 0,
                     }),
                     _ => None,
@@ -1287,7 +1527,7 @@ impl Widget for ListView {
             let Some(i) = self.order.get(display).copied() else {
                 continue;
             };
-            let Some(r) = self.row_rect(i) else {
+            let Some(r) = self.full_row_rect(i) else {
                 continue;
             };
             let label = self
@@ -1303,7 +1543,8 @@ impl Widget for ListView {
                 .prop("index", i.to_string())
                 .prop("posinset", (display + 1).to_string())
                 .prop("setsize", self.visible_count.to_string())
-                .selected(self.selection.contains(&i));
+                .selected(self.selection.contains(&i))
+                .disabled(self.disabled);
             out.push(y901_ui::NodeInfo {
                 id: format!("{}#item{}", self.id, i),
                 role: Role::LIST_ITEM,
@@ -1324,6 +1565,9 @@ impl Widget for ListView {
     }
 
     fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
+        if self.disabled {
+            return None;
+        }
         let index = self.virtual_row(target)?;
         match event {
             UiEvent::Action { name, .. } if name == "click" => Some(UiEvent::Action {
@@ -1335,33 +1579,104 @@ impl Widget for ListView {
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
-        let bg = ctx.theme().style(Role::LIST, State::Normal).bg;
-        ctx.fill_rect(self.viewport, bg);
+        if self.viewport.is_empty() {
+            return;
+        }
+        let metrics_changed = {
+            let metrics: &dyn TextMetrics = &*ctx;
+            self.sync_typography_metrics(metrics)
+        };
+        if metrics_changed {
+            let metrics: &dyn TextMetrics = &*ctx;
+            self.relayout_scroll_geometry(metrics);
+        }
+        let tokens = *ctx.theme().tokens();
+        let raw_scale = ctx.scale();
+        let scale = if raw_scale.is_finite() && raw_scale > 0.0 {
+            raw_scale
+        } else {
+            1.0
+        };
+        let surface_state = if self.disabled {
+            State::Disabled
+        } else if self.focused {
+            State::Focused
+        } else {
+            State::Normal
+        };
+        let surface = ctx.theme().style(Role::LIST, surface_state);
+
+        if self.disabled {
+            ctx.push_opacity(tokens.disabled_alpha());
+        }
+
+        ctx.fill_rect(self.viewport, surface.bg);
+        let border_width = tokens.border.width.max(0.0) * scale;
+        if surface.border.a > 0.0 && border_width > 0.0 {
+            ctx.stroke_rect(self.viewport, surface.border, border_width);
+        }
 
         // 可见行：框架画选中/悬停底色，内容交给回调。
         let range = self.visible_range();
-        let sel_bg = ctx.theme().style(Role::LIST, State::Focused).bg;
-        let hov_bg = ctx.theme().style(Role::LIST, State::Hovered).bg;
+        let sel_bg = ctx.theme().style(Role::LIST_ITEM, State::Selected).bg;
+        let hov_bg = ctx.theme().style(Role::LIST_ITEM, State::Hovered).bg;
+        let fg = ctx.theme().style(Role::TEXT, State::Normal).fg;
+        let typography = self.typography.clone();
+        let styled_line_h = typography.as_ref().map(|ty| {
+            let line_h = ctx.line_height_styled(ty);
+            if line_h.is_finite() {
+                line_h.max(0.0)
+            } else {
+                0.0
+            }
+        });
         let mut painter = self.painter.take();
+        ctx.push_clip(self.inner);
         for display in range {
             let Some(index) = self.order.get(display).copied() else {
                 continue;
             };
-            let Some(rect) = self.row_rect(index) else {
+            let Some(rect) = self.full_row_rect(index) else {
                 continue;
             };
             if self.selection.contains(&index) {
                 ctx.fill_rect(rect, sel_bg);
-            } else if Some(index) == self.hovered {
+            } else if !self.disabled && Some(index) == self.hovered {
                 ctx.fill_rect(rect, hov_bg);
             }
             if let Some(f) = painter.as_mut() {
                 f(index, rect, ctx);
+            } else if let Some(text) = self.strings.as_ref().and_then(|items| items.get(index)) {
+                match typography.as_ref() {
+                    Some(ty) => {
+                        let style = crate::style::typography_text_style(ty, fg);
+                        let line_h = styled_line_h.unwrap_or(0.0);
+                        let y = rect.y + (rect.h - line_h) * 0.5;
+                        ctx.draw_text_directional_styled(
+                            Pos::new(rect.x + 8.0, y),
+                            text,
+                            &style,
+                            ty,
+                            y901_ui::bidi_paragraph_direction(text),
+                        );
+                    }
+                    None => {
+                        let style = TextStyle::fg(fg);
+                        ctx.draw_text(Pos::new(rect.x + 8.0, rect.y + 2.0), text, &style);
+                    }
+                }
             }
         }
         self.painter = painter;
+        ctx.pop_clip();
 
         self.bar.render_bar(ctx);
+        if self.focused && self.focus_visible && !self.disabled {
+            crate::style::paint_focus_ring(ctx, self.viewport, 0.0);
+        }
+        if self.disabled {
+            ctx.pop_opacity();
+        }
     }
 
     fn semantics(&self) -> Semantics {
@@ -1383,7 +1698,8 @@ impl Widget for ListView {
             .state(
                 "selected",
                 self.selected.map(|i| i as u32).unwrap_or(u32::MAX),
-            );
+            )
+            .disabled(self.disabled);
         // 活动后代 = 选中行（与 `a11y_virtual_children` 合成的项 id 同构）。
         // 无选中或选中行滚出可见区时不写悬空 id：ARIA 映射会丢弃它，
         // 但语义层仍会留下一个不存在的引用。
@@ -1402,7 +1718,8 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
-    use y901_ui::{layout::LayoutCache, TextStyle, UiTree};
+    use y901_ui::theme::{FocusRing, ThemeTokens};
+    use y901_ui::{layout::LayoutCache, Color, TextStyle, Theme, UiTree};
 
     struct Mono;
     impl TextMetrics for Mono {
@@ -1450,6 +1767,210 @@ mod tests {
         let _ = list.event(ctx, &UiEvent::Key { key, modifiers });
     }
 
+    #[derive(Clone, Copy)]
+    struct ProbeMetrics {
+        scale: f32,
+        tokens: ThemeTokens,
+    }
+
+    impl TextMetrics for ProbeMetrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(
+                text.chars().count() as f32 * 8.0 * self.scale,
+                16.0 * self.scale,
+            )
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            20.0 * self.scale
+        }
+
+        fn scale(&self) -> f32 {
+            self.scale
+        }
+
+        fn theme_tokens(&self) -> ThemeTokens {
+            self.tokens
+        }
+    }
+
+    fn layout_with_metrics(list: &mut ListView, metrics: &dyn TextMetrics, rect: Rect) {
+        let mut cache = LayoutCache::new();
+        list.measure(
+            metrics,
+            Constraints::loose(Size::new(rect.w, rect.h)),
+            &mut cache,
+        );
+        list.arrange(rect, metrics, &mut cache);
+    }
+
+    fn custom_tokens() -> ThemeTokens {
+        let mut tokens = ThemeTokens::DEFAULT;
+        tokens.spacing.xs = 5.0;
+        tokens.radius.sm = 3.0;
+        tokens.border.width = 2.0;
+        tokens.focus_ring = FocusRing {
+            width: 4.0,
+            offset: 3.0,
+            color: Color::rgba(1.0, 0.86, 0.18, 1.0),
+        };
+        tokens.disabled_opacity = 0.7;
+        tokens
+    }
+
+    struct RecordedFill {
+        rect: Rect,
+        color: Color,
+        radius: f32,
+        opacity: f32,
+    }
+
+    struct RecordedStroke {
+        rect: Rect,
+        color: Color,
+        width: f32,
+        radius: f32,
+        opacity: f32,
+    }
+
+    struct RecordedText {
+        origin: Pos,
+        text: String,
+        opacity: f32,
+    }
+
+    struct DrawRecorder {
+        theme: Theme,
+        scale: f32,
+        fills: Vec<RecordedFill>,
+        strokes: Vec<RecordedStroke>,
+        texts: Vec<RecordedText>,
+        opacity_stack: Vec<f32>,
+        opacity_pushes: Vec<f32>,
+        opacity_mismatch: bool,
+        clip_depth: i32,
+        clip_pushes: Vec<Rect>,
+    }
+
+    impl DrawRecorder {
+        fn new(theme: Theme, scale: f32) -> Self {
+            Self {
+                theme,
+                scale,
+                fills: Vec::new(),
+                strokes: Vec::new(),
+                texts: Vec::new(),
+                opacity_stack: Vec::new(),
+                opacity_pushes: Vec::new(),
+                opacity_mismatch: false,
+                clip_depth: 0,
+                clip_pushes: Vec::new(),
+            }
+        }
+
+        fn current_opacity(&self) -> f32 {
+            self.opacity_stack.iter().copied().product()
+        }
+    }
+
+    impl TextMetrics for DrawRecorder {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(
+                text.chars().count() as f32 * 8.0 * self.scale,
+                16.0 * self.scale,
+            )
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            20.0 * self.scale
+        }
+
+        fn scale(&self) -> f32 {
+            self.scale
+        }
+
+        fn theme_tokens(&self) -> ThemeTokens {
+            *self.theme.tokens()
+        }
+    }
+
+    impl RenderCtx for DrawRecorder {
+        fn size(&self) -> Size {
+            Size::new(400.0, 400.0)
+        }
+
+        fn fill_rect(&mut self, rect: Rect, color: Color) {
+            self.fills.push(RecordedFill {
+                rect,
+                color,
+                radius: 0.0,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn fill_round_rect(&mut self, rect: Rect, color: Color, radius: f32) {
+            self.fills.push(RecordedFill {
+                rect,
+                color,
+                radius,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
+            self.strokes.push(RecordedStroke {
+                rect,
+                color,
+                width,
+                radius: 0.0,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn stroke_round_rect(&mut self, rect: Rect, color: Color, width: f32, radius: f32) {
+            self.strokes.push(RecordedStroke {
+                rect,
+                color,
+                width,
+                radius,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn draw_text(&mut self, origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+            self.texts.push(RecordedText {
+                origin,
+                text: text.to_string(),
+                opacity: self.current_opacity(),
+            });
+            text.chars().count() as f32 * 8.0 * self.scale
+        }
+
+        fn push_clip(&mut self, rect: Rect) {
+            self.clip_depth += 1;
+            self.clip_pushes.push(rect);
+        }
+
+        fn pop_clip(&mut self) {
+            self.clip_depth -= 1;
+        }
+
+        fn push_opacity(&mut self, opacity: f32) {
+            self.opacity_stack.push(opacity);
+            self.opacity_pushes.push(opacity);
+        }
+
+        fn pop_opacity(&mut self) {
+            if self.opacity_stack.pop().is_none() {
+                self.opacity_mismatch = true;
+            }
+        }
+
+        fn theme(&self) -> &Theme {
+            &self.theme
+        }
+    }
+
     #[test]
     fn only_visible_rows_are_painted() {
         let painted = Rc::new(Cell::new(0));
@@ -1470,6 +1991,69 @@ mod tests {
             list.arranged_rows()
         );
         assert_eq!(list.children().len(), 0, "行不再是子节点（由回调画）");
+    }
+
+    #[test]
+    fn partially_visible_row_keeps_full_rect_for_painter_and_a11y() {
+        let painted = Rc::new(RefCell::new(Vec::<(usize, Rect)>::new()));
+        let painter_sink = Rc::clone(&painted);
+        let mut list = ListView::new("list", 20.0)
+            .len(10)
+            .painter(move |index, rect, _ctx| {
+                painter_sink.borrow_mut().push((index, rect));
+            })
+            .flex_item(FlexItem::fill());
+        layout_five_rows(&mut list);
+
+        let mut wheel_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            list.event(
+                &mut wheel_ctx,
+                &UiEvent::Wheel {
+                    pos: Pos::new(10.0, 10.0),
+                    delta: -50.0,
+                    mods: Modifiers::default(),
+                }
+            ),
+            EventResult::Relayout
+        );
+        assert_eq!(list.offset(), 25.0);
+        layout_five_rows(&mut list);
+
+        let clipped = list.row_rect(1).expect("第二行只露出下半部分");
+        assert_eq!(
+            clipped,
+            Rect::new(list.inner.x, list.inner.y, list.inner.w, 15.0),
+            "公开 row_rect 必须继续返回裁剪到可视区的矩形"
+        );
+        assert_eq!(list.invalidate_row(1), Some(clipped));
+
+        let mut recorder = DrawRecorder::new(Theme::DARK, 1.0);
+        list.render(&mut recorder);
+        let painted_row = painted
+            .borrow()
+            .iter()
+            .find(|(index, _)| *index == 1)
+            .map(|(_, rect)| *rect)
+            .expect("部分可见的绘制行也必须进入 painter");
+        let full_rect = Rect::new(list.inner.x, list.inner.y - 5.0, list.inner.w, 20.0);
+        assert_eq!(
+            painted_row, full_rect,
+            "painter 必须拿到完整行矩形，而不是被 clip 压成 15px 高"
+        );
+        assert_eq!(
+            recorder.clip_pushes,
+            vec![list.inner],
+            "裁剪仍必须由列表 inner rect 承担"
+        );
+        assert_eq!(recorder.clip_depth, 0);
+
+        let rows = list.a11y_virtual_children();
+        let row = rows
+            .iter()
+            .find(|row| row.id == "list#item1")
+            .expect("可见虚拟行");
+        assert_eq!(row.rect, full_rect, "无障碍虚拟行边界必须与完整绘制行一致");
     }
 
     #[test]
@@ -1670,6 +2254,83 @@ mod tests {
         list.scroll_to_row(50);
         list.arrange(Rect::new(0.0, 0.0, 300.0, 95.0), &Mono, &mut cache);
         assert_eq!(list.visible_range().start, 50);
+    }
+
+    #[test]
+    fn keyboard_page_navigation_uses_dynamic_row_heights() {
+        let mut list = ListView::new("chat", 20.0)
+            .len(12)
+            .flex_item(FlexItem::fill());
+        list.set_row_height_provider(|_| 60.0);
+        let mut cache = LayoutCache::new();
+        list.measure(
+            &Mono,
+            Constraints::loose(Size::new(300.0, 100.0)),
+            &mut cache,
+        );
+        list.arrange(Rect::new(0.0, 0.0, 300.0, 100.0), &Mono, &mut cache);
+        assert_eq!(list.content_height(), 720.0);
+        assert!(list.select(Some(0)));
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+
+        press(
+            &mut list,
+            &mut ctx,
+            y901_ui::Key::PageDown,
+            Modifiers::default(),
+        );
+        assert_eq!(
+            list.selected_index(),
+            Some(1),
+            "100px 视口内各行 60px，PageDown 不得沿用固定 row_height 跳过 5 行"
+        );
+        press(
+            &mut list,
+            &mut ctx,
+            y901_ui::Key::PageDown,
+            Modifiers::default(),
+        );
+        assert_eq!(list.selected_index(), Some(2));
+        press(
+            &mut list,
+            &mut ctx,
+            y901_ui::Key::PageUp,
+            Modifiers::default(),
+        );
+        assert_eq!(
+            list.selected_index(),
+            Some(0),
+            "PageUp 必须按实际前缀和回到包含目标内容位置的显示行"
+        );
+    }
+
+    #[test]
+    fn keyboard_page_navigation_advances_at_least_one_row_for_tall_rows() {
+        let mut list = ListView::new("chat", 20.0)
+            .len(4)
+            .flex_item(FlexItem::fill());
+        list.set_row_height_provider(|row| if row == 0 { 200.0 } else { 20.0 });
+        let mut cache = LayoutCache::new();
+        list.measure(
+            &Mono,
+            Constraints::loose(Size::new(300.0, 100.0)),
+            &mut cache,
+        );
+        list.arrange(Rect::new(0.0, 0.0, 300.0, 100.0), &Mono, &mut cache);
+        assert!(list.select(Some(0)));
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+
+        press(
+            &mut list,
+            &mut ctx,
+            y901_ui::Key::PageDown,
+            Modifiers::default(),
+        );
+        assert_eq!(
+            list.selected_index(),
+            Some(1),
+            "单行高于视口时 PageDown 仍必须推进至少一行"
+        );
     }
 
     #[test]
@@ -2327,6 +2988,229 @@ mod tests {
     }
 
     #[test]
+    fn tree_hit_tests_and_drags_scaled_list_scrollbar() {
+        let metrics = ProbeMetrics {
+            scale: 2.0,
+            tokens: ThemeTokens::DEFAULT,
+        };
+        let mut tree = UiTree::new(Box::new(
+            ListView::new("list", 20.0)
+                .len(100)
+                .flex_item(FlexItem::fill()),
+        ));
+        tree.layout(Size::new(300.0, 200.0), &metrics);
+
+        let (bar, max_offset) = {
+            let list = tree.node_as_mut::<ListView>("list").expect("list node");
+            assert!(list.show_bar);
+            assert_eq!(list.bar.rect, Rect::new(288.0, 0.0, 12.0, 200.0));
+            assert_eq!(
+                list.bar.thumb().h,
+                48.0,
+                "2x DPI 下滑块最小高度必须是 24px × 2"
+            );
+            (list.bar.rect, list.max_offset())
+        };
+        assert_eq!(max_offset, 1800.0);
+
+        let thumb_center = Pos::new(bar.x + bar.w * 0.5, bar.y + 24.0);
+        assert_eq!(
+            tree.hit_test(thumb_center).as_deref(),
+            Some("list"),
+            "滚动条槽在自身可命中矩形内，不能被内容区 clip 排除"
+        );
+        assert_eq!(tree.cursor_at(thumb_center), y901_ui::Cursor::Pointer);
+
+        assert_eq!(
+            tree.dispatch(&UiEvent::MouseDown {
+                pos: thumb_center,
+                button: y901_ui::MouseButton::Right,
+                modifiers: Modifiers::default(),
+            }),
+            EventResult::Ignored
+        );
+        {
+            let list = tree.node_as_mut::<ListView>("list").expect("list node");
+            assert!(!list.bar.dragging, "非左键不得启动滚动条拖拽");
+            assert_eq!(list.selected_index(), None);
+        }
+
+        assert_eq!(
+            tree.dispatch(&UiEvent::MouseDown {
+                pos: thumb_center,
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            }),
+            EventResult::Handled,
+            "抓住滑块中心按下不得首帧跳变"
+        );
+        {
+            let list = tree.node_as_mut::<ListView>("list").expect("list node");
+            assert!(list.bar.dragging);
+            assert_eq!(list.offset(), 0.0);
+            assert_eq!(list.selected_index(), None);
+        }
+
+        let bottom_center = Pos::new(bar.x + bar.w * 0.5, bar.bottom() - 24.0);
+        assert_eq!(
+            tree.dispatch(&UiEvent::MouseMove { pos: bottom_center }),
+            EventResult::Relayout
+        );
+        tree.layout(Size::new(300.0, 200.0), &metrics);
+        {
+            let list = tree.node_as_mut::<ListView>("list").expect("list node");
+            assert!(list.bar.dragging);
+            assert!(
+                (list.offset() - max_offset).abs() < 0.01,
+                "滑块中心拖到轨道底部时必须到达最大偏移，实际 {}",
+                list.offset()
+            );
+        }
+
+        assert_eq!(
+            tree.dispatch(&UiEvent::MouseUp {
+                pos: Pos::new(10.0, 50.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            }),
+            EventResult::Redraw
+        );
+        tree.layout(Size::new(300.0, 200.0), &metrics);
+        assert_eq!(
+            tree.dispatch(&UiEvent::MouseMove {
+                pos: Pos::new(10.0, 10.0),
+            }),
+            EventResult::Redraw
+        );
+        let list = tree.node_as_mut::<ListView>("list").expect("list node");
+        assert!(!list.bar.dragging);
+        assert!((list.offset() - max_offset).abs() < 0.01);
+    }
+
+    #[test]
+    fn non_left_row_click_does_not_select_focus_or_emit() {
+        let active = Rc::new(Cell::new(usize::MAX));
+        let active_cb = Rc::clone(&active);
+        let selection_calls = Rc::new(Cell::new(0u32));
+        let selection_calls_cb = Rc::clone(&selection_calls);
+        let selected_rows = Rc::new(RefCell::new(Vec::<usize>::new()));
+        let selected_rows_cb = Rc::clone(&selected_rows);
+        let mut list = ListView::new("list", 20.0)
+            .len(5)
+            .selected(Some(1))
+            .on_row_selected(move |row| active_cb.set(row))
+            .on_selection_changed(move |_row, rows| {
+                selection_calls_cb.set(selection_calls_cb.get() + 1);
+                *selected_rows_cb.borrow_mut() = rows;
+            })
+            .select_command(y901_ui::Command::app("list:picked", y901_ui::Json::Null));
+        layout_five_rows(&mut list);
+
+        for button in [y901_ui::MouseButton::Right, y901_ui::MouseButton::Middle] {
+            let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+            assert_eq!(
+                list.event(
+                    &mut ctx,
+                    &UiEvent::MouseDown {
+                        pos: Pos::new(10.0, 50.0),
+                        button,
+                        modifiers: Modifiers::default(),
+                    }
+                ),
+                EventResult::Ignored
+            );
+            assert!(ctx.focus_request.is_none());
+            assert!(ctx.commands.is_empty());
+            assert_eq!(list.selected_index(), Some(1));
+            assert_eq!(list.selected_indices(), vec![1]);
+            assert_eq!(list.anchor, Some(1));
+        }
+        assert_eq!(active.get(), usize::MAX);
+        assert_eq!(selection_calls.get(), 0);
+        assert!(selected_rows.borrow().is_empty());
+
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            list.event(
+                &mut ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(10.0, 50.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Relayout
+        );
+        assert_eq!(ctx.focus_request.as_deref(), Some("list"));
+        assert_eq!(list.selected_index(), Some(2));
+        assert_eq!(list.selected_indices(), vec![2]);
+        assert_eq!(list.anchor, Some(2));
+        assert_eq!(active.get(), 2);
+        assert_eq!(selection_calls.get(), 1);
+        assert_eq!(*selected_rows.borrow(), vec![2]);
+        assert_eq!(ctx.commands.len(), 1);
+    }
+
+    #[test]
+    fn non_left_up_does_not_end_scrollbar_drag() {
+        let mut list = ListView::new("list", 20.0)
+            .len(100)
+            .flex_item(FlexItem::fill());
+        layout_five_rows(&mut list);
+        let on_bar = Pos::new(
+            list.bar.rect.x + list.bar.rect.w * 0.5,
+            list.bar.rect.y + list.bar.rect.h * 0.35,
+        );
+
+        let mut down_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            list.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: on_bar,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Relayout
+        );
+        assert!(list.bar.dragging);
+
+        let mut wrong_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            list.event(
+                &mut wrong_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(20.0, 20.0),
+                    button: y901_ui::MouseButton::Right,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(list.bar.dragging, "非左键抬起不得结束左键滚动条拖拽");
+        assert!(wrong_ctx.pointer_capture.is_none());
+
+        let mut up_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            list.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(20.0, 20.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(!list.bar.dragging);
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+    }
+
+    #[test]
     fn list_state_roundtrip_restores_offset_and_visible_range() {
         let mut source = big_list(Rc::new(Cell::new(0)));
         layout_five_rows(&mut source);
@@ -2346,6 +3230,77 @@ mod tests {
             restored.visible_range(),
             61..67,
             "恢复后可见区应对应新的偏移"
+        );
+    }
+
+    #[test]
+    fn list_state_roundtrip_continues_scrollbar_drag() {
+        let mut source = big_list(Rc::new(Cell::new(0)));
+        layout_five_rows(&mut source);
+        assert!(source.show_bar);
+        let start = Pos::new(
+            source.bar.rect.x + source.bar.rect.w * 0.5,
+            source.bar.rect.y + source.bar.rect.h * 0.35,
+        );
+        let mut down_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            source.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: start,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Relayout
+        );
+        assert!(source.bar.dragging);
+        assert_eq!(
+            down_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture("list".to_string()))
+        );
+        let state = source.save_state().expect("list state");
+
+        let mut restored = big_list(Rc::new(Cell::new(0)));
+        layout_five_rows(&mut restored);
+        restored.restore_state(state);
+        assert!(restored.bar.dragging, "活动滚动条拖拽必须随快照迁移");
+        let before = restored.offset();
+
+        let mut move_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            restored.event(
+                &mut move_ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(
+                        restored.bar.rect.x + restored.bar.rect.w * 0.5,
+                        restored.bar.rect.y + restored.bar.rect.h * 0.9,
+                    ),
+                }
+            ),
+            EventResult::Relayout
+        );
+        assert!(
+            restored.offset() > before,
+            "恢复后的列表必须继续消费拖拽移动"
+        );
+
+        let mut up_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            restored.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(295.0, 90.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(!restored.bar.dragging);
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
         );
     }
 
@@ -2379,7 +3334,10 @@ mod tests {
         let offset = list.offset();
 
         for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            list.restore_state(Box::new(ListViewSnapshot { offset: invalid }));
+            list.restore_state(Box::new(ListViewSnapshot {
+                offset: invalid,
+                bar_dragging: false,
+            }));
             assert!(
                 (list.offset() - offset).abs() < 0.01,
                 "非有限偏移必须保持当前 offset"
@@ -2422,5 +3380,664 @@ mod tests {
         list.restore_state(Box::new(7u32));
 
         assert!((list.offset() - offset).abs() < 0.01);
+    }
+
+    #[test]
+    fn focus_ring_tracks_pointer_keyboard_source_and_mouse_click_requests_focus() {
+        let tokens = custom_tokens();
+        let metrics = ProbeMetrics { scale: 1.0, tokens };
+        let viewport = Rect::new(2.0, 3.0, 300.0, 100.0);
+        let mut list = ListView::new("list", 20.0).len(5);
+        layout_with_metrics(&mut list, &metrics, viewport);
+
+        let mut down_ctx = EventCtx::new(None, Size::new(320.0, 140.0));
+        mouse_down(&mut list, &mut down_ctx, 10.0, Modifiers::default());
+        assert_eq!(
+            down_ctx.focus_request.as_deref(),
+            Some("list"),
+            "点击行必须把焦点交给列表"
+        );
+        assert_eq!(list.selected_index(), Some(0));
+        assert_eq!(
+            list.cursor_at(Pos::new(10.0, 10.0)),
+            y901_ui::Cursor::Pointer,
+            "可交互行使用指针光标"
+        );
+
+        let theme = Theme::DARK.with_tokens(tokens);
+        let mut pointer_ctx = EventCtx::new(Some("list".to_string()), Size::new(320.0, 140.0));
+        pointer_ctx.focus_visible = false;
+        assert_eq!(
+            list.event(&mut pointer_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        let mut pointer_rec = DrawRecorder::new(theme, 1.0);
+        list.render(&mut pointer_rec);
+        assert!(
+            pointer_rec
+                .strokes
+                .iter()
+                .all(|stroke| stroke.color != tokens.focus_ring.color),
+            "指针来源聚焦不得绘制焦点环"
+        );
+        assert!(pointer_rec.opacity_pushes.is_empty());
+        assert_eq!(
+            pointer_rec
+                .fills
+                .iter()
+                .find(|fill| fill.rect == viewport)
+                .expect("列表表面背景")
+                .color,
+            theme.style(Role::LIST, State::Focused).bg,
+            "聚焦表面颜色来自主题槽位"
+        );
+
+        let mut focus_ctx = EventCtx::new(Some("list".to_string()), Size::new(320.0, 140.0));
+        focus_ctx.focus_visible = true;
+        assert_eq!(
+            list.event(&mut focus_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw,
+            "焦点来源从指针切到键盘时焦点环可见性必须刷新"
+        );
+        let mut focus_rec = DrawRecorder::new(theme, 1.0);
+        list.render(&mut focus_rec);
+        let ring = focus_rec
+            .strokes
+            .iter()
+            .find(|stroke| stroke.color == tokens.focus_ring.color)
+            .expect("键盘聚焦必须绘制主题焦点环");
+        assert_eq!(ring.width, tokens.focus_ring.width);
+        assert_eq!(ring.radius, 0.0, "矩形列表的焦点环保持直角");
+        assert_eq!(
+            ring.rect,
+            Rect::new(
+                viewport.x + tokens.focus_ring.offset,
+                viewport.y + tokens.focus_ring.offset,
+                viewport.w - tokens.focus_ring.offset * 2.0,
+                viewport.h - tokens.focus_ring.offset * 2.0,
+            )
+        );
+
+        let mut blur_ctx = EventCtx::new(Some("list".to_string()), Size::new(320.0, 140.0));
+        assert_eq!(
+            list.event(&mut blur_ctx, &UiEvent::Focus(false)),
+            EventResult::Redraw
+        );
+        let mut blur_rec = DrawRecorder::new(theme, 1.0);
+        list.render(&mut blur_rec);
+        assert!(blur_rec
+            .strokes
+            .iter()
+            .all(|stroke| stroke.color != tokens.focus_ring.color));
+    }
+
+    #[test]
+    fn scrollbar_gutter_and_focus_ring_scale_with_theme_tokens_and_dpi() {
+        let tokens = custom_tokens();
+        let metrics = ProbeMetrics { scale: 2.0, tokens };
+        let viewport = Rect::new(0.0, 0.0, 300.0, 100.0);
+        let mut list = ListView::new("list", 20.0).len(100);
+        layout_with_metrics(&mut list, &metrics, viewport);
+
+        let expected_gutter = (tokens.spacing.xs + tokens.radius.sm) * 2.0;
+        assert!(list.show_bar);
+        assert_eq!(
+            list.bar.rect,
+            Rect::new(300.0 - expected_gutter, 0.0, expected_gutter, 100.0),
+            "滚动条槽宽必须来自间距/圆角令牌并乘 DPI"
+        );
+        assert_eq!(list.inner.w, 300.0 - expected_gutter);
+
+        let mut focus_ctx = EventCtx::new(Some("list".to_string()), Size::new(300.0, 100.0));
+        focus_ctx.focus_visible = true;
+        list.event(&mut focus_ctx, &UiEvent::Focus(true));
+
+        let mut recorder = DrawRecorder::new(Theme::DARK.with_tokens(tokens), 2.0);
+        list.render(&mut recorder);
+        let track = recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect == list.bar.rect)
+            .expect("滚动条轨道使用同一槽宽");
+        assert_eq!(
+            track.color,
+            Theme::DARK.style(Role::SCROLLBAR, State::Disabled).bg
+        );
+
+        let ring = recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.color == tokens.focus_ring.color)
+            .expect("高 DPI 下仍应绘制焦点环");
+        let offset = tokens.focus_ring.offset * 2.0;
+        assert_eq!(ring.width, tokens.focus_ring.width * 2.0);
+        assert_eq!(
+            ring.rect,
+            Rect::new(
+                viewport.x + offset,
+                viewport.y + offset,
+                viewport.w - offset * 2.0,
+                viewport.h - offset * 2.0,
+            )
+        );
+    }
+
+    #[test]
+    fn disabled_list_rejects_all_input_and_exposes_consistent_semantics() {
+        let selected = Rc::new(Cell::new(0usize));
+        let selected_cb = selected.clone();
+        let mut list = ListView::new("list", 20.0)
+            .len(24)
+            .disabled(true)
+            .on_row_selected(move |row| selected_cb.set(selected_cb.get() + row + 1));
+        layout_five_rows(&mut list);
+
+        assert!(list.is_disabled());
+        assert!(!list.focusable(), "禁用列表不得进入 Tab 顺序");
+        assert!(list.semantics().disabled);
+        assert_eq!(list.cursor(), y901_ui::Cursor::Default);
+        assert!(list.show_bar);
+
+        let mut hover_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            list.event(
+                &mut hover_ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(10.0, 10.0),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(list.hovered, None, "禁用态不得建立 hover 视效");
+
+        let bar_pos = Pos::new(
+            list.bar.rect.x + list.bar.rect.w * 0.5,
+            list.bar.rect.y + list.bar.rect.h * 0.35,
+        );
+        let mut bar_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            list.event(
+                &mut bar_ctx,
+                &UiEvent::MouseDown {
+                    pos: bar_pos,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored,
+            "禁用列表不得启动滚动条拖拽"
+        );
+        assert!(bar_ctx.pointer_capture.is_none());
+        assert!(!list.bar.dragging);
+
+        let mut click_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            list.event(
+                &mut click_ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(10.0, 10.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(click_ctx.focus_request.is_none());
+        assert_eq!(list.selected_index(), None);
+        assert_eq!(selected.get(), 0);
+
+        let mut wheel_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            list.event(
+                &mut wheel_ctx,
+                &UiEvent::Wheel {
+                    pos: Pos::new(10.0, 10.0),
+                    delta: -120.0,
+                    mods: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(list.offset(), 0.0);
+
+        let mut key_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            list.event(
+                &mut key_ctx,
+                &UiEvent::Key {
+                    key: y901_ui::Key::Down,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(list.selected_index(), None);
+
+        let mut action_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            list.event(
+                &mut action_ctx,
+                &UiEvent::Action {
+                    name: "select_row".to_string(),
+                    args: y901_ui::Json::obj().set("index", 0),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(action_ctx.commands.is_empty());
+        assert_eq!(selected.get(), 0);
+
+        let rows = list.a11y_virtual_children();
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|row| row.semantics.disabled));
+        assert!(list
+            .a11y_virtual_event(
+                "list#item0",
+                &UiEvent::Action {
+                    name: "click".to_string(),
+                    args: y901_ui::Json::obj(),
+                }
+            )
+            .is_none());
+
+        assert!(!list.set_disabled(true), "重复禁用不报告变化");
+        assert!(list.set_disabled(false));
+        assert!(!list.is_disabled());
+        assert!(list.focusable());
+        assert_eq!(
+            list.cursor_at(Pos::new(10.0, 10.0)),
+            y901_ui::Cursor::Pointer
+        );
+        let mut enabled_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            list.event(
+                &mut enabled_ctx,
+                &UiEvent::Key {
+                    key: y901_ui::Key::Down,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Relayout
+        );
+        assert_eq!(list.selected_index(), Some(0));
+        assert_eq!(
+            selected.get(),
+            0,
+            "纯方向键导航沿用既有语义：只移动选择，不触发 on_row_selected"
+        );
+        assert_eq!(
+            list.event(
+                &mut enabled_ctx,
+                &UiEvent::Key {
+                    key: y901_ui::Key::Enter,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(selected.get(), 1, "Enter 确认仍走 on_row_selected 回调");
+    }
+
+    #[test]
+    fn set_disabled_clears_transient_state_without_losing_selection_or_offset() {
+        let mut list = ListView::new("list", 20.0)
+            .len(100)
+            .multi_select(true)
+            .selected(Some(3));
+        layout_five_rows(&mut list);
+        assert!(list.select_many([1, 3]));
+        assert!(list.scroll_to_row(30));
+
+        let mut hover_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            list.event(
+                &mut hover_ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(10.0, 10.0),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(list.hovered, Some(30), "滚动后命中当前可见的数据行");
+
+        let mut focus_ctx = EventCtx::new(Some("list".to_string()), Size::new(300.0, 100.0));
+        focus_ctx.focus_visible = true;
+        assert_eq!(
+            list.event(&mut focus_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert!(list.focused && list.focus_visible);
+
+        let bar_pos = Pos::new(
+            list.bar.rect.x + list.bar.rect.w * 0.5,
+            list.bar.rect.y + list.bar.rect.h * 0.35,
+        );
+        let mut drag_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        let _ = list.event(
+            &mut drag_ctx,
+            &UiEvent::MouseDown {
+                pos: bar_pos,
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert!(list.bar.dragging);
+        let offset = list.offset();
+        let selection = list.selected_indices();
+
+        assert!(list.set_disabled(true));
+        assert_eq!(list.hovered, None, "禁用后悬停视效立即清空");
+        assert!(!list.bar.dragging, "禁用后滚动条拖拽立即清空");
+        assert!(!list.focused && !list.focus_visible, "禁用后焦点环立即清空");
+        assert_eq!(list.offset(), offset, "禁用不得改变滚动位置");
+        assert_eq!(list.selected_indices(), selection, "禁用不得丢失选择");
+
+        assert!(list.set_disabled(false));
+        assert!(list.focusable());
+        assert_eq!(list.offset(), offset);
+        assert_eq!(list.selected_indices(), selection);
+    }
+
+    #[test]
+    fn disabled_render_applies_opacity_token_to_surface_scrollbar_and_painter() {
+        let tokens = custom_tokens();
+        let theme = Theme::DARK.with_tokens(tokens);
+        let metrics = ProbeMetrics { scale: 1.0, tokens };
+        let viewport = Rect::new(0.0, 0.0, 300.0, 100.0);
+        let mut list = ListView::new("list", 20.0)
+            .len(100)
+            .disabled(true)
+            .selected(Some(0))
+            .painter(|i, rect, ctx| {
+                ctx.fill_rect(
+                    Rect::new(rect.x + 1.0, rect.y + 1.0, 3.0, 3.0),
+                    Color::WHITE,
+                );
+                ctx.fill_round_rect(
+                    Rect::new(rect.x + 6.0, rect.y + 1.0, 3.0, 3.0),
+                    Color::WHITE,
+                    1.0,
+                );
+                ctx.stroke_rect(
+                    Rect::new(rect.x + 12.0, rect.y + 1.0, 3.0, 3.0),
+                    Color::WHITE,
+                    1.0,
+                );
+                ctx.draw_text(
+                    Pos::new(rect.x + 16.0, rect.y + 2.0),
+                    &format!("row {i}"),
+                    &TextStyle::fg(Color::WHITE),
+                );
+            });
+        layout_with_metrics(&mut list, &metrics, viewport);
+
+        let mut recorder = DrawRecorder::new(theme, 1.0);
+        list.render(&mut recorder);
+
+        assert_eq!(recorder.opacity_pushes, vec![tokens.disabled_opacity]);
+        assert!(
+            recorder.opacity_stack.is_empty(),
+            "opacity push/pop 必须配对"
+        );
+        assert!(!recorder.opacity_mismatch);
+        assert_eq!(recorder.clip_depth, 0);
+        assert!(!recorder.fills.is_empty());
+        assert!(!recorder.strokes.is_empty());
+        assert!(!recorder.texts.is_empty());
+        assert!(recorder
+            .fills
+            .iter()
+            .all(|fill| fill.opacity == tokens.disabled_opacity));
+        assert!(
+            recorder
+                .fills
+                .iter()
+                .any(|fill| (fill.radius - 1.0).abs() < 0.001),
+            "painter 的圆角填充也必须被记录"
+        );
+        assert!(recorder
+            .strokes
+            .iter()
+            .all(|stroke| stroke.opacity == tokens.disabled_opacity));
+        assert!(recorder
+            .texts
+            .iter()
+            .all(|text| text.opacity == tokens.disabled_opacity));
+        assert!(recorder
+            .strokes
+            .iter()
+            .all(|stroke| stroke.color != tokens.focus_ring.color));
+
+        assert_eq!(
+            recorder
+                .fills
+                .iter()
+                .find(|fill| fill.rect == viewport)
+                .expect("禁用列表表面")
+                .color,
+            theme.style(Role::LIST, State::Disabled).bg
+        );
+        assert!(recorder.fills.iter().any(|fill| {
+            fill.color == theme.style(Role::LIST_ITEM, State::Selected).bg && fill.rect.h == 20.0
+        }));
+        assert!(recorder.fills.iter().any(|fill| fill.rect == list.bar.rect));
+        assert!(recorder
+            .texts
+            .iter()
+            .any(|text| text.text.starts_with("row ")));
+        assert!(recorder
+            .texts
+            .iter()
+            .any(|text| text.text == "row 0" && text.origin == Pos::new(16.0, 2.0)));
+        assert_eq!(list.selected_index(), Some(0), "渲染禁用列表不得丢失选择");
+    }
+
+    #[test]
+    fn typography_list_view_from_strings_uses_styled_geometry_and_draw() {
+        use crate::typography_test_support::{probe_typography, StyledProbe, STYLED_HEIGHT};
+
+        let typography = probe_typography();
+        let mut legacy = ListView::from_strings("legacy.list", vec!["alpha".into(), "beta".into()]);
+        let legacy_probe = StyledProbe::default();
+        layout_with_metrics(
+            &mut legacy,
+            &legacy_probe,
+            Rect::new(0.0, 0.0, 200.0, 100.0),
+        );
+        assert_eq!(legacy_probe.line_height_styled_calls.get(), 0);
+        assert_eq!(legacy.row_height_at(0), 20.0);
+        assert_eq!(legacy.content_height(), 40.0);
+        assert_eq!(legacy.ink_overflow(&legacy_probe), None);
+        let mut legacy_draw = DrawRecorder::new(Theme::DARK, 1.0);
+        legacy.render(&mut legacy_draw);
+        let legacy_texts: Vec<(&str, Pos)> = legacy_draw
+            .texts
+            .iter()
+            .map(|text| (text.text.as_str(), text.origin))
+            .collect();
+        assert_eq!(
+            legacy_texts,
+            vec![("alpha", Pos::new(8.0, 2.0)), ("beta", Pos::new(8.0, 22.0))],
+            "未设置 typography 时必须保持原有 legacy 文本原点"
+        );
+
+        let mut styled = ListView::from_strings("styled.list", vec!["alpha".into(), "beta".into()])
+            .typography(typography.clone());
+        let metrics = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        styled.measure(
+            &metrics,
+            Constraints::loose(Size::new(200.0, 100.0)),
+            &mut cache,
+        );
+        assert!(
+            metrics.line_height_styled_calls.get() >= 1,
+            "styled 行高必须来自 TextMetrics::line_height_styled"
+        );
+        assert_eq!(styled.row_height_at(0), STYLED_HEIGHT + 4.0);
+        assert_eq!(styled.row_height_at(1), STYLED_HEIGHT + 4.0);
+        assert_eq!(styled.content_height(), 2.0 * (STYLED_HEIGHT + 4.0));
+        assert_eq!(styled.ink_overflow(&metrics), Some(6.0));
+        styled.arrange(Rect::new(0.0, 0.0, 200.0, 100.0), &metrics, &mut cache);
+        assert_eq!(
+            styled.full_row_rect(0),
+            Some(Rect::new(0.0, 0.0, 200.0, STYLED_HEIGHT + 4.0))
+        );
+        assert_eq!(
+            styled.full_row_rect(1),
+            Some(Rect::new(
+                0.0,
+                STYLED_HEIGHT + 4.0,
+                200.0,
+                STYLED_HEIGHT + 4.0
+            ))
+        );
+
+        let mut render_probe = StyledProbe::default();
+        styled.render(&mut render_probe);
+        assert_eq!(render_probe.legacy_draws.get(), 0);
+        let calls = render_probe.styled_calls.borrow();
+        let texts: Vec<&str> = calls.iter().map(|call| call.text.as_str()).collect();
+        assert_eq!(texts, vec!["alpha", "beta"]);
+        for (row, call) in calls.iter().enumerate() {
+            assert_eq!(call.typography, typography);
+            assert_eq!(call.style.size, Some(18.0));
+            assert!(call.style.italic);
+            assert!(!call.style.bold);
+            assert!((call.origin.x - 8.0).abs() < 1e-4, "row {row} x");
+            let expected_y =
+                row as f32 * (STYLED_HEIGHT + 4.0) + ((STYLED_HEIGHT + 4.0) - STYLED_HEIGHT) * 0.5;
+            assert!((call.origin.y - expected_y).abs() < 1e-4, "row {row} y");
+        }
+    }
+
+    #[test]
+    fn typography_list_view_raises_provider_rows_to_fit_styled_line_height() {
+        use crate::typography_test_support::{probe_typography, StyledProbe, STYLED_HEIGHT};
+
+        let metrics = StyledProbe::default();
+        let viewport = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let mut legacy = ListView::new("legacy.provider", 20.0).len(2);
+        legacy.set_row_height_provider(|row| if row == 0 { 10.0 } else { 40.0 });
+        layout_with_metrics(&mut legacy, &metrics, viewport);
+        assert_eq!(legacy.row_height_at(0), 10.0);
+        assert_eq!(legacy.row_height_at(1), 40.0);
+        assert_eq!(legacy.content_height(), 50.0);
+
+        let mut styled = ListView::new("styled.provider", 20.0)
+            .len(2)
+            .typography(probe_typography());
+        styled.set_row_height_provider(|row| if row == 0 { 10.0 } else { 40.0 });
+        layout_with_metrics(&mut styled, &metrics, viewport);
+        assert_eq!(styled.row_height_at(0), STYLED_HEIGHT + 4.0);
+        assert_eq!(styled.row_height_at(1), 40.0, "更高行高保持提供者语义");
+        assert_eq!(styled.content_height(), STYLED_HEIGHT + 4.0 + 40.0);
+        assert_eq!(
+            styled.full_row_rect(1),
+            Some(Rect::new(0.0, STYLED_HEIGHT + 4.0, 200.0, 40.0))
+        );
+    }
+
+    #[test]
+    fn render_only_metrics_changes_reflow_typography_list_rows_without_arrange() {
+        use crate::typography_test_support::{probe_typography, ReflowProbe};
+        use y901_ui::FontGeneration;
+
+        let mut list = ListView::from_strings("reflow.list", vec!["a".into(), "b".into()])
+            .typography(probe_typography());
+        let base = ReflowProbe::new(1.0, FontGeneration::legacy(1), 20.0);
+        let mut cache = LayoutCache::new();
+        list.measure(
+            &base,
+            Constraints::loose(Size::new(200.0, 100.0)),
+            &mut cache,
+        );
+        list.arrange(Rect::new(10.0, 20.0, 200.0, 100.0), &base, &mut cache);
+        assert_eq!(list.row_height_at(0), 24.0);
+        assert_eq!(
+            list.full_row_rect(1),
+            Some(Rect::new(10.0, 44.0, 200.0, 24.0))
+        );
+
+        let generation = FontGeneration::legacy(2);
+        let mut scaled = ReflowProbe::new(2.0, generation, 50.0);
+        list.render(&mut scaled);
+        let expected_bar_w = scrollbar_width(*scaled.theme().tokens(), 2.0);
+
+        assert_eq!(list.layout_scale, 2.0);
+        assert_eq!(list.layout_generation, Some(generation));
+        assert_eq!(list.row_height_at(0), 58.0);
+        assert_eq!(list.row_height_at(1), 58.0);
+        assert_eq!(list.content_height(), 116.0);
+        assert_eq!(
+            list.full_row_rect(1),
+            Some(Rect::new(10.0, 78.0, 200.0 - expected_bar_w, 58.0))
+        );
+        let texts: Vec<(&str, Pos)> = scaled
+            .draws
+            .iter()
+            .map(|call| (call.text.as_str(), call.origin))
+            .collect();
+        assert_eq!(texts.len(), 2);
+        assert_eq!(texts[0].0, "a");
+        assert_eq!(texts[1].0, "b");
+        assert!(scaled.draws.iter().all(|call| call.typography.is_some()));
+        assert!((texts[0].1.x - 18.0).abs() < 1e-4);
+        assert!((texts[0].1.y - 24.0).abs() < 1e-4);
+        assert!((texts[1].1.x - 18.0).abs() < 1e-4);
+        assert!((texts[1].1.y - 82.0).abs() < 1e-4);
+        assert!(scaled.clips_balanced());
+        assert!(
+            list.show_bar,
+            "render-only 行高增长越过视口后必须显示滚动条"
+        );
+        assert!(list.bar.visible);
+        assert_eq!(list.inner.w, 200.0 - expected_bar_w);
+        assert_eq!(
+            list.bar.rect,
+            Rect::new(10.0 + 200.0 - expected_bar_w, 20.0, expected_bar_w, 100.0)
+        );
+        assert!((list.bar.thumb_ratio - (100.0 / 116.0)).abs() < 1e-4);
+
+        let mut shrunk = ReflowProbe::new(1.0, FontGeneration::legacy(3), 20.0);
+        list.render(&mut shrunk);
+        assert!(!list.show_bar, "内容重新落入视口后必须收起滚动条");
+        assert!(!list.bar.visible);
+        assert_eq!(list.inner.w, 200.0);
+        assert!(shrunk.clips_balanced());
+    }
+
+    #[test]
+    fn typography_list_view_painter_overrides_from_strings_and_uses_styled_geometry() {
+        use crate::typography_test_support::{probe_typography, StyledProbe, STYLED_HEIGHT};
+
+        let painted = Rc::new(RefCell::new(Vec::<(usize, Rect)>::new()));
+        let sink = Rc::clone(&painted);
+        let painter_style = probe_typography();
+        let mut list = ListView::from_strings("paint.override", vec!["hidden".into()])
+            .painter(move |index, rect, ctx| {
+                sink.borrow_mut().push((index, rect));
+                let style = TextStyle::fg(Color::WHITE);
+                ctx.draw_text_styled(
+                    Pos::new(rect.x + 4.0, rect.y),
+                    "custom",
+                    &style,
+                    &painter_style,
+                );
+            })
+            .typography(probe_typography());
+        let metrics = StyledProbe::default();
+        layout_with_metrics(&mut list, &metrics, Rect::new(0.0, 0.0, 120.0, 60.0));
+        assert_eq!(list.row_height_at(0), STYLED_HEIGHT + 4.0);
+        let mut probe = StyledProbe::default();
+        list.render(&mut probe);
+        assert_eq!(
+            *painted.borrow(),
+            vec![(0, Rect::new(0.0, 0.0, 120.0, STYLED_HEIGHT + 4.0))]
+        );
+        let calls = probe.styled_calls.borrow();
+        assert_eq!(calls.len(), 1, "默认 from_strings 文本不得再画一次");
+        assert_eq!(calls[0].text, "custom");
+        assert_eq!(probe.legacy_draws.get(), 0);
     }
 }

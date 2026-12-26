@@ -34,7 +34,9 @@
 //! 对应不同字形。`TextInput` 通过 `TextMetrics::caret_x` /
 //! `caret_offset` 消费 shaped 光标表；`TextArea` 通过
 //! `TextMetrics::shaped_line` 消费同一份宽度与光标表，并据此做 shaped
-//! 软换行、命中与选区。shaped Label 折行一致性仍是 0.12 M1 的后续切片。
+//! 软换行、命中与选区。`TextLabel` 等比例文本控件通过共享
+//! `ProportionalEngine` / `TextLayoutCache` 消费同一份折行与 shaped 行盒，
+//! 使测量与绘制保持同源。
 //!
 //! shaped 布局在写回 `LaidGlyph.cluster` 前先经过私有的 multi-fragment
 //! mapping 校验：真实 rustybuzz glyph 必须获得唯一 ownership，fragment/item
@@ -95,6 +97,8 @@ pub use layout::{
     ShapingRun,
 };
 #[cfg(feature = "shaping")]
+pub(crate) use shape::shape_run_with_shaping_face_context;
+#[cfg(feature = "shaping")]
 pub use shape::{
     shape_run, shape_run_in_face, shape_run_in_face_with_context, shape_run_with_context,
     ShapeContext, ShaperError,
@@ -107,11 +111,13 @@ pub use unicode_script::Script;
 /// `data` 是完整字体资源，`face_index` 是 TTC/OTC collection face index；
 /// 它与 fallback slot（[`GlyphKey::face`]）是不同维度。
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ShapingFace<'a> {
     data: &'a [u8],
     face_index: u32,
-    resolved_face: Option<&'a crate::backend_font::ResolvedFaceId>,
+    resolved_face: Option<crate::backend_font::ResolvedFaceId>,
+    #[cfg_attr(not(feature = "shaping"), allow(dead_code))]
+    language: Option<std::sync::Arc<str>>,
 }
 
 impl<'a> ShapingFace<'a> {
@@ -121,6 +127,7 @@ impl<'a> ShapingFace<'a> {
             data,
             face_index,
             resolved_face: None,
+            language: None,
         }
     }
 
@@ -128,15 +135,16 @@ impl<'a> ShapingFace<'a> {
     ///
     /// 新 Typography 生产路径必须使用本构造器；布局层会验证它与覆盖决策选择的
     /// face 完全一致，避免 shaping 与 rasterization 落到不同资源。
-    pub const fn with_resolved_face(
+    pub fn with_resolved_face(
         data: &'a [u8],
         face_index: u32,
-        resolved_face: &'a crate::backend_font::ResolvedFaceId,
+        resolved_face: &crate::backend_font::ResolvedFaceId,
     ) -> Self {
         Self {
             data,
             face_index,
-            resolved_face: Some(resolved_face),
+            resolved_face: Some(resolved_face.clone()),
+            language: None,
         }
     }
 
@@ -146,18 +154,33 @@ impl<'a> ShapingFace<'a> {
     }
 
     /// 完整字体资源字节。
-    pub const fn data(self) -> &'a [u8] {
+    pub const fn data(&self) -> &'a [u8] {
         self.data
     }
 
     /// collection face index。
-    pub const fn face_index(self) -> u32 {
+    pub const fn face_index(&self) -> u32 {
         self.face_index
     }
 
     /// 新 Typography 路径的精确 face 身份；旧兼容路径为 `None`。
-    pub const fn resolved_face(self) -> Option<&'a crate::backend_font::ResolvedFaceId> {
-        self.resolved_face
+    pub fn resolved_face(&self) -> Option<&crate::backend_font::ResolvedFaceId> {
+        self.resolved_face.as_ref()
+    }
+
+    /// 附加入 rustybuzz 的受限语言标签。
+    ///
+    /// 这是 crate 内 builder：公开 shaping 入口继续保持 language-neutral，
+    /// 只有新 Typography 引擎会把已冻结的请求语言带到这里。
+    pub(crate) fn with_language(mut self, language: Option<&str>) -> Self {
+        self.language = language.map(std::sync::Arc::from);
+        self
+    }
+
+    /// 当前 face 携带的语言标签。
+    #[cfg_attr(not(feature = "shaping"), allow(dead_code))]
+    pub(crate) fn language(&self) -> Option<&str> {
+        self.language.as_deref()
     }
 }
 

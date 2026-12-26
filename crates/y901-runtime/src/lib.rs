@@ -210,6 +210,13 @@ pub enum WindowEvent {
     },
     /// 窗口状态变化。
     StateChanged(WindowState),
+    /// 显示器拓扑、分辨率或工作区可能发生变化。
+    ///
+    /// 这是“需要重新查询显示环境”的通知，不携带显示器快照：不同平台对
+    /// 显示器身份、排列和工作区的能力不一致，伪造统一结构会误导应用。
+    /// 后端不保证一次物理变化只产生一条事件；应用应做去抖并只在下一次
+    /// 需要布局或恢复窗口位置时查询。Win32 来源为 `WM_DISPLAYCHANGE`。
+    DisplayChanged,
     /// 设备像素比/DPI 缩放变化（`1.0` = 96 DPI）。
     ScaleChanged(f32),
 }
@@ -1070,6 +1077,19 @@ pub enum RawEvent {
         /// 落入刚获得焦点的新控件。
         epoch: u64,
     },
+    /// 带结构化元数据的 IME 预编辑快照。
+    ///
+    /// 这是 [`RawEvent::Ime`] 的扩展形式：文本、光标和选区分别是 UTF-8
+    /// 字符串及其字节偏移。能提供 `GCS_CURSORPOS` / IBus cursor 的后端应发送
+    /// 本事件；只提供文本的后端继续发送 `Ime { composition: true }`。
+    /// 空 `preedit` 表示组合结束并清除预编辑覆盖层。
+    ImePreedit {
+        /// 预编辑文本与可选偏移。偏移已由后端钳制到该文本的合法边界；
+        /// runtime 仍会通过 [`y901_ui::Composition::set`] 再吸附一次。
+        preedit: y901_ui::Composition,
+        /// 平台 IME 事实源的单调世代；语义与 `Ime::epoch` 相同。
+        epoch: u64,
+    },
     /// 客户区尺寸变化。
     Resize {
         /// 新的客户区宽度。
@@ -1223,6 +1243,7 @@ pub fn translate(raw: &RawEvent, viewport: Size) -> Option<UiEvent> {
                 Some(UiEvent::Text(text.clone()))
             }
         }
+        RawEvent::ImePreedit { preedit, .. } => Some(UiEvent::ComposeSnapshot(preedit.clone())),
         RawEvent::Resize { w: _, h: _ } => {
             let _ = viewport;
             Some(UiEvent::Resize)
@@ -1269,6 +1290,31 @@ mod tests {
     fn char_becomes_text() {
         let ev = translate(&RawEvent::Char { c: 'A' }, Size::new(1.0, 1.0)).unwrap();
         assert!(matches!(ev, UiEvent::Text(t) if t == "A"));
+    }
+
+    #[test]
+    fn ime_preedit_snapshot_keeps_utf8_cursor_and_selection() {
+        let mut preedit = y901_ui::Composition::empty();
+        preedit.set("\u{4E2D}ab", Some((3, 4)), Some(4));
+        let event = translate(
+            &RawEvent::ImePreedit { preedit, epoch: 12 },
+            Size::new(1.0, 1.0),
+        )
+        .expect("preedit event");
+        assert_eq!(
+            event,
+            UiEvent::ComposeSnapshot({
+                let mut composition = y901_ui::Composition::empty();
+                composition.set("\u{4E2D}ab", Some((3, 4)), Some(4));
+                composition
+            })
+        );
+        let UiEvent::ComposeSnapshot(snapshot) = event else {
+            panic!("structured IME input must remain a composition snapshot");
+        };
+        assert_eq!(snapshot.text(), "\u{4E2D}ab");
+        assert_eq!(snapshot.selection(), Some((3, 4)));
+        assert_eq!(snapshot.cursor(), Some(4));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Y901 项目分块设计
 
-> 状态：现行架构约定（2026-12-14 框架收口；2026-12-19 同步 0.15 候选模块与门禁）
+> 状态：现行架构约定（2026-12-14 框架收口；2026-12-19 同步 0.15 模块与门禁）
 >
 > 本文定义 Y901 的**逻辑块**、依赖方向、公开契约与演进规则。
 > 物理 crate 名保持稳定；逻辑块用于决定“代码应该放哪、谁能依赖谁、改哪里不会污染别处”。
@@ -28,7 +28,7 @@ Y901 是纯 Rust 通用 GUI 框架。分块首先服务于以下约束：
 | **B3 无障碍块** | Accessibility | `y901-a11y` | 语义树 → AccessKit / ARIA 的共同映射 | 语义树转换、动作路由、节点 id 映射 |
 | **B4 组件块** | Widget Kit | `y901-widgets` | 通用控件、容器、表单组合、数据视图、反馈与浮层内容 | 具体组件类型及组件级辅助 API |
 | **B5 运行期块** | Runtime | `y901-runtime` | 平台无关契约、事件翻译、窗口句柄、帧调度、渲染统计 | `Host`、`PlatformRuntime`、`RawEvent`、`EventSource`、`Presenter` |
-| **B6 平台块** | Adapters | `y901-backend-win32` / `y901-backend-x11` / `y901-backend-web` | 窗口、输入、IME、DPI、上屏、剪贴板、原生弹层、平台无障碍 | 实现 B5 契约，提供各平台运行期入口 |
+| **B6 平台块** | Adapters | `y901-backend-win32` / `y901-backend-x11` / `y901-backend-wayland` / `y901-backend-web` | 窗口、输入、IME、DPI、上屏、剪贴板、原生弹层、平台无障碍 | 实现 B5 契约，提供各平台运行期入口；Wayland 为 opt-in 实验后端 |
 | **B7 扩展块** | Extras | `y901-extras` | 终端 Grid / VT / PTY / `TerminalWidget` 等可选子系统 | 必须由 feature 显式开启的扩展 API |
 | **B8 组合块** | Composition | `y901-shell` / `y901` | 应用壳、后端选择、`create_runtime()`、prelude 与门面导出 | 应用默认入口与 composition root |
 | **B9 验证块** | Verification | `scripts/`、`docs/`、CI 与最小守卫 | 架构白名单、格式/编译/Clippy、文档链接、打包、wasm32 与零 C 守卫 | 不进入运行时 API；完整历史矩阵归档在 `v0.14.0` |
@@ -43,7 +43,7 @@ y901 (facade)
     ├── y901-runtime ── y901-ui ── y901-core
     ├── y901-widgets ── y901-ui
     ├── y901-render ── y901-ui
-    └── y901-backend-{win32,x11,web}
+    └── y901-backend-{win32,x11,wayland,web}
         ├── y901-runtime
         ├── y901-render
         ├── y901-a11y (feature-gated)
@@ -71,6 +71,7 @@ y901 --features terminal --> y901-extras --> y901-ui / y901-core
 | `y901-extras` | `y901-core`、`y901-ui` |
 | `y901-backend-win32` | `y901-core`、`y901-ui`、`y901-runtime`、`y901-render`、可选 `y901-a11y` |
 | `y901-backend-x11` | `y901-core`、`y901-ui`、`y901-runtime`、`y901-render`、可选 `y901-a11y` |
+| `y901-backend-wayland` | `y901-ui`、`y901-runtime`、`y901-render`、可选 `y901-a11y` |
 | `y901-backend-web` | `y901-core`、`y901-ui`、`y901-runtime`、`y901-render`、可选 `y901-a11y` |
 | `y901-shell` | B0–B6 的组合需要；平台后端必须 target-gated |
 | `y901` | B0–B7 的门面导出；`extras` / `a11y` 必须 feature-gated |

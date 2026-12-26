@@ -7,7 +7,11 @@
 use crate::color::{Color, TextStyle};
 use crate::event::{EventResult, FocusSource, MouseButton, PointerId, PointerKind, UiEvent};
 use crate::geometry::{Edges, Pos, Rect, Size};
-use crate::typography::{FontGeneration, FontMetrics};
+use crate::text_store::{TextStoreCapabilities, TextStoreSnapshot};
+use crate::theme::ThemeTokens;
+use crate::typography::{FontGeneration, FontMetrics, TypographyStyle};
+use std::ops::Range;
+use std::sync::Arc;
 use web_time::Duration;
 
 /// 平台未提供双击时间时的通用兜底（400ms）。
@@ -122,6 +126,11 @@ impl Role {
     pub const BUTTON: Role = Role("button");
     /// 文本输入框。
     pub const TEXT_INPUT: Role = Role("text_input");
+    /// 搜索输入框。
+    ///
+    /// 与 [`Role::TEXT_INPUT`] 共用单行编辑与主题槽，但无障碍层导出独立的
+    /// 搜索语义（AccessKit `SearchInput`、ARIA `searchbox`）。
+    pub const SEARCH_INPUT: Role = Role("search_input");
     /// 数值输入框（读屏器念"数值调节框"，带当前值、范围与步长）。
     ///
     /// 视觉上仍复用 `text_input` 色槽（见 `Theme::slot`），但它不是普通
@@ -211,7 +220,7 @@ impl Role {
     /// 平台层不要逐处比较 `TEXT_INPUT`：数值框同样是可编辑文本控件，
     /// 新增一种文本编辑角色时，漏改一处就会让某个后端的按键 / IME 行为失效。
     pub fn is_text_editing(self) -> bool {
-        self == Role::TEXT_INPUT || self == Role::NUMBER_INPUT
+        self == Role::TEXT_INPUT || self == Role::SEARCH_INPUT || self == Role::NUMBER_INPUT
     }
 }
 
@@ -288,9 +297,38 @@ pub enum Align {
     Center,
     /// 交叉轴终点。
     End,
+    /// 按子控件首基线对齐（仅水平 Flex 的主轴行内有效；其余位置退化为起点）。
+    Baseline,
     /// 占满交叉轴（默认；`Dimension::Auto` 子项拿满）。
     #[default]
     Stretch,
+}
+
+/// 布局方向（Flex 逻辑轴）。
+///
+/// 只影响 Flex 的物理落位：`Horizontal` 主轴反向，`Vertical` 交叉轴
+/// （水平方向）的起点/终点互换。树序、绘制遍历与焦点遍历保持不变。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LayoutDirection {
+    /// 从左到右（默认）。
+    #[default]
+    Ltr,
+    /// 从右到左。
+    Rtl,
+}
+
+/// 控件可见性。
+///
+/// 隐藏控件仍参与父容器的测量与排布（保留占位），但从绘制、命中、焦点遍历、
+/// 拖放目标、指针捕获有效性与无障碍快照中移除。需要彻底不占位时，应从父容器
+/// 移除节点（走正常卸载生命周期），而不是依赖布局跳过。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Visibility {
+    /// 正常显示并参与交互（默认）。
+    #[default]
+    Visible,
+    /// 保留布局占位，但不绘制、不命中、不可聚焦、不进入语义树。
+    Hidden,
 }
 
 /// **主轴分布**（Flex 的 `justify-content`）。
@@ -424,6 +462,14 @@ pub struct FlexItem {
     pub min_height: Dimension,
     /// 高度上界；`Auto`（默认）= 无上界。
     pub max_height: Dimension,
+    /// 视觉相对偏移（DIP）：只平移最终子矩形，不参与测量、自然尺寸、
+    /// 兄弟排列或 Grid 轨道分配。Flex 与 Grid 共享该规则；默认 `(0.0, 0.0)`。
+    pub relative_offset: (f32, f32),
+    /// Flex 视觉顺序（`order`）。数值小的项先排；相等时保持树序。
+    ///
+    /// 只改变 Flex 的布局/绘制落位，不重排 `children()`，因此组件身份、
+    /// 指针捕获与树遍历顺序保持稳定。默认 `0`。
+    pub order: i32,
 }
 
 impl FlexItem {
@@ -440,6 +486,8 @@ impl FlexItem {
         max_width: Dimension::Auto,
         min_height: Dimension::Px(0.0),
         max_height: Dimension::Auto,
+        relative_offset: (0.0, 0.0),
+        order: 0,
     };
 
     /// 两个方向都填满可用空间（最常用）。
@@ -516,6 +564,21 @@ impl FlexItem {
     /// 设置宽高比（`width / height`）；非正值等同于不设置。
     pub const fn aspect_ratio(mut self, ratio: f32) -> Self {
         self.aspect_ratio = if ratio > 0.0 { Some(ratio) } else { None };
+        self
+    }
+
+    /// 设置视觉相对偏移（DIP）；非有限值按 0 处理。
+    ///
+    /// 只影响最终子矩形的位置，不改变测量尺寸、兄弟 flow 或 Grid
+    /// 轨道。用于 badge、焦点环和浮层内容的轻微视觉微调。
+    pub const fn relative_offset(mut self, x: f32, y: f32) -> Self {
+        self.relative_offset = (x, y);
+        self
+    }
+
+    /// 设置 Flex 视觉顺序；相等顺序保持树序。
+    pub const fn order(mut self, order: i32) -> Self {
+        self.order = order;
         self
     }
 
@@ -707,6 +770,263 @@ pub struct VisualCaretStop {
     pub run_index: usize,
 }
 
+/// 全局 UTF-8 byte partition 中的一个 grapheme cluster。
+///
+/// **Experimental / layout-local**：这是只读诊断快照，不提供可跨布局复用的
+/// grapheme identity。`ordinal` 仅在所属 [`TextLayoutReport`] 内有效；
+/// `source_range` 是相对查询文本起点的半开 UTF-8 byte range。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextGraphemeSpan {
+    /// 零起始的全局 grapheme ordinal。
+    pub ordinal: u32,
+    /// 该 grapheme 的全局 UTF-8 byte range。
+    pub source_range: Range<usize>,
+}
+
+/// 某个 fragment 内的一个 shaping cluster。
+///
+/// **Experimental / layout-local**：cluster ordinal 仅在所属 fragment/report
+/// 内有效。一个 cluster 可覆盖多个 grapheme（连字）或被 Bidi fragment 切进
+/// 一个全局 grapheme（此时多个 cluster 共享同一 grapheme ordinal）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextClusterOwnership {
+    /// fragment 内零起始、按 ledger 顺序编号的 cluster ordinal。
+    pub cluster_ordinal: u32,
+    /// shaping item ordinal；仅在该 fragment 内用于诊断。
+    pub item_ordinal: u32,
+    /// cluster 覆盖的 UTF-8 byte range。
+    pub source_range: Range<usize>,
+    /// shaper 提供的 cluster anchor；等于 `source_range.start`。
+    pub anchor: usize,
+    /// 归属该 cluster 的 fragment-local glyph ordinal。
+    pub glyph_ordinals: Vec<u32>,
+    /// 与该 cluster 重叠的全局 grapheme ordinal。
+    pub grapheme_ordinals: Vec<u32>,
+}
+
+/// fragment ownership ledger 中的一个 glyph。
+///
+/// **Experimental / layout-local**：`glyph_ordinal` 是 fragment-local 的源序
+/// ordinal，不是可跨布局复用的字形身份。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextGlyphOwnership {
+    /// fragment 内零起始的 glyph ordinal。
+    pub glyph_ordinal: u32,
+    /// 所属 shaping cluster 覆盖的 UTF-8 byte range。
+    pub source_range: Range<usize>,
+    /// fallback chain 中的 face slot。
+    pub face_slot: u16,
+    /// 字体内部 glyph id；`0` 表示 `.notdef`。
+    pub glyph_id: u32,
+}
+
+/// ownership ledger 中一个 fragment 的只读投影。
+///
+/// **Experimental / layout-local**：fragment ordinal 按本次 mapping 的 fragment
+/// 顺序编号；Bidi 场景下该顺序是视觉 run 顺序，不保证按源码升序。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextFragmentOwnership {
+    /// 本次布局内零起始的 fragment ordinal。
+    pub fragment_ordinal: u32,
+    /// fragment 覆盖的 UTF-8 byte range。
+    pub source_range: Range<usize>,
+    /// 该 fragment 的实际 shaping 方向。
+    pub rtl: bool,
+    /// fragment 内 shaping cluster partition。
+    pub clusters: Vec<TextClusterOwnership>,
+    /// fragment 内按源序编号的 glyph ownership。
+    pub glyphs: Vec<TextGlyphOwnership>,
+}
+
+/// 一条合法的 glyph → source/grapheme association。
+///
+/// **Experimental / layout-local**：连字可让同一个 glyph 出现多条 association
+/// （每个被覆盖的 grapheme 一条）；Bidi 切簇时同一个 grapheme ordinal 也可能
+/// 对应多个 fragment 中的 glyph。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextGlyphAssociation {
+    /// glyph 所属 fragment ordinal。
+    pub fragment_ordinal: u32,
+    /// fragment-local glyph ordinal。
+    pub glyph_ordinal: u32,
+    /// glyph 所属 cluster 在 fragment 内的 ordinal。
+    pub cluster_ordinal: u32,
+    /// cluster 覆盖的 UTF-8 byte range。
+    pub source_range: Range<usize>,
+    /// 关联的全局 grapheme ordinal。
+    pub grapheme_ordinal: u32,
+}
+
+/// source partition 的证据完整度。
+///
+/// **Experimental / layout-local**：与 renderer 内部 mapping 模型一一映射。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextSourceCompleteness {
+    /// 所有 fragment 连续覆盖完整输入文本。
+    Complete,
+    /// 只观察到部分源码覆盖。
+    Partial,
+    /// 没有可用的源码分区证据。
+    Unavailable,
+}
+
+/// ownership accounting 的证据完整度。
+///
+/// **Experimental / layout-local**：与 renderer 内部 mapping 模型一一映射。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextOwnershipCompleteness {
+    /// 每个输入 glyph 都有且仅有一条 ownership 记录。
+    Complete,
+    /// 只观察到部分 ownership evidence。
+    Partial,
+    /// 没有可用的 ownership evidence。
+    Unavailable,
+}
+
+/// 是否存在至少一个可用的有效 glyph owner。
+///
+/// **Experimental / layout-local**：与 renderer 内部 mapping 模型一一映射。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextOwnershipAvailability {
+    /// 至少存在一条有效 owner。
+    Available,
+    /// 没有任何有效 owner（例如空文本）。
+    Unavailable,
+}
+
+/// cluster → 全局 grapheme association 的证据完整度。
+///
+/// **Experimental / layout-local**：与 renderer 内部 mapping 模型一一映射。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextAssociationCompleteness {
+    /// source evidence 连续覆盖全文且每个全局 grapheme 都有 association。
+    Complete,
+    /// 只观察到部分 association evidence。
+    Partial,
+    /// 没有可用的 association evidence。
+    Unavailable,
+}
+
+/// 一次 shaped 布局的四类 ledger 完整度。
+///
+/// **Experimental / layout-local**：这些值描述同一个 [`TextLayoutReport`]，
+/// 不得当作其他文本、方向或字号的全局字体能力缓存。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextLayoutCompleteness {
+    /// 全局 source partition 完整度。
+    pub source: TextSourceCompleteness,
+    /// glyph ownership accounting 完整度。
+    pub ownership_accounting: TextOwnershipCompleteness,
+    /// 是否存在有效 glyph owner。
+    pub ownership_availability: TextOwnershipAvailability,
+    /// cluster → grapheme association 完整度。
+    pub association: TextAssociationCompleteness,
+}
+
+/// structured missing-glyph 诊断原因。
+///
+/// **Experimental / layout-local**：该枚举只描述当前布局实际观察到的证据，
+/// 不推断字体或脚本的全局能力。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextMissingGlyphReason {
+    /// 至少一个必需标量在所有候选中都没有有效的非零 cmap 映射。
+    MissingCmap,
+    /// shaping 输出包含 `.notdef`（glyph 0）。
+    GlyphZeroAfterShaping,
+    /// 单标量覆盖完整，但序列级 shaping 行为尚未满足预期。
+    PartialSequence,
+    /// 当前无法保证切换字体后仍保持复杂文字 shaping 上下文。
+    ComplexScriptContextUnsafe,
+    /// 没有单个 face 覆盖整个 cluster。
+    NoSingleFaceCoversCluster,
+    /// 请求的 face 无法解析，或 shaping face 与选中 face 不一致。
+    InvalidFace,
+    /// 字体字节损坏或无法构造 shaper face。
+    CorruptFont,
+    /// 非空且已覆盖的源码没有产生任何 glyph 输出。
+    NoGlyphOutput,
+    /// shaper 的 cluster anchor 非法。
+    InvalidClusterAnchor,
+    /// fragment/item 分区、ownership、association 或全局 mapping 契约失败。
+    MappingStructuralFailure,
+}
+
+/// 一条缺失字形诊断的公共只读投影。
+///
+/// **Experimental / layout-local**：byte range、fragment/glyph ordinal 只在
+/// 产生该报告的布局内有效。私有 `FragmentId` / `GraphemeId` 不会出现在本 DTO；
+/// `face_slot` 是 fallback chain slot，`face_index` 是可选 collection face 序号，
+/// 二者都不是跨字体上下文的稳定资源身份。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextMissingGlyphDiagnostic {
+    /// 实际观察到的失败原因。
+    pub reason: TextMissingGlyphReason,
+    /// 原始文本中的完整逻辑 UTF-8 byte range。
+    pub source_range: Range<usize>,
+    /// 所属 fragment ordinal；fragment 级结构失败时为 `None`。
+    pub fragment_ordinal: Option<u32>,
+    /// 关联 glyph 的 fragment-local ordinal。
+    ///
+    /// 若证据中包含实际 `.notdef`（glyph id `0`），优先指向该 glyph；
+    /// 否则指向首个关联 glyph。
+    pub glyph_ordinal: Option<u32>,
+    /// 所选关联 glyph 的 fallback face slot。
+    pub face_slot: Option<u16>,
+    /// 选中/主 face 的 collection face 序号（如可得）。
+    pub face_index: Option<u32>,
+    /// 所选关联 glyph 的字体内部 glyph id；`0` 表示 `.notdef`。
+    pub glyph_id: Option<u32>,
+    /// shaping item 的解析方向；fragment 级结构失败时为 `None`。
+    pub direction: Option<TextDirection>,
+    /// 完整源码范围内的 Unicode 标量值，保持逻辑文本顺序。
+    pub codepoints: Vec<u32>,
+    /// 该源码范围内实际关联的 glyph 0 数量。
+    pub notdef_count: usize,
+}
+
+/// 一次真实 shaped layout 的只读 mapping/diagnostics 快照。
+///
+/// **Experimental / layout-local**：报告拥有全部 ordinal 与 byte range，
+/// 不借用查询文本；所有 `source_range` 都相对查询文本起点，并且落在 UTF-8
+/// 字符边界上。report 与产生它的文本、方向、字号和字体 generation 绑定，
+/// 不能跨布局复用 ordinal。可通过 [`TextMetrics::shaped_layout_report_directional`]
+/// 查询；后端无同一份 ledger 时应返回
+/// [`TextLayoutReportLookup::Unavailable`]。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextLayoutReport {
+    /// 查询文本的 UTF-8 byte 长度。
+    pub text_len: usize,
+    /// 全局 grapheme partition，按源码顺序编号。
+    pub graphemes: Vec<TextGraphemeSpan>,
+    /// fragment ownership ledger，按本次 mapping 的 fragment 顺序排列。
+    pub fragments: Vec<TextFragmentOwnership>,
+    /// 合法的 glyph → source/grapheme association。
+    pub associations: Vec<TextGlyphAssociation>,
+    /// 四类 completeness。
+    pub completeness: TextLayoutCompleteness,
+    /// 本次布局去重并受上限约束的缺字诊断。
+    pub diagnostics: Vec<TextMissingGlyphDiagnostic>,
+    /// 因诊断数量或 payload 上限而未被保留的诊断事件数；`0` 表示未截断。
+    ///
+    /// 这是事件计数而非跨布局唯一身份计数；后端不维护无界去重表，正常布局
+    /// 不会因截断失败。
+    pub diagnostics_dropped: usize,
+}
+
+/// [`TextMetrics`] 的 layout-local report 查询结果。
+///
+/// **Experimental**：`Available` 中的 `Arc` 与后端 shaped-layout 缓存共享同一
+/// 份 report，缓存命中不会重新分配 ledger 大对象。`Unavailable` 表示该后端
+/// 没有与本次 shaping 同源的 ledger（例如旧 cell 路径、无 Typography 身份或
+/// shaping 失败），调用方必须安全退回普通度量/命中逻辑。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextLayoutReportLookup {
+    /// 与真实 shaping 同源的只读 report。
+    Available(Arc<TextLayoutReport>),
+    /// 当前后端/文本没有可用的同源 ledger。
+    Unavailable,
+}
+
 /// 一段文本的 shaped 行结果。
 ///
 /// 默认后端返回 `None`，继续走逐字符 cell 契约；支持 shaping 的后端可以
@@ -819,6 +1139,30 @@ pub trait TextMetrics {
                 }),
         }
     }
+    /// 返回与真实 shaping/mapping 同源的只读 layout report。
+    ///
+    /// **Experimental / layout-local**：默认实现委托
+    /// [`TextMetrics::shaped_layout_report_directional`] 的 `Auto` 分支，因此
+    /// 旧后端和 cell 路径会安全得到 [`TextLayoutReportLookup::Unavailable`]。
+    /// 返回的 report 按查询文本、方向与 `style` 中的字号/字体 generation
+    /// 局部有效，不提供跨布局 identity。
+    fn shaped_layout_report(&self, text: &str, style: &TextStyle) -> TextLayoutReportLookup {
+        self.shaped_layout_report_directional(text, style, TextDirection::Auto)
+    }
+    /// 按显式基础方向返回与真实 shaping/mapping 同源的只读 layout report。
+    ///
+    /// **Experimental / layout-local**：后端必须从产生 shaped layout 的同一份
+    /// `MappedLayout` 投影此报告；不得在 UI 层另算一套映射。默认返回
+    /// [`TextLayoutReportLookup::Unavailable`]，保持所有既有后端的公共 API
+    /// 与运行时行为兼容。
+    fn shaped_layout_report_directional(
+        &self,
+        _text: &str,
+        _style: &TextStyle,
+        _direction: TextDirection,
+    ) -> TextLayoutReportLookup {
+        TextLayoutReportLookup::Unavailable
+    }
     /// 使用调用方已解析的段落级视觉 run 一次完成整行 shaping。
     ///
     /// 返回整行布局与每个视觉 run 自己的 caret 停靠点。默认实现保留旧的逐 run
@@ -832,6 +1176,18 @@ pub trait TextMetrics {
         runs: &[TextRun],
     ) -> Option<(ShapedLineLayout, Vec<VisualCaretStop>)> {
         crate::text_bidi::shape_line_runs_fallback(self, text, style, runs)
+    }
+    /// shaped 入口返回 `None` 时，本实现是否把它视为结构失败而不是
+    /// “不支持 shaping，继续走 legacy 回退”。
+    ///
+    /// T2-B1 / A1 之后，内置真实字体后端在完整文本、run 与字体上下文
+    /// 已经确定时，shaping 失败属于输入契约或字体契约失败，必须 fail
+    /// closed；而测试替身、DirectWrite legacy 引擎与第三方尚未接入新
+    /// Typography 身份的后端仍允许退回逐字符 cell 契约。默认 `false`
+    /// 保持所有既有实现的行为不变。
+    #[doc(hidden)]
+    fn shaping_fail_closed(&self) -> bool {
+        false
     }
     /// 单行文本中逻辑字节偏移 `offset` 对应的行内光标 X。
     ///
@@ -903,6 +1259,18 @@ pub trait TextMetrics {
     /// DPI 缩放，1.0 = 100%。
     fn scale(&self) -> f32;
 
+    /// 布局阶段使用的主题设计令牌。
+    ///
+    /// 控件在 `measure` 中拿不到 [`RenderCtx`]，但控件高度、内距与间距必须
+    /// 与绘制使用同一套令牌；真实后端应返回当前主题的
+    /// [`ThemeTokens`]，测试替身与旧后端默认返回
+    /// [`ThemeTokens::DEFAULT`]，从而保持既有布局逐像素不变。布局缓存的
+    /// `MetricIdentity` 会对比这些令牌的精确位模式，因此返回值变化会使
+    /// 相关测量保守 miss。
+    fn theme_tokens(&self) -> ThemeTokens {
+        ThemeTokens::DEFAULT
+    }
+
     /// 当前字体内容的单调版本号。
     ///
     /// `scale()` 只能说明字号/DPI，不能说明字形集合是否换了字体。比例排版缓存
@@ -957,6 +1325,167 @@ pub trait TextMetrics {
     /// ascent 与 descent，但 `line_gap` 始终来自主字体（primary face）。
     fn line_font_metrics(&self, _text: &str, style: &TextStyle) -> FontMetrics {
         self.font_metrics(style)
+    }
+
+    /// 按显式基础方向聚合一行内所有字体 run 的最大 ascent / descent，
+    /// `line_gap` 始终来自主字体。
+    ///
+    /// 默认实现回退到 [`TextMetrics::line_font_metrics`]（Auto），保持旧后端与
+    /// 第三方实现兼容。支持方向化 shaping 的后端应覆盖本方法，使行度量与
+    /// shaping 使用相同的方向化选面结果。
+    #[doc(hidden)]
+    fn line_font_metrics_directional(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        _direction: TextDirection,
+    ) -> FontMetrics {
+        self.line_font_metrics(text, style)
+    }
+
+    /// 按调用方已解析的视觉 run 聚合一行内所有字体 run 的最大 ascent / descent，
+    /// `line_gap` 始终来自主字体。
+    ///
+    /// 默认实现回退到 [`TextMetrics::line_font_metrics`]（Auto），保持旧后端与
+    /// 第三方实现兼容。支持 runs shaping 的后端应覆盖本方法，使行度量与
+    /// shaping 使用相同的视觉 run 选面结果。
+    #[doc(hidden)]
+    fn line_font_metrics_with_runs(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        _runs: &[TextRun],
+    ) -> FontMetrics {
+        self.line_font_metrics(text, style)
+    }
+
+    /// 该后端是否已实现逐调用的 [`TypographyStyle`] 度量与绘制。
+    ///
+    /// 默认 `false`：旧后端、测试替身与第三方实现继续走 legacy `TextStyle`
+    /// 路径。内置 shaped 后端在启用 `shaping` 且引擎具备字体上下文身份时
+    /// 返回 `true`；控件只有在该值为 `true` 时才会使用下面的 styled hooks，
+    /// 否则整体退回旧路径，避免"排版用新语义、绘制用旧语义"的错位。
+    #[doc(hidden)]
+    fn styled_metrics_supported(&self) -> bool {
+        false
+    }
+
+    /// 带 [`TypographyStyle`] 的文本度量。
+    ///
+    /// 默认实现忽略 Typography 轴并委托旧 [`TextMetrics::measure_text`]。
+    /// 支持 styled 路径的后端按 `style` 的 family / weight / style / fallback /
+    /// language 选择字体候选与 shaping 上下文。
+    #[doc(hidden)]
+    fn measure_text_styled(&self, text: &str, style: &TypographyStyle) -> Size {
+        self.measure_text(text, &style.legacy_text_style())
+    }
+
+    /// 带 [`TypographyStyle`] 的 shaped 行度量。
+    #[doc(hidden)]
+    fn shaped_line_styled(&self, text: &str, style: &TypographyStyle) -> Option<ShapedLineMetrics> {
+        self.shaped_line(text, &style.legacy_text_style())
+    }
+
+    /// 带 [`TypographyStyle`] 与显式基础方向的 shaped 行度量。
+    #[doc(hidden)]
+    fn shaped_line_directional_styled(
+        &self,
+        text: &str,
+        style: &TypographyStyle,
+        direction: TextDirection,
+    ) -> Option<ShapedLineMetrics> {
+        self.shaped_line_directional(text, &style.legacy_text_style(), direction)
+    }
+
+    /// 带 [`TypographyStyle`] 与显式基础方向的完整 forced shaping 行结果。
+    #[doc(hidden)]
+    fn shaped_line_full_directional_styled(
+        &self,
+        text: &str,
+        style: &TypographyStyle,
+        direction: TextDirection,
+    ) -> Option<ShapedLineLayout> {
+        self.shaped_line_full_directional(text, &style.legacy_text_style(), direction)
+    }
+
+    /// 带 [`TypographyStyle`] 与已解析视觉 run 的整行 forced shaping 行结果。
+    #[doc(hidden)]
+    fn shaped_line_full_with_runs_styled(
+        &self,
+        text: &str,
+        style: &TypographyStyle,
+        runs: &[TextRun],
+    ) -> Option<(ShapedLineLayout, Vec<crate::widget::VisualCaretStop>)> {
+        self.shaped_line_full_with_runs(text, &style.legacy_text_style(), runs)
+    }
+
+    /// 带 [`TypographyStyle`] 的只读 layout report。
+    #[doc(hidden)]
+    fn shaped_layout_report_directional_styled(
+        &self,
+        text: &str,
+        style: &TypographyStyle,
+        direction: TextDirection,
+    ) -> TextLayoutReportLookup {
+        self.shaped_layout_report_directional(text, &style.legacy_text_style(), direction)
+    }
+
+    /// 带 [`TypographyStyle`] 的行内光标 X。
+    #[doc(hidden)]
+    fn caret_x_styled(&self, text: &str, offset: usize, style: &TypographyStyle) -> f32 {
+        self.caret_x(text, offset, &style.legacy_text_style())
+    }
+
+    /// 带 [`TypographyStyle`] 的行内光标反查。
+    #[doc(hidden)]
+    fn caret_offset_styled(&self, text: &str, x: f32, style: &TypographyStyle) -> usize {
+        self.caret_offset(text, x, &style.legacy_text_style())
+    }
+
+    /// 带 [`TypographyStyle`] 的行距。
+    #[doc(hidden)]
+    fn line_height_styled(&self, style: &TypographyStyle) -> f32 {
+        self.line_height(&style.legacy_text_style())
+    }
+
+    /// 带 [`TypographyStyle`] 的首基线偏移。
+    #[doc(hidden)]
+    fn baseline_offset_styled(&self, style: &TypographyStyle) -> f32 {
+        self.baseline_offset(&style.legacy_text_style())
+    }
+
+    /// 带 [`TypographyStyle`] 的墨迹上下外扩。
+    #[doc(hidden)]
+    fn ink_bounds_styled(&self, style: &TypographyStyle) -> (f32, f32) {
+        self.ink_bounds(&style.legacy_text_style())
+    }
+
+    /// 带 [`TypographyStyle`] 的主字体度量。
+    #[doc(hidden)]
+    fn font_metrics_styled(&self, style: &TypographyStyle) -> FontMetrics {
+        self.font_metrics(&style.legacy_text_style())
+    }
+
+    /// 带 [`TypographyStyle`] 与显式方向的整行多 face 度量聚合。
+    #[doc(hidden)]
+    fn line_font_metrics_directional_styled(
+        &self,
+        text: &str,
+        style: &TypographyStyle,
+        direction: TextDirection,
+    ) -> FontMetrics {
+        self.line_font_metrics_directional(text, &style.legacy_text_style(), direction)
+    }
+
+    /// 带 [`TypographyStyle`] 与已解析视觉 run 的整行多 face 度量聚合。
+    #[doc(hidden)]
+    fn line_font_metrics_with_runs_styled(
+        &self,
+        text: &str,
+        style: &TypographyStyle,
+        runs: &[TextRun],
+    ) -> FontMetrics {
+        self.line_font_metrics_with_runs(text, &style.legacy_text_style(), runs)
     }
 
     /// **按可用宽度量文本**：返回折行后的尺寸（`w ≤ avail_width`，`h` = 行数 × 行高）。
@@ -1044,6 +1573,82 @@ fn gradient_t(rect: Rect, dir: (f32, f32), x: f32, y: f32) -> f32 {
 /// 为什么是常量而不是参数：条带数按像素切会让 draw 次数随控件高度线性增长，
 /// 32 条在 200~1000px 高度上都足够平滑，且开销固定。
 pub const GRADIENT_STEPS: usize = 32;
+
+fn finite_color(color: Color) -> bool {
+    color.r.is_finite() && color.g.is_finite() && color.b.is_finite() && color.a.is_finite()
+}
+
+fn finite_gradient_rect(rect: Rect) -> bool {
+    rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.w.is_finite()
+        && rect.h.is_finite()
+        && rect.right().is_finite()
+        && rect.bottom().is_finite()
+        && rect.w > 0.0
+        && rect.h > 0.0
+}
+
+fn radial_gradient_t(center: (f32, f32), radius: f32, x: f32, y: f32) -> f32 {
+    ((x - center.0).hypot(y - center.1) / radius).clamp(0.0, 1.0)
+}
+
+fn conical_gradient_t(center: (f32, f32), start_angle: f32, x: f32, y: f32) -> f32 {
+    let dx = x - center.0;
+    let dy = y - center.1;
+    if dx * dx + dy * dy <= 1e-12 {
+        return 0.0;
+    }
+    let tau = std::f32::consts::TAU;
+    (dy.atan2(dx) - start_angle.rem_euclid(tau)).rem_euclid(tau) / tau
+}
+
+/// 圆角矩形有向距离（内部为负、外部为正），供默认内阴影采样使用。
+///
+/// 与 `y901-render` 的 SDF 定义保持一致；`y901-ui` 不依赖渲染 crate，
+/// 因此这里保留一份仅用于统一兜底实现的私有副本。
+fn rounded_rect_sdf(x: f32, y: f32, rect: Rect, radius: f32) -> f32 {
+    let half_w = rect.w * 0.5;
+    let half_h = rect.h * 0.5;
+    let r = radius.clamp(0.0, half_w.min(half_h));
+    let qx = (x - (rect.x + half_w)).abs() - half_w + r;
+    let qy = (y - (rect.y + half_h)).abs() - half_h + r;
+    qx.max(qy).min(0.0) + qx.max(0.0).hypot(qy.max(0.0)) - r
+}
+
+/// 通用居中退化实现：对任意 `RenderCtx` 用最多 `GRADIENT_STEPS²` 个矩形近似
+/// 二维渐变。内置后端会覆盖为逐像素精确实现；这里只保证旧自定义后端也能画出
+/// 结果，且颜色始终按**原始**逻辑坐标采样（裁剪由底层 `fill_rect` 处理）。
+fn fill_gradient_grid<C: RenderCtx + ?Sized>(
+    ctx: &mut C,
+    rect: Rect,
+    from: Color,
+    to: Color,
+    t_at: impl Fn(f32, f32) -> f32,
+) {
+    let cols = (rect.w.ceil() as i32).clamp(1, GRADIENT_STEPS as i32);
+    let rows = (rect.h.ceil() as i32).clamp(1, GRADIENT_STEPS as i32);
+    for row in 0..rows {
+        let y0 = rect.y + (rect.h * row as f32 / rows as f32).round();
+        let y1 = rect.y + (rect.h * (row + 1) as f32 / rows as f32).round();
+        if y1 <= y0 {
+            continue;
+        }
+        let cy = (y0 + y1) * 0.5;
+        for col in 0..cols {
+            let x0 = rect.x + (rect.w * col as f32 / cols as f32).round();
+            let x1 = rect.x + (rect.w * (col + 1) as f32 / cols as f32).round();
+            if x1 <= x0 {
+                continue;
+            }
+            let cx = (x0 + x1) * 0.5;
+            ctx.fill_rect(
+                Rect::new(x0, y0, x1 - x0, y1 - y0),
+                from.lerp(to, t_at(cx, cy)),
+            );
+        }
+    }
+}
 
 /// 圆角抗锯齿的竖直超采样数（每个像素行内部再切几份）。
 pub const AA_SAMPLES: usize = 4;
@@ -1209,6 +1814,62 @@ pub trait RenderCtx: TextMetrics {
         self.draw_text_directional(origin, text, style, direction)
     }
 
+    /// 在 `origin` 按完整 [`TypographyStyle`] 绘制一行文本。
+    ///
+    /// 默认实现忽略 Typography 轴并委托 [`RenderCtx::draw_text_directional`]。
+    /// 支持 styled 路径的内置后端覆盖本方法，与
+    /// [`TextMetrics::styled_metrics_supported`] 保持同一能力口径。
+    #[doc(hidden)]
+    fn draw_text_styled(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        typography: &TypographyStyle,
+    ) -> f32 {
+        let _ = typography;
+        self.draw_text(origin, text, style)
+    }
+
+    /// 按显式基础方向与完整 [`TypographyStyle`] 绘制一行文本。
+    ///
+    /// 默认实现忽略 Typography 轴并委托
+    /// [`RenderCtx::draw_text_directional`]。
+    #[doc(hidden)]
+    fn draw_text_directional_styled(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        typography: &TypographyStyle,
+        direction: TextDirection,
+    ) -> f32 {
+        let _ = typography;
+        self.draw_text_directional(origin, text, style, direction)
+    }
+
+    /// 按已解析视觉 run 与完整 [`TypographyStyle`] 绘制一行文本。
+    ///
+    /// `baseline_offset` 是该行基线相对 `origin.y` 的偏移（来自同一份排版几何），
+    /// 让 styled 绘制与多种字体混排的行盒基线一致。默认实现忽略
+    /// `baseline_offset` 与 Typography 轴，委托
+    /// [`RenderCtx::draw_text_line`]。
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_line_styled(
+        &mut self,
+        origin: Pos,
+        baseline_offset: f32,
+        text: &str,
+        style: &TextStyle,
+        typography: &TypographyStyle,
+        runs: &[TextRun],
+        direction: TextDirection,
+    ) -> f32 {
+        let _ = (baseline_offset, typography);
+        self.draw_text_line(origin, text, style, runs, direction)
+    }
+
     /// 绘制单个字符，返回实际占用宽度（像素）。
     ///
     /// 默认实现用**栈上** `[u8; 4]` 编码成 UTF-8 后转调 [`RenderCtx::draw_text`]，
@@ -1308,6 +1969,170 @@ pub trait RenderCtx: TextMetrics {
                 let x1 = row.x + row.w * t1;
                 let t = gradient_t(rect, dir, (x0 + x1) * 0.5, y + 0.5);
                 self.fill_rect(Rect::new(x0, y, x1 - x0, 1.0), from.lerp(to, t));
+            }
+        }
+    }
+
+    /// 绘制圆角外阴影。
+    ///
+    /// 输入：`rect` 是被投影的原始圆角矩形形状；`color` 含阴影不透明度；
+    /// `radius` 是形状圆角半径；`offset` 是阴影相对原形状的位移（正 y 向下）；
+    /// `blur` 是向外的线性衰减距离（像素），不是高斯模糊半径。
+    ///
+    /// 覆盖率契约：对平移后的圆角矩形有向距离 `d`（内部为负、外部为正），
+    /// 令 `softness = max(2 * blur, 1)`，则
+    /// `coverage = clamp(0.5 - d / softness, 0, 1)`。因此形状边界处覆盖率为
+    /// `0.5`，向外 `blur` 像素降为 `0`，向内 `blur` 像素升为 `1`。
+    ///
+    /// 默认实现用分层圆角矩形近似该衰减，供不支持阴影图元的后端使用；内置
+    /// Soft/GPU 后端会覆盖为逐像素精确的 SDF 实现。非有限输入、空矩形、
+    /// 负 `blur` 或 `color.a <= 0` 不产生任何绘制。
+    fn fill_shadow(
+        &mut self,
+        rect: Rect,
+        color: Color,
+        radius: f32,
+        offset: (f32, f32),
+        blur: f32,
+    ) {
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.w.is_finite()
+            || !rect.h.is_finite()
+            || rect.w <= 0.0
+            || rect.h <= 0.0
+            || !color.r.is_finite()
+            || !color.g.is_finite()
+            || !color.b.is_finite()
+            || !color.a.is_finite()
+            || color.a <= 0.0
+            || !radius.is_finite()
+            || !offset.0.is_finite()
+            || !offset.1.is_finite()
+            || !blur.is_finite()
+            || blur < 0.0
+        {
+            return;
+        }
+
+        let shape = Rect::new(rect.x + offset.0, rect.y + offset.1, rect.w, rect.h);
+        if !shape.x.is_finite() || !shape.y.is_finite() {
+            return;
+        }
+        let radius = radius.clamp(0.0, shape.w.min(shape.h) * 0.5);
+        if blur <= 0.0 {
+            self.fill_round_rect(shape, color, radius);
+            return;
+        }
+
+        // 将 [blur 外缘, -blur 内缘] 切成等距壳层。每层先直接算出目标累计
+        // 不透明度，再反解 source-over 所需的单层 alpha，使嵌套绘制后的累计
+        // 结果沿距离近似线性。对于 alpha=1，最内层 alpha 自然为 1，只影响
+        // 应完全覆盖的内部，不会把外层壳一次性涂满。
+        const LAYERS: usize = 16;
+        let alpha = color.a.clamp(0.0, 1.0);
+        for layer in 1..=LAYERS {
+            let fraction = layer as f32 / LAYERS as f32;
+            let expansion = blur * (1.0 - 2.0 * fraction);
+            let layer_rect = Rect::new(
+                shape.x - expansion,
+                shape.y - expansion,
+                shape.w + 2.0 * expansion,
+                shape.h + 2.0 * expansion,
+            );
+            if layer_rect.w <= 0.0 || layer_rect.h <= 0.0 {
+                continue;
+            }
+            let target = alpha * fraction;
+            let previous = alpha * (layer - 1) as f32 / LAYERS as f32;
+            let step_alpha = if target >= 1.0 {
+                1.0
+            } else if previous >= 1.0 {
+                0.0
+            } else {
+                ((target - previous) / (1.0 - previous)).clamp(0.0, 1.0)
+            };
+            if step_alpha <= 0.0 {
+                continue;
+            }
+            let layer_radius =
+                (radius + expansion).clamp(0.0, layer_rect.w.min(layer_rect.h) * 0.5);
+            self.fill_round_rect(layer_rect, color.with_alpha(step_alpha), layer_radius);
+        }
+    }
+
+    /// 绘制圆角内阴影。
+    ///
+    /// 内阴影只出现在 `rect` 的圆角形状内部，并被该形状裁剪：
+    /// - `offset` 是阴影投射形状相对原形状的平移（正 y 向下）；`(0, 0)` 表示
+    ///   阴影沿四边向内衰减，正偏移在左上侧留下更深的阴影带。
+    /// - `blur` 是向内线性衰减距离（像素），不是高斯模糊半径。
+    /// - `radius` 是圆角半径，自动钳制到短边一半。
+    ///
+    /// 覆盖率契约：`d0` 是原形状的有向距离，`d1` 是同一形状平移 `offset` 后的
+    /// 有向距离，`softness = max(2 * blur, 1)`，则
+    /// `coverage = clamp(0.5 - d0, 0, 1) * clamp(0.5 + d1 / softness, 0, 1)`。
+    /// 第一项把结果限制在原形状内部并保留 1px 抗锯边；第二项在平移形状边界处为
+    /// `0.5`，向其内部 `blur` 像素线性降到 `0`，向外 `blur` 像素升到 `1`。
+    /// 因而 `offset == (0, 0)` 且 `blur == 0` 时除抗锯边外不产生覆盖面积。
+    ///
+    /// 默认实现用最多 `32 × 32` 个矩形单元格按上述 SDF 采样兜底，供不支持
+    /// 内阴影图元的后端使用；内置 Soft/GPU/D3D11 后端会覆盖为逐像素或单实例
+    /// 精确实现。非有限输入、空矩形、`blur < 0` 或 `color.a <= 0` 不产生任何绘制。
+    fn fill_inner_shadow(
+        &mut self,
+        rect: Rect,
+        color: Color,
+        radius: f32,
+        offset: (f32, f32),
+        blur: f32,
+    ) {
+        if !finite_gradient_rect(rect)
+            || !finite_color(color)
+            || color.a <= 0.0
+            || !radius.is_finite()
+            || !offset.0.is_finite()
+            || !offset.1.is_finite()
+            || !blur.is_finite()
+            || blur < 0.0
+        {
+            return;
+        }
+
+        let radius = radius.clamp(0.0, rect.w.min(rect.h) * 0.5);
+        let shifted = Rect::new(rect.x + offset.0, rect.y + offset.1, rect.w, rect.h);
+        let softness = (2.0 * blur).max(1.0);
+        let alpha = color.a.clamp(0.0, 1.0);
+        let cols = (rect.w.ceil() as i32).clamp(1, GRADIENT_STEPS as i32);
+        let rows = (rect.h.ceil() as i32).clamp(1, GRADIENT_STEPS as i32);
+        for row in 0..rows {
+            let y0 = rect.y + (rect.h * row as f32 / rows as f32).round();
+            let y1 = rect.y + (rect.h * (row + 1) as f32 / rows as f32).round();
+            if y1 <= y0 {
+                continue;
+            }
+            let cy = (y0 + y1) * 0.5;
+            for col in 0..cols {
+                let x0 = rect.x + (rect.w * col as f32 / cols as f32).round();
+                let x1 = rect.x + (rect.w * (col + 1) as f32 / cols as f32).round();
+                if x1 <= x0 {
+                    continue;
+                }
+                let cx = (x0 + x1) * 0.5;
+                let inside = (0.5 - rounded_rect_sdf(cx, cy, rect, radius)).clamp(0.0, 1.0);
+                if inside <= 0.0 {
+                    continue;
+                }
+                let falloff =
+                    (0.5 + rounded_rect_sdf(cx, cy, shifted, radius) / softness).clamp(0.0, 1.0);
+                let coverage = inside * falloff;
+                if coverage <= 0.0 {
+                    continue;
+                }
+                self.fill_rect(
+                    Rect::new(x0, y0, x1 - x0, y1 - y0),
+                    color.with_alpha(alpha * coverage),
+                );
             }
         }
     }
@@ -1470,6 +2295,74 @@ pub trait RenderCtx: TextMetrics {
         self.fill_gradient_rect_dir(rect, from, to, dir);
     }
 
+    /// 径向渐变：在 `rect` 内绘制以逻辑坐标 `center` 为圆心、`radius` 为半径的
+    /// 两色圆形渐变。
+    ///
+    /// 颜色参数：`t = clamp(distance(pixel_center, center) / radius, 0, 1)`，
+    /// `t == 0` 为 `from`，`t == 1` 为 `to`。`center` 与 `radius` 和 `rect` 使用
+    /// 同一逻辑坐标系，并随 `push_transform` 的均匀缩放一起缩放。裁剪只缩小
+    /// 可见区域，不重新基准化圆心或半径。
+    ///
+    /// 默认实现用最多 `32 × 32` 个矩形单元格采样原坐标，供自定义后端兜底；
+    /// `SoftBackend`、`GpuCanvas` 与 D3D11 覆盖为逐像素精确实例/光栅。
+    /// 非有限输入、空矩形或 `radius <= 0` 不产生绘制。
+    fn fill_radial_gradient(
+        &mut self,
+        rect: Rect,
+        from: Color,
+        to: Color,
+        center: (f32, f32),
+        radius: f32,
+    ) {
+        if !finite_gradient_rect(rect)
+            || !finite_color(from)
+            || !finite_color(to)
+            || !center.0.is_finite()
+            || !center.1.is_finite()
+            || !radius.is_finite()
+            || radius <= 0.0
+        {
+            return;
+        }
+        fill_gradient_grid(self, rect, from, to, |x, y| {
+            radial_gradient_t(center, radius, x, y)
+        });
+    }
+
+    /// 锥形渐变：在 `rect` 内绘制以逻辑坐标 `center` 为圆心、从 `start_angle`
+    /// 开始顺时针扫描一周的两色角度渐变。
+    ///
+    /// 角度单位为弧度：`0` 指向 `+x`，正方向指向屏幕坐标系的 `+y`（视觉顺时针）。
+    /// 令 `a = atan2(y - center.y, x - center.x)`，则
+    /// `t = frac((a - start_angle) / 2π)`；`t == 0` 为 `from`，`t == 1` 边缘为 `to`，
+    /// 旋转一周后回到 `from`。圆心处定义为 `t == 0`。裁剪与变换语义同
+    /// [`RenderCtx::fill_radial_gradient`]。
+    ///
+    /// 默认实现用最多 `32 × 32` 个矩形单元格采样原坐标；`SoftBackend`、
+    /// `GpuCanvas` 与 D3D11 覆盖为逐像素精确实例/光栅。非有限输入、空矩形或
+    /// 非有限 `start_angle` 不产生绘制。
+    fn fill_conical_gradient(
+        &mut self,
+        rect: Rect,
+        from: Color,
+        to: Color,
+        center: (f32, f32),
+        start_angle: f32,
+    ) {
+        if !finite_gradient_rect(rect)
+            || !finite_color(from)
+            || !finite_color(to)
+            || !center.0.is_finite()
+            || !center.1.is_finite()
+            || !start_angle.is_finite()
+        {
+            return;
+        }
+        fill_gradient_grid(self, rect, from, to, |x, y| {
+            conical_gradient_t(center, start_angle, x, y)
+        });
+    }
+
     /// 裁剪栈：滚动容器由框架自动压栈，组件不需要手动调用。
     fn push_clip(&mut self, rect: Rect);
     /// 弹出最近一次 `push_clip`。必须与 push 严格配对——不配对会让后续绘制被错误裁剪。
@@ -1484,6 +2377,30 @@ pub trait RenderCtx: TextMetrics {
 
     /// 弹出栈顶不透明度（默认空实现）。
     fn pop_opacity(&mut self) {}
+
+    /// 压入一个离屏 layer（图层隔离 + 组透明度）。
+    ///
+    /// 语义：`bounds` 与当前裁剪链求交后作为离屏区域；layer 内所有图元先按各自的
+    /// 逐图元透明度画进隔离缓冲，弹栈时再以 `opacity` 一次性 source-over 到父层。
+    /// 这与 [`RenderCtx::push_opacity`] 的“逐图元乘 alpha”不同：重叠图元在 layer 内
+    /// 只合成一次，不会重复叠加。
+    ///
+    /// 返回 `false` 表示后端不支持、`bounds` 无效或嵌套过深；**调用方仍必须配对调用
+    /// [`RenderCtx::pop_layer`]**。收到 `false` 时调用方不得绘制 layer 内容（跳过该
+    /// layer），也不得退化成逐图元透明度：支持隔离的后端（如软后端）会同时把该层
+    /// 内容丢弃（fail closed），而默认不支持的后端本来就不隔离。内置
+    /// `SoftBackend`、`GpuCanvas` 与 GPU 后端（WebGL2/GLES3/D3D11）实现该契约，
+    /// 但生产 `UiTree` 目前没有调用者。`bounds` 与 `push_clip` 同为设备像素坐标，
+    /// 不跟随变换缩放。
+    ///
+    /// 默认实现返回 `false`：旧后端与测试 mock 不必实现即可编译，且不会静默假装
+    /// 支持组透明度。
+    fn push_layer(&mut self, _bounds: Rect, _opacity: f32) -> bool {
+        false
+    }
+
+    /// 弹出栈顶 layer 并合成（默认空实现，必须与 [`RenderCtx::push_layer`] 配对）。
+    fn pop_layer(&mut self) {}
 
     /// 当前主题。默认返回内置暗色主题，应用可注入自己的。
     fn theme(&self) -> &crate::theme::Theme {
@@ -2553,6 +3470,27 @@ pub trait Widget {
         FlexItem::default()
     }
 
+    /// 首基线相对自身矩形顶边的偏移（物理像素）。
+    ///
+    /// 返回：`Some(offset)` 表示文本等有明确首基线的控件；`None` 表示没有
+    /// 可报告基线，Flex 的 [`Align::Baseline`] 会退化为按底边（含下外边距）
+    /// 对齐。`height` 是父容器准备分配给本控件的交叉轴尺寸，供内部会垂直居中
+    /// 行盒的控件换算最终基线。默认 `None` 保持所有现有控件的逐像素行为。
+    fn baseline_offset(&self, _metrics: &dyn TextMetrics, _height: f32) -> Option<f32> {
+        None
+    }
+
+    /// 控件可见性（默认 [`Visibility::Visible`]）。
+    ///
+    /// `Hidden` 保留布局占位、挂载生命周期与可迁移状态，但框架会把它从绘制
+    /// 顺序、命中测试、定向/广播事件、焦点顺序、拖放目标、指针捕获、调试查询
+    /// 和语义树中排除；其子节点也随祖先一起隐藏。翻转可见性后应返回
+    /// `EventResult::Relayout` 或显式标脏，以便重建索引并清掉旧画面。
+    /// 默认返回 `Visible`，现有控件行为不变。
+    fn visibility(&self) -> Visibility {
+        Visibility::Visible
+    }
+
     /// 是否可以获得键盘焦点（Tab 遍历、Modal 自动聚焦都用它）。
     ///
     /// 返回：`true` 表示愿意接收焦点。默认 `false`。
@@ -2569,6 +3507,28 @@ pub trait Widget {
     /// 输入法可能只发送最终 `WM_CHAR`、不产生 `WM_IME_COMPOSITION`，没有这条
     /// 回退时候选窗会落在屏幕角落。
     fn ime_anchor(&self) -> Option<Pos> {
+        None
+    }
+
+    /// 当前 IME 插入符的完整布局矩形（主窗口客户区像素坐标）。
+    ///
+    /// 与 [`Widget::ime_anchor`] 的退化点不同，候选窗/平台文本存储需要的高度
+    /// 信息必须来自真实布局。默认 `None` 表示控件不提供矩形；调用方不得用
+    /// `(0, 0)` 或点坐标伪造它。滚动、换行或缩放改变几何后应返回最新矩形。
+    fn ime_caret_rect(&self) -> Option<Rect> {
+        None
+    }
+
+    /// 返回当前控件可供平台 IME 读取的有界 surrounding-text 只读快照。
+    ///
+    /// 默认 `None` 表示控件不是可编辑文本存储，或无法在安全边界内提供上下文；
+    /// 平台适配器不得伪造文本。可编辑文本控件应在不泄露密码、禁用态、矩形
+    /// 选区或活动组合态明文的前提下返回快照，并把窗口裁到包含完整选区与
+    /// 插入符附近的有界上下文。快照偏移始终是完整正文的 UTF-8 字节坐标。
+    fn ime_text_store_snapshot(
+        &self,
+        _capabilities: TextStoreCapabilities,
+    ) -> Option<TextStoreSnapshot> {
         None
     }
 
@@ -3002,7 +3962,7 @@ pub trait Widget {
     ///
     /// 返回：`Semantics`；默认 `exposed_to_ai = false`（不对外部开放）。
     /// 副作用：无（但会被高频调用：查询、哈希、推送）。
-    /// 约束：会参与语义面哈希（label/value/state/disabled/sensitive/exposed/focused），
+    /// 约束：会参与语义面哈希（label/value/state/props、全部无障碍字段与动作），
     /// 因此**不要**把悬停、动画帧等瞬时状态放进去，否则 revision 会被淹没。
     fn semantics(&self) -> Semantics {
         Semantics::default()
@@ -3224,6 +4184,447 @@ mod event_ctx_scale_tests {
         );
         ctx.double_click_window = Duration::ZERO;
         assert!(ctx.double_click_window().is_zero());
+    }
+}
+
+#[cfg(test)]
+mod shadow_contract_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct ShadowRecorder {
+        size: Size,
+        calls: Vec<(Rect, Color, f32)>,
+        rects: Vec<(Rect, Color)>,
+    }
+
+    impl TextMetrics for ShadowRecorder {
+        fn measure_text(&self, _text: &str, _style: &TextStyle) -> Size {
+            Size::new(0.0, 0.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            0.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    impl RenderCtx for ShadowRecorder {
+        fn size(&self) -> Size {
+            self.size
+        }
+
+        fn fill_rect(&mut self, rect: Rect, color: Color) {
+            self.rects.push((rect, color));
+        }
+
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+        fn draw_text(&mut self, _origin: Pos, _text: &str, _style: &TextStyle) -> f32 {
+            0.0
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+
+        fn fill_round_rect(&mut self, rect: Rect, color: Color, radius: f32) {
+            self.calls.push((rect, color, radius));
+        }
+    }
+
+    #[test]
+    fn default_shadow_fallback_uses_nested_linear_layers() {
+        let mut recorder = ShadowRecorder {
+            size: Size::new(100.0, 100.0),
+            calls: Vec::new(),
+            rects: Vec::new(),
+        };
+        recorder.fill_shadow(
+            Rect::new(10.0, 10.0, 20.0, 20.0),
+            Color::WHITE,
+            4.0,
+            (2.0, 3.0),
+            4.0,
+        );
+        assert_eq!(recorder.calls.len(), 16);
+        let first = recorder.calls[0];
+        let last = recorder.calls[15];
+        assert_eq!(first.0, Rect::new(8.5, 9.5, 27.0, 27.0));
+        assert_eq!(first.1.a, 0.0625);
+        assert_eq!(first.2, 7.5);
+        assert_eq!(last.0, Rect::new(16.0, 17.0, 12.0, 12.0));
+        assert_eq!(last.1.a, 1.0);
+        assert_eq!(last.2, 0.0);
+    }
+
+    #[test]
+    fn zero_blur_shadow_degenerates_to_one_offset_shape() {
+        let mut recorder = ShadowRecorder {
+            size: Size::new(100.0, 100.0),
+            calls: Vec::new(),
+            rects: Vec::new(),
+        };
+        let color = Color::rgba(0.2, 0.3, 0.4, 0.5);
+        recorder.fill_shadow(
+            Rect::new(10.0, 10.0, 20.0, 20.0),
+            color,
+            4.0,
+            (2.0, 3.0),
+            0.0,
+        );
+        assert_eq!(
+            recorder.calls,
+            vec![(Rect::new(12.0, 13.0, 20.0, 20.0), color, 4.0)]
+        );
+    }
+
+    #[test]
+    fn default_shadow_rejects_invalid_inputs() {
+        let mut recorder = ShadowRecorder {
+            size: Size::new(100.0, 100.0),
+            calls: Vec::new(),
+            rects: Vec::new(),
+        };
+        recorder.fill_shadow(
+            Rect::new(0.0, 0.0, 0.0, 10.0),
+            Color::WHITE,
+            2.0,
+            (0.0, 0.0),
+            4.0,
+        );
+        recorder.fill_shadow(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Color::rgba(0.0, 0.0, 0.0, 0.0),
+            2.0,
+            (0.0, 0.0),
+            4.0,
+        );
+        recorder.fill_shadow(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Color::WHITE,
+            2.0,
+            (0.0, 0.0),
+            -1.0,
+        );
+        recorder.fill_shadow(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Color::WHITE,
+            f32::NAN,
+            (0.0, 0.0),
+            4.0,
+        );
+        recorder.fill_shadow(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Color::WHITE,
+            2.0,
+            (f32::INFINITY, 0.0),
+            4.0,
+        );
+        assert!(recorder.calls.is_empty());
+    }
+
+    #[test]
+    fn default_inner_shadow_fallback_clips_to_shape_and_decays_inward() {
+        let mut recorder = ShadowRecorder {
+            size: Size::new(100.0, 100.0),
+            calls: Vec::new(),
+            rects: Vec::new(),
+        };
+        recorder.fill_inner_shadow(
+            Rect::new(0.0, 0.0, 2.0, 2.0),
+            Color::WHITE,
+            0.0,
+            (0.0, 0.0),
+            2.0,
+        );
+        assert_eq!(recorder.calls.len(), 0);
+        assert_eq!(recorder.rects.len(), 4);
+        let expected_rects = [
+            Rect::new(0.0, 0.0, 1.0, 1.0),
+            Rect::new(1.0, 0.0, 1.0, 1.0),
+            Rect::new(0.0, 1.0, 1.0, 1.0),
+            Rect::new(1.0, 1.0, 1.0, 1.0),
+        ];
+        for ((rect, color), expected_rect) in recorder.rects.iter().zip(expected_rects) {
+            assert_eq!(*rect, expected_rect);
+            assert!(
+                (color.a - 0.375).abs() < 1e-6,
+                "无平移时 2x2 矩形四个单元中心都在边界内 0.5px，blur=2 应给出 0.375，实测 {}",
+                color.a
+            );
+        }
+    }
+
+    #[test]
+    fn default_inner_shadow_fallback_applies_offset_inside_only() {
+        let mut recorder = ShadowRecorder {
+            size: Size::new(100.0, 100.0),
+            calls: Vec::new(),
+            rects: Vec::new(),
+        };
+        recorder.fill_inner_shadow(
+            Rect::new(0.0, 0.0, 4.0, 2.0),
+            Color::WHITE,
+            0.0,
+            (2.0, 0.0),
+            0.0,
+        );
+        // 平移 (+2, 0) 后，只有原形状左半侧的单元位于平移形状之外，得到全覆盖；
+        // 右半侧位于平移形状内部，内阴影为 0。
+        assert_eq!(recorder.rects.len(), 4);
+        for (rect, color) in &recorder.rects {
+            assert!(rect.x < 2.0, "内阴影不得越过偏移后的投射形状右侧: {rect:?}");
+            assert!(
+                (color.a - 1.0).abs() < 1e-6,
+                "左侧单元应为全覆盖，实测 {}",
+                color.a
+            );
+        }
+    }
+
+    #[test]
+    fn default_inner_shadow_rejects_invalid_inputs() {
+        let mut recorder = ShadowRecorder {
+            size: Size::new(100.0, 100.0),
+            calls: Vec::new(),
+            rects: Vec::new(),
+        };
+        recorder.fill_inner_shadow(
+            Rect::new(0.0, 0.0, 0.0, 10.0),
+            Color::WHITE,
+            2.0,
+            (0.0, 0.0),
+            4.0,
+        );
+        recorder.fill_inner_shadow(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Color::rgba(0.0, 0.0, 0.0, 0.0),
+            2.0,
+            (0.0, 0.0),
+            4.0,
+        );
+        recorder.fill_inner_shadow(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Color::WHITE,
+            2.0,
+            (0.0, 0.0),
+            -1.0,
+        );
+        recorder.fill_inner_shadow(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Color::WHITE,
+            f32::NAN,
+            (0.0, 0.0),
+            4.0,
+        );
+        recorder.fill_inner_shadow(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Color::WHITE,
+            2.0,
+            (f32::INFINITY, 0.0),
+            4.0,
+        );
+        recorder.fill_inner_shadow(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Color::WHITE,
+            2.0,
+            (0.0, 0.0),
+            f32::NAN,
+        );
+        assert!(recorder.rects.is_empty());
+        assert!(recorder.calls.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod gradient_contract_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct GradientRecorder {
+        size: Size,
+        fills: Vec<(Rect, Color)>,
+    }
+
+    impl TextMetrics for GradientRecorder {
+        fn measure_text(&self, _text: &str, _style: &TextStyle) -> Size {
+            Size::new(0.0, 0.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            0.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    impl RenderCtx for GradientRecorder {
+        fn size(&self) -> Size {
+            self.size
+        }
+
+        fn fill_rect(&mut self, rect: Rect, color: Color) {
+            self.fills.push((rect, color));
+        }
+
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+        fn draw_text(&mut self, _origin: Pos, _text: &str, _style: &TextStyle) -> f32 {
+            0.0
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+    }
+
+    fn assert_color_close(actual: Color, expected: Color) {
+        let close = |a: f32, b: f32| (a - b).abs() <= 1e-5;
+        assert!(
+            close(actual.r, expected.r)
+                && close(actual.g, expected.g)
+                && close(actual.b, expected.b)
+                && close(actual.a, expected.a),
+            "actual={actual:?} expected={expected:?}"
+        );
+    }
+
+    #[test]
+    fn default_radial_gradient_fallback_samples_original_center_and_radius() {
+        let mut recorder = GradientRecorder {
+            size: Size::new(16.0, 16.0),
+            fills: Vec::new(),
+        };
+        recorder.fill_radial_gradient(
+            Rect::new(0.0, 0.0, 2.0, 2.0),
+            Color::BLACK,
+            Color::WHITE,
+            (0.25, 0.5),
+            2.0,
+        );
+        assert_eq!(recorder.fills.len(), 4);
+        assert_eq!(recorder.fills[0].0, Rect::new(0.0, 0.0, 1.0, 1.0));
+        assert_eq!(recorder.fills[1].0, Rect::new(1.0, 0.0, 1.0, 1.0));
+        assert_eq!(recorder.fills[2].0, Rect::new(0.0, 1.0, 1.0, 1.0));
+        assert_eq!(recorder.fills[3].0, Rect::new(1.0, 1.0, 1.0, 1.0));
+
+        let expected = [
+            0.25_f32.hypot(0.0) / 2.0,
+            1.25_f32.hypot(0.0) / 2.0,
+            0.25_f32.hypot(1.0) / 2.0,
+            1.25_f32.hypot(1.0) / 2.0,
+        ];
+        for ((_, color), t) in recorder.fills.iter().zip(expected) {
+            assert_color_close(*color, Color::BLACK.lerp(Color::WHITE, t));
+        }
+    }
+
+    #[test]
+    fn default_conical_gradient_fallback_is_clockwise_and_wraps() {
+        let mut recorder = GradientRecorder {
+            size: Size::new(16.0, 16.0),
+            fills: Vec::new(),
+        };
+        recorder.fill_conical_gradient(
+            Rect::new(0.0, 0.0, 2.0, 2.0),
+            Color::BLACK,
+            Color::WHITE,
+            (1.0, 1.0),
+            0.0,
+        );
+        assert_eq!(recorder.fills.len(), 4);
+        let expected = [0.625, 0.875, 0.375, 0.125];
+        for ((_, color), t) in recorder.fills.iter().zip(expected) {
+            assert_color_close(*color, Color::BLACK.lerp(Color::WHITE, t));
+        }
+
+        recorder.fills.clear();
+        recorder.fill_conical_gradient(
+            Rect::new(1.0, 0.0, 1.0, 1.0),
+            Color::BLACK,
+            Color::WHITE,
+            (1.5, 0.5),
+            0.0,
+        );
+        assert_eq!(recorder.fills.len(), 1);
+        assert_color_close(recorder.fills[0].1, Color::BLACK);
+
+        recorder.fills.clear();
+        recorder.fill_conical_gradient(
+            Rect::new(0.0, 0.0, 2.0, 2.0),
+            Color::BLACK,
+            Color::WHITE,
+            (1.0, 1.0),
+            std::f32::consts::FRAC_PI_2,
+        );
+        let expected_rotated = [0.375, 0.625, 0.125, 0.875];
+        for ((_, color), t) in recorder.fills.iter().zip(expected_rotated) {
+            assert_color_close(*color, Color::BLACK.lerp(Color::WHITE, t));
+        }
+    }
+
+    #[test]
+    fn default_radial_and_conical_fallbacks_reject_invalid_inputs() {
+        let mut recorder = GradientRecorder {
+            size: Size::new(16.0, 16.0),
+            fills: Vec::new(),
+        };
+        recorder.fill_radial_gradient(
+            Rect::new(0.0, 0.0, 4.0, 4.0),
+            Color::WHITE,
+            Color::WHITE,
+            (2.0, 2.0),
+            0.0,
+        );
+        recorder.fill_radial_gradient(
+            Rect::new(0.0, 0.0, 4.0, 4.0),
+            Color::WHITE,
+            Color::WHITE,
+            (2.0, 2.0),
+            -1.0,
+        );
+        recorder.fill_radial_gradient(
+            Rect::new(f32::NAN, 0.0, 4.0, 4.0),
+            Color::WHITE,
+            Color::WHITE,
+            (2.0, 2.0),
+            4.0,
+        );
+        recorder.fill_radial_gradient(
+            Rect::new(0.0, 0.0, 4.0, 4.0),
+            Color::WHITE,
+            Color::WHITE,
+            (f32::INFINITY, 2.0),
+            4.0,
+        );
+        recorder.fill_radial_gradient(
+            Rect::new(0.0, 0.0, 4.0, 4.0),
+            Color::rgba(f32::NAN, 0.0, 0.0, 1.0),
+            Color::WHITE,
+            (2.0, 2.0),
+            4.0,
+        );
+        recorder.fill_conical_gradient(
+            Rect::new(0.0, 0.0, 4.0, 4.0),
+            Color::WHITE,
+            Color::WHITE,
+            (2.0, 2.0),
+            f32::NAN,
+        );
+        recorder.fill_conical_gradient(
+            Rect::new(0.0, 0.0, 0.0, 4.0),
+            Color::WHITE,
+            Color::WHITE,
+            (2.0, 2.0),
+            0.0,
+        );
+        assert!(recorder.fills.is_empty());
     }
 }
 

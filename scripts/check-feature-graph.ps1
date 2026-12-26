@@ -7,10 +7,14 @@
 #   * `shaping` reaches rustybuzz, `a11y` reaches AccessKit and only the host adapter;
 #   * wasm32 never pulls native Win32/X11 backends.
 #
-# Usage: powershell -NoProfile -File scripts/check-feature-graph.ps1 [-Online]
+# Usage: powershell -NoProfile -File scripts/check-feature-graph.ps1 [-Online] [-RequireWasm]
 # Exit:  0 = graph matches the contract; 1 = at least one violation.
+#
+# -RequireWasm: CI/release must have wasm32-unknown-unknown installed; without
+# this switch a local machine may skip wasm tree checks with an explicit NOTE.
 param(
-    [switch]$Online
+    [switch]$Online,
+    [switch]$RequireWasm
 )
 
 $ErrorActionPreference = 'Stop'
@@ -94,6 +98,18 @@ function Assert-FeatureSet {
     }
 }
 
+function Assert-FeatureAbsent {
+    param($Packages, [string]$PackageName, [string]$Feature)
+    Add-Check
+    if (-not $Packages.ContainsKey($PackageName)) {
+        Add-Violation "missing workspace package: $PackageName"
+        return
+    }
+    if ($null -ne (Get-FeatureProperty $Packages[$PackageName] $Feature)) {
+        Add-Violation "$PackageName must not declare unsupported feature '$Feature'"
+    }
+}
+
 function Assert-DependencyTarget {
     param($Packages, [string]$PackageName, [string]$DependencyName, [string]$TargetNeedle)
     Add-Check
@@ -172,6 +188,7 @@ try {
     Assert-FeatureSet $packages 'y901-shell' 'a11y' @(
         'y901-backend-win32/a11y',
         'y901-backend-x11/a11y',
+        'y901-backend-wayland?/a11y',
         'y901-backend-web/a11y'
     )
     Assert-FeatureSet $packages 'y901-shell' 'desktop-debug' @(
@@ -191,10 +208,7 @@ try {
     Assert-FeatureSet $packages 'y901-backend-win32' 'shaping' @('y901-render/shaping')
     Assert-FeatureSet $packages 'y901-backend-x11' 'shaping' @('y901-render/shaping')
     Assert-FeatureSet $packages 'y901-backend-wayland' 'shaping' @('y901-render/shaping')
-    Assert-FeatureSet $packages 'y901-backend-wayland' 'a11y' @(
-        'dep:y901-a11y',
-        'y901-a11y/unix-atspi'
-    )
+    Assert-FeatureSet $packages 'y901-backend-wayland' 'a11y' @('y901-a11y/unix-atspi')
     Assert-FeatureSet $packages 'y901-backend-web' 'shaping' @('y901-render/shaping')
     Assert-FeatureSet $packages 'y901-backend-web' 'a11y' @('dep:y901-a11y')
     Assert-FeatureSet $packages 'y901-backend-web' 'webgl' @()
@@ -271,6 +285,10 @@ try {
         $waylandTree = Invoke-CargoTree (@('--no-default-features', '--features', 'wayland') + $treeCommon)
         Assert-TreeContains $waylandTree 'y901-backend-wayland' 'Unix y901/wayland feature graph'
         Assert-TreeContains $waylandTree 'wayrs-client' 'Unix y901/wayland feature graph'
+
+        $waylandA11yTree = Invoke-CargoTree (@('--no-default-features', '--features', 'wayland,a11y') + $treeCommon)
+        Assert-TreeContains $waylandA11yTree 'y901-backend-wayland' 'Unix y901/wayland,a11y feature graph'
+        Assert-TreeContains $waylandA11yTree 'accesskit_unix' 'Unix y901/wayland,a11y feature graph'
     }
 
     # 6) wasm32 feature graph must stay browser-only.
@@ -320,7 +338,12 @@ try {
         ) 'wasm32 y901/wayland feature graph'
     }
     else {
-        Write-Host '[feature-graph] NOTE: wasm32-unknown-unknown is not installed; wasm tree checks skipped'
+        if ($RequireWasm) {
+            Add-Violation 'wasm32-unknown-unknown is not installed; wasm32 feature graph checks are required with -RequireWasm'
+        }
+        else {
+            Write-Host '[feature-graph] WARNING: wasm32-unknown-unknown is not installed; wasm tree checks skipped (NOT VERIFIED without the target; use -RequireWasm to enforce)'
+        }
     }
 
     if ($failures.Count -gt 0) {

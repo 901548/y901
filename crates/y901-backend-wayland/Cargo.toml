@@ -19,20 +19,22 @@ wayrs-protocols = { version = "0.14.11", features = [
     "viewporter",
     "fractional-scale-v1",
     "presentation-time",
+    "cursor-shape-v1",
     "text-input-unstable-v3",
 ] }
 libc = "0.2"
-y901-ui = { path = "../y901-ui", version = "0.15.0" }
-y901-runtime = { path = "../y901-runtime", version = "0.15.0" }
-y901-render = { path = "../y901-render", version = "0.15.0" }
-y901-a11y = { path = "../y901-a11y", version = "0.15.0", optional = true }
+y901-ui = { path = "../y901-ui", version = "0.16.0" }
+y901-runtime = { path = "../y901-runtime", version = "0.16.0" }
+y901-render = { path = "../y901-render", version = "0.16.0" }
+# AT-SPI 无障碍桥（AccessKit Unix adapter）。可选：默认不拉 zbus。
+y901-a11y = { path = "../y901-a11y", version = "0.16.0", optional = true }
 
 [features]
 default = []
 # 复杂文本 shaping（与 X11/Win32 一致：只转发渲染层能力）。
 shaping = ["y901-render/shaping"]
-# Linux AT-SPI 无障碍桥。实验性 Wayland 后端尚未做真实读屏器验收。
-a11y = ["dep:y901-a11y", "y901-a11y/unix-atspi"]
+# Linux AT-SPI 无障碍桥（实验性 Wayland 后端；真实 Orca/GNOME/KDE 未验收）。
+a11y = ["y901-a11y/unix-atspi"]
 
 [package.metadata.docs.rs]
 features = ["shaping", "a11y"]

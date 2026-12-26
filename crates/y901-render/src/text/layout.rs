@@ -8,13 +8,19 @@
 //!
 //! ## 与 cell 契约的关系
 //!
-//! shaping 之后行宽不再等于"字符数 × 格宽"，但**行高与 baseline 仍由 `cell_metrics_for`
-//! 决定**：格契约管的是行盒子，不是字形位置。
+//! shaping 之后行宽不再等于"字符数 × 格宽"。默认/legacy cell 路径的行高与
+//! baseline 仍由 `cell_metrics_for` 决定；启用 Typography 行盒或真实多 face
+//! 度量时，则由 `TextMetrics::font_metrics` / `line_font_metrics` 提供
+//! ascent、descent 与 primary line gap，shaping 本身只负责字形选择与行内定位。
 //!
 //! ## 这里不做折行
 //!
 //! 折行是布局层的事（需要可用宽度）。本模块只排一行，调用方自己决定在哪断。
 
+#[cfg(feature = "shaping")]
+use std::collections::BTreeMap;
+#[cfg(feature = "shaping")]
+use std::sync::Arc;
 use unicode_script::{Script, UnicodeScript};
 #[cfg(feature = "shaping")]
 use y901_ui::TextDirection;
@@ -30,7 +36,8 @@ pub use super::diagnostics::{
 use super::mapping::{
     validate_shaped_layout, GraphemeAssociationCompleteness, MappedLayout, MappedLayoutFailure,
     MappedLayoutFailureReason, OwnershipAccountingCompleteness, ShapedFragmentEvidence,
-    ShapedGlyphEvidence, ShapedItemEvidence,
+    ShapedGlyphEvidence, ShapedItemEvidence, SourcePartitionCompleteness,
+    ValidOwnershipAvailability,
 };
 #[cfg(feature = "shaping")]
 use super::ShapingFace;
@@ -66,12 +73,20 @@ pub struct ShapedLayoutReport {
     pub layout: ShapedLayout,
     /// 本次 layout 内去重并受上限约束的缺字诊断。
     pub diagnostics: Vec<MissingGlyphDiagnostic>,
-    /// 因达到诊断上限而被丢弃的唯一诊断数量；0 表示未发生截断。
+    /// 因诊断数量或 payload 上限而未被保留的诊断事件数；0 表示未截断。
+    ///
+    /// 达到上限后不维护无界去重表，因此这是事件计数；已保留身份仍可去重
+    /// 合并。正常布局不会因此失败。
     pub diagnostics_dropped: usize,
     /// 输入 glyph ownership ledger 的证据完整度。
     pub ownership_completeness: OwnershipCompleteness,
     /// cluster 到全局 grapheme association 的证据完整度。
     pub association_completeness: AssociationCompleteness,
+    /// 与本次 `MappedLayout` 同源的公共、只读、layout-local 映射报告。
+    ///
+    /// `None` 仅出现在没有完整 Typography mapping evidence 的兼容路径；
+    /// 新路径应由 SoftBackend 缓存并以 `Arc` 共享同一份报告。
+    pub report: Option<Arc<y901_ui::TextLayoutReport>>,
 }
 
 /// 调用方已经完成 Bidi 解析的一个视觉 run。
@@ -111,7 +126,10 @@ pub struct ShapedRunsReport {
     pub layout: ShapedLayout,
     /// 本次 layout 内去重并受上限约束的缺字诊断。
     pub diagnostics: Vec<MissingGlyphDiagnostic>,
-    /// 因达到诊断上限而被丢弃的唯一诊断数量；0 表示未发生截断。
+    /// 因诊断数量或 payload 上限而未被保留的诊断事件数；0 表示未截断。
+    ///
+    /// 达到上限后不维护无界去重表，因此这是事件计数；已保留身份仍可去重
+    /// 合并。正常布局不会因此失败。
     pub diagnostics_dropped: usize,
     /// 输入 glyph ownership ledger 的证据完整度。
     pub ownership_completeness: OwnershipCompleteness,
@@ -119,6 +137,8 @@ pub struct ShapedRunsReport {
     pub association_completeness: AssociationCompleteness,
     /// 每个视觉 run 自己的 caret 停靠点（未按逻辑偏移去重）。
     pub visual_carets: Vec<ShapedRunCaretStop>,
+    /// 与本次整行 `MappedLayout` 同源的公共、只读、layout-local 映射报告。
+    pub report: Option<Arc<y901_ui::TextLayoutReport>>,
 }
 
 /// shaped 布局中的一个光标停靠点。
@@ -215,7 +235,8 @@ impl ShapedLayout {
 /// 一个已定位、可直接绘制的字形。
 #[derive(Clone, Copy, Debug)]
 pub struct LaidGlyph {
-    /// 字体面序号（回退链用，当前恒 0）。
+    /// 字体面槽位（回退链用：`0` 为主字体，非零为回退面；collection
+    /// face index 另行保存在 [`crate::backend_font::ResolvedFaceId`] 中）。
     pub face: u16,
     /// 字形 id。
     pub glyph: u32,
@@ -834,9 +855,10 @@ fn layout_report(build: ShapedLayoutBuild) -> ShapedLayoutReport {
     ShapedLayoutReport {
         layout: build.layout,
         diagnostics: build.diagnostics.diagnostics,
-        diagnostics_dropped: build.diagnostics.dropped,
+        diagnostics_dropped: build.diagnostics.dropped_events,
         ownership_completeness,
         association_completeness,
+        report: build.report,
     }
 }
 
@@ -869,10 +891,11 @@ pub fn shape_text_by_cluster_with_runs_and_faces<'a>(
     Some(ShapedRunsReport {
         layout: build.layout,
         diagnostics: build.diagnostics.diagnostics,
-        diagnostics_dropped: build.diagnostics.dropped,
+        diagnostics_dropped: build.diagnostics.dropped_events,
         ownership_completeness: OwnershipCompleteness::Unavailable,
         association_completeness: AssociationCompleteness::Unavailable,
         visual_carets: build.visual_carets,
+        report: build.report,
     })
 }
 
@@ -931,10 +954,11 @@ fn runs_report(build: ShapedLayoutBuild) -> ShapedRunsReport {
     ShapedRunsReport {
         layout: build.layout,
         diagnostics: build.diagnostics.diagnostics,
-        diagnostics_dropped: build.diagnostics.dropped,
+        diagnostics_dropped: build.diagnostics.dropped_events,
         ownership_completeness,
         association_completeness,
         visual_carets: build.visual_carets,
+        report: build.report,
     }
 }
 
@@ -958,7 +982,250 @@ struct ShapedLayoutBuild {
     diagnostics: MissingGlyphDiagnosticSink,
     #[cfg_attr(not(test), allow(dead_code))]
     mapping: MappedLayout,
+    report: Option<Arc<y901_ui::TextLayoutReport>>,
     visual_carets: Vec<ShapedRunCaretStop>,
+}
+
+#[cfg(feature = "shaping")]
+#[derive(Clone, Copy)]
+struct ReportGlyphMeta {
+    face_slot: u16,
+    glyph_id: u32,
+}
+
+#[cfg(feature = "shaping")]
+fn project_source_completeness(
+    completeness: SourcePartitionCompleteness,
+) -> y901_ui::TextSourceCompleteness {
+    match completeness {
+        SourcePartitionCompleteness::Complete => y901_ui::TextSourceCompleteness::Complete,
+        SourcePartitionCompleteness::Partial => y901_ui::TextSourceCompleteness::Partial,
+        SourcePartitionCompleteness::Unavailable => y901_ui::TextSourceCompleteness::Unavailable,
+    }
+}
+
+#[cfg(feature = "shaping")]
+fn project_report_ownership_completeness(
+    completeness: OwnershipAccountingCompleteness,
+) -> y901_ui::TextOwnershipCompleteness {
+    match completeness {
+        OwnershipAccountingCompleteness::Complete => y901_ui::TextOwnershipCompleteness::Complete,
+        OwnershipAccountingCompleteness::Partial => y901_ui::TextOwnershipCompleteness::Partial,
+        OwnershipAccountingCompleteness::Unavailable => {
+            y901_ui::TextOwnershipCompleteness::Unavailable
+        }
+    }
+}
+
+#[cfg(feature = "shaping")]
+fn project_report_ownership_availability(
+    availability: ValidOwnershipAvailability,
+) -> y901_ui::TextOwnershipAvailability {
+    match availability {
+        ValidOwnershipAvailability::Available => y901_ui::TextOwnershipAvailability::Available,
+        ValidOwnershipAvailability::Unavailable => y901_ui::TextOwnershipAvailability::Unavailable,
+    }
+}
+
+#[cfg(feature = "shaping")]
+fn project_report_association_completeness(
+    completeness: GraphemeAssociationCompleteness,
+) -> y901_ui::TextAssociationCompleteness {
+    match completeness {
+        GraphemeAssociationCompleteness::Complete => y901_ui::TextAssociationCompleteness::Complete,
+        GraphemeAssociationCompleteness::Partial => y901_ui::TextAssociationCompleteness::Partial,
+        GraphemeAssociationCompleteness::Unavailable => {
+            y901_ui::TextAssociationCompleteness::Unavailable
+        }
+    }
+}
+
+#[cfg(feature = "shaping")]
+fn project_missing_glyph_reason(reason: MissingGlyphReason) -> y901_ui::TextMissingGlyphReason {
+    match reason {
+        MissingGlyphReason::MissingCmap => y901_ui::TextMissingGlyphReason::MissingCmap,
+        MissingGlyphReason::GlyphZeroAfterShaping => {
+            y901_ui::TextMissingGlyphReason::GlyphZeroAfterShaping
+        }
+        MissingGlyphReason::PartialSequence => y901_ui::TextMissingGlyphReason::PartialSequence,
+        MissingGlyphReason::ComplexScriptContextUnsafe => {
+            y901_ui::TextMissingGlyphReason::ComplexScriptContextUnsafe
+        }
+        MissingGlyphReason::NoSingleFaceCoversCluster => {
+            y901_ui::TextMissingGlyphReason::NoSingleFaceCoversCluster
+        }
+        MissingGlyphReason::InvalidFace => y901_ui::TextMissingGlyphReason::InvalidFace,
+        MissingGlyphReason::CorruptFont => y901_ui::TextMissingGlyphReason::CorruptFont,
+        MissingGlyphReason::NoGlyphOutput => y901_ui::TextMissingGlyphReason::NoGlyphOutput,
+        MissingGlyphReason::InvalidClusterAnchor => {
+            y901_ui::TextMissingGlyphReason::InvalidClusterAnchor
+        }
+        MissingGlyphReason::MappingStructuralFailure => {
+            y901_ui::TextMissingGlyphReason::MappingStructuralFailure
+        }
+    }
+}
+
+#[cfg(feature = "shaping")]
+fn project_missing_glyph_diagnostic(
+    diagnostic: &MissingGlyphDiagnostic,
+    glyph_metadata: &[Vec<ReportGlyphMeta>],
+) -> y901_ui::TextMissingGlyphDiagnostic {
+    let metadata_for = |evidence: &GlyphEvidenceId| {
+        let fragment_index = usize::try_from(evidence.fragment().index()).ok()?;
+        let glyph_index = usize::try_from(evidence.glyph_index()).ok()?;
+        glyph_metadata
+            .get(fragment_index)?
+            .get(glyph_index)
+            .copied()
+    };
+    let selected_evidence = diagnostic
+        .glyph_evidence_ids
+        .iter()
+        .find_map(|evidence| {
+            let metadata = metadata_for(evidence)?;
+            (metadata.glyph_id == 0).then_some((*evidence, metadata))
+        })
+        .or_else(|| {
+            diagnostic
+                .glyph_evidence_ids
+                .first()
+                .and_then(|evidence| metadata_for(evidence).map(|metadata| (*evidence, metadata)))
+        });
+    y901_ui::TextMissingGlyphDiagnostic {
+        reason: project_missing_glyph_reason(diagnostic.reason),
+        source_range: diagnostic.source_range.as_range(),
+        fragment_ordinal: diagnostic.fragment_id.map(FragmentId::index),
+        glyph_ordinal: selected_evidence.map(|(evidence, _)| evidence.glyph_index()),
+        face_slot: selected_evidence.map(|(_, metadata)| metadata.face_slot),
+        face_index: diagnostic
+            .selected_face
+            .as_ref()
+            .or(diagnostic.primary_face.as_ref())
+            .map(ResolvedFaceId::face_index),
+        glyph_id: selected_evidence.map(|(_, metadata)| metadata.glyph_id),
+        direction: diagnostic.direction,
+        codepoints: diagnostic.codepoints.clone(),
+        notdef_count: diagnostic.notdef_count,
+    }
+}
+
+#[cfg(feature = "shaping")]
+fn build_text_layout_report(
+    text_len: usize,
+    mapping: &MappedLayout,
+    glyph_metadata: &[Vec<ReportGlyphMeta>],
+    diagnostics: &MissingGlyphDiagnosticSink,
+) -> Option<Arc<y901_ui::TextLayoutReport>> {
+    let mut grapheme_ordinals_by_id = BTreeMap::new();
+    let mut graphemes = Vec::with_capacity(mapping.graphemes.len());
+    for (index, grapheme) in mapping.graphemes.iter().enumerate() {
+        let ordinal = u32::try_from(index).ok()?;
+        if grapheme_ordinals_by_id
+            .insert(grapheme.id, ordinal)
+            .is_some()
+        {
+            return None;
+        }
+        graphemes.push(y901_ui::TextGraphemeSpan {
+            ordinal,
+            source_range: grapheme.range.clone(),
+        });
+    }
+
+    let mut fragments = Vec::with_capacity(mapping.fragments.len());
+    let mut associations = Vec::new();
+    for (fragment_index, fragment) in mapping.fragments.iter().enumerate() {
+        let fragment_ordinal = u32::try_from(fragment_index).ok()?;
+        let metadata = glyph_metadata.get(fragment_index)?;
+        if metadata.len() != fragment.glyph_clusters.len() {
+            return None;
+        }
+        let mut glyph_ranges = vec![None; fragment.glyph_clusters.len()];
+        let mut clusters = Vec::with_capacity(fragment.clusters.len());
+        for (cluster_index, cluster) in fragment.clusters.iter().enumerate() {
+            let cluster_ordinal = u32::try_from(cluster_index).ok()?;
+            let grapheme_ordinals = cluster
+                .grapheme_ids
+                .iter()
+                .map(|grapheme_id| grapheme_ordinals_by_id.get(grapheme_id).copied())
+                .collect::<Option<Vec<_>>>()?;
+            for &glyph_ordinal in &cluster.glyph_indices {
+                let glyph_index = usize::try_from(glyph_ordinal).ok()?;
+                if glyph_ranges
+                    .get_mut(glyph_index)?
+                    .replace(cluster.range.clone())
+                    .is_some()
+                {
+                    return None;
+                }
+                for &grapheme_ordinal in &grapheme_ordinals {
+                    associations.push(y901_ui::TextGlyphAssociation {
+                        fragment_ordinal,
+                        glyph_ordinal,
+                        cluster_ordinal,
+                        source_range: cluster.range.clone(),
+                        grapheme_ordinal,
+                    });
+                }
+            }
+            clusters.push(y901_ui::TextClusterOwnership {
+                cluster_ordinal,
+                item_ordinal: cluster.item_index,
+                source_range: cluster.range.clone(),
+                anchor: cluster.anchor,
+                glyph_ordinals: cluster.glyph_indices.clone(),
+                grapheme_ordinals,
+            });
+        }
+
+        let mut glyphs = Vec::with_capacity(metadata.len());
+        for (glyph_index, (&anchor, metadata)) in
+            fragment.glyph_clusters.iter().zip(metadata).enumerate()
+        {
+            let source_range = glyph_ranges.get_mut(glyph_index)?.take()?;
+            if source_range.start != anchor {
+                return None;
+            }
+            glyphs.push(y901_ui::TextGlyphOwnership {
+                glyph_ordinal: u32::try_from(glyph_index).ok()?,
+                source_range,
+                face_slot: metadata.face_slot,
+                glyph_id: metadata.glyph_id,
+            });
+        }
+        fragments.push(y901_ui::TextFragmentOwnership {
+            fragment_ordinal,
+            source_range: fragment.range.clone(),
+            rtl: fragment.rtl,
+            clusters,
+            glyphs,
+        });
+    }
+
+    let report_diagnostics = diagnostics
+        .diagnostics
+        .iter()
+        .map(|diagnostic| project_missing_glyph_diagnostic(diagnostic, glyph_metadata))
+        .collect();
+    Some(Arc::new(y901_ui::TextLayoutReport {
+        text_len,
+        graphemes,
+        fragments,
+        associations,
+        completeness: y901_ui::TextLayoutCompleteness {
+            source: project_source_completeness(mapping.source_completeness),
+            ownership_accounting: project_report_ownership_completeness(
+                mapping.ownership_accounting_completeness,
+            ),
+            ownership_availability: project_report_ownership_availability(
+                mapping.valid_ownership_availability,
+            ),
+            association: project_report_association_completeness(mapping.association_completeness),
+        },
+        diagnostics: report_diagnostics,
+        diagnostics_dropped: diagnostics.dropped_events,
+    }))
 }
 
 #[cfg(feature = "shaping")]
@@ -1329,9 +1596,8 @@ fn try_shape_text_with_cluster_choice_and_runs_range<'a>(
                 diagnostics.push(diagnostic);
                 return Err(diagnostics);
             }
-            let mut run = match super::shape_run_in_face_with_context(
-                face.data(),
-                face.face_index(),
+            let mut run = match super::shape_run_with_shaping_face_context(
+                &face,
                 &text[item.range.clone()],
                 px,
                 item.face,
@@ -1437,6 +1703,21 @@ fn try_shape_text_with_cluster_choice_and_runs_range<'a>(
         }
         item_evidence_storage.push(per_item);
     }
+
+    let report_glyph_metadata = prepared_fragments
+        .iter()
+        .zip(&glyph_evidence_storage)
+        .map(|(fragment, glyphs_by_item)| {
+            let mut metadata = Vec::new();
+            for (prepared, glyphs) in fragment.items.iter().zip(glyphs_by_item) {
+                metadata.extend(glyphs.iter().map(|glyph| ReportGlyphMeta {
+                    face_slot: prepared.item.face,
+                    glyph_id: u32::from(glyph.glyph_id),
+                }));
+            }
+            metadata
+        })
+        .collect::<Vec<_>>();
 
     let mapping = {
         let fragment_evidence = prepared_fragments
@@ -1591,6 +1872,22 @@ fn try_shape_text_with_cluster_choice_and_runs_range<'a>(
     // only needs immutable access above, so the final flatten can move the
     // glyphs instead of copying the whole line one more time.
     let glyphs = placed_runs.into_iter().flat_map(|run| run.glyphs).collect();
+    let report = match build_text_layout_report(
+        text.len(),
+        &mapping,
+        &report_glyph_metadata,
+        &diagnostics,
+    ) {
+        Some(report) => report,
+        None => {
+            diagnostics.push(base_diagnostic(
+                text,
+                0..text.len(),
+                MissingGlyphReason::MappingStructuralFailure,
+            ));
+            return Err(diagnostics);
+        }
+    };
     Ok(ShapedLayoutBuild {
         layout: ShapedLayout {
             glyphs,
@@ -1599,6 +1896,7 @@ fn try_shape_text_with_cluster_choice_and_runs_range<'a>(
         },
         diagnostics,
         mapping,
+        report: Some(report),
         visual_carets,
     })
 }
@@ -1925,8 +2223,19 @@ fn collect_item_diagnostics(
         let Some(resolution) = cluster.resolution.as_ref() else {
             continue;
         };
-        let reason =
-            single_cluster_coverage_reason(resolution).unwrap_or(MissingGlyphReason::NoGlyphOutput);
+        let reason = match single_cluster_coverage_reason(resolution) {
+            Some(reason) => reason,
+            None if text[cluster.range.clone()]
+                .chars()
+                .any(crate::font_engine::MyFontEngine::coverage_requires_glyph) =>
+            {
+                MissingGlyphReason::NoGlyphOutput
+            }
+            // soft hyphen 与 default-ignorable format 字符由 shaper/排版层解释，
+            // 本就不要求独立字形；其 resolution 为 FullyCovered 时无 glyph output
+            // 是预期行为，不得误报缺字。
+            None => continue,
+        };
         let mut diagnostic =
             item_diagnostic(text, fragment_id, rtl, item, cluster.range.clone(), reason);
         diagnostic.primary_face = Some(resolution.primary_face().clone());
@@ -2468,9 +2777,10 @@ mod tests {
         ShapedLayoutReport {
             layout: build.layout,
             diagnostics: build.diagnostics.diagnostics,
-            diagnostics_dropped: build.diagnostics.dropped,
+            diagnostics_dropped: build.diagnostics.dropped_events,
             ownership_completeness,
             association_completeness,
+            report: build.report,
         }
     }
 
@@ -3165,7 +3475,7 @@ mod tests {
             dedup.diagnostics[0].candidate_faces,
             vec![primary.clone(), secondary]
         );
-        assert_eq!(dedup.dropped, 0);
+        assert_eq!(dedup.dropped_events, 0);
 
         let mut out = MissingGlyphDiagnosticSink::default();
         for index in 0..MAX_MISSING_GLYPH_DIAGNOSTICS + 8 {
@@ -3180,7 +3490,10 @@ mod tests {
             MAX_MISSING_GLYPH_DIAGNOSTICS,
             "单次 layout 的诊断数量必须有明确上限"
         );
-        assert_eq!(out.dropped, 8, "超过上限的诊断必须记录 dropped 数量");
+        assert_eq!(
+            out.dropped_events, 8,
+            "超过上限的诊断事件必须记录 dropped 数量"
+        );
     }
 
     #[cfg(feature = "shaping")]
@@ -3557,7 +3870,7 @@ mod tests {
             collect_item_diagnostics("", FragmentId(0), 0, false, &item, &run, &mut sink).is_some()
         );
         assert!(sink.diagnostics.is_empty());
-        assert_eq!(sink.dropped, 0);
+        assert_eq!(sink.dropped_events, 0);
     }
 
     #[cfg(feature = "shaping")]
@@ -3655,6 +3968,33 @@ mod tests {
         assert_eq!(diagnostic.candidate_faces, vec![primary]);
         assert_eq!(diagnostic.reason, MissingGlyphReason::NoGlyphOutput);
         assert_eq!(diagnostic.notdef_count, 0);
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn real_shaped_layout_does_not_report_soft_hyphen_as_no_glyph_output() {
+        let engine = fixture_engine();
+        let visible = shape_with_resolution(&engine, "abcd", TextDirection::Auto);
+        let soft = shape_with_resolution(&engine, "ab\u{00AD}cd", TextDirection::Auto);
+
+        assert!(
+            soft.diagnostics.is_empty(),
+            "U+00AD 零字形输出不是缺字诊断：{:?}",
+            soft.diagnostics
+        );
+        assert_eq!(soft.diagnostics_dropped, 0);
+        assert_eq!(soft.layout.glyphs.len(), 4);
+        assert!(
+            (soft.layout.width - visible.layout.width).abs() < 0.01,
+            "soft hyphen 不得改变布局宽度：{} vs {}",
+            soft.layout.width,
+            visible.layout.width
+        );
+
+        let lone = shape_with_resolution(&engine, "\u{00AD}", TextDirection::Auto);
+        assert!(lone.diagnostics.is_empty(), "{:?}", lone.diagnostics);
+        assert!(lone.layout.glyphs.is_empty());
+        assert_eq!(lone.layout.width, 0.0);
     }
 
     #[cfg(feature = "shaping")]

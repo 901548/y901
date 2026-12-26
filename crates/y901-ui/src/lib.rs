@@ -33,6 +33,8 @@
 
 #![deny(missing_docs)]
 pub mod animation;
+/// 平台无关的同步文本剪贴板端口。
+pub mod clipboard;
 /// 字形集群边界与光标吸附（复杂文本编辑的正确性基础）。
 pub mod cluster;
 pub mod color;
@@ -55,8 +57,12 @@ pub mod state;
 pub mod text;
 /// 段落级 Bidi 解析、行级视觉 run 与稳定的 run 合成 shaping。
 pub mod text_bidi;
+/// 可复用的文本编辑会话、选区和结果契约。
+pub mod text_edit;
 /// 控件面向的文本布局契约、行盒与单元格兼容策略。
 pub mod text_layout;
+/// IME 周围文本、选区修订号与平台能力只读契约。
+pub mod text_store;
 pub mod theme;
 /// 一次性 UI 任务、相对定时器与取消令牌。
 pub mod timer;
@@ -67,6 +73,7 @@ pub mod widget;
 /// 折行（按可用宽度把一段文字切成多行）。
 pub mod wrap;
 
+pub use clipboard::{Clipboard, MemoryClipboard, NullClipboard};
 pub use cluster::{cluster_boundaries, is_combining_mark, next_boundary, prev_boundary, snap};
 pub use color::{Color, TextStyle};
 pub use command::Command;
@@ -81,41 +88,52 @@ pub use json::Json;
 pub use layout::{flex_arrange, flex_measure, layout_tree, Flex, Stack};
 pub use proportional::{
     bidi_paragraph_direction, line_break_opportunities, min_content_width,
-    min_content_width_directional, ProportionalEngine, WrapProbeStrategy,
+    min_content_width_directional, min_content_width_typography, ProportionalEngine,
+    WrapProbeStrategy,
 };
 pub use query::{run as query_nodes, Query};
 pub use shortcut::{Shortcut, ShortcutConflict};
 pub use signal::{batch, Invalidation, Signal, Subscription};
-pub use text::TextBuffer;
+pub use text::{
+    Composition, CompositionAttribute, CompositionAttributeRange, CompositionClauseRange,
+    TextBuffer,
+};
 pub use text_bidi::{
     clip_line_runs, direction_for_level, shape_line_runs, shape_line_runs_with_caret_stops,
     shape_line_runs_with_visual_stops, BidiParagraph,
 };
+pub use text_edit::{DocumentSelection, EditOutcome, TextEdit};
 pub use text_layout::{
     rectangular_selection_ranges, rectangular_selection_rects, selection_change_dirty_rects,
     CaretRect, CellGridEngine, LaidOutText, LineBox, LineBoxGeometry, LineHeight,
     RectangularSelection, TextAlign, TextLayoutCache, TextLayoutEngine, TextLayoutOptions,
     TextMeasurement,
 };
+pub use text_store::{TextStoreCapabilities, TextStoreRevision, TextStoreSnapshot};
 pub use theme::{State, Style, Theme};
 pub use timer::{CancelToken, Timer, UiTask};
 pub use tree::{
-    hash_semantics, DebugInspectNode, DirtyRegion, FocusError, NativePopupLayer, NativePopupStack,
-    NativePopupSurface, NodeInfo, PopupFocusOwner, PopupHosting, PopupImeAnchor, PopupPointerOwner,
-    UiTree, DEBUG_INSPECT_MAX_NODES,
+    hash_semantics, Announcement, AnnouncementPriority, DebugInspectNode, DirtyRegion, FocusError,
+    NativePopupLayer, NativePopupStack, NativePopupSurface, NodeInfo, PopupFocusOwner,
+    PopupHosting, PopupImeAnchor, PopupPointerOwner, UiTree, ANNOUNCEMENT_ASSERTIVE_ID,
+    ANNOUNCEMENT_POLITE_ID, DEBUG_INSPECT_MAX_NODES,
 };
 pub use typography::{
-    FontFallback, FontFamily, FontGeneration, FontMetrics, FontPolicy, FontStyle, FontWeight,
-    TypographyStyle,
+    FontFallback, FontFamily, FontGeneration, FontLanguage, FontLanguageParseError, FontMetrics,
+    FontPolicy, FontStyle, FontWeight, TypographyStyle,
 };
 pub use widget::MountCtx;
 pub use widget::VisualCaretStop;
 pub use widget::{
     ink_margin_for, AbsolutePlacement, ActionSpec, Align, Axis, Axis2, Constraints, Cursor,
-    Dimension, EventCtx, FlexItem, InputKind, Justify, LiveRegion, PopupKind, RenderCtx, Role,
-    Semantics, ShapedLineLayout, ShapedLineMetrics, TextCaret, TextDirection, TextGlyph,
-    TextMetrics, TextRun, TextSelectionSemantics, Widget, AA_SAMPLES, DEFAULT_DOUBLE_CLICK_WINDOW,
-    GRADIENT_STEPS,
+    Dimension, EventCtx, FlexItem, InputKind, Justify, LayoutDirection, LiveRegion, PopupKind,
+    RenderCtx, Role, Semantics, ShapedLineLayout, ShapedLineMetrics, TextAssociationCompleteness,
+    TextCaret, TextClusterOwnership, TextDirection, TextFragmentOwnership, TextGlyph,
+    TextGlyphAssociation, TextGlyphOwnership, TextGraphemeSpan, TextLayoutCompleteness,
+    TextLayoutReport, TextLayoutReportLookup, TextMetrics, TextMissingGlyphDiagnostic,
+    TextMissingGlyphReason, TextOwnershipAvailability, TextOwnershipCompleteness, TextRun,
+    TextSelectionSemantics, TextSourceCompleteness, Visibility, Widget, AA_SAMPLES,
+    DEFAULT_DOUBLE_CLICK_WINDOW, GRADIENT_STEPS,
 };
 pub use wrap::{
     is_paragraph_separator, logical_line_count, paragraph_ranges, wrap, wrap_with_options,

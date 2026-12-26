@@ -135,8 +135,21 @@ pub enum FontRegistryError {
         /// 容器声明的 face 数量；`None` 表示不是 collection。
         face_count: Option<u32>,
     },
-    /// 本阶段不支持非空 variation。
+    /// 字体不是 variable font，或因解析器限制无法应用 variation。
     VariationUnsupported,
+    /// variation 键包含该 face 未声明的轴。
+    UnknownVariationAxis([u8; 4]),
+    /// variation 轴值超出 `fvar` 声明的 `[min, max]` 范围。
+    VariationOutOfRange {
+        /// 轴 tag。
+        axis: [u8; 4],
+        /// 请求值的 `f32` 位模式（保持 `Eq` 稳定比较）。
+        value_bits: u32,
+        /// `fvar` 最小允许值的 `f32` 位模式。
+        min_bits: u32,
+        /// `fvar` 最大允许值的 `f32` 位模式。
+        max_bits: u32,
+    },
     /// face 不属于注册表绑定的字体上下文。
     ContextMismatch,
     /// 字体上下文/资源身份操作失败。
@@ -171,8 +184,28 @@ impl fmt::Display for FontRegistryError {
                 ),
             },
             Self::VariationUnsupported => {
-                f.write_str("variable font instances are not supported in this stage")
+                f.write_str("font face variation coordinates are unsupported")
             }
+            Self::UnknownVariationAxis(axis) => {
+                write!(
+                    f,
+                    "font face has no variation axis '{}'",
+                    variation_axis_label(axis)
+                )
+            }
+            Self::VariationOutOfRange {
+                axis,
+                value_bits,
+                min_bits,
+                max_bits,
+            } => write!(
+                f,
+                "variation axis '{}' value {} is outside [{}, {}]",
+                variation_axis_label(axis),
+                f32::from_bits(*value_bits),
+                f32::from_bits(*min_bits),
+                f32::from_bits(*max_bits)
+            ),
             Self::ContextMismatch => f.write_str("font face belongs to another context"),
             Self::Context(error) => write!(f, "font context error: {error}"),
             Self::Catalog(error) => write!(f, "font catalog error: {error}"),
@@ -190,6 +223,17 @@ impl fmt::Display for FontRegistryError {
 
 impl std::error::Error for FontRegistryError {}
 
+fn variation_axis_label(tag: &[u8; 4]) -> String {
+    if tag
+        .iter()
+        .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+    {
+        String::from_utf8_lossy(tag).into_owned()
+    } else {
+        format!("{tag:02X?}")
+    }
+}
+
 impl From<FaceSlotError> for FontRegistryError {
     fn from(value: FaceSlotError) -> Self {
         match value {
@@ -202,7 +246,20 @@ impl From<FaceSlotError> for FontRegistryError {
                 face_count,
             },
             FaceSlotError::VariationUnsupported => Self::VariationUnsupported,
+            FaceSlotError::UnknownVariationAxis(axis) => Self::UnknownVariationAxis(axis),
+            FaceSlotError::VariationOutOfRange {
+                axis,
+                value_bits,
+                min_bits,
+                max_bits,
+            } => Self::VariationOutOfRange {
+                axis,
+                value_bits,
+                min_bits,
+                max_bits,
+            },
             FaceSlotError::ContextMismatch => Self::ContextMismatch,
+            FaceSlotError::FaceChainExhausted => Self::Engine(value.to_string()),
             FaceSlotError::Resource(error) => Self::Context(error),
         }
     }
@@ -277,7 +334,20 @@ impl ExplicitFontRegistry {
         spec: FontRegistrationSpec,
         bytes: Vec<u8>,
     ) -> Result<FontRegistrationId, FontRegistryError> {
-        let face = self.build_face(&spec, bytes)?;
+        self.register_with_variation(spec, bytes, VariationKey::empty())
+    }
+
+    /// 显式注册一个带 OpenType variation 实例的 face。
+    ///
+    /// 空 variation 与 [`Self::register`] 等价。非空 variation 必须全部落在
+    /// 字体 `fvar` 声明的轴与范围内；非法轴/越界值 fail closed，不修改注册表。
+    pub fn register_with_variation(
+        &mut self,
+        spec: FontRegistrationSpec,
+        bytes: Vec<u8>,
+        variation: VariationKey,
+    ) -> Result<FontRegistrationId, FontRegistryError> {
+        let face = self.build_face(&spec, bytes, variation)?;
         let id = self.allocate_id()?;
         if spec.role == FontRole::Primary {
             self.entries
@@ -297,15 +367,33 @@ impl ExplicitFontRegistry {
         spec: FontRegistrationSpec,
         bytes: Vec<u8>,
     ) -> Result<bool, FontRegistryError> {
+        self.replace_with_variation(id, spec, bytes, VariationKey::empty())
+    }
+
+    /// 替换已有注册项的 bytes、元数据与 variation 实例。
+    ///
+    /// 只有 bytes、元数据与 variation 全部一致时才返回 `Ok(false)`。
+    /// bytes 未变化时复用现有 `FontResourceId`；仅 variation 变化也会分配新的
+    /// `ResolvedFaceId` 并触发一次后端 revision。
+    pub fn replace_with_variation(
+        &mut self,
+        id: FontRegistrationId,
+        spec: FontRegistrationSpec,
+        bytes: Vec<u8>,
+        variation: VariationKey,
+    ) -> Result<bool, FontRegistryError> {
         let existing = self
             .entries
             .get(&id)
             .ok_or(FontRegistryError::UnknownRegistration(id))?;
-        if existing.spec == spec && existing.resource.data().as_ref() == bytes.as_slice() {
+        if existing.spec == spec
+            && existing.resource.data().as_ref() == bytes.as_slice()
+            && existing.slot.id().variation() == &variation
+        {
             return Ok(false);
         }
 
-        let candidate = self.build_face(&spec, bytes)?;
+        let candidate = self.build_face(&spec, bytes, variation)?;
         if spec.role == FontRole::Primary {
             self.entries
                 .retain(|other, existing| *other == id || existing.spec.role != FontRole::Primary);
@@ -336,6 +424,16 @@ impl ExplicitFontRegistry {
         bytes: Vec<u8>,
         face_index: Option<u32>,
     ) -> Result<bool, FontRegistryError> {
+        self.set_primary_with_variation(bytes, face_index, VariationKey::empty())
+    }
+
+    /// 旧 primary 入口的 variation 版本；语义与 [`Self::set_primary`] 一致。
+    pub fn set_primary_with_variation(
+        &mut self,
+        bytes: Vec<u8>,
+        face_index: Option<u32>,
+        variation: VariationKey,
+    ) -> Result<bool, FontRegistryError> {
         let spec = FontRegistrationSpec::legacy_primary(face_index);
         if let Some((id, existing)) = self
             .entries
@@ -343,12 +441,12 @@ impl ExplicitFontRegistry {
             .find(|(_, existing)| existing.spec.role == FontRole::Primary)
             .map(|(id, existing)| (*id, existing.spec.clone()))
         {
-            if existing == spec && self.matches_bytes_face(id, &bytes, face_index) {
+            if existing == spec && self.matches_bytes_face(id, &bytes, face_index, &variation) {
                 return Ok(false);
             }
-            return self.replace(id, spec, bytes);
+            return self.replace_with_variation(id, spec, bytes, variation);
         }
-        self.register(spec, bytes)?;
+        self.register_with_variation(spec, bytes, variation)?;
         Ok(true)
     }
 
@@ -360,15 +458,31 @@ impl ExplicitFontRegistry {
         bytes: Vec<u8>,
         face_index: Option<u32>,
     ) -> Result<bool, FontRegistryError> {
+        self.add_fallback_with_variation(bytes, face_index, VariationKey::empty())
+    }
+
+    /// 旧 fallback 入口的 variation 版本；重复判定同时包含 bytes、face index
+    /// 与 variation。
+    pub fn add_fallback_with_variation(
+        &mut self,
+        bytes: Vec<u8>,
+        face_index: Option<u32>,
+        variation: VariationKey,
+    ) -> Result<bool, FontRegistryError> {
         let resolved_index = face_index.unwrap_or(0);
         let duplicate = self.entries.values().any(|existing| {
             existing.slot.face_index() == resolved_index
                 && existing.resource.data().as_ref() == bytes.as_slice()
+                && existing.slot.id().variation() == &variation
         });
         if duplicate {
             return Ok(false);
         }
-        self.register(FontRegistrationSpec::legacy_fallback(face_index), bytes)?;
+        self.register_with_variation(
+            FontRegistrationSpec::legacy_fallback(face_index),
+            bytes,
+            variation,
+        )?;
         Ok(true)
     }
 
@@ -441,13 +555,14 @@ impl ExplicitFontRegistry {
         &self,
         spec: &FontRegistrationSpec,
         bytes: Vec<u8>,
+        variation: VariationKey,
     ) -> Result<RegisteredFace, FontRegistryError> {
         let resource = self.snapshot_for_bytes(bytes)?;
         let slot = Arc::new(FaceSlot::from_resource(
             self.context,
             Arc::clone(&resource),
             spec.face_index.unwrap_or(0),
-            VariationKey::empty(),
+            variation,
         )?);
         Ok(RegisteredFace {
             spec: spec.clone(),
@@ -475,9 +590,11 @@ impl ExplicitFontRegistry {
         id: FontRegistrationId,
         bytes: &[u8],
         face_index: Option<u32>,
+        variation: &VariationKey,
     ) -> bool {
         self.entries.get(&id).is_some_and(|existing| {
             existing.slot.face_index() == face_index.unwrap_or(0)
+                && existing.slot.id().variation() == variation
                 && existing.resource.data().as_ref() == bytes
         })
     }
@@ -629,6 +746,7 @@ mod tests {
     const LATIN: &[u8] = include_bytes!("../../y901-render/testdata/fonts/DejaVuSans.ttf");
     const LATIN_MONO: &[u8] = include_bytes!("../../y901-render/testdata/fonts/DejaVuSansMono.ttf");
     const TTC: &[u8] = include_bytes!("../../y901-render/testdata/fonts/DejaVu-test.ttc");
+    const VARIABLE: &[u8] = include_bytes!("../../y901-render/testdata/fonts/NotoSansVar-test.ttf");
 
     const SIZE_PX: f32 = 16.0;
     const CELL: Size = Size::new(8.0, 16.0);
@@ -1000,5 +1118,181 @@ mod tests {
         assert_eq!(soft.cell_size(), Size::new(16.0, 32.0));
         assert_eq!(soft.font_engine().ascent(), 32.0 * 0.8);
         assert_eq!(soft.font_engine().descent(), 32.0 * 0.2);
+    }
+
+    fn primary_soft_with_variation(weight: f32) -> (SoftBackend, ExplicitFontRegistry) {
+        let mut soft = soft();
+        let mut registry = ExplicitFontRegistry::new(soft.font_context().identity());
+        registry
+            .register_with_variation(
+                spec(FontRole::Primary, "Noto Sans Variable", None),
+                VARIABLE.to_vec(),
+                VariationKey::new([(*b"wght", weight)]),
+            )
+            .expect("variable primary");
+        sync(&mut registry, &mut soft);
+        (soft, registry)
+    }
+
+    #[test]
+    fn variable_font_registration_preserves_variation_in_catalog_and_engine() {
+        let (light, _light_registry) = primary_soft_with_variation(400.0);
+        let (bold, _bold_registry) = primary_soft_with_variation(700.0);
+
+        let light_catalog = light.font_context().catalog();
+        let light_slot = light_catalog.faces().next().expect("light primary slot");
+        assert_eq!(
+            light_slot.id().variation().iter().collect::<Vec<_>>(),
+            vec![(*b"wght", 400.0)]
+        );
+        assert_eq!(
+            light
+                .font_engine()
+                .shaping_face(0)
+                .and_then(|face| face.resolved_face().cloned())
+                .map(|face| face.variation().clone()),
+            Some(VariationKey::new([(*b"wght", 400.0)]))
+        );
+
+        let bold_catalog = bold.font_context().catalog();
+        let bold_slot = bold_catalog.faces().next().expect("bold primary slot");
+        assert_eq!(
+            bold_slot.id().variation().iter().collect::<Vec<_>>(),
+            vec![(*b"wght", 700.0)]
+        );
+        assert_eq!(
+            bold.font_engine()
+                .shaping_face(0)
+                .and_then(|face| face.resolved_face().cloned())
+                .map(|face| face.variation().clone()),
+            Some(VariationKey::new([(*b"wght", 700.0)]))
+        );
+        assert_ne!(light_slot.id(), bold_slot.id());
+
+        let light_width = light.font_engine().advance('H', SIZE_PX);
+        let bold_width = bold.font_engine().advance('H', SIZE_PX);
+        assert!(
+            bold_width > light_width,
+            "HVAR advance must reflect the registered wght instance: light={light_width}, bold={bold_width}"
+        );
+    }
+
+    #[test]
+    fn replacing_only_variation_reuses_resource_and_bumps_revision_once() {
+        let mut soft = soft();
+        let mut registry = ExplicitFontRegistry::new(soft.font_context().identity());
+        let primary = registry
+            .register_with_variation(
+                spec(FontRole::Primary, "Noto Sans Variable", None),
+                VARIABLE.to_vec(),
+                VariationKey::new([(*b"wght", 400.0)]),
+            )
+            .expect("variable primary");
+        let first = sync(&mut registry, &mut soft);
+        let first_slot = soft
+            .font_context()
+            .catalog()
+            .faces()
+            .next()
+            .expect("first variable face")
+            .clone();
+
+        assert!(!registry
+            .replace_with_variation(
+                primary,
+                spec(FontRole::Primary, "Noto Sans Variable", None),
+                VARIABLE.to_vec(),
+                VariationKey::new([(*b"wght", 400.0)]),
+            )
+            .expect("identical variation is a no-op"));
+        assert_eq!(sync(&mut registry, &mut soft), first);
+
+        assert!(registry
+            .replace_with_variation(
+                primary,
+                spec(FontRole::Primary, "Noto Sans Variable", None),
+                VARIABLE.to_vec(),
+                VariationKey::new([(*b"wght", 700.0)]),
+            )
+            .expect("variation-only change"));
+        let second = sync(&mut registry, &mut soft);
+        assert_eq!(second.get(), first.get() + 1);
+        let second_catalog = soft.font_context().catalog();
+        let second_slot = second_catalog
+            .faces()
+            .next()
+            .expect("replaced variable face");
+        assert_eq!(
+            second_slot.id().resource(),
+            first_slot.id().resource(),
+            "variation-only replacement must reuse the font resource"
+        );
+        assert_ne!(second_slot.id(), first_slot.id());
+        assert_eq!(
+            second_slot.id().variation().iter().collect::<Vec<_>>(),
+            vec![(*b"wght", 700.0)]
+        );
+
+        assert!(rebuild_engine_for_scale_for_test(&mut soft, SIZE_PX));
+        assert_eq!(
+            soft.font_engine()
+                .shaping_face(0)
+                .and_then(|face| face.resolved_face().cloned())
+                .map(|face| face.variation().clone()),
+            Some(VariationKey::new([(*b"wght", 700.0)])),
+            "DPI rebuild must preserve the exact variation identity"
+        );
+    }
+
+    fn rebuild_engine_for_scale_for_test(soft: &mut SoftBackend, size: f32) -> bool {
+        soft.set_dpi_scale(2.0);
+        rebuild_engine_for_scale(soft, size)
+    }
+
+    #[test]
+    fn invalid_variation_fails_closed_without_mutating_registry() {
+        let mut soft = soft();
+        let mut registry = ExplicitFontRegistry::new(soft.font_context().identity());
+        let revision = soft.font_context().revision();
+
+        let unknown = registry
+            .register_with_variation(
+                spec(FontRole::Primary, "Noto Sans Variable", None),
+                VARIABLE.to_vec(),
+                VariationKey::new([(*b"zzzz", 1.0)]),
+            )
+            .expect_err("unknown axis must fail");
+        assert_eq!(unknown, FontRegistryError::UnknownVariationAxis(*b"zzzz"));
+
+        let out_of_range = registry
+            .register_with_variation(
+                spec(FontRole::Primary, "Noto Sans Variable", None),
+                VARIABLE.to_vec(),
+                VariationKey::new([(*b"wght", 99.0)]),
+            )
+            .expect_err("out-of-range axis must fail");
+        assert_eq!(
+            out_of_range,
+            FontRegistryError::VariationOutOfRange {
+                axis: *b"wght",
+                value_bits: 99.0f32.to_bits(),
+                min_bits: 100.0f32.to_bits(),
+                max_bits: 900.0f32.to_bits(),
+            }
+        );
+
+        let unsupported = registry
+            .register_with_variation(
+                spec(FontRole::Primary, "DejaVu Sans", None),
+                LATIN.to_vec(),
+                VariationKey::new([(*b"wght", 700.0)]),
+            )
+            .expect_err("non-variable font has no variation coordinates");
+        assert_eq!(unsupported, FontRegistryError::VariationUnsupported);
+
+        assert_eq!(registry.len(), 0);
+        assert_eq!(soft.font_context().revision(), revision);
+        assert!(soft.font_context().catalog().is_empty());
+        assert_eq!(sync(&mut registry, &mut soft), revision);
     }
 }

@@ -7,6 +7,7 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use y901_ui::{CompositionAttribute, CompositionAttributeRange, CompositionClauseRange};
 
 /// 开始组字（输入法开始拼一个候选串）。
 pub const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
@@ -17,6 +18,12 @@ pub const WM_IME_COMPOSITION: u32 = 0x010F;
 
 /// 本次携带的是"正在组字的中间串"（预编辑文本）。
 pub const GCS_COMPSTR: u32 = 0x0008;
+/// 本次/本次可查询的逐字符组合属性（每项为该位置一个属性码）。
+pub const GCS_COMPATTR: u32 = 0x0010;
+/// 本次/本次可查询的组合子句边界（UTF-16 code unit 偏移数组）。
+pub const GCS_COMPCLAUSE: u32 = 0x0020;
+/// 本次/本次可查询的组合串光标位置（UTF-16 code unit）。
+pub const GCS_CURSORPOS: u32 = 0x0080;
 /// 本次携带的是"已确定的最终串"，应当作为 `UiEvent::Text` 提交。
 pub const GCS_RESULTSTR: u32 = 0x0800;
 
@@ -69,6 +76,12 @@ struct CandidateForm {
 pub struct ImeState {
     /// UTF-16 组合串。
     pub composing: Vec<u16>,
+    /// `GCS_COMPATTR` 原始字节（每个字素/码元位置一项）。
+    attributes: Vec<u8>,
+    /// `GCS_COMPCLAUSE` 原始 UTF-16 子句边界。
+    clauses: Vec<u32>,
+    /// 组合串内光标位置（UTF-16 code unit）；`None` 表示平台未提供。
+    cursor_utf16: Option<usize>,
     /// 是否处于组合中。
     pub active: bool,
     /// 光标位置（客户区像素），用于画覆盖层。
@@ -92,9 +105,32 @@ impl ImeState {
         String::from_utf16_lossy(&self.composing)
     }
 
+    /// 组合串内光标的 UTF-8 字节偏移。
+    ///
+    /// IMM 的 `GCS_CURSORPOS` 以 UTF-16 code unit 计数；框架事件全程使用
+    /// UTF-8 字节偏移。落在代理对内部的异常位置会吸附到该字符之前，越界值
+    /// 钳制到串尾，保证 `Composition` 不会拿到非法切片点。
+    pub fn composing_cursor_utf8(&self) -> Option<usize> {
+        self.cursor_utf16
+            .map(|position| utf16_boundary_to_utf8(&self.composing, position))
+    }
+
+    /// 组合串内规范化的属性区间（UTF-8 字节偏移）。
+    pub fn composing_attributes_utf8(&self) -> Vec<CompositionAttributeRange> {
+        composition_attributes_utf8(&self.composing, &self.attributes)
+    }
+
+    /// 组合串内规范化的子句区间（UTF-8 字节偏移）。
+    pub fn composing_clauses_utf8(&self) -> Vec<CompositionClauseRange> {
+        composition_clauses_utf8(&self.composing, &self.clauses)
+    }
+
     /// 清空预编辑状态（组字被取消、或焦点离开输入框时调用）。
     pub fn clear(&mut self) {
         self.composing.clear();
+        self.attributes.clear();
+        self.clauses.clear();
+        self.cursor_utf16 = None;
         self.active = false;
     }
 
@@ -187,6 +223,174 @@ pub unsafe fn get_composition_string(hwnd: HWND, flag: u32) -> Option<Vec<u16>> 
     }
     buf.truncate(written as usize / 2);
     Some(buf)
+}
+
+/// 读取 `GCS_COMPATTR` / `GCS_COMPCLAUSE` 等按字节计数的组合数据。
+///
+/// `ImmGetCompositionStringW` 的返回长度总是字节数；对属性/子句数组不能按
+/// UTF-16 串解码。空数组或查询失败返回 `None`。
+///
+/// # Safety
+///
+/// 约束与 [`get_composition_string`] 相同：调用线程必须是窗口创建线程。
+pub unsafe fn get_composition_bytes(hwnd: HWND, flag: u32) -> Option<Vec<u8>> {
+    let himc = ImmGetContext(hwnd);
+    if himc.is_null() {
+        return None;
+    }
+    let bytes = ImmGetCompositionStringW(himc, flag, null_mut(), 0);
+    if bytes <= 0 {
+        ImmReleaseContext(hwnd, himc);
+        return None;
+    }
+    let mut buf = vec![0u8; bytes as usize];
+    let written =
+        ImmGetCompositionStringW(himc, flag, buf.as_mut_ptr() as *mut c_void, bytes as u32);
+    ImmReleaseContext(hwnd, himc);
+    if written <= 0 {
+        return None;
+    }
+    buf.truncate(written as usize);
+    Some(buf)
+}
+
+/// 读取当前组合串光标位置（UTF-16 code unit）。
+///
+/// `ImmGetCompositionStringW(GCS_CURSORPOS)` 的返回值本身就是位置而不是
+/// 字节数，因此不能套用 [`get_composition_string`] 的缓冲区协议。负值按
+/// “平台未提供”处理。
+///
+/// # Safety
+///
+/// 约束与 [`get_composition_string`] 相同；调用线程必须是窗口创建线程。
+pub unsafe fn get_composition_cursor(hwnd: HWND) -> Option<usize> {
+    let himc = ImmGetContext(hwnd);
+    if himc.is_null() {
+        return None;
+    }
+    let position = ImmGetCompositionStringW(himc, GCS_CURSORPOS, null_mut(), 0);
+    ImmReleaseContext(hwnd, himc);
+    (position >= 0).then_some(position as usize)
+}
+
+/// UTF-16 code unit 偏移 → UTF-8 字节偏移。
+///
+/// 纯函数，便于在没有 IMM 的单元测试里验证代理对、越界与非法中间位置。
+pub fn utf16_boundary_to_utf8(units: &[u16], position: usize) -> usize {
+    let mut utf8 = 0usize;
+    let mut utf16 = 0usize;
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        if utf16 >= position {
+            break;
+        }
+        let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
+        let units_for_char = ch.len_utf16();
+        if utf16 + units_for_char > position {
+            // 光标落在代理对内部：attach 到该标量之前，而不是伪造半个字符。
+            break;
+        }
+        utf16 += units_for_char;
+        utf8 += ch.len_utf8();
+    }
+    utf8
+}
+
+fn composition_attribute_from_byte(byte: u8) -> Option<CompositionAttribute> {
+    match byte {
+        0x00 => Some(CompositionAttribute::Input),
+        0x01 => Some(CompositionAttribute::TargetConverted),
+        0x02 => Some(CompositionAttribute::Converted),
+        0x03 => Some(CompositionAttribute::TargetNotConverted),
+        0x04 => Some(CompositionAttribute::InputError),
+        0x05 => Some(CompositionAttribute::FixedConverted),
+        _ => None,
+    }
+}
+
+/// 把 IMM 的逐字符属性码转换为 UTF-8 字节区间，合并相邻同属性段。
+///
+/// Windows 文档把属性数组描述为"每个字符一项"，但字符串 API 返回 UTF-16
+/// code unit。实现兼容两种常见长度口径：数组长度等于 UTF-16 code unit 数时
+/// 按 code unit 起点取属性（代理对取首项），等于 Unicode 标量数时按标量取；
+/// 其他畸形长度按 UTF-16 起点安全钳制。未知属性码会被保守忽略。
+pub fn composition_attributes_utf8(
+    units: &[u16],
+    attributes: &[u8],
+) -> Vec<CompositionAttributeRange> {
+    if units.is_empty() || attributes.is_empty() {
+        return Vec::new();
+    }
+    let mut scalars = Vec::new();
+    let decoder = char::decode_utf16(units.iter().copied());
+    let mut utf16_index = 0usize;
+    for decoded in decoder {
+        let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
+        let width = ch.len_utf16();
+        scalars.push(utf16_index);
+        utf16_index += width;
+    }
+    let per_unit = attributes.len() == units.len();
+    let per_scalar = attributes.len() == scalars.len();
+    let mut out: Vec<CompositionAttributeRange> = Vec::new();
+    for (scalar_index, utf16_start) in scalars.into_iter().enumerate() {
+        let raw = if per_unit {
+            attributes.get(utf16_start).copied()
+        } else if per_scalar {
+            attributes.get(scalar_index).copied()
+        } else {
+            attributes
+                .get(utf16_start)
+                .or_else(|| attributes.get(scalar_index))
+                .copied()
+        };
+        let Some(attribute) = raw.and_then(composition_attribute_from_byte) else {
+            continue;
+        };
+        let Some(ch) = char::decode_utf16(units[utf16_start..].iter().copied())
+            .next()
+            .transpose()
+            .ok()
+            .flatten()
+        else {
+            continue;
+        };
+        let start = utf16_boundary_to_utf8(units, utf16_start);
+        let end = utf16_boundary_to_utf8(units, utf16_start + ch.len_utf16());
+        if start >= end {
+            continue;
+        }
+        if let Some(previous) = out.last_mut() {
+            if previous.end == start && previous.attribute == attribute {
+                previous.end = end;
+                continue;
+            }
+        }
+        out.push(CompositionAttributeRange {
+            start,
+            end,
+            attribute,
+        });
+    }
+    out
+}
+
+/// 把 IMM 的 UTF-16 子句边界转换为相邻 UTF-8 字节区间。
+///
+/// 边界会钳制到组合串末尾、按数值排序并去重；少于两个有效边界时返回空。
+pub fn composition_clauses_utf8(units: &[u16], clauses: &[u32]) -> Vec<CompositionClauseRange> {
+    let mut boundaries: Vec<usize> = clauses
+        .iter()
+        .map(|&position| utf16_boundary_to_utf8(units, position as usize))
+        .collect();
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    boundaries
+        .windows(2)
+        .filter_map(|pair| {
+            let (start, end) = (pair[0], pair[1]);
+            (start < end).then_some(CompositionClauseRange { start, end })
+        })
+        .collect()
 }
 
 /// 由"客户端坐标"构造两个 IME 表单（纯函数，便于单测）。
@@ -388,6 +592,9 @@ pub unsafe fn handle_ime_message(
         WM_IME_STARTCOMPOSITION => {
             state.active = true;
             state.composing.clear();
+            state.attributes.clear();
+            state.clauses.clear();
+            state.cursor_utf16 = None;
             ImeAction::Redraw
         }
         WM_IME_COMPOSITION => {
@@ -399,6 +606,9 @@ pub unsafe fn handle_ime_message(
                     .map(|text| String::from_utf16_lossy(&text))
                     .filter(|s| !s.is_empty());
                 state.composing.clear();
+                state.attributes.clear();
+                state.clauses.clear();
+                state.cursor_utf16 = None;
                 state.active = false;
                 return match committed {
                     Some(text) => ImeAction::Commit(text),
@@ -411,10 +621,54 @@ pub unsafe fn handle_ime_message(
                 match get_composition_string(hwnd, GCS_COMPSTR) {
                     Some(text) => {
                         state.composing = text;
+                        state.attributes.clear();
+                        state.clauses.clear();
                         state.active = !state.composing.is_empty();
+                        state.cursor_utf16 = if state.active {
+                            get_composition_cursor(hwnd)
+                        } else {
+                            None
+                        };
+                        if state.active {
+                            if flags & GCS_COMPATTR != 0 {
+                                state.attributes =
+                                    get_composition_bytes(hwnd, GCS_COMPATTR).unwrap_or_default();
+                            }
+                            if flags & GCS_COMPCLAUSE != 0 {
+                                if let Some(bytes) = get_composition_bytes(hwnd, GCS_COMPCLAUSE) {
+                                    state.clauses = bytes
+                                        .chunks_exact(4)
+                                        .map(|chunk| {
+                                            u32::from_ne_bytes([
+                                                chunk[0], chunk[1], chunk[2], chunk[3],
+                                            ])
+                                        })
+                                        .collect();
+                                }
+                            }
+                        }
                     }
                     None => state.clear(),
                 }
+                return ImeAction::Redraw;
+            }
+            if flags & GCS_COMPATTR != 0 && state.active {
+                state.attributes = get_composition_bytes(hwnd, GCS_COMPATTR).unwrap_or_default();
+            }
+            if flags & GCS_COMPCLAUSE != 0 && state.active {
+                state.clauses = get_composition_bytes(hwnd, GCS_COMPCLAUSE)
+                    .map(|bytes| {
+                        bytes
+                            .chunks_exact(4)
+                            .map(|chunk| {
+                                u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            }
+            if flags & GCS_CURSORPOS != 0 {
+                state.cursor_utf16 = get_composition_cursor(hwnd);
                 return ImeAction::Redraw;
             }
             ImeAction::Redraw
@@ -434,8 +688,12 @@ fn _unused(_: WPARAM, _: LRESULT) {}
 
 #[cfg(test)]
 mod ime_source_tests {
-    use super::{handle_ime_message, ImeAction, ImeState, WM_IME_ENDCOMPOSITION};
+    use super::{
+        composition_attributes_utf8, composition_clauses_utf8, handle_ime_message,
+        utf16_boundary_to_utf8, ImeAction, ImeState, WM_IME_ENDCOMPOSITION,
+    };
     use windows_sys::Win32::Foundation::HWND;
+    use y901_ui::{CompositionAttribute, CompositionAttributeRange, CompositionClauseRange};
 
     fn hwnd(value: usize) -> HWND {
         value as HWND
@@ -483,6 +741,7 @@ mod ime_source_tests {
         assert_eq!(state.source_hwnd(), Some(source));
         assert!(!state.active);
         assert!(state.composing.is_empty());
+        assert_eq!(state.composing_cursor_utf8(), None);
     }
 
     #[test]
@@ -497,5 +756,171 @@ mod ime_source_tests {
         assert_eq!(action, ImeAction::Redraw);
         assert!(state.composing.is_empty());
         assert!(!state.active);
+        assert_eq!(state.composing_cursor_utf8(), None);
+    }
+
+    #[test]
+    fn utf16_cursor_converts_to_utf8_boundaries() {
+        // "ni"、单 BMP 汉字、代理对 emoji 与混合串。
+        assert_eq!(utf16_boundary_to_utf8(&[], 0), 0);
+        assert_eq!(utf16_boundary_to_utf8(&[], 99), 0);
+        assert_eq!(utf16_boundary_to_utf8(&['n' as u16, 'i' as u16], 1), 1);
+        assert_eq!(utf16_boundary_to_utf8(&['n' as u16, 'i' as u16], 99), 2);
+        let han = "\u{4E2D}".encode_utf16().collect::<Vec<_>>();
+        assert_eq!(utf16_boundary_to_utf8(&han, 0), 0);
+        assert_eq!(utf16_boundary_to_utf8(&han, 1), 3);
+        let emoji: Vec<u16> = "a\u{1F600}b".encode_utf16().collect();
+        assert_eq!(emoji.len(), 4);
+        assert_eq!(utf16_boundary_to_utf8(&emoji, 1), 1);
+        assert_eq!(
+            utf16_boundary_to_utf8(&emoji, 2),
+            1,
+            "代理对内部位置必须吸附到字符之前"
+        );
+        assert_eq!(utf16_boundary_to_utf8(&emoji, 3), 5);
+        assert_eq!(utf16_boundary_to_utf8(&emoji, 4), 6);
+    }
+
+    #[test]
+    fn composing_cursor_is_cleared_with_the_composition() {
+        let mut state = ImeState {
+            composing: "a\u{1F600}b".encode_utf16().collect(),
+            cursor_utf16: Some(3),
+            attributes: vec![0, 1, 2, 4],
+            clauses: vec![0, 1, 3, 4],
+            active: true,
+            ..ImeState::default()
+        };
+        assert_eq!(state.composing_cursor_utf8(), Some(5));
+        assert_eq!(
+            state.composing_attributes_utf8(),
+            vec![
+                CompositionAttributeRange {
+                    start: 0,
+                    end: 1,
+                    attribute: CompositionAttribute::Input,
+                },
+                CompositionAttributeRange {
+                    start: 1,
+                    end: 5,
+                    attribute: CompositionAttribute::TargetConverted,
+                },
+                CompositionAttributeRange {
+                    start: 5,
+                    end: 6,
+                    attribute: CompositionAttribute::InputError,
+                },
+            ],
+            "代理对 span 不得被拆成非法 UTF-8 边界"
+        );
+        assert_eq!(
+            state.composing_clauses_utf8(),
+            vec![
+                CompositionClauseRange { start: 0, end: 1 },
+                CompositionClauseRange { start: 1, end: 5 },
+                CompositionClauseRange { start: 5, end: 6 },
+            ]
+        );
+        state.clear();
+        assert_eq!(state.composing_cursor_utf8(), None);
+        assert!(state.composing_attributes_utf8().is_empty());
+        assert!(state.composing_clauses_utf8().is_empty());
+        assert!(!state.is_composing());
+    }
+
+    #[test]
+    fn composition_attributes_accept_utf16_and_scalar_lengths_and_coalesce() {
+        let units: Vec<u16> = "a\u{1F600}\u{4E2D}".encode_utf16().collect();
+        assert_eq!(units.len(), 4);
+        assert_eq!(
+            composition_attributes_utf8(&units, &[0, 1, 2, 4]),
+            vec![
+                CompositionAttributeRange {
+                    start: 0,
+                    end: 1,
+                    attribute: CompositionAttribute::Input,
+                },
+                CompositionAttributeRange {
+                    start: 1,
+                    end: 5,
+                    attribute: CompositionAttribute::TargetConverted,
+                },
+                CompositionAttributeRange {
+                    start: 5,
+                    end: 8,
+                    attribute: CompositionAttribute::InputError,
+                },
+            ],
+            "UTF-16 长度属性表必须把代理对当作一个 UTF-8 标量区间"
+        );
+        assert_eq!(
+            composition_attributes_utf8(&units, &[2, 5, 3]),
+            vec![
+                CompositionAttributeRange {
+                    start: 0,
+                    end: 1,
+                    attribute: CompositionAttribute::Converted,
+                },
+                CompositionAttributeRange {
+                    start: 1,
+                    end: 5,
+                    attribute: CompositionAttribute::FixedConverted,
+                },
+                CompositionAttributeRange {
+                    start: 5,
+                    end: 8,
+                    attribute: CompositionAttribute::TargetNotConverted,
+                },
+            ],
+            "标量长度属性表也必须精确映射"
+        );
+        let ascii: Vec<u16> = "abc".encode_utf16().collect();
+        assert_eq!(
+            composition_attributes_utf8(&ascii, &[1, 1, 2]),
+            vec![
+                CompositionAttributeRange {
+                    start: 0,
+                    end: 2,
+                    attribute: CompositionAttribute::TargetConverted,
+                },
+                CompositionAttributeRange {
+                    start: 2,
+                    end: 3,
+                    attribute: CompositionAttribute::Converted,
+                },
+            ],
+            "相邻同属性段必须合并，不能逐字符膨胀"
+        );
+        assert_eq!(
+            composition_attributes_utf8(&ascii, &[0, 0x7f, 0]),
+            vec![
+                CompositionAttributeRange {
+                    start: 0,
+                    end: 1,
+                    attribute: CompositionAttribute::Input,
+                },
+                CompositionAttributeRange {
+                    start: 2,
+                    end: 3,
+                    attribute: CompositionAttribute::Input,
+                },
+            ],
+            "未知属性码必须保守忽略，不能伪造为已知语义"
+        );
+    }
+
+    #[test]
+    fn composition_clauses_clamp_sort_and_dedupe_boundaries() {
+        let units: Vec<u16> = "a\u{1F600}\u{4E2D}".encode_utf16().collect();
+        assert_eq!(
+            composition_clauses_utf8(&units, &[99, 3, 0, 1, 3]),
+            vec![
+                CompositionClauseRange { start: 0, end: 1 },
+                CompositionClauseRange { start: 1, end: 5 },
+                CompositionClauseRange { start: 5, end: 8 },
+            ]
+        );
+        assert!(composition_clauses_utf8(&units, &[0]).is_empty());
+        assert!(composition_clauses_utf8(&[], &[0, 1]).is_empty());
     }
 }

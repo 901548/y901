@@ -23,8 +23,8 @@ use y901_runtime::window::{RenderOutcome, WindowBackend};
 use y901_runtime::{Host, LifecycleEvent, RawEvent, WindowEvent};
 use y901_ui::tree::TabRoute;
 use y901_ui::{
-    DroppedFile, FocusError, Json, Key, Modifiers, PointerId, PointerKind, Pos, Semantics, Size,
-    UiEvent, UiTree,
+    Composition, DroppedFile, FocusError, Json, Key, Modifiers, PointerId, PointerKind, Pos,
+    Semantics, Size, UiEvent, UiTree,
 };
 
 thread_local! {
@@ -69,6 +69,7 @@ pub mod frame;
 pub mod ime_binding;
 pub mod input;
 pub mod keys;
+mod pointer_binding;
 pub mod present;
 pub mod web_clipboard;
 #[cfg(feature = "webgl")]
@@ -175,6 +176,35 @@ fn push_pointer_move(
         x,
         y,
     });
+}
+
+/// Cancel every active DOM pointer and release its capture.
+///
+/// Capture loss events can fire synchronously while captures are released, so
+/// the registry is cleared before any browser call and the event queue is not
+/// borrowed until all releases have returned.
+fn cancel_all_pointer_captures(
+    pointer_state: &Rc<RefCell<pointer_binding::PointerBindingState>>,
+    capture: &JsValue,
+    events: &Rc<RefCell<VecDeque<RawEvent>>>,
+) {
+    let cancelled = pointer_state.borrow_mut().cancel_all();
+    if cancelled.is_empty() {
+        return;
+    }
+    let canvas: &bindings::HtmlCanvasElement = capture.unchecked_ref();
+    for active in &cancelled {
+        let _ = canvas.release_pointer_capture(active.dom_id);
+    }
+    let mut queue = events.borrow_mut();
+    for active in cancelled {
+        queue.push_back(RawEvent::PointerCancel {
+            pointer: active.pointer,
+            kind: active.kind,
+            x: active.x,
+            y: active.y,
+        });
+    }
 }
 
 /// 把一次滚轮事件放进队列；同一位置、同一修饰键的连续滚轮累加 delta。
@@ -541,7 +571,8 @@ impl WasmState {
                         tree.invalidate_all();
                     }
                 }
-                // **同步坐标钳制用的画布高度**（拉伸后必须更新，否则边缘处会钳错）。
+                // **同步坐标钳制用的画布尺寸**（拉伸后必须更新，否则边缘处会钳错）。
+                self.canvas_w.set(w as f32);
                 self.canvas_h.set(h as f32);
                 self.dpr.set(dpr);
                 // 与 Win32/X11 同语义：字体引擎与软后端都已按新 DPR 生效后才上报。
@@ -744,7 +775,7 @@ impl RawEventCounters {
                     self.chars = self.chars.saturating_add(1);
                     "char"
                 }
-                RawEvent::Ime { .. } => {
+                RawEvent::Ime { .. } | RawEvent::ImePreedit { .. } => {
                     self.ime = self.ime.saturating_add(1);
                     "ime"
                 }
@@ -1247,9 +1278,9 @@ impl WindowBackend for WasmWindow<'_> {
             if let Some(gpu) = self.gpu.as_deref_mut() {
                 let on = self.present.stats_enabled();
                 let t_prepare = y901_runtime::render_stats::mark(on);
-                if self.present.webgl_needs_full_upload()
-                    || self.present.take_gpu_scene_reupload_request()
-                {
+                let full_upload = self.present.webgl_needs_full_upload();
+                let generation_changed = self.present.take_gpu_scene_reupload_request();
+                if full_upload || generation_changed {
                     gpu.request_image_reupload_all();
                 }
                 tree.invalidate_all();
@@ -1822,6 +1853,149 @@ fn ime_proxy_from_js<'a>(
     }
 }
 
+/// Find the single occurrence of `data` in `value` that contains the DOM
+/// selection. Repeated composition text is ambiguous unless the selection
+/// identifies exactly one occurrence.
+fn attached_composition_occurrence(
+    value: &str,
+    data: &str,
+    selection: crate::ime_binding::TextSelection,
+) -> Option<usize> {
+    if data.is_empty() || data.len() > value.len() {
+        return None;
+    }
+    let mut found = None;
+    let mut search_from = 0;
+    while search_from <= value.len() - data.len() {
+        let Some(offset) = value[search_from..].find(data) else {
+            break;
+        };
+        let start = search_from + offset;
+        let end = start + data.len();
+        if start <= selection.start() && selection.end() <= end {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(start);
+        }
+        let step = value[start..].chars().next().map_or(1, char::len_utf8);
+        search_from = start + step;
+    }
+    found
+}
+
+/// Project a browser composition string plus an optional value-relative
+/// selection into the structured preedit contract.
+///
+/// The event data is always retained as the preedit text. Selection/cursor
+/// metadata is attached only when the composition string maps unambiguously
+/// into the current proxy value and both endpoints land inside that range.
+fn composition_from_attached_selection(
+    data: &str,
+    value: &str,
+    selection: Option<crate::ime_binding::TextSelection>,
+) -> Composition {
+    let mut composition = Composition::empty();
+    if data.is_empty() {
+        return composition;
+    }
+    let Some(selection) = selection else {
+        composition.set(data, None, None);
+        return composition;
+    };
+    let Some(start) = attached_composition_occurrence(value, data, selection) else {
+        composition.set(data, None, None);
+        return composition;
+    };
+    let (Some(anchor), Some(cursor)) = (
+        selection.anchor().checked_sub(start),
+        selection.cursor().checked_sub(start),
+    ) else {
+        composition.set(data, None, None);
+        return composition;
+    };
+    if anchor > data.len() || cursor > data.len() {
+        composition.set(data, None, None);
+        return composition;
+    }
+    let selection_start = anchor.min(cursor);
+    let selection_end = anchor.max(cursor);
+    let selection = (selection_start < selection_end).then_some((selection_start, selection_end));
+    composition.set(data, selection, Some(cursor));
+    composition
+}
+
+fn composition_from_dom_selection(
+    data: &str,
+    value: &str,
+    start: usize,
+    end: usize,
+    direction: crate::ime_binding::SelectionDirection,
+) -> Composition {
+    let utf16_len = crate::ime_binding::utf16_len(value);
+    if start > utf16_len || end > utf16_len {
+        let mut composition = Composition::empty();
+        composition.set(data, None, None);
+        return composition;
+    }
+    let (start, end) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    let selection = crate::ime_binding::selection_from_dom(
+        value,
+        crate::ime_binding::DomSelection {
+            start,
+            end,
+            direction,
+        },
+    )
+    .ok();
+    composition_from_attached_selection(data, value, selection)
+}
+
+fn composition_from_ime_proxy(data: &str, proxy: ImeProxyElement<'_>) -> Composition {
+    let value = proxy.value();
+    match (proxy.selection_start(), proxy.selection_end()) {
+        (Some(start), Some(end)) => composition_from_dom_selection(
+            data,
+            &value,
+            start as usize,
+            end as usize,
+            crate::ime_binding::SelectionDirection::from_dom(&proxy.selection_direction()),
+        ),
+        _ => composition_from_attached_selection(data, &value, None),
+    }
+}
+
+fn composition_from_ime_event(
+    data: &str,
+    kind: crate::ime_binding::ProxyKind,
+    editable_owner: Option<&str>,
+    input: &JsValue,
+    textarea: Option<&JsValue>,
+) -> Composition {
+    #[cfg(feature = "web-editable-mirror")]
+    if kind == crate::ime_binding::ProxyKind::Mirror {
+        if let Some(owner) = editable_owner {
+            if let Some(mirror) = active_editable_mirror(owner) {
+                let (value, selection) = crate::editable_mirror::capture(&mirror);
+                return composition_from_attached_selection(data, &value, Some(selection));
+            }
+        }
+        let mut composition = Composition::empty();
+        composition.set(data, None, None);
+        return composition;
+    }
+    #[cfg(not(feature = "web-editable-mirror"))]
+    let _ = editable_owner;
+    match ime_proxy_from_js(input, textarea, kind) {
+        Some(proxy) => composition_from_ime_proxy(data, proxy),
+        None => composition_from_attached_selection(data, "", None),
+    }
+}
+
 fn set_ime_proxy_hidden(element: &bindings::Element, hidden: bool) {
     if hidden {
         element.set_attribute("aria-hidden", "true");
@@ -1868,7 +2042,7 @@ fn queue_ime_proxy_edit(
             RawEvent::Ime {
                 composition: true,
                 ..
-            }
+            } | RawEvent::ImePreedit { .. }
         )
     });
     true
@@ -1914,7 +2088,7 @@ fn queue_editable_mirror_edit(
             RawEvent::Ime {
                 composition: true,
                 ..
-            }
+            } | RawEvent::ImePreedit { .. }
         )
     });
     true
@@ -3566,6 +3740,9 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
 
     // canvas 默认不可聚焦；不设 `tabindex` 就永远收不到键盘事件。
     state.canvas.set_attribute("tabindex", "0");
+    // 像素指针已由框架处理：禁止浏览器把触摸拖拽解释成滚动/缩放，否则
+    // 系统手势取消 pointer 序列，控件会收不到可靠的 move/up。
+    state.canvas.style().set_property("touch-action", "none");
     // 去掉焦点时浏览器给 canvas 画的**白色轮廓**（默认 `:focus-visible` 样式）。
     // **不再写整条 `style`**：那会把页面 CSS 里的 `width/height` 一并抹掉。
     // `outline: none` 现在写在 `www/index.html` 的 `<style>` 里。
@@ -3737,21 +3914,10 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     // 兼容性：所有现代浏览器（Chrome 55+ / Safari 13+ / Firefox 59+）都支持；
     // T3 的定位是"demo/reach"，不背 IE 的包袱。
 
-    // **当前按住的指针 id**（`None` = 没按住）。三处共用：down 设、move/up/cancel 读。
-    let pointer_id: Rc<std::cell::Cell<Option<i32>>> = Rc::new(std::cell::Cell::new(None));
-    // **按下时的坐标**。`pointercancel` 不保证带最后一次 move，
-    // 取消事件用它作为最后已知位置。
-    type PressOrigin = (f32, f32);
-    let press_origin: Rc<std::cell::Cell<Option<PressOrigin>>> =
-        Rc::new(std::cell::Cell::new(None));
-    // **非主指针**（第二根及以后的手指 / 笔）。
-    //
-    // 树已支持按 `PointerId` 区分多指针；DOM 层目前仍只让第一根指针驱动框架，
-    // 避免多指触摸改变现有单指交互。其他指针按下只做 DOM 捕获与登记，直到它们
-    // 自己抬起/取消，防止同一 pointerId 复用后被误判为忽略。
-    //
-    // 这不是完整的多指手势（缩放/旋转仍不提供），但能保证**多指触摸不会破坏单指交互**。
-    let ignored_pointers: Rc<RefCell<Vec<i32>>> = Rc::new(RefCell::new(Vec::new()));
+    // **所有活动指针**：框架按 `PointerId` 独立跟踪多指/笔/鼠标捕获。
+    // 每个 pointerId 的按下、移动、抬起、取消与捕获丢失都独立路由，不把
+    // 第二根手指当成噪声丢弃；多指手势识别本身仍由控件/应用决定。
+    let pointer_state = Rc::new(RefCell::new(pointer_binding::PointerBindingState::new()));
     // **指针捕获的 canvas 句柄**。
     //
     // 陷阱：wasm-bindgen 的外部类型（`HtmlCanvasElement` 等）**不实现 `Clone`**，
@@ -3764,8 +3930,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     {
         let evs = Rc::clone(&events);
         let cursor_for = Rc::clone(&state.pending_cursor);
-        let pointer_cell = Rc::clone(&pointer_id);
-        let ignored_for = Rc::clone(&ignored_pointers);
+        let pointer_state = Rc::clone(&pointer_state);
         let canvas_h = Rc::clone(&canvas_h);
         let canvas_w = Rc::clone(&canvas_w);
         let dpr_cell = Rc::clone(&dpr_cell);
@@ -3774,15 +3939,6 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             let me: &bindings::MouseEvent = val.unchecked_ref();
             let pe: &bindings::PointerEvent = val.unchecked_ref();
             let id = pe.pointer_id();
-            // 主指针按住时，别的手指的 move 不得移动主指针；主指针没按住时，
-            // 仍允许鼠标 hover 更新光标，但已被标记为“非主”的触摸要忽略。
-            if let Some(active) = pointer_cell.get() {
-                if active != id {
-                    return;
-                }
-            } else if ignored_for.borrow().contains(&id) {
-                return;
-            }
             let (mx, my) = keys::pointer_pos(
                 dpr_cell.get(),
                 canvas_w.get(),
@@ -3792,8 +3948,14 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             );
             let kind = keys::pointer_kind_from_dom(&pe.pointer_type());
             let pointer = keys::pointer_id_from_dom(id);
-            // **记下待处理的光标位置**：命中测试需要 `tree`，回调里拿不到。
-            cursor_for.set(Some((mx, my)));
+            let active = pointer_state.borrow_mut().update(id, mx, my);
+            if !active && !kind.supports_hover() {
+                return;
+            }
+            if kind.supports_hover() {
+                // **记下待处理的光标位置**：命中测试需要 `tree`，回调里拿不到。
+                cursor_for.set(Some((mx, my)));
+            }
             push_pointer_move(&evs, pointer, kind, mx, my);
         });
         let target: bindings::EventTarget = canvas_js.clone().unchecked_into();
@@ -3823,9 +3985,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                 .unchecked_into::<bindings::HtmlCanvasElement>(),
         );
         let capture_for = canvas_for_capture.clone();
-        let pointer_cell = Rc::clone(&pointer_id);
-        let press_origin_for = Rc::clone(&press_origin);
-        let ignored_for = Rc::clone(&ignored_pointers);
+        let pointer_state = Rc::clone(&pointer_state);
         let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
             let me: &bindings::MouseEvent = val.unchecked_ref();
             let Some(button) = keys::button_from_dom(me.button()) else {
@@ -3835,33 +3995,6 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             let id = pe.pointer_id();
             let kind = keys::pointer_kind_from_dom(&pe.pointer_type());
             let pointer = keys::pointer_id_from_dom(id);
-            // 已有一根主指针按住：后续手指只登记、不派发、不抢焦点。
-            // 主指针自己重复 down（少见）也直接丢弃，避免重复 PointerDown。
-            if let Some(active) = pointer_cell.get() {
-                if active != id {
-                    // 第二根手指也必须捕获：否则它在画布外抬起时收不到
-                    // `pointerup`/`pointercancel`，`ignored_pointers` 会永久残留，
-                    // 之后同一 pointerId 复用（部分浏览器会复用）就被误判为忽略。
-                    let canvas: &bindings::HtmlCanvasElement = capture_for.unchecked_ref();
-                    let _ = canvas.set_pointer_capture(id);
-                    let mut ignored = ignored_for.borrow_mut();
-                    if !ignored.contains(&id) {
-                        ignored.push(id);
-                    }
-                }
-                return;
-            }
-            if ignored_for.borrow().contains(&id) {
-                return;
-            }
-            // **先捕获指针**：之后 move/up 即使发生在画布外也会路由回画布。
-            // `catch` 过（返回 `Result`）：指针已失效时 JS 会抛，不能让它变成 panic。
-            // `capture_for` 是 `JsValue`（外部类型不实现 `Clone`，见上面的说明），
-            // 用时再转回 `HtmlCanvasElement`。
-            let canvas: &bindings::HtmlCanvasElement = capture_for.unchecked_ref();
-            let _ = canvas.set_pointer_capture(id);
-            pointer_cell.set(Some(id));
-
             let (px, py) = keys::pointer_pos(
                 dpr_cell.get(),
                 canvas_w.get(),
@@ -3869,9 +4002,18 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                 me.offset_x() as f32,
                 me.offset_y() as f32,
             );
+            if !pointer_state.borrow_mut().begin(id, pointer, kind, px, py) {
+                return;
+            }
+            // **先捕获指针**：之后 move/up 即使发生在画布外也会路由回画布。
+            // 同一 canvas 可以为多个 pointerId 分别持有捕获。
+            // `catch` 过（返回 `Result`）：指针已失效时 JS 会抛，不能让它变成 panic。
+            // `capture_for` 是 `JsValue`（外部类型不实现 `Clone`，见上面的说明），
+            // 用时再转回 `HtmlCanvasElement`。
+            let canvas: &bindings::HtmlCanvasElement = capture_for.unchecked_ref();
+            let _ = canvas.set_pointer_capture(id);
             let mods =
                 keys::mods_from_event(me.ctrl_key(), me.shift_key(), me.alt_key(), me.meta_key());
-            press_origin_for.set(Some((px, py)));
             evs.borrow_mut().push_back(RawEvent::PointerDown {
                 pointer,
                 kind,
@@ -3933,9 +4075,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         let canvas_w = Rc::clone(&canvas_w);
         let dpr_cell = Rc::clone(&dpr_cell);
         let capture_for = canvas_for_capture.clone();
-        let pointer_cell = Rc::clone(&pointer_id);
-        let press_origin_for = Rc::clone(&press_origin);
-        let ignored_for = Rc::clone(&ignored_pointers);
+        let pointer_state = Rc::clone(&pointer_state);
         let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
             let me: &bindings::MouseEvent = val.unchecked_ref();
             let Some(button) = keys::button_from_dom(me.button()) else {
@@ -3945,18 +4085,11 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             let id = pe.pointer_id();
             let kind = keys::pointer_kind_from_dom(&pe.pointer_type());
             let pointer = keys::pointer_id_from_dom(id);
-            // 只认主指针。第二根手指的 up 只把登记项删掉，不能清空主指针状态。
-            if pointer_cell.get() != Some(id) {
-                let mut ignored = ignored_for.borrow_mut();
-                if let Some(pos) = ignored.iter().position(|p| *p == id) {
-                    ignored.remove(pos);
-                }
+            if !pointer_state.borrow_mut().end(id) {
                 return;
             }
             let canvas: &bindings::HtmlCanvasElement = capture_for.unchecked_ref();
             let _ = canvas.release_pointer_capture(id);
-            pointer_cell.set(None);
-            press_origin_for.set(None);
             let (px, py) = keys::pointer_pos(
                 dpr_cell.get(),
                 canvas_w.get(),
@@ -3991,31 +4124,21 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     // `pointer_capture_lost`，既不会留下永久拖拽态，也不会把取消误判为点击。
     {
         let evs = Rc::clone(&events);
-        let press_origin_for = Rc::clone(&press_origin);
         let capture_for = canvas_for_capture.clone();
-        let pointer_cell = Rc::clone(&pointer_id);
-        let ignored_for = Rc::clone(&ignored_pointers);
+        let pointer_state = Rc::clone(&pointer_state);
         let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
             let pe: &bindings::PointerEvent = val.unchecked_ref();
             let id = pe.pointer_id();
-            let kind = keys::pointer_kind_from_dom(&pe.pointer_type());
-            let pointer = keys::pointer_id_from_dom(id);
-            if pointer_cell.get() != Some(id) {
-                let mut ignored = ignored_for.borrow_mut();
-                if let Some(pos) = ignored.iter().position(|p| *p == id) {
-                    ignored.remove(pos);
-                }
+            let Some(active) = pointer_state.borrow_mut().cancel(id) else {
                 return;
-            }
+            };
             let canvas: &bindings::HtmlCanvasElement = capture_for.unchecked_ref();
             let _ = canvas.release_pointer_capture(id);
-            pointer_cell.set(None);
-            let (x, y) = press_origin_for.take().unwrap_or((0.0, 0.0));
             evs.borrow_mut().push_back(RawEvent::PointerCancel {
-                pointer,
-                kind,
-                x,
-                y,
+                pointer: active.pointer,
+                kind: active.kind,
+                x: active.x,
+                y: active.y,
             });
         });
         let target: bindings::EventTarget = canvas_js.clone().unchecked_into();
@@ -4023,6 +4146,36 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         listeners.push(Listener {
             target,
             kind: "pointercancel".to_string(),
+            handler,
+        });
+    }
+
+    // ---- lostpointercapture：浏览器隐式收回捕获 ----
+    //
+    // `pointerup` / `pointercancel` 会先移除登记再显式释放，因此这次释放
+    // 引发的 `lostpointercapture` 不会重复取消；若浏览器自行收回捕获（例如
+    // 元素隐藏、页面切换或浏览器手势），这里补发唯一一次 PointerCancel，
+    // 避免控件永久停在拖拽态。
+    {
+        let evs = Rc::clone(&events);
+        let pointer_state = Rc::clone(&pointer_state);
+        let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
+            let pe: &bindings::PointerEvent = val.unchecked_ref();
+            let Some(active) = pointer_state.borrow_mut().cancel(pe.pointer_id()) else {
+                return;
+            };
+            evs.borrow_mut().push_back(RawEvent::PointerCancel {
+                pointer: active.pointer,
+                kind: active.kind,
+                x: active.x,
+                y: active.y,
+            });
+        });
+        let target: bindings::EventTarget = canvas_js.clone().unchecked_into();
+        target.add_event_listener("lostpointercapture", &handler);
+        listeners.push(Listener {
+            target,
+            kind: "lostpointercapture".to_string(),
             handler,
         });
     }
@@ -4076,7 +4229,7 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                 &evs,
                 x,
                 y,
-                // 坐标与 delta 都统一到设备像素；页模式按 CSS 页高换算后只乘一次 dpr。
+                // 坐标统一到设备像素；delta 归一化为框架滚轮单位（DPI 缩放由控件应用一次）。
                 keys::wheel_delta_from_dom_device(
                     we.delta_y(),
                     we.delta_mode(),
@@ -4398,6 +4551,8 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         // compositionupdate：只画不提交
         {
             let evs = Rc::clone(&events);
+            let input_for_read = input_js.clone();
+            let textarea_for_read = textarea_js.clone();
             let ime_for = clone_element(input_element);
             let ime_textarea_for = textarea_element.as_ref().map(clone_element);
             let editable_owner_for = editable_owner.clone();
@@ -4405,15 +4560,13 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             let epoch_for = Rc::clone(&ime_epoch);
             let composition_for = Rc::clone(&ime_composition_epoch);
             let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
-                if active_ime_proxy_kind(
+                let Some(kind) = active_ime_proxy_kind(
                     &ime_for,
                     ime_textarea_for.as_ref(),
                     editable_owner_for.as_deref(),
-                )
-                .is_none()
-                {
+                ) else {
                     return;
-                }
+                };
                 if !composing_for.get() {
                     return;
                 }
@@ -4423,11 +4576,16 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
                     return;
                 }
                 let ce: &bindings::CompositionEvent = val.unchecked_ref();
-                evs.borrow_mut().push_back(RawEvent::Ime {
-                    text: ce.data(),
-                    composition: true,
-                    epoch,
-                });
+                let data = ce.data();
+                let preedit = composition_from_ime_event(
+                    &data,
+                    kind,
+                    editable_owner_for.as_deref(),
+                    &input_for_read,
+                    textarea_for_read.as_ref(),
+                );
+                evs.borrow_mut()
+                    .push_back(RawEvent::ImePreedit { preedit, epoch });
             });
             let target: bindings::EventTarget = global_window_target();
             target.add_event_listener("compositionupdate", &handler);
@@ -4790,7 +4948,16 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         let editable_owner_for_blur = editable_owner.clone();
         let lifecycle_active_for_blur = Rc::clone(&lifecycle_active);
         let events_for_blur = Rc::clone(&state.events);
+        let pointer_state_for_blur = Rc::clone(&pointer_state);
+        let capture_for_blur = canvas_for_capture.clone();
+        let pending_cursor_for_blur = Rc::clone(&state.pending_cursor);
         let on_blur = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
+            pending_cursor_for_blur.set(None);
+            cancel_all_pointer_captures(
+                &pointer_state_for_blur,
+                &capture_for_blur,
+                &events_for_blur,
+            );
             if let Some(event) = lifecycle_event_transition(
                 &lifecycle_active_for_blur,
                 false,
@@ -4885,11 +5052,22 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
         }
         let visibility_events = Rc::clone(&state.events);
         let visibility_suspended = Rc::clone(&lifecycle_suspended);
+        let pointer_state_for_visibility = Rc::clone(&pointer_state);
+        let capture_for_visibility = canvas_for_capture.clone();
+        let pending_cursor_for_visibility = Rc::clone(&state.pending_cursor);
         let on_visibility = Closure::<dyn FnMut(JsValue)>::new(move |_val: JsValue| {
             let hidden = bindings::global_window()
                 .and_then(|window| window.document())
                 .map(|document| document.hidden())
                 .unwrap_or(false);
+            if hidden {
+                pending_cursor_for_visibility.set(None);
+                cancel_all_pointer_captures(
+                    &pointer_state_for_visibility,
+                    &capture_for_visibility,
+                    &visibility_events,
+                );
+            }
             if let Some(event) = lifecycle_event_transition(
                 &visibility_suspended,
                 hidden,
@@ -5958,6 +6136,103 @@ mod proxy_selection_tests {
 }
 
 #[cfg(test)]
+mod web_ime_projection_tests {
+    use super::{composition_from_attached_selection, composition_from_dom_selection};
+    use crate::ime_binding::{SelectionDirection, TextSelection};
+
+    #[test]
+    fn collapsed_dom_selection_becomes_preedit_cursor() {
+        let composition =
+            composition_from_dom_selection("ni", "ni", 2, 2, SelectionDirection::None);
+        assert_eq!(composition.text(), "ni");
+        assert_eq!(composition.selection(), None);
+        assert_eq!(composition.cursor(), Some(2));
+    }
+
+    #[test]
+    fn full_value_cjk_selection_is_rebased_into_preedit() {
+        let value = "前缀你好后缀";
+        let composition =
+            composition_from_dom_selection("你好", value, 3, 3, SelectionDirection::None);
+        assert_eq!(composition.text(), "你好");
+        assert_eq!(composition.selection(), None);
+        assert_eq!(composition.cursor(), Some(3));
+    }
+
+    #[test]
+    fn surrogate_pair_selection_uses_utf8_preedit_offsets() {
+        let composition =
+            composition_from_dom_selection("😀", "a😀b", 1, 3, SelectionDirection::Forward);
+        assert_eq!(composition.text(), "😀");
+        assert_eq!(composition.selection(), Some((0, 4)));
+        assert_eq!(composition.cursor(), Some(4));
+    }
+
+    #[test]
+    fn backward_dom_selection_preserves_active_cursor() {
+        let composition = composition_from_dom_selection(
+            "你好",
+            "前缀你好后缀",
+            2,
+            4,
+            SelectionDirection::Backward,
+        );
+        assert_eq!(composition.selection(), Some((0, 6)));
+        assert_eq!(composition.cursor(), Some(0));
+    }
+
+    #[test]
+    fn repeated_preedit_text_uses_selection_to_disambiguate() {
+        let composition =
+            composition_from_dom_selection("ni", "nini", 3, 3, SelectionDirection::None);
+        assert_eq!(composition.text(), "ni");
+        assert_eq!(composition.selection(), None);
+        assert_eq!(composition.cursor(), Some(1));
+    }
+
+    #[test]
+    fn ambiguous_boundary_selection_keeps_text_without_metadata() {
+        let composition =
+            composition_from_dom_selection("ni", "nini", 2, 2, SelectionDirection::None);
+        assert_eq!(composition.text(), "ni");
+        assert_eq!(composition.selection(), None);
+        assert_eq!(composition.cursor(), None);
+    }
+
+    #[test]
+    fn invalid_surrogate_or_external_selection_does_not_invent_metadata() {
+        let invalid = composition_from_dom_selection("😀", "a😀b", 2, 2, SelectionDirection::None);
+        assert_eq!(invalid.text(), "😀");
+        assert_eq!(invalid.selection(), None);
+        assert_eq!(invalid.cursor(), None);
+
+        let external = composition_from_dom_selection("ni", "abni", 1, 1, SelectionDirection::None);
+        assert_eq!(external.text(), "ni");
+        assert_eq!(external.selection(), None);
+        assert_eq!(external.cursor(), None);
+    }
+
+    #[test]
+    fn mirror_byte_selection_rebases_into_preedit() {
+        let selection = TextSelection::new(2 + 6, 2 + 3);
+        let composition = composition_from_attached_selection("你好", "ab你好cd", Some(selection));
+        assert_eq!(composition.text(), "你好");
+        assert_eq!(composition.selection(), Some((3, 6)));
+        assert_eq!(composition.cursor(), Some(3));
+    }
+
+    #[test]
+    fn empty_composition_clears_preedit_and_metadata() {
+        let composition =
+            composition_from_attached_selection("", "ab你好cd", Some(TextSelection::new(4, 5)));
+        assert!(!composition.is_active());
+        assert_eq!(composition.text(), "");
+        assert_eq!(composition.selection(), None);
+        assert_eq!(composition.cursor(), None);
+    }
+}
+
+#[cfg(test)]
 mod tab_queue_tests {
     use super::remove_pending_tab_keydowns;
     use std::collections::VecDeque;
@@ -6750,6 +7025,75 @@ mod system_theme_tests {
                 Theme::DARK
             ),
             Some(Theme::HIGH_CONTRAST)
+        );
+    }
+}
+
+#[cfg(all(test, feature = "webgl"))]
+mod webgl_resource_lifecycle_tests {
+    #[test]
+    fn gpu_scene_is_owned_by_wasm_state_not_the_webgl_renderer() {
+        let lib = include_str!("lib.rs");
+        let state_start = lib
+            .find("pub struct WasmState {")
+            .expect("WasmState 结构存在");
+        let state_end = lib[state_start..]
+            .find("\n}")
+            .map(|offset| state_start + offset)
+            .expect("WasmState 结构边界");
+        assert!(
+            lib[state_start..state_end].contains("pub gpu: Option<y901_render::GpuScene>,"),
+            "持久 GpuScene（实例与图片 CPU 阴影）必须归 WasmState 所有"
+        );
+
+        let webgl = include_str!("webgl.rs");
+        let renderer_start = webgl
+            .find("pub struct WebGlRenderer {")
+            .expect("WebGlRenderer 结构存在");
+        let renderer_end = webgl[renderer_start..]
+            .find("\n}")
+            .map(|offset| renderer_start + offset)
+            .expect("WebGlRenderer 结构边界");
+        assert!(
+            !webgl[renderer_start..renderer_end].contains("GpuScene"),
+            "WebGL 渲染器只能拥有易失 GL 资源，不能拥有持久 GpuScene"
+        );
+    }
+
+    #[test]
+    fn render_consumes_both_reupload_signals_before_recording_a_frame() {
+        let src = include_str!("lib.rs");
+        let start = src
+            .find("fn render(&mut self, tree: &mut UiTree)")
+            .expect("WasmWindow::render 存在");
+        let end = src[start..]
+            .find("\n    fn set_theme")
+            .map(|offset| start + offset)
+            .expect("WasmWindow::render 方法体结束");
+        let render = &src[start..end];
+        let full_upload = render
+            .find("let full_upload = self.present.webgl_needs_full_upload();")
+            .expect("必须先检查上下文是否要求整帧重建");
+        let consume_pending = render
+            .find("let generation_changed = self.present.take_gpu_scene_reupload_request();")
+            .expect("必须无条件消费一次性重传请求，避免短路导致标志残留");
+        let request = render
+            .find("gpu.request_image_reupload_all();")
+            .expect("重建后必须请求 GpuScene 重传全部图片纹理");
+        let finish = render
+            .find("let meta = gpu.finish(")
+            .expect("必须在本帧 finish 前发出重传请求");
+        assert!(
+            full_upload < consume_pending && consume_pending < request && request < finish,
+            "两个重传信号都必须在录制/提交帧前检查，并在 finish 前触发图片重传"
+        );
+        assert!(
+            render.contains("if full_upload || generation_changed {"),
+            "完整重建与资源代次变化应共用同一个 GpuScene 重传入口"
+        );
+        assert!(
+            !render.contains("self.gpu = None"),
+            "场景提交失败只能回退本帧 CPU 路径，不得清空持久 GpuScene"
         );
     }
 }

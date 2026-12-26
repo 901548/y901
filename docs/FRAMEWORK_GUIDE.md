@@ -28,7 +28,7 @@ y901 = { version = "0.15.0", features = ["shaping", "a11y"] }
 ## 2. 声明式应用层（v1）
 
 `y901::app` 是实验性的声明式入口。它用 `App + Msg + Element` 描述应用，
-内部仍构建 retained-mode 的 `Widget` / `UiTree`。`0.15.0` 候选版本首次包含该层，
+内部仍构建 retained-mode 的 `Widget` / `UiTree`。`0.15.0` 首次提供该层，
 但在 1.0 前不承诺完整 API 稳定性；完整行为、状态迁移规则和限制见
 [APP_LAYER.md](APP_LAYER.md) 与 [API_STABILITY.md](API_STABILITY.md)。
 
@@ -208,7 +208,7 @@ impl Widget for StatusText {
 | Focus | `focusable()` 表示可接收焦点，不等于当前持有；通过 `UiEvent::Focus(bool)` 更新视觉；焦点环区分来源（`:focus-visible`） | Tab 遍历、焦点作用域、模态约束、关闭浮层后焦点归还 |
 | Accessibility | 提供非空可读 label（不要拿内部 id 顶替）；同步 `disabled` / `selected` / `checked` / `expanded` / `value`；虚拟行通过 `a11y_virtual_*` 映射回真实控件 | 把语义合成到平台桥；虚拟子节点纳入无障碍树但不污染 RPC 树 |
 | Disabled | 控件自身在 `event` 中检查 disabled 并保持状态不变；`is_disabled()` 与 `semantics().disabled` 一致 | 禁用节点及整棵子树不进入 Tab/焦点/指针捕获；交互事件在树层被拦截；滚轮可截断到外层已启用祖先 |
-| Visibility | `is_open() == false` 时返回 `Relayout`；关闭节点不绘制、不命中、不进索引 | 重建 paint order 与命中索引 |
+| Visibility | `is_open() == false` 或 `visibility() == Hidden` 时返回 `Relayout`；隐藏节点保留布局占位与挂载状态，但不绘制、不命中、不可聚焦、不接收事件、不参与拖放/捕获/语义/调试查询 | 可见性翻转后重建 paint order 与命中索引，并标脏旧、新矩形；整棵子树随隐藏祖先一起失效 |
 | Lifecycle | `on_mount` 申请资源；`on_unmount` 自底向上释放；纹理用 `release_textures` 申报；容器实现 `children_mut_for_traversal` 让框架遍历隐藏子节点 | 卸载、替换根、弹层关闭、树析构保证恰好一次卸载与纹理释放 |
 
 ### 5.2 扩展 API 兼容规则

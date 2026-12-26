@@ -5,15 +5,22 @@
 annotated tag、干净工作树和 crates.io 凭据齐备后运行
 `scripts/publish-crates.ps1`。
 
+> 当前仓库有 13 个 workspace crate：`0.15.0` 发布时为 12 个，随后加入实验性
+> `y901-backend-wayland`。当前工作树是 `0.16.0` 发布候选；下面未标记
+> “0.15 历史签核”的门禁均按当前 13-crate 范围执行。
+
 ## 1. 版本与范围
 
-- [ ] Workspace 版本、12 个 crate 版本、内部 path 依赖约束、根
+- [ ] Workspace 版本、全部 13 个 workspace crate 版本、内部 path 依赖约束、根
       `Cargo.lock` 与 `templates/y901-app/Cargo.lock` 一致。
 - [ ] `templates/y901-app/Cargo.toml` 的 `y901` 依赖版本与 workspace 一致。
 - [ ] [CHANGELOG.md](../CHANGELOG.md)、
-      [RELEASE_NOTES_v0.15.0.md](RELEASE_NOTES_v0.15.0.md) 与
-      [MIGRATION_0.15.md](MIGRATION_0.15.md) 已更新并标明 candidate/已发布状态。
-- [ ] [STATUS.md](STATUS.md) 明确 0.15.0 是候选、0.14.0 是最新已发布版本。
+      当前目标版本的 `docs/RELEASE_NOTES_vX.Y.Z.md` 与
+      `docs/MIGRATION_X.Y.md` 已更新并标明 candidate/已发布状态
+      （`0.16.0` 候选文件为 [RELEASE_NOTES_v0.16.0.md](RELEASE_NOTES_v0.16.0.md)
+      与 [MIGRATION_0.16.md](MIGRATION_0.16.md)）。
+- [ ] [STATUS.md](STATUS.md) 区分最新已发布版本（当前历史基线仍为 `0.15.0`）
+      与工作树中的未发布候选；不要把候选能力记成已发布。
 - [ ] 没有临时 spike、target、日志、截图、个人环境文件或生成物进入提交范围。
 - [ ] 仓库收敛 policy 与 [ARCHITECTURE_BLOCKS.md](ARCHITECTURE_BLOCKS.md) 一致；
       历史 Demo/探针证据明确归档在 `v0.14.0`，没有声称仍在当前树。
@@ -22,14 +29,23 @@ annotated tag、干净工作树和 crates.io 凭据齐备后运行
 
 - [ ] 公共 API 分级与 [API_STABILITY.md](API_STABILITY.md) 一致；实验性
       `y901::app`、Web editable mirror 等没有写成稳定承诺。
-- [ ] 破坏性或需要迁移的变更在 [MIGRATION_0.15.md](MIGRATION_0.15.md) 中有
-      明确条目（返回类型变化、`UiEvent` 新变体、公开字段/主题类型等）。
+- [ ] 破坏性或需要迁移的变更在当前目标版本的
+      `docs/MIGRATION_X.Y.md` 中有明确条目。当前未发布候选见
+      [MIGRATION_0.16.md](MIGRATION_0.16.md)（新增枚举变体、`FlexItem` 字段等）。
 - [ ] Workspace MSRV 仍为 Rust `1.92`；`rust-toolchain.toml` 与 manifest
       `rust-version` 一致。
-- [ ] 若本机安装 `cargo-semver-checks`，对上一已发布 tag 运行并保存输出；
-      未运行时记录 **NOT VERIFIED**，不能用“看起来是增量”替代 API 审计。
+- [ ] 真实公共 API diff：`scripts/check-semver-bump.ps1` 在 `cargo-semver-checks`
+      可用时逐 crate 运行 `--all-features --release-type patch`，避免 0.x minor
+      升级被工具按 major change 跳过全部 lints，并同时识别 subject `!` 与
+      commit body `BREAKING CHANGE:`。Release Readiness preflight 用
+      `-RequireApiDiff` 强制：缺少工具、工具错误或 API 破坏但版本未升到允许破坏的
+      级别都会失败；本地缺工具时仅打印 **NOT VERIFIED** 警告，不能当作通过。
+- [ ] 当前 `0.16.0` 候选相对 `v0.15.0` 的破坏性 API diff 精确覆盖迁移说明：
+      `y901-ui`、`y901-runtime`、`y901-backend-web`、`y901-widgets` 四项已分别
+      记录于 [MIGRATION_0.16.md](MIGRATION_0.16.md) §3.5；新增
+      `y901-backend-wayland` crate 无基线并单独记录，不得误报为已比较。
 - [ ] `scripts/check-version-consistency.ps1` 与
-      `scripts/check-semver-bump.ps1` 通过。
+      `scripts/check-semver-bump.ps1 -RequireApiDiff` 通过。
 
 ## 3. 构建、测试与静态检查
 
@@ -72,8 +88,8 @@ cargo doc --locked --workspace --no-deps
 - [ ] Linux/X11：check/clippy/单测/shaping/a11y 与 X11 编译通过。
 - [ ] WASM：`cargo check --workspace --all-targets --target wasm32-unknown-unknown`
       与 feature 矩阵通过。
-- [ ] `scripts/check-feature-graph.ps1` 通过（无 feature cycle、默认依赖隔离、
-      WASM 不拉原生后端）。
+- [ ] `scripts/check-feature-graph.ps1 -RequireWasm` 通过（无 feature cycle、
+      默认依赖隔离、WASM 不拉原生后端；CI/Release 缺 wasm target 直接失败）。
 - [ ] 平台状态与 [PLATFORMS.md](PLATFORMS.md) 一致：Windows T1、Linux/X11 T2、
       Linux 原生 Wayland（Experimental，opt-in）、Web T3；macOS 明确不支持。
 - [ ] 以下项目若本轮未重跑，明确记录 **NOT VERIFIED**：真实 GPU/D3D11/EGL/
@@ -91,7 +107,7 @@ cargo doc --locked --workspace --no-deps
 
 ## 6. 字体 fixture、许可证与哈希
 
-- [ ] `crates/y901-render/testdata/fonts/SHA256SUMS` 覆盖全部 14 个字体
+- [ ] `crates/y901-render/testdata/fonts/SHA256SUMS` 覆盖全部 17 个字体
       payload，且 `test_fonts` fixture 测试校验通过。
 - [ ] `LICENSE-DejaVu.txt`、`LICENSE-OFL-1.1.txt` 与
       `testdata/fonts/README.md` 记录来源、生成方式、版权和用途。
@@ -124,21 +140,23 @@ cargo doc --locked --workspace --no-deps
       `docs/CROSS_PLATFORM_PLAN.md` 已从当前仓库移除，相关说明应指向
       `v0.14.0` 归档而不是保留死链接。
 - [ ] `cargo doc --locked --workspace --no-deps` 在 `RUSTDOCFLAGS=-D warnings`
-      下通过；12 个 crate 均有合理的 `[package.metadata.docs.rs]`。
+      下通过；13 个 crate 均有合理的 `[package.metadata.docs.rs]`。
 
 ## 9. Web 构建与性能基线
 
 - [ ] 安装匹配版本 `wasm-bindgen-cli`（当前 `0.2.129`）后执行
       `scripts/web-build.ps1 -Profile release -A11y -Shaping -WebGl`。
-- [ ] 4 个发布 bundle 均通过硬预算（1.5 / 1.75 / 2.25 / 1.5 MiB），
-      `www/pkg-a11y-editable` 明确标为实验性、不入发布预算矩阵。
+- [ ] 4 个发布 bundle 均通过硬预算（1.75 / 2.1 / 2.5 / 1.9 MiB），release
+      构建默认启用 `LTO=fat` 与 `codegen-units=1`；预算按 2026-12-26 的
+      0.16 实测基线重设，不沿用 0.15 的旧预算数字。
+- [ ] `www/pkg-a11y-editable` 明确标为实验性、不入发布预算矩阵。
 - [ ] `-Profile release -DevTools` 被拒绝，调试导出不会进入发布产物。
 - [ ] 性能基线记录环境、命令、迭代数；本轮未测真实 GPU/浏览器帧时间时明确
       标记 **NOT VERIFIED**。
 
 ## 10. 打包与发布就绪
 
-- [ ] `scripts/check-packaging.ps1 -Online` 对 12 个 crate 全部通过，
+- [ ] `scripts/check-packaging.ps1 -Online` 对 13 个 crate 全部通过，
       且打包产物不包含测试 target、日志或本机路径。
 - [ ] `.github/workflows/release.yml` 可手动或 tag 触发，校验干净树、版本、
       annotated tag、测试、clippy、rustdoc、feature、deny、打包与 Web 预算；
@@ -146,16 +164,18 @@ cargo doc --locked --workspace --no-deps
 - [ ] 实际发布顺序与 [CRATES_IO.md](CRATES_IO.md) 一致：
       `y901-core → y901-ui → y901-render → y901-a11y → y901-widgets →
       y901-runtime → y901-extras → y901-backend-win32 → y901-backend-x11 →
-      y901-backend-web → y901-shell → y901`。
+      y901-backend-wayland → y901-backend-web → y901-shell → y901`。
 - [ ] 创建 annotated tag `vX.Y.Z` 且 tag 指向候选提交；真发布前工作树干净。
-- [x] 发布后核对 crates.io 未被 yank、docs.rs 构建、独立消费者编译与 GitHub
-      Release 记录：12/12 crate 未被 yank，12/12 docs.rs 构建成功，registry
-      消费者 4/4 通过，GitHub Release `v0.15.0` 已创建。
+- [ ] 发布后核对 crates.io 未被 yank、docs.rs 构建、独立消费者编译与 GitHub
+      Release 记录：下一次发布需确认 13/13 crate；`0.15.0` 的历史结果是当时
+      12/12 未被 yank、12/12 docs.rs 构建成功、registry 消费者 4/4 通过，
+      GitHub Release `v0.15.0` 已创建。
 
 ## 11. 签核记录
 
-本轮发布签核日期：2026-12-20（Windows 11 x86_64，Rust `1.92.0`，独立
-外部 target 目录；已创建 annotated tag `v0.15.0` 并发布 12/12 crate）。
+以下签核表是 **0.15.0 历史记录**（12-crate 工作区），不是当前 13-crate
+未发布候选的验证结果：签核日期 2026-12-20（Windows 11 x86_64，Rust `1.92.0`，
+独立外部 target 目录；已创建 annotated tag `v0.15.0` 并发布 12/12 crate）。
 
 | 项目 | 结果 | 证据/命令 | 备注 |
 |---|---|---|---|
@@ -167,3 +187,21 @@ cargo doc --locked --workspace --no-deps
 | 打包与发布产物 | PASS | `check-packaging.ps1` 12/12 crate 可打包；`publish-crates.ps1` 按依赖序上传 12/12；crates.io API 复核 12/12 为 `0.15.0` 且未 yank；registry 消费者 4/4 检查通过 | annotated tag `v0.15.0` 已创建并推送；docs.rs 构建成功 |
 | Web 预算 | PASS | `web-build.ps1 -Profile release -A11y -Shaping -WebGl` exit 0；4 个 bundle 为 1,325,110 / 1,619,034 / 2,005,987 / 1,391,921 B，均低于预算 | 基线记录见 `PERFORMANCE.md` |
 | 真实平台/读屏器验收 | NOT VERIFIED | 未运行真实 GPU/D3D11/EGL/WebGL2、X11、浏览器/IME、Windows Narrator/UIA、Linux Orca/AT-SPI 手工测试 | 编译与单测结果不能替代真实平台验收 |
+
+## 12. 0.16.0 候选验证快照（2026-12-26）
+
+以下记录是**未发布候选**的当前源码直接验证快照，不构成发布签核；§1–§10 中的
+复选框仍需在干净提交、annotated tag 与托管 CI 环境上最终确认。
+
+| 项目 | 结果 | 当前工作树证据 | 备注 |
+|---|---|---|---|
+| 版本与范围 | PASS | `check-version-consistency.ps1` exit 0；13 个 workspace crate、冻结 lock 与模板一致 | 无 staged/commit；`0.16.0` 仍未发布 |
+| API/SemVer/MSRV | PASS WITH CAVEATS | `check-semver-bump.ps1 -RequireApiDiff` exit 0；12 个既有 crate × 223 checks；MSRV 1.92 一致 | 4 个 crate 的破坏项已入 `MIGRATION_0.16.md`；新 Wayland crate 无基线 |
+| 单元/集成/golden/鲁棒性 | PASS | workspace lib `3159 passed / 0 failed / 4 ignored`；integration 8、golden 10、font robustness 4、UI robustness 2、zero-C 1；shaping/a11y 特征测试全部通过 | 真实设备/平台手工验收未执行 |
+| 静态检查与编译矩阵 | PASS | fmt、check、clippy `-D warnings`、17 doctests、rustdoc `-D warnings` exit 0；WASM 全目标与 feature 矩阵、Linux/X11 cross-check、Wayland compile-only、模板 native/wasm 检查通过 | Linux/Wayland/WASM 为编译检查，非运行时验收 |
+| Fuzz 与鲁棒性 | PASS WITH CAVEATS | `scripts/fuzz-smoke.ps1` 3 passed；fuzz target clippy exit 0；`check-feature-graph.ps1` 125 checks / 13 crates | 真实 libFuzzer campaign 未运行（**NOT VERIFIED**） |
+| 依赖/许可证/安全 | PASS WITH CAVEATS | 离线 `cargo deny --locked --all-features check` exit 0；`cargo audit` 1662 advisories / 203 deps / 0 vulnerabilities；secret 与绝对路径扫描通过 | 在线 RustSec 刷新因 `Connection was reset` 失败；4 处预期测试常量命中位于 smoke 测试/页面 |
+| 打包与发布顺序 | PASS | `check-packaging.ps1` 13/13 crate 通过；4.05 MiB 归档内容审计通过；发布顺序与 `publish-crates.ps1`/`CRATES_IO.md` 一致 | `release.yml` 已只读审计，托管 runner 尚未执行 |
+| Web release 预算 | PASS | `web-build.ps1 -Profile release -A11y -Shaping -WebGl` exit 0；1,582,476 / 1,919,322 / 2,208,175 / 1,678,258 B | 构建默认 `LTO=fat` + `codegen-units=1`；预算 1.75 / 2.1 / 2.5 / 1.9 MiB |
+| 文档/性能 | PASS | 文档链接 111 files / 629 links（542 local / 87 external）；文档一致性、15 项 benchmark smoke 与 fixture 17 payload 校验通过 | 真实浏览器/GPU/性能验收仍 **NOT VERIFIED** |
+| 托管 CI/真实平台 | NOT VERIFIED | 未触发 GitHub Actions；未执行真实 GPU、X11/Wayland 桌面、系统 IME、Narrator/Orca/浏览器读屏器与 Chrome e2e | 不得用编译或本机单测替代 |

@@ -182,6 +182,12 @@ pub fn dispatch_action_request(
     // 虚拟节点（表格行/菜单项/下拉选项…）必须保留 `click`：它们的父容器
     // 会把 click 翻译成带 index 的 `select` / `select_row` / `open`。只有
     // 真实控件才用本帧记录的默认激活动作替代 AccessKit 的泛化 Click。
+    if tree
+        .node_semantics(&focus_target)
+        .is_some_and(|semantics| semantics.disabled)
+    {
+        return A11yActionOutcome::Ignored;
+    }
     let dispatch =
         if request.action == Action::Click && focus_target == y901_id && !target_is_text_run {
             map.primary_action_of(y901_id)
@@ -204,9 +210,14 @@ pub fn dispatch_action_request(
         },
         Some(A11yDispatch::Blur) => {
             if tree.focus() == Some(focus_target.as_str()) {
-                let _ = tree.set_focus(None);
+                match tree.set_focus(None) {
+                    Ok(()) => A11yActionOutcome::Applied,
+                    Err(y901_ui::FocusError::NotFound) => A11yActionOutcome::NodeGone,
+                    Err(_) => A11yActionOutcome::Ignored,
+                }
+            } else {
+                A11yActionOutcome::Applied
             }
-            A11yActionOutcome::Applied
         }
         Some(A11yDispatch::Event(event)) => {
             if tree.dispatch_to(y901_id, &event).is_handled() {
@@ -336,6 +347,7 @@ pub fn map_role(role: y901_ui::Role) -> Role {
         "text" => Role::Label,
         "button" => Role::Button,
         "text_input" => Role::TextInput,
+        "search_input" => Role::SearchInput,
         "number_input" => Role::SpinButton,
         "list" => Role::List,
         "list_item" => Role::ListItem,
@@ -378,19 +390,20 @@ pub fn map_role(role: y901_ui::Role) -> Role {
 /// 结合语义细化 AccessKit 角色。
 ///
 /// 公开的 [`y901_ui::Role`] 保持稳定（主题、查询、三端按键闸门都依赖它），
-/// 但同一个 `text_input` 在 AccessKit 里应区分三种语义：
+/// 但文本编辑角色在 AccessKit 里还要按语义细分：
 /// - 普通单行 → [`Role::TextInput`]；
+/// - 搜索框 → [`Role::SearchInput`]；
 /// - 多行（`TextArea`）→ [`Role::MultilineTextInput`]；
 /// - 敏感内容（密码框）→ [`Role::PasswordInput`]。
 ///
 /// 敏感优先：密码多行框首先必须让读屏器/自动化知道"这是受保护字段"，
 /// 不能为了多行提示而退化成普通多行文本框。
 fn accesskit_role(role: y901_ui::Role, sem: &Semantics) -> Role {
-    if role == y901_ui::Role::TEXT_INPUT {
+    if role == y901_ui::Role::TEXT_INPUT || role == y901_ui::Role::SEARCH_INPUT {
         if sem.sensitive {
             return Role::PasswordInput;
         }
-        if aria::semantics_multiline(sem) {
+        if role == y901_ui::Role::TEXT_INPUT && aria::semantics_multiline(sem) {
             return Role::MultilineTextInput;
         }
     }
@@ -399,20 +412,28 @@ fn accesskit_role(role: y901_ui::Role, sem: &Semantics) -> Role {
 
 /// 把 [`Semantics`] 里的动作名翻译成 AccessKit 动作。
 ///
-/// 只映射**有明确对应**的那几个：`click` / `toggle` / `set` / `select*` /
-/// `scroll*` / `dismiss` / `expand` / `collapse`。其余（业务自定义动作）不映射，
-/// 但保留在 `props["actions"]` 里，平台层可以据此扩展。
+/// 只映射**有明确对应**的那几个：无参 `click` / `toggle` / `select*` / `dismiss` /
+/// `expand` / `collapse`，`set_text` / `set_value`，以及 `scroll*` / `step` /
+/// `focus`。AccessKit 的 `Click` 不携带参数，因此带参数的 `select(index)` /
+/// `toggle(index)` 不导出 Click（回派只能得到一个必然被忽略的空参动作）。
+/// 其余（业务自定义动作）不映射，但保留在 `props["actions"]` 里，平台层可以
+/// 据此扩展。
 fn map_actions(sem: &Semantics, node: &mut Node) {
+    if sem.disabled {
+        return;
+    }
     for spec in &sem.actions {
         let action = match spec.name.as_str() {
-            "click" => Some(Action::Click),
-            "toggle" => Some(Action::Click),
-            "focus" => Some(Action::Focus),
-            "dismiss" | "close" => Some(Action::Click),
-            "set_text" | "set_value" | "set" => Some(Action::SetValue),
-            "select" | "select_row" | "select_item" | "select_cell" | "sort_column" | "open" => {
+            "click" | "toggle" | "dismiss" | "close" | "select" | "select_row" | "select_item"
+            | "select_cell" | "sort_column" | "open"
+                if spec.input == y901_ui::InputKind::None =>
+            {
                 Some(Action::Click)
             }
+            "focus" => Some(Action::Focus),
+            // `route_action` 只会发出 `set_text` / `set_value`；旧映射里的 `"set"`
+            // 从未能被回派，不应向读屏器宣称。
+            "set_text" | "set_value" => Some(Action::SetValue),
             "scroll_up" | "scroll_up_by_page" => Some(Action::ScrollUp),
             "scroll_down" | "scroll_down_by_page" => Some(Action::ScrollDown),
             // 数值控件的 `step(delta)` 同时对应 UIA/AT-SPI 的一步增减。
@@ -435,6 +456,9 @@ fn map_actions(sem: &Semantics, node: &mut Node) {
 
 /// 把语义状态写进 AccessKit 节点。
 fn apply_state(sem: &Semantics, node: &mut Node) {
+    if sem.disabled {
+        node.set_disabled();
+    }
     if let Some(checked) = sem.checked {
         node.set_toggled(Toggled::from(checked));
     }
@@ -453,7 +477,9 @@ fn apply_state(sem: &Semantics, node: &mut Node) {
     if let Some(selected) = sem.selected {
         node.set_selected(selected);
     }
-    if let Some(level) = sem.level {
+    // `Semantics::level` 约定 1 为第一级（与 ARIA `aria-level` 一致），
+    // 而 AccessKit 的 `level` 是 0-based，因此这里必须减一后再写入。
+    if let Some(level) = sem.level.and_then(|level| level.checked_sub(1)) {
         node.set_level(level as usize);
     }
     if let Some((min, max)) = sem.value_range {
@@ -501,6 +527,7 @@ fn apply_state(sem: &Semantics, node: &mut Node) {
     let text_value_role = matches!(
         node.role(),
         Role::TextInput
+            | Role::SearchInput
             | Role::MultilineTextInput
             | Role::PasswordInput
             | Role::SpinButton
@@ -691,6 +718,9 @@ fn collect_ids(
 /// 只选**无参数**动作：AccessKit 的 Click 不携带数据，带 index 的
 /// `select` / `select_row` 必须留给虚拟子节点由父容器翻译。
 fn primary_action_for(sem: &Semantics) -> Option<&'static str> {
+    if sem.disabled {
+        return None;
+    }
     const CANDIDATES: &[&str] = &[
         "click", "toggle", "dismiss", "close", "open", "action", "retry", "select",
     ];
@@ -982,6 +1012,7 @@ mod tests {
     fn known_roles_map_to_accesskit_roles() {
         assert_eq!(map_role(UiRole("button")), Role::Button);
         assert_eq!(map_role(UiRole("text_input")), Role::TextInput);
+        assert_eq!(map_role(UiRole::SEARCH_INPUT), Role::SearchInput);
         assert_eq!(map_role(UiRole::NUMBER_INPUT), Role::SpinButton);
         assert_eq!(map_role(UiRole("list")), Role::List);
         assert_eq!(map_role(UiRole("dialog")), Role::Dialog);
@@ -1419,6 +1450,24 @@ mod tests {
     }
 
     #[test]
+    fn search_input_maps_to_accesskit_search_input_and_keeps_empty_value_pattern() {
+        let mut root = node("root", "window");
+        let mut search = node("search", "search_input");
+        search.semantics = search.semantics.label("search").value("");
+        root.children.push(search);
+
+        let update = to_tree_update(root);
+        let search = update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("search"))
+            .map(|(_, node)| node)
+            .expect("search input");
+        assert_eq!(search.role(), Role::SearchInput);
+        assert_eq!(search.value(), Some(""), "空搜索框也必须保留 ValuePattern");
+    }
+
+    #[test]
     fn live_region_is_exported() {
         let mut root = node("root", "window");
         let mut alert = node("a", "alert");
@@ -1433,6 +1482,90 @@ mod tests {
             .map(|(_, n)| n)
             .expect("alert 节点");
         assert_eq!(n.live(), Some(accesskit::Live::Assertive));
+    }
+
+    fn find_aria<'a>(node: &'a aria::AriaNode, id: &str) -> Option<&'a aria::AriaNode> {
+        if node.id == id {
+            return Some(node);
+        }
+        node.children.iter().find_map(|child| find_aria(child, id))
+    }
+
+    /// `UiTree::announce` 的公告必须一路走到两条无障碍出口：
+    /// AccessKit（Windows UIA / Linux AT-SPI 的共同底座）与 ARIA（Web 镜像）。
+    ///
+    /// 断言的是**最终导出结果**而不是 `announce` 自己的返回值，避免“队列里
+    /// 有记录但读屏器拿不到”这种假通过。
+    #[test]
+    fn announced_live_regions_export_roles_live_and_labels() {
+        use y901_ui::{AnnouncementPriority, ANNOUNCEMENT_ASSERTIVE_ID, ANNOUNCEMENT_POLITE_ID};
+
+        let clicks = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut tree = UiTree::new(Box::new(ClickWidget {
+            rect: Rect::ZERO,
+            clicks: std::rc::Rc::clone(&clicks),
+            disabled: false,
+        }));
+
+        let before = to_tree_update(tree.snapshot());
+        assert!(
+            before.nodes.iter().all(|(_, node)| node.live().is_none()),
+            "没有公告时不应凭空出现 live 节点"
+        );
+
+        assert_eq!(tree.announce("Saved", AnnouncementPriority::Polite), 1);
+        assert_eq!(
+            tree.announce("Disk full", AnnouncementPriority::Assertive),
+            2
+        );
+
+        let snapshot = tree.snapshot();
+        let (update, map) = to_tree_update_with_map(snapshot.clone());
+
+        let polite_id = map
+            .accesskit_of(ANNOUNCEMENT_POLITE_ID)
+            .expect("polite 公告必须进 AccessKit 映射表");
+        let polite = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == polite_id)
+            .map(|(_, node)| node)
+            .expect("polite live 节点");
+        assert_eq!(polite.role(), Role::Status);
+        assert_eq!(polite.live(), Some(accesskit::Live::Polite));
+        assert_eq!(polite.label(), Some("Saved"));
+
+        let assertive_id = map
+            .accesskit_of(ANNOUNCEMENT_ASSERTIVE_ID)
+            .expect("assertive 公告必须进 AccessKit 映射表");
+        let assertive = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == assertive_id)
+            .map(|(_, node)| node)
+            .expect("assertive live 节点");
+        assert_eq!(assertive.role(), Role::Alert);
+        assert_eq!(assertive.live(), Some(accesskit::Live::Assertive));
+        assert_eq!(assertive.label(), Some("Disk full"));
+
+        let aria = aria::to_aria_tree(&snapshot).expect("aria tree");
+        let aria_polite = find_aria(&aria, ANNOUNCEMENT_POLITE_ID).expect("aria polite 公告");
+        assert_eq!(aria_polite.role, "status");
+        assert_eq!(aria_polite.attr("aria-live"), Some("polite"));
+        assert_eq!(aria_polite.attr("aria-atomic"), Some("true"));
+        assert_eq!(
+            aria_polite.attr("aria-label"),
+            None,
+            "公告文本必须走 live region 文本内容，而不是重复的 aria-label"
+        );
+        assert_eq!(aria_polite.text, "Saved");
+        let aria_assertive =
+            find_aria(&aria, ANNOUNCEMENT_ASSERTIVE_ID).expect("aria assertive 公告");
+        assert_eq!(aria_assertive.role, "alert");
+        assert_eq!(aria_assertive.attr("aria-live"), Some("assertive"));
+        assert_eq!(aria_assertive.attr("aria-atomic"), Some("true"));
+        assert_eq!(aria_assertive.attr("aria-label"), None);
+        assert_eq!(aria_assertive.text, "Disk full");
     }
 
     #[test]
@@ -1459,6 +1592,114 @@ mod tests {
             !n.supports_action(Action::Focus) && !n.supports_action(Action::Expand),
             "未映射的业务动作不应凭空变成 Focus/Expand"
         );
+    }
+
+    #[test]
+    fn parameterized_actions_do_not_export_click() {
+        let mut root = node("root", "window");
+        let mut option = node("option", "option");
+        option.semantics = option.semantics.exposed(true).action_spec_named(
+            "select",
+            y901_ui::InputKind::Number,
+            "index",
+        );
+        let mut toggle = node("toggle", "button");
+        toggle.semantics = toggle.semantics.exposed(true).action_spec_named(
+            "toggle",
+            y901_ui::InputKind::Bool,
+            "flag",
+        );
+        let mut plain = node("plain", "button");
+        plain.semantics = plain.semantics.exposed(true).action("select");
+        root.children.extend([option, toggle, plain]);
+
+        let (update, map) = to_tree_update_with_map(root);
+        let exported = |id: &str| {
+            let accesskit_id = map.accesskit_of(id).expect("accesskit id");
+            update
+                .nodes
+                .iter()
+                .find(|(node_id, _)| *node_id == accesskit_id)
+                .map(|(_, node)| node)
+                .expect("exported node")
+        };
+        assert!(
+            !exported("option").supports_action(Action::Click),
+            "select(index) 需要参数，不能宣称无参 Click"
+        );
+        assert!(
+            !exported("toggle").supports_action(Action::Click),
+            "toggle(flag) 需要参数，不能宣称无参 Click"
+        );
+        assert!(
+            exported("plain").supports_action(Action::Click),
+            "无参 select 仍应导出 Click"
+        );
+    }
+
+    #[test]
+    fn raw_set_action_is_not_exported_as_set_value() {
+        let mut root = node("root", "window");
+        let mut legacy = node("legacy", "button");
+        legacy.semantics = legacy.semantics.exposed(true).action("set");
+        let mut text = node("text", "text_input");
+        text.semantics = text.semantics.exposed(true).action("set_text");
+        let mut value = node("value", "spin_button");
+        value.semantics = value
+            .semantics
+            .exposed(true)
+            .action_spec("set_value", y901_ui::InputKind::Number);
+        root.children.extend([legacy, text, value]);
+
+        let (update, map) = to_tree_update_with_map(root);
+        let exported = |id: &str| {
+            let accesskit_id = map.accesskit_of(id).expect("accesskit id");
+            update
+                .nodes
+                .iter()
+                .find(|(node_id, _)| *node_id == accesskit_id)
+                .map(|(_, node)| node)
+                .expect("exported node")
+        };
+        assert!(
+            !exported("legacy").supports_action(Action::SetValue),
+            "未接回派路径的 set 不应向读屏器宣称 SetValue"
+        );
+        assert!(exported("text").supports_action(Action::SetValue));
+        assert!(exported("value").supports_action(Action::SetValue));
+    }
+
+    #[test]
+    fn disabled_nodes_are_disabled_and_export_no_accesskit_actions() {
+        let mut root = node("root", "window");
+        let mut button = node("disabled-btn", "button");
+        button.semantics = button
+            .semantics
+            .exposed(true)
+            .disabled(true)
+            .action("click")
+            .action("toggle")
+            .action_spec("set_value", y901_ui::InputKind::Number)
+            .action_spec_named("step", y901_ui::InputKind::Number, "delta");
+        root.children.push(button);
+
+        let update = to_tree_update(root);
+        let node = update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Button)
+            .map(|(_, node)| node)
+            .expect("button 节点");
+        assert!(node.is_disabled());
+        for action in [
+            Action::Click,
+            Action::Focus,
+            Action::SetValue,
+            Action::Increment,
+            Action::Decrement,
+        ] {
+            assert!(!node.supports_action(action), "禁用控件不得暴露 {action:?}");
+        }
     }
 
     #[test]
@@ -1871,6 +2112,7 @@ mod tests {
     struct ClickWidget {
         rect: Rect,
         clicks: std::rc::Rc<std::cell::Cell<usize>>,
+        disabled: bool,
     }
 
     impl y901_ui::Widget for ClickWidget {
@@ -1911,8 +2153,15 @@ mod tests {
 
         fn render(&mut self, _ctx: &mut dyn y901_ui::RenderCtx) {}
 
+        fn is_disabled(&self) -> bool {
+            self.disabled
+        }
+
         fn semantics(&self) -> Semantics {
-            Semantics::default().exposed(true).action("click")
+            Semantics::default()
+                .exposed(true)
+                .disabled(self.disabled)
+                .action("click")
         }
     }
 
@@ -1968,12 +2217,91 @@ mod tests {
         }
     }
 
+    struct FocusVetoWidget {
+        rect: Rect,
+    }
+
+    impl y901_ui::Widget for FocusVetoWidget {
+        fn id(&self) -> &str {
+            "focus-veto"
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn y901_ui::TextMetrics,
+            constraints: y901_ui::Constraints,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) -> y901_ui::Size {
+            constraints.constrain(y901_ui::Size::new(10.0, 10.0))
+        }
+
+        fn arrange(
+            &mut self,
+            rect: Rect,
+            _metrics: &dyn y901_ui::TextMetrics,
+            _cache: &mut y901_ui::layout::LayoutCache,
+        ) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn focusable(&self) -> bool {
+            true
+        }
+
+        fn event(
+            &mut self,
+            ctx: &mut y901_ui::EventCtx,
+            event: &y901_ui::UiEvent,
+        ) -> y901_ui::EventResult {
+            if matches!(event, y901_ui::UiEvent::Focus(false)) {
+                ctx.veto_focus();
+                y901_ui::EventResult::Handled
+            } else {
+                y901_ui::EventResult::Ignored
+            }
+        }
+
+        fn render(&mut self, _ctx: &mut dyn y901_ui::RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default().exposed(true)
+        }
+    }
+
+    #[test]
+    fn blur_request_reports_ignored_when_widget_vetoes_focus_loss() {
+        let mut tree = UiTree::new(Box::new(FocusVetoWidget { rect: Rect::ZERO }));
+        tree.set_focus(Some("focus-veto".to_string()))
+            .expect("focus must be accepted");
+        let (_, map) = to_tree_update_with_map(tree.snapshot());
+        let request = ActionRequest {
+            action: Action::Blur,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: map.accesskit_of("focus-veto").expect("node id"),
+            data: None,
+        };
+        assert_eq!(
+            dispatch_action_request(&mut tree, &map, &request),
+            A11yActionOutcome::Ignored
+        );
+        assert_eq!(
+            tree.focus(),
+            Some("focus-veto"),
+            "控件否决 Focus(false) 后焦点不得被清除"
+        );
+    }
+
     #[test]
     fn action_request_uses_recent_map_and_drops_deleted_nodes() {
         let clicks = std::rc::Rc::new(std::cell::Cell::new(0));
         let mut tree = UiTree::new(Box::new(ClickWidget {
             rect: Rect::ZERO,
             clicks: std::rc::Rc::clone(&clicks),
+            disabled: false,
         }));
         let (_, map) = to_tree_update_with_map(tree.snapshot());
         let target = map.accesskit_of("click").unwrap();
@@ -2002,6 +2330,43 @@ mod tests {
             A11yActionOutcome::NodeGone
         );
         assert_eq!(clicks.get(), 1, "已删除节点的动作不得落到当前树");
+    }
+
+    #[test]
+    fn disabled_controls_reject_action_requests_and_primary_actions() {
+        let clicks = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut tree = UiTree::new(Box::new(ClickWidget {
+            rect: Rect::ZERO,
+            clicks: std::rc::Rc::clone(&clicks),
+            disabled: true,
+        }));
+        let (update, map) = to_tree_update_with_map(tree.snapshot());
+        let target = map.accesskit_of("click").expect("无障碍节点 id");
+        let node = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == target)
+            .map(|(_, node)| node)
+            .expect("disabled widget node");
+        assert!(node.is_disabled());
+        assert!(!node.supports_action(Action::Click));
+        assert_eq!(
+            map.primary_action_of("click"),
+            None,
+            "禁用控件不得被记录默认激活动作"
+        );
+
+        let request = ActionRequest {
+            action: Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: target,
+            data: None,
+        };
+        assert_eq!(
+            dispatch_action_request(&mut tree, &map, &request),
+            A11yActionOutcome::Ignored
+        );
+        assert_eq!(clicks.get(), 0);
     }
 
     /// 真实控件的 AccessKit `Click` 必须回派成声明的主激活动作。
@@ -2605,5 +2970,52 @@ mod tests {
             "位置必须指向 TextRun，而不是控件节点"
         );
         assert!(selections.borrow().is_empty());
+    }
+
+    #[test]
+    fn level_is_one_based_in_semantics_and_aria_but_zero_based_in_accesskit() {
+        let mut root = node("root", "tree");
+        root.semantics = root.semantics.exposed(true).label("Files");
+        let mut first = node("first", "tree_item");
+        first.semantics = first.semantics.exposed(true).label("First").level(1);
+        let mut second = node("second", "tree_item");
+        second.semantics = second.semantics.exposed(true).label("Second").level(2);
+        root.children.push(first);
+        root.children.push(second);
+
+        let update = to_tree_update(root.clone());
+        let accesskit_level = |label: &str| {
+            update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::TreeItem && n.label() == Some(label))
+                .map(|(_, n)| n.level())
+                .expect("tree item node")
+        };
+        assert_eq!(
+            accesskit_level("First"),
+            Some(0),
+            "Semantics::level(1) 必须映射为 AccessKit 的 0-based 0"
+        );
+        assert_eq!(
+            accesskit_level("Second"),
+            Some(1),
+            "Semantics::level(2) 必须映射为 AccessKit 的 0-based 1"
+        );
+
+        let aria_tree = aria::to_aria_tree(&root).expect("aria tree");
+        let aria_item = |label: &str| {
+            aria_tree
+                .children
+                .iter()
+                .find(|n| n.role == "treeitem" && n.attr("aria-label") == Some(label))
+                .expect("aria tree item")
+        };
+        assert_eq!(
+            aria_item("First").attr("aria-level"),
+            Some("1"),
+            "ARIA aria-level 保持 WAI-ARIA 的 1-based"
+        );
+        assert_eq!(aria_item("Second").attr("aria-level"), Some("2"));
     }
 }

@@ -909,6 +909,22 @@ mod tests {
     }
 
     #[test]
+    fn soft_hyphen_before_paragraph_separators_never_adds_a_visible_hyphen() {
+        for separator in [
+            "\n", "\r\n", "\r", "\u{001C}", "\u{001D}", "\u{001E}", "\u{0085}", "\u{2028}",
+            "\u{2029}",
+        ] {
+            let text = format!("hy\u{00AD}{separator}next");
+            let out = wrap(&text, 200.0, mono);
+            assert_eq!(
+                texts(&out),
+                vec!["hy", "next"],
+                "分隔符 {separator:?} 前的 U+00AD 不得显示为连字符"
+            );
+        }
+    }
+
+    #[test]
     fn leading_spaces_are_preserved_when_they_fit_with_content() {
         for mode in [WrapMode::Word, WrapMode::Character] {
             let out = wrap_with_options(

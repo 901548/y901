@@ -9,23 +9,23 @@
 use std::time::Duration;
 use web_time::Instant;
 
+use y901_ui::theme::ThemeTokens;
 use y901_ui::{
     Constraints, EventCtx, EventResult, LiveRegion, Pos, Rect, RenderCtx, Role, Semantics, Size,
-    State, TextMetrics, TextStyle, UiEvent, Widget,
+    State, TextMetrics, TextStyle, TypographyStyle, UiEvent, Widget,
 };
 
 /// 默认延时（毫秒）。
 pub const DEFAULT_DELAY_MS: u64 = 500;
-/// 内边距。
-const PAD: f32 = 6.0;
-
-/// 浮层内边距（逻辑像素 × DPI 缩放）。
+/// 浮层内边距：横向给文字留出紧凑间距，纵向沿用控件内距令牌。
 ///
-/// **为何是函数**：125% DPI 下文字变大 25%，固定 6px 的内边距会让文字贴边。
-/// `Tooltip` 没有 `&self` 公开几何 API（`new` / `delay_ms` / `tooltip_id` / `is_open`），
-/// 所以**不需要缓存**，全部传参。
-fn pad(scale: f32) -> f32 {
-    PAD * scale
+/// 默认令牌下得到 `8×6`，接近历史 `6×6` 的紧凑视觉；自定义主题会同时影响
+/// measure 与 render，避免两套几何。
+fn padding(tokens: ThemeTokens, scale: f32) -> (f32, f32) {
+    (
+        tokens.spacing.sm.max(0.0) * scale,
+        tokens.control.padding_y.max(0.0) * scale,
+    )
 }
 
 /// 提示气泡本体（作为浮层内容绘制）。
@@ -33,6 +33,8 @@ pub struct Tooltip {
     id: String,
     text: String,
     rect: Rect,
+    /// 可选的完整 Typography 样式；`None` 保持旧的 `TextStyle` 路径。
+    typography: Option<TypographyStyle>,
 }
 
 impl Tooltip {
@@ -42,7 +44,18 @@ impl Tooltip {
             id: id.into(),
             text: text.into(),
             rect: Rect::ZERO,
+            typography: None,
         }
+    }
+
+    /// 设置完整 Typography 样式（family / weight / style / fallback / language / 行高）。
+    ///
+    /// 未设置时保持旧的 [`TextStyle`] 路径。设置后，气泡文字的度量、内边距扩张与
+    /// 绘制都绑定到该样式；文字颜色仍来自主题。与 `TextLabel::typography` 采用
+    /// 同一 opt-in 契约。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
+        self
     }
 }
 
@@ -62,10 +75,12 @@ impl Widget for Tooltip {
         c: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        let style = TextStyle::default();
-        let t = m.measure_text(&self.text, &style);
-        let p = pad(m.scale());
-        c.constrain(Size::new(t.w + p * 2.0, t.h + p * 2.0))
+        let t = match &self.typography {
+            Some(typography) => m.measure_text_styled(&self.text, typography),
+            None => m.measure_text(&self.text, &TextStyle::default()),
+        };
+        let (pad_x, pad_y) = padding(m.theme_tokens(), m.scale());
+        c.constrain(Size::new(t.w + pad_x * 2.0, t.h + pad_y * 2.0))
     }
 
     fn arrange(
@@ -81,21 +96,39 @@ impl Widget for Tooltip {
         self.rect
     }
 
+    /// opt-in Typography 下的墨迹溢出（脏区外扩用）；未设置时保持默认 `None`。
+    fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        let typography = self.typography.as_ref()?;
+        Some(crate::style::typography_ink_overflow(metrics, typography))
+    }
+
     fn event(&mut self, _c: &mut EventCtx, _e: &UiEvent) -> EventResult {
         EventResult::Ignored
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
         let s = ctx.theme().style(Role::PANEL, State::Normal);
-        ctx.fill_round_rect(self.rect, s.bg, 4.0);
-        ctx.stroke_rect(self.rect, s.border, 1.0);
-        let style = TextStyle::fg(s.fg);
-        let p = pad(ctx.scale());
-        ctx.draw_text(
-            Pos::new(self.rect.x + p, self.rect.y + p),
-            &self.text,
-            &style,
-        );
+        let tokens = *ctx.theme().tokens();
+        let scale = ctx.scale();
+        let (pad_x, pad_y) = padding(tokens, scale);
+        let radius = tokens.radius.md.max(0.0) * scale;
+        ctx.fill_round_rect(self.rect, s.bg, radius);
+        if s.border.a > 0.0 {
+            ctx.stroke_round_rect(
+                self.rect,
+                s.border,
+                tokens.border.width.max(0.0) * scale,
+                radius,
+            );
+        }
+        let origin = Pos::new(self.rect.x + pad_x, self.rect.y + pad_y);
+        if let Some(typography) = &self.typography {
+            let style = crate::style::typography_text_style(typography, s.fg);
+            ctx.draw_text_styled(origin, &self.text, &style, typography);
+        } else {
+            let style = TextStyle::fg(s.fg);
+            ctx.draw_text(origin, &self.text, &style);
+        }
     }
 
     fn semantics(&self) -> Semantics {
@@ -116,6 +149,8 @@ pub struct TooltipHost {
     tooltip_open: bool,
     focus_open: bool,
     rect: Rect,
+    /// 可选的完整 Typography 样式；打开浮层时传给 [`Tooltip`]。
+    typography: Option<TypographyStyle>,
 }
 
 impl TooltipHost {
@@ -131,12 +166,22 @@ impl TooltipHost {
             tooltip_open: false,
             focus_open: false,
             rect: Rect::ZERO,
+            typography: None,
         }
     }
 
     /// 设置延时（测试里用很小的值）。
     pub fn delay_ms(mut self, ms: u64) -> Self {
         self.delay = Duration::from_millis(ms);
+        self
+    }
+
+    /// 设置浮层提示文字的完整 Typography 样式。
+    ///
+    /// 与 [`Tooltip::typography`] 同一 opt-in 契约：只影响提示气泡文字，不改变
+    /// 子控件本身；未设置时提示气泡保持 legacy 路径。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
         self
     }
 
@@ -165,8 +210,15 @@ impl TooltipHost {
         }
         let id = self.tooltip_id();
         let text = self.text.clone();
+        let typography = self.typography.clone();
         ctx.request_popup(
-            Box::new(move || Box::new(Tooltip::new(id, text))),
+            Box::new(move || {
+                let mut tip = Tooltip::new(id, text);
+                if let Some(typography) = &typography {
+                    tip = tip.typography(typography.clone());
+                }
+                Box::new(tip)
+            }),
             self.anchor(),
         );
         self.tooltip_open = true;
@@ -319,7 +371,9 @@ mod tests {
     use y901_render::soft::SoftBackend;
     use y901_render::MyFontEngine;
     use y901_ui::layout::{Flex, LayoutCache};
-    use y901_ui::{MouseButton, UiTree};
+    use y901_ui::{Color, MouseButton, TextStyle, Theme, UiTree};
+
+    use crate::typography_test_support::{probe_typography, StyledProbe, STYLED_HEIGHT};
 
     const W: u32 = 240;
     const H: u32 = 200;
@@ -823,5 +877,216 @@ mod tests {
             modifiers: Default::default(),
         });
         assert!(tree.popups().is_empty() || tree.popups().len() == 1);
+    }
+
+    struct TokenRecorder {
+        theme: Theme,
+        scale: f32,
+        fills: Vec<(Rect, Color, f32)>,
+        strokes: Vec<(Rect, Color, f32, f32)>,
+        texts: Vec<(Pos, String)>,
+    }
+
+    impl TokenRecorder {
+        fn new(theme: Theme, scale: f32) -> Self {
+            Self {
+                theme,
+                scale,
+                fills: Vec::new(),
+                strokes: Vec::new(),
+                texts: Vec::new(),
+            }
+        }
+    }
+
+    impl TextMetrics for TokenRecorder {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(
+                text.chars().count() as f32 * 7.0 * self.scale,
+                14.0 * self.scale,
+            )
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            14.0 * self.scale
+        }
+
+        fn scale(&self) -> f32 {
+            self.scale
+        }
+
+        fn theme_tokens(&self) -> ThemeTokens {
+            *self.theme.tokens()
+        }
+    }
+
+    impl RenderCtx for TokenRecorder {
+        fn size(&self) -> Size {
+            Size::new(240.0, 100.0)
+        }
+
+        fn fill_rect(&mut self, rect: Rect, color: Color) {
+            self.fills.push((rect, color, 0.0));
+        }
+
+        fn fill_round_rect(&mut self, rect: Rect, color: Color, radius: f32) {
+            self.fills.push((rect, color, radius));
+        }
+
+        fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
+            self.strokes.push((rect, color, width, 0.0));
+        }
+
+        fn stroke_round_rect(&mut self, rect: Rect, color: Color, width: f32, radius: f32) {
+            self.strokes.push((rect, color, width, radius));
+        }
+
+        fn draw_text(&mut self, origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+            self.texts.push((origin, text.to_string()));
+            text.chars().count() as f32 * 7.0 * self.scale
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+
+        fn theme(&self) -> &Theme {
+            &self.theme
+        }
+    }
+
+    #[test]
+    fn tooltip_geometry_uses_spacing_radius_border_and_dpi_tokens() {
+        let mut tokens = ThemeTokens::DEFAULT;
+        tokens.spacing.sm = 11.0;
+        tokens.control.padding_y = 7.0;
+        tokens.radius.md = 9.0;
+        tokens.border.width = 3.0;
+        let theme = Theme::DARK.with_tokens(tokens);
+        let metrics = TokenRecorder::new(theme, 2.0);
+        let mut tooltip = Tooltip::new("tip", "tip");
+        let mut cache = LayoutCache::new();
+
+        let measured = tooltip.measure(
+            &metrics,
+            Constraints::loose(Size::new(240.0, 100.0)),
+            &mut cache,
+        );
+        assert_eq!(
+            measured,
+            Size::new(86.0, 56.0),
+            "measure 必须使用缩放下同一套 padding tokens"
+        );
+
+        let rect = Rect::new(5.0, 7.0, measured.w, measured.h);
+        tooltip.arrange(rect, &metrics, &mut cache);
+        let mut recorder = TokenRecorder::new(theme, 2.0);
+        tooltip.render(&mut recorder);
+
+        let panel = theme.style(Role::PANEL, State::Normal);
+        assert_eq!(recorder.fills, vec![(rect, panel.bg, 18.0)]);
+        if panel.border.a > 0.0 {
+            assert_eq!(
+                recorder.strokes,
+                vec![(rect, panel.border, 6.0, 18.0)],
+                "描边宽度、颜色和圆角必须来自主题令牌"
+            );
+        } else {
+            assert!(recorder.strokes.is_empty());
+        }
+        assert_eq!(recorder.texts, vec![(Pos::new(27.0, 21.0), "tip".into())]);
+    }
+
+    #[test]
+    fn typography_tooltip_uses_styled_measure_and_render_hooks() {
+        let typography = probe_typography();
+        let mut tooltip = Tooltip::new("styled.tip", "tip").typography(typography.clone());
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let measured = tooltip.measure(
+            &probe,
+            Constraints::loose(Size::new(240.0, 100.0)),
+            &mut cache,
+        );
+        let (pad_x, pad_y) = padding(ThemeTokens::DEFAULT, 1.0);
+        assert_eq!(
+            measured,
+            Size::new(
+                3.0 * crate::typography_test_support::STYLED_ADVANCE + pad_x * 2.0,
+                STYLED_HEIGHT + pad_y * 2.0
+            )
+        );
+        assert!(probe.measure_styled_calls.get() > 0);
+        assert_eq!(tooltip.ink_overflow(&probe), Some(6.0));
+
+        tooltip.arrange(
+            Rect::new(5.0, 7.0, measured.w, measured.h),
+            &probe,
+            &mut cache,
+        );
+        let mut probe = probe;
+        tooltip.render(&mut probe);
+        assert_eq!(probe.legacy_draws.get(), 0);
+        let calls = probe.styled_calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].text, "tip");
+        assert_eq!(calls[0].typography, typography);
+        assert_eq!(calls[0].style.size, Some(18.0));
+        assert!(calls[0].style.italic);
+        assert_eq!(calls[0].origin, Pos::new(5.0 + pad_x, 7.0 + pad_y));
+    }
+
+    #[test]
+    fn legacy_tooltip_without_typography_never_uses_styled_hooks() {
+        let mut tooltip = Tooltip::new("legacy.tip", "tip");
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let measured = tooltip.measure(
+            &probe,
+            Constraints::loose(Size::new(240.0, 100.0)),
+            &mut cache,
+        );
+        let (pad_x, pad_y) = padding(ThemeTokens::DEFAULT, 1.0);
+        assert_eq!(
+            measured,
+            Size::new(3.0 * 10.0 + pad_x * 2.0, 16.0 + pad_y * 2.0)
+        );
+        assert_eq!(probe.measure_styled_calls.get(), 0);
+        assert_eq!(tooltip.ink_overflow(&probe), None);
+
+        tooltip.arrange(
+            Rect::new(5.0, 7.0, measured.w, measured.h),
+            &probe,
+            &mut cache,
+        );
+        let mut probe = probe;
+        tooltip.render(&mut probe);
+        assert_eq!(probe.legacy_draws.get(), 1);
+        assert!(probe.styled_calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn tooltip_host_forwards_typography_to_popup() {
+        let typography = probe_typography();
+        let mut tree = UiTree::new(Box::new(host(5).typography(typography.clone())));
+        let mut probe = StyledProbe::default();
+        tree.layout(Size::new(W as f32, H as f32), &probe);
+        enter(&mut tree);
+        assert!(
+            poll_until(&mut tree, 300, |t| !t.popups().is_empty()),
+            "延时后应弹出 Tooltip"
+        );
+        tree.layout(Size::new(W as f32, H as f32), &probe);
+        probe.styled_calls.borrow_mut().clear();
+        tree.invalidate_all();
+        tree.render(&mut probe);
+        let calls = probe.styled_calls.borrow();
+        let call = calls
+            .iter()
+            .find(|call| call.text == "提示文字")
+            .expect("提示气泡文字必须走 styled 绘制");
+        assert_eq!(call.typography, typography);
+        assert_eq!(call.style.size, Some(18.0));
+        assert!(call.style.italic);
     }
 }

@@ -18,9 +18,11 @@ use y901_ui::theme::Theme;
 use y901_ui::TextGlyph;
 use y901_ui::{
     Color, Edges, FontGeneration, FontMetrics, Pos, Rect, RenderCtx, ShapedLineLayout,
-    ShapedLineMetrics, Size, TextDirection, TextMetrics, TextRun, TextStyle,
+    ShapedLineMetrics, Size, TextDirection, TextMetrics, TextRun, TextStyle, TypographyStyle,
 };
 
+#[cfg(feature = "shaping")]
+use crate::backend_font::FontSelectionRequest;
 use crate::backend_font::{FaceSlotError, FontContext};
 use crate::font::{FontEngine, GlyphCoverage};
 
@@ -29,6 +31,13 @@ use crate::font::{FontEngine, GlyphCoverage};
 /// 计数表仍保留全部字符与出现次数；上限只约束 stderr，避免粘贴一大段
 /// 互异缺字码点时把日志刷爆。
 const MAX_MISSING_GLYPH_LOGS: usize = 64;
+
+/// 离屏 layer 的最大嵌套深度。
+///
+/// 参考实现为每层分配整视口缓冲；不设上限时异常调用方的深层嵌套会让内存
+/// 成倍放大。超过上限的 `push_layer` 仍然压入一个无效占位层，保证
+/// `pop_layer` 配对语义不变，内容按 fail-closed 丢弃。
+const MAX_LAYER_DEPTH: usize = 8;
 
 /// 一个 32 位像素（存储为 `0xAARRGGBB`，适后直接交给 GDI）。
 type Px = u32;
@@ -120,6 +129,22 @@ fn round_sdf(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f3
     qx.max(qy).min(0.0) + outside - r
 }
 
+/// 离屏 layer 记录（[`RenderCtx::push_layer`] 的实现）。
+///
+/// 参考实现使用与视口等大的 straight-alpha 缓冲，优先保证合成语义正确而不是性能。
+/// `bounds` 已与视口和压栈时的设备空间 clip 求交；`previous_buf` 保存父缓冲，
+/// 三个深度用于在弹栈时丢弃调用方遗留在 layer 内的 clip/transform/opacity。
+struct SoftLayer {
+    /// 父缓冲；`None` 表示过深嵌套的占位层，从未换出父缓冲。
+    previous_buf: Option<Vec<Px>>,
+    bounds: Rect,
+    opacity: f32,
+    clip_depth: usize,
+    transform_depth: usize,
+    opacity_depth: usize,
+    valid: bool,
+}
+
 /// 纯 CPU 后端。
 pub struct SoftBackend {
     width: u32,
@@ -185,6 +210,8 @@ pub struct SoftBackend {
     /// shaping 后的行布局缓存。布局只取决于文本与最终字号，和原点/颜色/裁剪无关。
     #[cfg(feature = "shaping")]
     shaped_layouts: std::sync::Mutex<Vec<Option<std::sync::Arc<CachedShapedLayout>>>>,
+    /// 离屏 layer 栈（[`RenderCtx::push_layer`]）；参考实现使用视口等大缓冲。
+    layers: Vec<SoftLayer>,
 }
 
 use crate::font::{glyph_top, strike_through_y};
@@ -441,16 +468,11 @@ struct CachedShapedLayout {
     runs: Option<Vec<crate::text::ShapingRun>>,
     generation: FontGeneration,
     shaping_identity: crate::font::ShapingIdentity,
+    /// 调用级字体请求；`None` 表示 legacy 固定链路径。比较按完整请求值。
+    request: Option<FontSelectionRequest>,
     layout: std::sync::Arc<crate::text::ShapedLayout>,
     visual_carets: Vec<y901_ui::VisualCaretStop>,
-    #[allow(dead_code)]
-    diagnostics: Vec<crate::text::MissingGlyphDiagnostic>,
-    #[allow(dead_code)]
-    diagnostics_dropped: usize,
-    #[allow(dead_code)]
-    ownership_completeness: crate::text::OwnershipCompleteness,
-    #[allow(dead_code)]
-    association_completeness: crate::text::AssociationCompleteness,
+    report: Option<std::sync::Arc<y901_ui::TextLayoutReport>>,
 }
 
 #[cfg(feature = "shaping")]
@@ -481,6 +503,20 @@ fn shaped_layout_slot(
 }
 
 #[cfg(feature = "shaping")]
+fn insert_shaped_layout(
+    cache: &mut [Option<std::sync::Arc<CachedShapedLayout>>],
+    slot: usize,
+    entry: std::sync::Arc<CachedShapedLayout>,
+) {
+    let target = if cache[slot].is_none() {
+        slot
+    } else {
+        cache.iter().position(Option::is_none).unwrap_or(slot)
+    };
+    cache[target] = Some(entry);
+}
+
+#[cfg(feature = "shaping")]
 fn ui_runs_to_shaping_runs(text: &str, runs: &[TextRun]) -> Option<Vec<crate::text::ShapingRun>> {
     if text.is_empty() || runs.is_empty() {
         return None;
@@ -499,6 +535,65 @@ fn ui_runs_to_shaping_runs(text: &str, runs: &[TextRun]) -> Option<Vec<crate::te
             })
         })
         .collect()
+}
+
+#[cfg(feature = "shaping")]
+fn runs_cover_text_exactly(text: &str, runs: &[TextRun]) -> bool {
+    if text.is_empty() || runs.is_empty() {
+        return true;
+    }
+    let mut ranges: Vec<std::ops::Range<usize>> =
+        runs.iter().map(|run| run.range.clone()).collect();
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut cursor = 0usize;
+    for range in ranges {
+        if range.start != cursor
+            || range.end < range.start
+            || range.end > text.len()
+            || !text.is_char_boundary(range.start)
+            || !text.is_char_boundary(range.end)
+        {
+            return false;
+        }
+        cursor = range.end;
+    }
+    cursor == text.len()
+}
+
+/// 把完整 [`TypographyStyle`] 的字体选择轴投影为请求值。
+#[cfg(feature = "shaping")]
+pub(crate) fn typography_font_request(style: &TypographyStyle) -> FontSelectionRequest {
+    FontSelectionRequest::new(style.family().clone(), style.weight(), style.style())
+        .with_fallback(style.fallback().clone())
+        .with_language(style.language().cloned())
+}
+
+/// 未启用 styled 选面时的 legacy 投影，与 `TypographyStyle::legacy_text_style` 同口径。
+fn typography_legacy_text_style(style: &TypographyStyle) -> TextStyle {
+    TextStyle {
+        size: style.size(),
+        bold: style.weight().get() >= 600,
+        italic: matches!(
+            style.style(),
+            y901_ui::FontStyle::Italic | y901_ui::FontStyle::Oblique
+        ),
+        ..Default::default()
+    }
+}
+
+/// styled 绘制退化为 legacy 路由时保留颜色/背景/装饰，并覆盖字体轴。
+pub(crate) fn styled_legacy_render_style(
+    style: &TextStyle,
+    typography: &TypographyStyle,
+) -> TextStyle {
+    let mut merged = *style;
+    merged.size = typography.size();
+    merged.bold = typography.weight().get() >= 600;
+    merged.italic = matches!(
+        typography.style(),
+        y901_ui::FontStyle::Italic | y901_ui::FontStyle::Oblique
+    );
+    merged
 }
 
 #[cfg(feature = "shaping")]
@@ -880,6 +975,7 @@ impl SoftBackend {
             substituted_glyph_counts: BTreeMap::new(),
             #[cfg(feature = "shaping")]
             shaped_layouts: std::sync::Mutex::new((0..SHAPED_LAYOUT_SLOTS).map(|_| None).collect()),
+            layers: Vec::new(),
         })
     }
 
@@ -912,6 +1008,7 @@ impl SoftBackend {
         if w == self.width && h == self.height {
             return false;
         }
+        self.abort_layers();
         // **usize 乘法**：`w * h` 在 u32 上会在 >2^32 像素时溢出（debug panic，
         // release 回绕成一个小缓冲，随后的绘制按大尺寸写就越界）。
         let Some(pixels) = (w as usize).checked_mul(h as usize) else {
@@ -1008,6 +1105,7 @@ impl SoftBackend {
     /// 上一帧遗留的裁剪区不应跨帧生效（否则一次泄漏会让
     /// **之后每一帧**都只剩一个小矩形可见，就是那个全黑现象）。
     pub fn clear(&mut self) {
+        self.abort_layers();
         let px = pack(self.clear_color, 1.0, 1.0);
         self.buf.fill(px);
         // 防御式：任何组件的 `push_clip` / `push_transform` / `push_opacity` 不配对
@@ -1024,10 +1122,14 @@ impl SoftBackend {
     /// 矩形是**设备像素**（与 `UiTree` 脏区同单位）；边界向外取整到完整像素，
     /// 并裁剪到视口。空切片只重置状态栈，不改任何像素。
     pub fn clear_rects(&mut self, rects: &[Rect]) {
+        self.abort_layers();
         self.state.clear_frame_stacks();
         let viewport = Rect::new(0.0, 0.0, self.width as f32, self.height as f32);
         let px = pack(self.clear_color, 1.0, 1.0);
         for rect in rects {
+            let Some(rect) = crate::render_state::finite_rect(*rect) else {
+                continue;
+            };
             let r = rect.intersect(viewport);
             if r.w <= 0.0 || r.h <= 0.0 {
                 continue;
@@ -1297,7 +1399,106 @@ impl SoftBackend {
         }
     }
 
+    /// 在设备坐标中绘制径向渐变（调用方已完成变换映射与半径缩放）。
+    fn fill_radial_gradient_device(
+        &mut self,
+        rect: Rect,
+        from: Color,
+        to: Color,
+        center: (f32, f32),
+        radius: f32,
+    ) {
+        if !finite_gradient_rect(rect)
+            || !finite_gradient_color(from)
+            || !finite_gradient_color(to)
+            || !center.0.is_finite()
+            || !center.1.is_finite()
+            || !radius.is_finite()
+            || radius <= 0.0
+        {
+            return;
+        }
+        let area = self.clip_rect(rect);
+        if area.w <= 0.0 || area.h <= 0.0 {
+            return;
+        }
+        let opacity = self.state.current_opacity();
+        if opacity <= 0.0 {
+            return;
+        }
+        let x0 = area.x.floor() as i32;
+        let x1 = area.right().ceil() as i32;
+        let y0 = area.y.floor() as i32;
+        let y1 = area.bottom().ceil() as i32;
+        for y in y0..y1 {
+            let row = (y as u32 * self.width) as usize;
+            let dy = y as f32 + 0.5 - center.1;
+            let dy2 = dy * dy;
+            for x in x0..x1 {
+                let dx = x as f32 + 0.5 - center.0;
+                let t = ((dx * dx + dy2).sqrt() / radius).clamp(0.0, 1.0);
+                let px = pack(from.lerp(to, t), 1.0, opacity);
+                if let Some(dst) = self.buf.get_mut(row + x as usize) {
+                    *dst = blend(*dst, px);
+                }
+            }
+        }
+    }
+
+    /// 在设备坐标中绘制锥形渐变（调用方已完成圆心变换映射）。
+    fn fill_conical_gradient_device(
+        &mut self,
+        rect: Rect,
+        from: Color,
+        to: Color,
+        center: (f32, f32),
+        start_angle: f32,
+    ) {
+        if !finite_gradient_rect(rect)
+            || !finite_gradient_color(from)
+            || !finite_gradient_color(to)
+            || !center.0.is_finite()
+            || !center.1.is_finite()
+            || !start_angle.is_finite()
+        {
+            return;
+        }
+        let area = self.clip_rect(rect);
+        if area.w <= 0.0 || area.h <= 0.0 {
+            return;
+        }
+        let opacity = self.state.current_opacity();
+        if opacity <= 0.0 {
+            return;
+        }
+        let tau = std::f32::consts::TAU;
+        let start_angle = start_angle.rem_euclid(tau);
+        let x0 = area.x.floor() as i32;
+        let x1 = area.right().ceil() as i32;
+        let y0 = area.y.floor() as i32;
+        let y1 = area.bottom().ceil() as i32;
+        for y in y0..y1 {
+            let row = (y as u32 * self.width) as usize;
+            let dy = y as f32 + 0.5 - center.1;
+            for x in x0..x1 {
+                let dx = x as f32 + 0.5 - center.0;
+                let t = if dx * dx + dy * dy <= 1e-12 {
+                    0.0
+                } else {
+                    (dy.atan2(dx) - start_angle).rem_euclid(tau) / tau
+                };
+                let px = pack(from.lerp(to, t), 1.0, opacity);
+                if let Some(dst) = self.buf.get_mut(row + x as usize) {
+                    *dst = blend(*dst, px);
+                }
+            }
+        }
+    }
+
     fn clip_rect(&self, r: Rect) -> Rect {
+        let Some(r) = crate::render_state::finite_rect(r) else {
+            return Rect::ZERO;
+        };
         // **必须用求交，而不是"把左上角钳到 0 再保留原宽高"**：
         // 后者会把"被屏幕左边裁掉的部分"补到右边 —— 一个 `x=-8,w=20` 的矩形
         // 会在 `0..20` 上画满，而正确结果是只画 `0..12`。
@@ -1308,6 +1509,192 @@ impl SoftBackend {
             out = out.intersect(c);
         }
         out
+    }
+}
+
+/// 离屏 layer 实现（[`RenderCtx::push_layer`] / [`RenderCtx::pop_layer`]）。
+///
+/// 这里的 group opacity 与 [`RenderCtx::push_opacity`] 的逐图元 opacity 是两个
+/// 不同契约：layer 内图元仍按当时已有的透明度栈绘制，layer 自己的 opacity 只在
+/// 弹栈合成时乘到 straight-alpha 的 alpha 上一次。
+impl SoftBackend {
+    /// 计算设备空间有效 layer 边界。
+    ///
+    /// 非有限、空矩形、视口外以及与当前 clip 交集为空都返回 `None`（fail closed）。
+    fn layer_device_bounds(&self, bounds: Rect) -> Option<Rect> {
+        let finite = bounds.x.is_finite()
+            && bounds.y.is_finite()
+            && bounds.w.is_finite()
+            && bounds.h.is_finite()
+            && bounds.right().is_finite()
+            && bounds.bottom().is_finite();
+        if !finite || bounds.is_empty() {
+            return None;
+        }
+
+        let viewport = Rect::new(0.0, 0.0, self.width as f32, self.height as f32);
+        let mut effective = bounds.intersect(viewport);
+        if let Some(clip) = self.state.current_clip() {
+            effective = effective.intersect(clip);
+        }
+        let effective_finite = effective.x.is_finite()
+            && effective.y.is_finite()
+            && effective.w.is_finite()
+            && effective.h.is_finite()
+            && effective.right().is_finite()
+            && effective.bottom().is_finite();
+        (effective_finite && !effective.is_empty()).then_some(effective)
+    }
+
+    /// 压入一个离屏 layer（[`RenderCtx::push_layer`] 的实现）。
+    ///
+    /// 返回 `false` 表示 bounds 无效或嵌套超过 [`MAX_LAYER_DEPTH`]；调用方仍必须
+    /// 配对调用 [`Self::pop_layer_impl`]，无效 layer 的内容会被完整丢弃。
+    fn push_layer_impl(&mut self, bounds: Rect, opacity: f32) -> bool {
+        let clip_depth = self.state.clips().len();
+        let transform_depth = self.state.transforms().len();
+        let opacity_depth = self.state.opacity_depth();
+
+        if self.layers.len() >= MAX_LAYER_DEPTH {
+            // 超深嵌套不再分配缓冲：压入空 clip 与占位层，内容全部丢弃但保持配对。
+            self.state.push_clip(Rect::ZERO);
+            self.layers.push(SoftLayer {
+                previous_buf: None,
+                bounds: Rect::ZERO,
+                opacity: 0.0,
+                clip_depth,
+                transform_depth,
+                opacity_depth,
+                valid: false,
+            });
+            return false;
+        }
+
+        let effective = self.layer_device_bounds(bounds);
+        // 与视口等大的透明缓冲让所有既有绘制函数继续使用同一设备像素坐标。
+        let buffer_len = self.buf.len();
+        let previous_buf = std::mem::replace(&mut self.buf, vec![0; buffer_len]);
+        if let Some(effective) = effective {
+            self.state.push_clip(effective);
+        } else {
+            // 空 clip 保证无效 layer 即使被继续绘制也不会留下任何像素。
+            self.state.push_clip(Rect::ZERO);
+        }
+        self.layers.push(SoftLayer {
+            previous_buf: Some(previous_buf),
+            bounds: effective.unwrap_or(Rect::ZERO),
+            opacity: if opacity.is_finite() {
+                opacity.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            clip_depth,
+            transform_depth,
+            opacity_depth,
+            valid: effective.is_some(),
+        });
+        effective.is_some()
+    }
+
+    /// 弹出并合成顶层 layer（[`RenderCtx::pop_layer`] 的实现）。
+    ///
+    /// 弹栈时先把调用方可能遗留在 layer 内的 clip/transform/opacity 全部恢复，
+    /// 再把 layer 缓冲以 group opacity 一次性 source-over 到父缓冲。
+    fn pop_layer_impl(&mut self) {
+        let Some(layer) = self.layers.pop() else {
+            return;
+        };
+        let Some(previous_buf) = layer.previous_buf else {
+            // 超深嵌套占位层：从未换出父缓冲，只需恢复调用方遗留的状态栈。
+            self.restore_layer_state(layer.clip_depth, layer.transform_depth, layer.opacity_depth);
+            return;
+        };
+        let layer_pixels = std::mem::replace(&mut self.buf, previous_buf);
+        self.restore_layer_state(layer.clip_depth, layer.transform_depth, layer.opacity_depth);
+        if layer.valid {
+            self.composite_layer(&layer_pixels, layer.bounds, layer.opacity);
+        }
+    }
+
+    /// 当前 layer 栈深度（测试诊断用）。
+    #[cfg(test)]
+    fn layer_depth(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// 把逐帧状态栈恢复到 layer 压栈前的深度。
+    ///
+    /// 若调用方在 layer 内少弹了栈，这里会移除多余项；调用方若多弹了栈，
+    /// 私有契约已被破坏，测试构建用断言显式失败，而不是静默接受损坏状态。
+    fn restore_layer_state(
+        &mut self,
+        clip_depth: usize,
+        transform_depth: usize,
+        opacity_depth: usize,
+    ) {
+        debug_assert!(self.state.clips().len() >= clip_depth);
+        debug_assert!(self.state.transforms().len() >= transform_depth);
+        debug_assert!(self.state.opacity_depth() >= opacity_depth);
+        while self.state.clips().len() > clip_depth {
+            self.state.pop_clip();
+        }
+        while self.state.transforms().len() > transform_depth {
+            self.state.pop_transform();
+        }
+        while self.state.opacity_depth() > opacity_depth {
+            self.state.pop_opacity();
+        }
+    }
+
+    /// 清屏/换尺寸/帧边界若遇到未配对的 layer，先安全恢复父缓冲和状态。
+    fn abort_layers(&mut self) {
+        while let Some(layer) = self.layers.pop() {
+            if let Some(previous_buf) = layer.previous_buf {
+                self.buf = previous_buf;
+            }
+            self.restore_layer_state(layer.clip_depth, layer.transform_depth, layer.opacity_depth);
+        }
+    }
+
+    /// 将 straight-alpha layer 像素按 group opacity 合成到当前父缓冲。
+    ///
+    /// 只缩放 alpha，不预乘 RGB；随后复用既有 straight-alpha [`blend`]。
+    fn composite_layer(&mut self, src: &[Px], bounds: Rect, opacity: f32) {
+        if !opacity.is_finite() || opacity <= 0.0 || bounds.is_empty() {
+            return;
+        }
+        let opacity = opacity.clamp(0.0, 1.0);
+        let width = self.width as i32;
+        let height = self.height as i32;
+        let x0 = (bounds.x.floor() as i32).clamp(0, width);
+        let x1 = (bounds.right().ceil() as i32).clamp(0, width);
+        let y0 = (bounds.y.floor() as i32).clamp(0, height);
+        let y1 = (bounds.bottom().ceil() as i32).clamp(0, height);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        for y in y0..y1 {
+            let row = (y as u32 * self.width) as usize;
+            for x in x0..x1 {
+                let index = row + x as usize;
+                let Some(&source) = src.get(index) else {
+                    continue;
+                };
+                let alpha = source >> 24;
+                if alpha == 0 {
+                    continue;
+                }
+                let scaled_alpha = ((alpha as f32 * opacity).round() as u32).min(255);
+                if scaled_alpha == 0 {
+                    continue;
+                }
+                let scaled = (scaled_alpha << 24) | (source & 0x00FF_FFFF);
+                if let Some(destination) = self.buf.get_mut(index) {
+                    *destination = blend(*destination, scaled);
+                }
+            }
+        }
     }
 }
 
@@ -1334,6 +1721,9 @@ impl TextMetrics for SoftBackend {
                 let px = self.physical_px(style);
                 if let Some(layout) = self.cached_shaped_layout(text, px) {
                     return Size::new(layout.layout.width, cell.h);
+                }
+                if self.shaping_fail_closed_for() {
+                    return Size::new(0.0, cell.h);
                 }
                 if let Some(w) = self.text.shaped_width(text, px) {
                     return Size::new(w, cell.h);
@@ -1446,6 +1836,31 @@ impl TextMetrics for SoftBackend {
         }
     }
 
+    fn shaped_layout_report_directional(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        direction: TextDirection,
+    ) -> y901_ui::TextLayoutReportLookup {
+        #[cfg(feature = "shaping")]
+        {
+            let px = self.physical_px(style);
+            if let Some(entry) = self.cached_shaped_layout_directional(text, px, direction) {
+                if let Some(report) = &entry.report {
+                    return y901_ui::TextLayoutReportLookup::Available(std::sync::Arc::clone(
+                        report,
+                    ));
+                }
+            }
+            y901_ui::TextLayoutReportLookup::Unavailable
+        }
+        #[cfg(not(feature = "shaping"))]
+        {
+            let _ = (text, style, direction);
+            y901_ui::TextLayoutReportLookup::Unavailable
+        }
+    }
+
     fn shaped_line_full_with_runs(
         &self,
         text: &str,
@@ -1473,6 +1888,9 @@ impl TextMetrics for SoftBackend {
             if let Some(layout) = self.cached_shaped_layout(text, px) {
                 return layout.layout.caret_x(offset);
             }
+            if self.shaping_fail_closed_for() {
+                return 0.0;
+            }
         }
         cell_caret_x(self, text, offset, style)
     }
@@ -1483,6 +1901,9 @@ impl TextMetrics for SoftBackend {
             let px = self.physical_px(style);
             if let Some(layout) = self.cached_shaped_layout(text, px) {
                 return layout.layout.caret_offset(x);
+            }
+            if self.shaping_fail_closed_for() {
+                return 0;
             }
         }
         cell_caret_offset(self, text, x, style)
@@ -1512,6 +1933,11 @@ impl TextMetrics for SoftBackend {
             ),
         )
     }
+
+    fn theme_tokens(&self) -> y901_ui::theme::ThemeTokens {
+        *self.theme().tokens()
+    }
+
     fn scale(&self) -> f32 {
         self.dpi_scale
     }
@@ -1522,6 +1948,17 @@ impl TextMetrics for SoftBackend {
 
     fn font_generation(&self) -> FontGeneration {
         self.font_context.generation()
+    }
+
+    fn shaping_fail_closed(&self) -> bool {
+        #[cfg(feature = "shaping")]
+        {
+            self.shaping_fail_closed_for()
+        }
+        #[cfg(not(feature = "shaping"))]
+        {
+            false
+        }
     }
 
     fn font_metrics(&self, style: &TextStyle) -> FontMetrics {
@@ -1543,6 +1980,319 @@ impl TextMetrics for SoftBackend {
         let px = self.physical_px(style);
         let primary = self.font_metrics(style);
         crate::font::line_font_metrics_for_engine(self.text.as_ref(), text, primary, px)
+    }
+
+    fn line_font_metrics_directional(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        direction: TextDirection,
+    ) -> FontMetrics {
+        #[cfg(feature = "shaping")]
+        if direction != TextDirection::Auto {
+            let px = self.physical_px(style);
+            let primary = self.font_metrics(style);
+            return crate::font::line_font_metrics_for_engine_directional(
+                self.text.as_ref(),
+                text,
+                primary,
+                px,
+                direction,
+            );
+        }
+        #[cfg(not(feature = "shaping"))]
+        let _ = direction;
+        self.line_font_metrics(text, style)
+    }
+
+    fn line_font_metrics_with_runs(
+        &self,
+        text: &str,
+        style: &TextStyle,
+        runs: &[TextRun],
+    ) -> FontMetrics {
+        #[cfg(feature = "shaping")]
+        if let Some(shaping_runs) = ui_runs_to_shaping_runs(text, runs) {
+            let px = self.physical_px(style);
+            let primary = self.font_metrics(style);
+            return crate::font::line_font_metrics_for_engine_with_runs(
+                self.text.as_ref(),
+                text,
+                primary,
+                px,
+                &shaping_runs,
+            );
+        }
+        #[cfg(not(feature = "shaping"))]
+        let _ = runs;
+        self.line_font_metrics(text, style)
+    }
+
+    fn styled_metrics_supported(&self) -> bool {
+        #[cfg(feature = "shaping")]
+        {
+            self.styled_selection_active()
+        }
+        #[cfg(not(feature = "shaping"))]
+        {
+            false
+        }
+    }
+
+    fn measure_text_styled(&self, text: &str, style: &TypographyStyle) -> Size {
+        #[cfg(feature = "shaping")]
+        if let Some(request) = self.styled_request_or_legacy(style) {
+            let px = self.styled_physical_px(style);
+            let line_h = self.styled_cell(style).h;
+            if text.is_empty() {
+                return Size::new(0.0, line_h);
+            }
+            if let Some(layout) = self.cached_shaped_layout_directional_styled(
+                text,
+                px,
+                TextDirection::Auto,
+                &request,
+            ) {
+                return Size::new(layout.layout.width, line_h);
+            }
+            return Size::new(0.0, line_h);
+        }
+        self.measure_text(text, &typography_legacy_text_style(style))
+    }
+
+    fn shaped_line_styled(&self, text: &str, style: &TypographyStyle) -> Option<ShapedLineMetrics> {
+        #[cfg(feature = "shaping")]
+        if let Some(request) = self.styled_request_or_legacy(style) {
+            if text.is_empty() {
+                return None;
+            }
+            let px = self.styled_physical_px(style);
+            let layout = self.cached_shaped_layout_directional_styled(
+                text,
+                px,
+                TextDirection::Auto,
+                &request,
+            )?;
+            return Some(ShapedLineMetrics {
+                width: layout.layout.width,
+                carets: layout
+                    .layout
+                    .carets
+                    .iter()
+                    .map(|caret| y901_ui::TextCaret {
+                        offset: caret.byte,
+                        x: caret.x,
+                    })
+                    .collect(),
+            });
+        }
+        self.shaped_line(text, &typography_legacy_text_style(style))
+    }
+
+    fn shaped_line_directional_styled(
+        &self,
+        text: &str,
+        style: &TypographyStyle,
+        direction: TextDirection,
+    ) -> Option<ShapedLineMetrics> {
+        #[cfg(feature = "shaping")]
+        if let Some(request) = self.styled_request_or_legacy(style) {
+            if text.is_empty() {
+                return None;
+            }
+            let px = self.styled_physical_px(style);
+            let layout =
+                self.cached_shaped_layout_directional_styled(text, px, direction, &request)?;
+            return Some(ShapedLineMetrics {
+                width: layout.layout.width,
+                carets: layout
+                    .layout
+                    .carets
+                    .iter()
+                    .map(|caret| y901_ui::TextCaret {
+                        offset: caret.byte,
+                        x: caret.x,
+                    })
+                    .collect(),
+            });
+        }
+        self.shaped_line_directional(text, &typography_legacy_text_style(style), direction)
+    }
+
+    fn shaped_line_full_directional_styled(
+        &self,
+        text: &str,
+        style: &TypographyStyle,
+        direction: TextDirection,
+    ) -> Option<ShapedLineLayout> {
+        #[cfg(feature = "shaping")]
+        if let Some(request) = self.styled_request_or_legacy(style) {
+            let px = self.styled_physical_px(style);
+            let layout =
+                self.cached_shaped_layout_directional_styled(text, px, direction, &request)?;
+            return Some(cached_shaped_ui_layout(&layout).0);
+        }
+        self.shaped_line_full_directional(text, &typography_legacy_text_style(style), direction)
+    }
+
+    fn shaped_line_full_with_runs_styled(
+        &self,
+        text: &str,
+        style: &TypographyStyle,
+        runs: &[TextRun],
+    ) -> Option<(ShapedLineLayout, Vec<y901_ui::VisualCaretStop>)> {
+        #[cfg(feature = "shaping")]
+        if let Some(request) = self.styled_request_or_legacy(style) {
+            let shaping_runs = ui_runs_to_shaping_runs(text, runs)?;
+            let px = self.styled_physical_px(style);
+            let layout =
+                self.cached_shaped_layout_with_runs_styled(text, px, &shaping_runs, &request)?;
+            return Some(cached_shaped_ui_layout(&layout));
+        }
+        self.shaped_line_full_with_runs(text, &typography_legacy_text_style(style), runs)
+    }
+
+    fn shaped_layout_report_directional_styled(
+        &self,
+        text: &str,
+        style: &TypographyStyle,
+        direction: TextDirection,
+    ) -> y901_ui::TextLayoutReportLookup {
+        #[cfg(feature = "shaping")]
+        if let Some(request) = self.styled_request_or_legacy(style) {
+            let px = self.styled_physical_px(style);
+            if let Some(entry) =
+                self.cached_shaped_layout_directional_styled(text, px, direction, &request)
+            {
+                if let Some(report) = &entry.report {
+                    return y901_ui::TextLayoutReportLookup::Available(std::sync::Arc::clone(
+                        report,
+                    ));
+                }
+            }
+            return y901_ui::TextLayoutReportLookup::Unavailable;
+        }
+        self.shaped_layout_report_directional(text, &typography_legacy_text_style(style), direction)
+    }
+
+    fn caret_x_styled(&self, text: &str, offset: usize, style: &TypographyStyle) -> f32 {
+        #[cfg(feature = "shaping")]
+        if let Some(request) = self.styled_request_or_legacy(style) {
+            if text.is_empty() {
+                return 0.0;
+            }
+            let px = self.styled_physical_px(style);
+            return self
+                .cached_shaped_layout_directional_styled(text, px, TextDirection::Auto, &request)
+                .map(|layout| layout.layout.caret_x(offset))
+                .unwrap_or(0.0);
+        }
+        cell_caret_x(self, text, offset, &typography_legacy_text_style(style))
+    }
+
+    fn caret_offset_styled(&self, text: &str, x: f32, style: &TypographyStyle) -> usize {
+        #[cfg(feature = "shaping")]
+        if let Some(request) = self.styled_request_or_legacy(style) {
+            if text.is_empty() {
+                return 0;
+            }
+            let px = self.styled_physical_px(style);
+            return self
+                .cached_shaped_layout_directional_styled(text, px, TextDirection::Auto, &request)
+                .map(|layout| layout.layout.caret_offset(x))
+                .unwrap_or(0);
+        }
+        cell_caret_offset(self, text, x, &typography_legacy_text_style(style))
+    }
+
+    fn line_height_styled(&self, style: &TypographyStyle) -> f32 {
+        self.styled_cell(style).h
+    }
+
+    fn baseline_offset_styled(&self, style: &TypographyStyle) -> f32 {
+        #[cfg(feature = "shaping")]
+        if let Some(request) = self.styled_request_or_legacy(style) {
+            let px = self.styled_physical_px(style);
+            return self
+                .text
+                .primary_font_metrics_styled(&request, px)
+                .map(|metrics| metrics.ascent())
+                .unwrap_or(0.0);
+        }
+        self.baseline_offset(&typography_legacy_text_style(style))
+    }
+
+    fn ink_bounds_styled(&self, style: &TypographyStyle) -> (f32, f32) {
+        #[cfg(feature = "shaping")]
+        if let Some(request) = self.styled_request_or_legacy(style) {
+            let px = self.styled_physical_px(style);
+            let depth = self
+                .text
+                .primary_font_metrics_styled(&request, px)
+                .map(|metrics| metrics.ascent() + metrics.descent())
+                .unwrap_or(0.0);
+            return (0.0, depth);
+        }
+        self.ink_bounds(&typography_legacy_text_style(style))
+    }
+
+    fn font_metrics_styled(&self, style: &TypographyStyle) -> FontMetrics {
+        #[cfg(feature = "shaping")]
+        if let Some(request) = self.styled_request_or_legacy(style) {
+            let px = self.styled_physical_px(style);
+            return self
+                .text
+                .primary_font_metrics_styled(&request, px)
+                .unwrap_or_else(|| FontMetrics::new(0.0, 0.0, 0.0, px, 0));
+        }
+        self.font_metrics(&typography_legacy_text_style(style))
+    }
+
+    fn line_font_metrics_directional_styled(
+        &self,
+        text: &str,
+        style: &TypographyStyle,
+        direction: TextDirection,
+    ) -> FontMetrics {
+        #[cfg(feature = "shaping")]
+        if let Some(request) = self.styled_request_or_legacy(style) {
+            let px = self.styled_physical_px(style);
+            let primary = self.font_metrics_styled(style);
+            return crate::font::line_font_metrics_for_engine_styled_directional(
+                self.text.as_ref(),
+                &request,
+                text,
+                primary,
+                px,
+                direction,
+            );
+        }
+        self.line_font_metrics_directional(text, &typography_legacy_text_style(style), direction)
+    }
+
+    fn line_font_metrics_with_runs_styled(
+        &self,
+        text: &str,
+        style: &TypographyStyle,
+        runs: &[TextRun],
+    ) -> FontMetrics {
+        #[cfg(feature = "shaping")]
+        if let Some(request) = self.styled_request_or_legacy(style) {
+            if let Some(shaping_runs) = ui_runs_to_shaping_runs(text, runs) {
+                let px = self.styled_physical_px(style);
+                let primary = self.font_metrics_styled(style);
+                return crate::font::line_font_metrics_for_engine_styled_with_runs(
+                    self.text.as_ref(),
+                    &request,
+                    text,
+                    primary,
+                    px,
+                    &shaping_runs,
+                );
+            }
+            return self.font_metrics_styled(style);
+        }
+        self.line_font_metrics_with_runs(text, &typography_legacy_text_style(style), runs)
     }
 }
 
@@ -1584,6 +2334,35 @@ impl SoftBackend {
     /// 缺省字号直接取引擎已物理化的基准字号；显式逻辑字号才乘窗口 DPI。
     fn physical_px(&self, style: &TextStyle) -> f32 {
         crate::font::physical_text_px(style.size, self.text.size_px(), self.dpi_scale, 1.0)
+    }
+
+    /// styled 度量使用的最终物理字号（逻辑字号乘 DPI，缺省用引擎物理基准）。
+    #[cfg(feature = "shaping")]
+    fn styled_physical_px(&self, style: &TypographyStyle) -> f32 {
+        crate::font::physical_text_px(style.size(), self.text.size_px(), self.dpi_scale, 1.0)
+    }
+
+    /// styled 行盒使用的 cell 尺寸，与 legacy `measure_text` 同口径。
+    fn styled_cell(&self, style: &TypographyStyle) -> Size {
+        match style.size() {
+            Some(px) if px.is_finite() && px > 0.0 => {
+                let (w, h) = crate::font::cell_metrics_for(px * self.dpi_scale);
+                Size::new(w, h)
+            }
+            _ => self.cell,
+        }
+    }
+
+    /// 仅当引擎具备逐调用选面能力时构造完整请求。
+    #[cfg(feature = "shaping")]
+    fn styled_request_or_legacy(&self, style: &TypographyStyle) -> Option<FontSelectionRequest> {
+        self.styled_selection_active()
+            .then(|| typography_font_request(style))
+    }
+
+    #[cfg(feature = "shaping")]
+    fn shaping_fail_closed_for(&self) -> bool {
+        self.text.font_context_identity().is_some()
     }
 
     /// **按字号绘制文本**（per-text 字号）。
@@ -1629,21 +2408,22 @@ impl SoftBackend {
     ) -> Option<std::sync::Arc<CachedShapedLayout>> {
         let px_key = px.to_bits();
         let slot = shaped_layout_slot(text, px_key, direction, None, generation, shaping_identity);
+        let matches = |entry: &CachedShapedLayout| {
+            entry.px_key == px_key
+                && entry.direction == direction
+                && entry.runs.is_none()
+                && entry.generation == generation
+                && entry.shaping_identity == shaping_identity
+                && entry.request.is_none()
+                && entry.text == text
+        };
         {
             let cache = self
                 .shaped_layouts
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(entry) = cache[slot].as_ref() {
-                if entry.px_key == px_key
-                    && entry.direction == direction
-                    && entry.runs.is_none()
-                    && entry.generation == generation
-                    && entry.shaping_identity == shaping_identity
-                    && entry.text == text
-                {
-                    return Some(std::sync::Arc::clone(entry));
-                }
+            if let Some(entry) = cache.iter().flatten().find(|entry| matches(entry)) {
+                return Some(std::sync::Arc::clone(entry));
             }
         }
 
@@ -1655,29 +2435,19 @@ impl SoftBackend {
             runs: None,
             generation,
             shaping_identity,
+            request: None,
             layout: std::sync::Arc::new(report.layout),
             visual_carets: Vec::new(),
-            diagnostics: report.diagnostics,
-            diagnostics_dropped: report.diagnostics_dropped,
-            ownership_completeness: report.ownership_completeness,
-            association_completeness: report.association_completeness,
+            report: report.report,
         });
         let mut cache = self
             .shaped_layouts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = cache[slot].as_ref() {
-            if existing.px_key == px_key
-                && existing.direction == direction
-                && existing.runs.is_none()
-                && existing.generation == generation
-                && existing.shaping_identity == shaping_identity
-                && existing.text == text
-            {
-                return Some(std::sync::Arc::clone(existing));
-            }
+        if let Some(existing) = cache.iter().flatten().find(|entry| matches(entry)) {
+            return Some(std::sync::Arc::clone(existing));
         }
-        cache[slot] = Some(std::sync::Arc::clone(&entry));
+        insert_shaped_layout(&mut cache, slot, std::sync::Arc::clone(&entry));
         Some(entry)
     }
 
@@ -1723,6 +2493,7 @@ impl SoftBackend {
                 && entry.runs.as_deref() == Some(runs)
                 && entry.generation == generation
                 && entry.shaping_identity == shaping_identity
+                && entry.request.is_none()
                 && entry.text == text
         };
         {
@@ -1730,10 +2501,8 @@ impl SoftBackend {
                 .shaped_layouts
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(entry) = cache[slot].as_ref() {
-                if matches(entry) {
-                    return Some(std::sync::Arc::clone(entry));
-                }
+            if let Some(entry) = cache.iter().flatten().find(|entry| matches(entry)) {
+                return Some(std::sync::Arc::clone(entry));
             }
         }
 
@@ -1756,24 +2525,194 @@ impl SoftBackend {
             runs: Some(runs.to_vec()),
             generation,
             shaping_identity,
+            request: None,
             layout: std::sync::Arc::new(report.layout),
             visual_carets,
-            diagnostics: report.diagnostics,
-            diagnostics_dropped: report.diagnostics_dropped,
-            ownership_completeness: report.ownership_completeness,
-            association_completeness: report.association_completeness,
+            report: report.report,
         });
         let mut cache = self
             .shaped_layouts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = cache[slot].as_ref() {
-            if matches(existing) {
-                return Some(std::sync::Arc::clone(existing));
+        if let Some(existing) = cache.iter().flatten().find(|entry| matches(entry)) {
+            return Some(std::sync::Arc::clone(existing));
+        }
+        insert_shaped_layout(&mut cache, slot, std::sync::Arc::clone(&entry));
+        Some(entry)
+    }
+
+    /// 当前引擎是否具备逐调用请求选面能力（必须同时启用 `shaping`）。
+    #[cfg(feature = "shaping")]
+    fn styled_selection_active(&self) -> bool {
+        self.text.styled_font_selection_supported()
+    }
+
+    #[cfg(feature = "shaping")]
+    #[allow(clippy::too_many_arguments)]
+    fn cached_shaped_layout_styled_inner(
+        &self,
+        text: &str,
+        px: f32,
+        direction: TextDirection,
+        runs: Option<&[crate::text::ShapingRun]>,
+        generation: FontGeneration,
+        shaping_identity: crate::font::ShapingIdentity,
+        request: &FontSelectionRequest,
+    ) -> Option<std::sync::Arc<CachedShapedLayout>> {
+        if runs.is_some() && (text.is_empty() || runs.is_some_and(|runs| runs.is_empty())) {
+            return None;
+        }
+        let px_key = px.to_bits();
+        let slot = shaped_layout_slot(text, px_key, direction, runs, generation, shaping_identity);
+        let matches = |entry: &CachedShapedLayout| {
+            entry.px_key == px_key
+                && entry.direction == direction
+                && entry.runs.as_deref() == runs
+                && entry.generation == generation
+                && entry.shaping_identity == shaping_identity
+                && entry.request.as_ref() == Some(request)
+                && entry.text == text
+        };
+        {
+            let cache = self
+                .shaped_layouts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = cache.iter().flatten().find(|entry| matches(entry)) {
+                return Some(std::sync::Arc::clone(entry));
             }
         }
-        cache[slot] = Some(std::sync::Arc::clone(&entry));
+
+        let (layout, visual_carets, report) = match runs {
+            Some(shaping_runs) => {
+                let report = self.build_shaped_layout_report_with_runs_styled(
+                    text,
+                    px,
+                    shaping_runs,
+                    request,
+                )?;
+                let visual_carets = report
+                    .visual_carets
+                    .into_iter()
+                    .map(|stop| y901_ui::VisualCaretStop {
+                        caret: y901_ui::TextCaret {
+                            offset: stop.byte,
+                            x: stop.x,
+                        },
+                        run_index: stop.run_index,
+                    })
+                    .collect();
+                (report.layout, visual_carets, report.report)
+            }
+            None => {
+                let report = self
+                    .build_shaped_layout_report_directional_styled(text, px, direction, request)?;
+                (report.layout, Vec::new(), report.report)
+            }
+        };
+        let entry = std::sync::Arc::new(CachedShapedLayout {
+            text: text.to_owned(),
+            px_key,
+            direction,
+            runs: runs.map(<[crate::text::ShapingRun]>::to_vec),
+            generation,
+            shaping_identity,
+            request: Some(request.clone()),
+            layout: std::sync::Arc::new(layout),
+            visual_carets,
+            report,
+        });
+        let mut cache = self
+            .shaped_layouts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = cache.iter().flatten().find(|entry| matches(entry)) {
+            return Some(std::sync::Arc::clone(existing));
+        }
+        insert_shaped_layout(&mut cache, slot, std::sync::Arc::clone(&entry));
         Some(entry)
+    }
+
+    #[cfg(feature = "shaping")]
+    fn cached_shaped_layout_directional_styled(
+        &self,
+        text: &str,
+        px: f32,
+        direction: TextDirection,
+        request: &FontSelectionRequest,
+    ) -> Option<std::sync::Arc<CachedShapedLayout>> {
+        let generation = self.font_context.generation();
+        let shaping_identity = self.text.shaping_identity_styled(request);
+        self.cached_shaped_layout_styled_inner(
+            text,
+            px,
+            direction,
+            None,
+            generation,
+            shaping_identity,
+            request,
+        )
+    }
+
+    #[cfg(feature = "shaping")]
+    fn cached_shaped_layout_with_runs_styled(
+        &self,
+        text: &str,
+        px: f32,
+        runs: &[crate::text::ShapingRun],
+        request: &FontSelectionRequest,
+    ) -> Option<std::sync::Arc<CachedShapedLayout>> {
+        let generation = self.font_context.generation();
+        let shaping_identity = self.text.shaping_identity_styled(request);
+        self.cached_shaped_layout_styled_inner(
+            text,
+            px,
+            TextDirection::Auto,
+            Some(runs),
+            generation,
+            shaping_identity,
+            request,
+        )
+    }
+
+    #[cfg(feature = "shaping")]
+    fn build_shaped_layout_report_directional_styled(
+        &self,
+        text: &str,
+        px: f32,
+        direction: TextDirection,
+        request: &FontSelectionRequest,
+    ) -> Option<crate::text::ShapedLayoutReport> {
+        crate::text::layout::shape_text_by_cluster_with_direction_and_resolution_at(
+            text,
+            px,
+            direction,
+            |range, _cluster| {
+                self.text
+                    .resolve_cluster_in_text_directional_styled(request, text, direction, range)
+            },
+            |face| self.text.shaping_face_styled(request, face),
+        )
+    }
+
+    #[cfg(feature = "shaping")]
+    fn build_shaped_layout_report_with_runs_styled(
+        &self,
+        text: &str,
+        px: f32,
+        runs: &[crate::text::ShapingRun],
+        request: &FontSelectionRequest,
+    ) -> Option<crate::text::ShapedRunsReport> {
+        crate::text::shape_text_by_cluster_with_runs_and_resolution_at(
+            text,
+            px,
+            runs,
+            |range, _cluster| {
+                self.text
+                    .resolve_cluster_in_text_with_runs_styled(request, text, runs, range)
+            },
+            |face| self.text.shaping_face_styled(request, face),
+        )
     }
 
     #[cfg(feature = "shaping")]
@@ -1825,6 +2764,7 @@ impl SoftBackend {
             diagnostics_dropped: 0,
             ownership_completeness: crate::text::OwnershipCompleteness::Unavailable,
             association_completeness: crate::text::AssociationCompleteness::Unavailable,
+            report: None,
         })
     }
 
@@ -1894,6 +2834,104 @@ impl SoftBackend {
             .map(|entry| std::sync::Arc::clone(&entry.layout))
     }
 
+    /// 供 GPU 场景复用的调用级 styled shaped 布局（显式方向）。
+    #[cfg(feature = "shaping")]
+    pub(crate) fn shaped_layout_for_gpu_directional_styled(
+        &self,
+        text: &str,
+        px: f32,
+        direction: TextDirection,
+        request: &FontSelectionRequest,
+    ) -> Option<std::sync::Arc<crate::text::ShapedLayout>> {
+        self.cached_shaped_layout_directional_styled(text, px, direction, request)
+            .map(|entry| std::sync::Arc::clone(&entry.layout))
+    }
+
+    /// 供 GPU 场景复用的调用级 styled shaped 布局（显式视觉 run）。
+    #[cfg(feature = "shaping")]
+    pub(crate) fn shaped_layout_for_gpu_with_runs_styled(
+        &self,
+        text: &str,
+        px: f32,
+        runs: &[TextRun],
+        request: &FontSelectionRequest,
+    ) -> Option<std::sync::Arc<crate::text::ShapedLayout>> {
+        let shaping_runs = ui_runs_to_shaping_runs(text, runs)?;
+        self.cached_shaped_layout_with_runs_styled(text, px, &shaping_runs, request)
+            .map(|entry| std::sync::Arc::clone(&entry.layout))
+    }
+
+    #[cfg(feature = "shaping")]
+    pub(crate) fn styled_selection_supported(&self) -> bool {
+        self.styled_selection_active()
+    }
+
+    /// styled shaped 绘制入口。
+    ///
+    /// `None` 表示当前引擎没有请求级选面能力，调用方应按
+    /// [`styled_legacy_render_style`] 转交 legacy 绘制；一旦请求级选面生效，
+    /// 任何 shaping / face 解析失败都 fail closed 并返回 `Some(0.0)`，不得
+    /// 静默回退到构造期固定链。
+    #[cfg(feature = "shaping")]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_shaped_text_styled(
+        &mut self,
+        user_origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        typography: &TypographyStyle,
+        direction: TextDirection,
+        runs: Option<&[TextRun]>,
+        baseline_offset: Option<f32>,
+    ) -> Option<f32> {
+        if !self.styled_selection_active() {
+            return None;
+        }
+        if text.is_empty() {
+            return Some(0.0);
+        }
+        let request = typography_font_request(typography);
+        let px_final = crate::font::physical_text_px(
+            typography.size(),
+            self.text.size_px(),
+            self.dpi_scale,
+            self.map_scale(),
+        );
+        let layout = match runs {
+            Some(runs) => {
+                let Some(shaping_runs) = ui_runs_to_shaping_runs(text, runs) else {
+                    return Some(0.0);
+                };
+                let Some(layout) = self.cached_shaped_layout_with_runs_styled(
+                    text,
+                    px_final,
+                    &shaping_runs,
+                    &request,
+                ) else {
+                    return Some(0.0);
+                };
+                layout
+            }
+            None => {
+                let Some(layout) = self
+                    .cached_shaped_layout_directional_styled(text, px_final, direction, &request)
+                else {
+                    return Some(0.0);
+                };
+                layout
+            }
+        };
+        Some(self.paint_shaped_layout_with(
+            user_origin,
+            text,
+            style,
+            px_final,
+            &layout,
+            Some(&request),
+            baseline_offset,
+        ))
+    }
+
     /// **shaped 绘制**（feature `shaping`）：按字形 id 从图集取位图，按 shaping 给出的
     /// 偏移/推移落笔。与 `draw_text_sized` 共用同一套裁剪、加粗、混色逻辑。
     ///
@@ -1928,6 +2966,9 @@ impl SoftBackend {
             crate::font::physical_text_px(style_px, self.text.size_px(), self.dpi_scale, scale);
 
         let Some(layout) = self.cached_shaped_layout_directional(text, px_final, direction) else {
+            if self.shaping_fail_closed_for() {
+                return 0.0;
+            }
             let fallback_px = style_px.filter(|px| px.is_finite() && *px > 0.0).unwrap_or(
                 self.text.size_px()
                     / if self.dpi_scale.is_finite() && self.dpi_scale > 0.0 {
@@ -1949,12 +2990,20 @@ impl SoftBackend {
         style: &TextStyle,
         runs: &[TextRun],
     ) -> Option<f32> {
-        let shaping_runs = ui_runs_to_shaping_runs(text, runs)?;
+        let strict = self.shaping_fail_closed_for();
+        let Some(shaping_runs) = ui_runs_to_shaping_runs(text, runs) else {
+            return strict.then_some(0.0);
+        };
         let scale = self.map_scale();
         let px_final =
             crate::font::physical_text_px(style.size, self.text.size_px(), self.dpi_scale, scale);
-        let layout = self.cached_shaped_layout_with_runs(text, px_final, &shaping_runs)?;
-        Some(self.paint_shaped_layout(origin, text, style, px_final, &layout))
+        if let Some(layout) = self.cached_shaped_layout_with_runs(text, px_final, &shaping_runs) {
+            return Some(self.paint_shaped_layout(origin, text, style, px_final, &layout));
+        }
+        if strict && runs_cover_text_exactly(text, runs) {
+            return Some(0.0);
+        }
+        None
     }
 
     #[cfg(feature = "shaping")]
@@ -1966,10 +3015,37 @@ impl SoftBackend {
         px_final: f32,
         layout: &CachedShapedLayout,
     ) -> f32 {
+        self.paint_shaped_layout_with(user_origin, text, style, px_final, layout, None, None)
+    }
+
+    #[cfg(feature = "shaping")]
+    #[allow(clippy::too_many_arguments)]
+    fn paint_shaped_layout_with(
+        &mut self,
+        user_origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        px_final: f32,
+        layout: &CachedShapedLayout,
+        request: Option<&FontSelectionRequest>,
+        baseline_offset: Option<f32>,
+    ) -> f32 {
         let mapped = self.map_point(user_origin);
         let origin = Pos::new(mapped.x, mapped.y);
         let (cell_w, cell_h) = crate::font::cell_metrics_for(px_final);
-        let ascent = crate::font::ascent_at_size(self.text.ascent(), self.text.size_px(), px_final);
+        let ascent = baseline_offset
+            .filter(|offset| offset.is_finite())
+            .map(|offset| (offset * self.map_scale()).max(0.0))
+            .or_else(|| {
+                request.and_then(|request| {
+                    self.text
+                        .primary_font_metrics_styled(request, px_final)
+                        .map(|metrics| metrics.ascent())
+                })
+            })
+            .unwrap_or_else(|| {
+                crate::font::ascent_at_size(self.text.ascent(), self.text.size_px(), px_final)
+            });
         self.observe_text_coverage(text);
         let width = layout.layout.width;
         let box_w = width.max(cell_w);
@@ -2012,17 +3088,19 @@ impl SoftBackend {
         for g in &layout.layout.glyphs {
             // **按 `px_final` 取位图**：shaping 用 `px_final` 算推进/偏移，
             // 位图也必须按同一字号光栅化，否则"按 30px 排版、用 15px 的图"。
-            let glyph = self
-                .text
-                .glyph_keyed_at(crate::text::GlyphKey::new(g.face, g.glyph), 0, px_final)
-                .map(|gi| GlyphMetrics {
-                    width: gi.width,
-                    height: gi.height,
-                    bearing_x: gi.bearing_x,
-                    bearing_y: gi.bearing_y,
-                    atlas_x: gi.atlas_x,
-                    atlas_y: gi.atlas_y,
-                });
+            let key = crate::text::GlyphKey::new(g.face, g.glyph);
+            let glyph = match request {
+                Some(request) => self.text.glyph_keyed_at_styled(request, key, 0, px_final),
+                None => self.text.glyph_keyed_at(key, 0, px_final),
+            }
+            .map(|gi| GlyphMetrics {
+                width: gi.width,
+                height: gi.height,
+                bearing_x: gi.bearing_x,
+                bearing_y: gi.bearing_y,
+                atlas_x: gi.atlas_x,
+                atlas_y: gi.atlas_y,
+            });
             let Some(gi) = glyph else { continue };
             if gi.width == 0 || gi.height == 0 {
                 continue;
@@ -2166,6 +3244,7 @@ impl RenderCtx for SoftBackend {
     /// 每帧做两件事：推进帧号（LRU 时钟），再 `take_dirty()` 把上一帧累积的脏区
     /// **取走丢弃**。软路径直接读 CPU 图集，不需要上传，关键是让增长停止。
     fn begin_frame(&mut self) {
+        self.abort_layers();
         self.text.begin_frame();
         let _ = self.text.take_dirty();
         self.state.clear_frame_stacks();
@@ -2289,13 +3368,25 @@ impl RenderCtx for SoftBackend {
         // 适配模式在 CPU 侧就先化简成"目标子矩形 + 源子矩形"，
         // 采样循环里只做比例映射 —— 避免每条扫描线重算 fit 语义。
         let (dst, src) = style.layout(rect, tw, th);
-        if dst.w <= 0.0 || dst.h <= 0.0 || src.w <= 0.0 || src.h <= 0.0 {
+        if crate::render_state::finite_rect(dst).is_none()
+            || crate::render_state::finite_rect(src).is_none()
+            || dst.w <= 0.0
+            || dst.h <= 0.0
+            || src.w <= 0.0
+            || src.h <= 0.0
+        {
             return;
         }
 
-        // 额外裁剪：与目标求交，并按同一比例把裁剪回推到源区域
+        // 额外裁剪：与目标求交，并按同一比例把裁剪回推到源区域。
+        // 非有限 style.clip 必须整体丢弃，不能靠 `intersect` 退化成未裁剪。
         let area = match style.clip {
-            Some(c) => dst.intersect(c),
+            Some(c) => {
+                let Some(c) = crate::render_state::finite_rect(c) else {
+                    return;
+                };
+                dst.intersect(c)
+            }
             None => dst,
         };
         let area = self.clip_rect(area);
@@ -2788,6 +3879,76 @@ impl RenderCtx for SoftBackend {
         self.draw_text_runs(origin, text, style, runs)
     }
 
+    fn draw_text_styled(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        typography: &TypographyStyle,
+    ) -> f32 {
+        #[cfg(feature = "shaping")]
+        if let Some(width) = self.draw_shaped_text_styled(
+            origin,
+            text,
+            style,
+            typography,
+            TextDirection::Auto,
+            None,
+            None,
+        ) {
+            return width;
+        }
+        let legacy = styled_legacy_render_style(style, typography);
+        self.draw_text(origin, text, &legacy)
+    }
+
+    fn draw_text_directional_styled(
+        &mut self,
+        origin: Pos,
+        text: &str,
+        style: &TextStyle,
+        typography: &TypographyStyle,
+        direction: TextDirection,
+    ) -> f32 {
+        #[cfg(feature = "shaping")]
+        if let Some(width) =
+            self.draw_shaped_text_styled(origin, text, style, typography, direction, None, None)
+        {
+            return width;
+        }
+        let legacy = styled_legacy_render_style(style, typography);
+        self.draw_text_directional(origin, text, &legacy, direction)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_line_styled(
+        &mut self,
+        origin: Pos,
+        baseline_offset: f32,
+        text: &str,
+        style: &TextStyle,
+        typography: &TypographyStyle,
+        runs: &[TextRun],
+        direction: TextDirection,
+    ) -> f32 {
+        #[cfg(not(feature = "shaping"))]
+        let _ = baseline_offset;
+        #[cfg(feature = "shaping")]
+        if let Some(width) = self.draw_shaped_text_styled(
+            origin,
+            text,
+            style,
+            typography,
+            direction,
+            (!runs.is_empty()).then_some(runs),
+            Some(baseline_offset),
+        ) {
+            return width;
+        }
+        let legacy = styled_legacy_render_style(style, typography);
+        self.draw_text_line(origin, text, &legacy, runs, direction)
+    }
+
     /// 压入一层不透明度（委托给 RenderState，嵌套乘积）。
     fn push_opacity(&mut self, opacity: f32) {
         self.state.push_opacity(opacity);
@@ -2798,7 +3959,18 @@ impl RenderCtx for SoftBackend {
         self.state.pop_opacity();
     }
 
+    /// 压入一个离屏 layer（图层隔离 + 组透明度，参考实现）。
+    fn push_layer(&mut self, bounds: Rect, opacity: f32) -> bool {
+        self.push_layer_impl(bounds, opacity)
+    }
+
+    /// 弹出栈顶 layer 并按组透明度合成到父缓冲。
+    fn pop_layer(&mut self) {
+        self.pop_layer_impl();
+    }
+
     fn push_clip(&mut self, rect: Rect) {
+        let rect = crate::render_state::finite_rect(rect).unwrap_or(Rect::ZERO);
         let clipped = match self.state.current_clip() {
             Some(outer) => rect.intersect(outer),
             None => rect,
@@ -2899,6 +4071,52 @@ impl RenderCtx for SoftBackend {
         self.fill_gradient_rect_dir_device(rect, from, to, dir);
     }
 
+    fn fill_radial_gradient(
+        &mut self,
+        rect: Rect,
+        from: Color,
+        to: Color,
+        center: (f32, f32),
+        radius: f32,
+    ) {
+        if !finite_gradient_rect(rect)
+            || !finite_gradient_color(from)
+            || !finite_gradient_color(to)
+            || !center.0.is_finite()
+            || !center.1.is_finite()
+            || !radius.is_finite()
+            || radius <= 0.0
+        {
+            return;
+        }
+        let rect = self.map_rect(rect);
+        let center = self.map_point(Pos::new(center.0, center.1));
+        let radius = radius * self.map_scale();
+        self.fill_radial_gradient_device(rect, from, to, (center.x, center.y), radius);
+    }
+
+    fn fill_conical_gradient(
+        &mut self,
+        rect: Rect,
+        from: Color,
+        to: Color,
+        center: (f32, f32),
+        start_angle: f32,
+    ) {
+        if !finite_gradient_rect(rect)
+            || !finite_gradient_color(from)
+            || !finite_gradient_color(to)
+            || !center.0.is_finite()
+            || !center.1.is_finite()
+            || !start_angle.is_finite()
+        {
+            return;
+        }
+        let rect = self.map_rect(rect);
+        let center = self.map_point(Pos::new(center.0, center.1));
+        self.fill_conical_gradient_device(rect, from, to, (center.x, center.y), start_angle);
+    }
+
     fn fill_gradient_round_rect(
         &mut self,
         rect: Rect,
@@ -2955,6 +4173,186 @@ impl RenderCtx for SoftBackend {
                 let i = row + x as usize;
                 if let Some(dst) = self.buf.get_mut(i) {
                     *dst = blend(*dst, px);
+                }
+            }
+        }
+    }
+
+    fn fill_shadow(
+        &mut self,
+        rect: Rect,
+        color: Color,
+        radius: f32,
+        offset: (f32, f32),
+        blur: f32,
+    ) {
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.w.is_finite()
+            || !rect.h.is_finite()
+            || rect.w <= 0.0
+            || rect.h <= 0.0
+            || !color.r.is_finite()
+            || !color.g.is_finite()
+            || !color.b.is_finite()
+            || !color.a.is_finite()
+            || color.a <= 0.0
+            || !radius.is_finite()
+            || !offset.0.is_finite()
+            || !offset.1.is_finite()
+            || !blur.is_finite()
+            || blur < 0.0
+        {
+            return;
+        }
+
+        let rect = self.map_rect(rect);
+        let scale = self.map_scale();
+        let shape = Rect::new(
+            rect.x + offset.0 * scale,
+            rect.y + offset.1 * scale,
+            rect.w,
+            rect.h,
+        );
+        let radius = radius.max(0.0) * scale;
+        let blur = blur * scale;
+        let expansion = blur + 1.0;
+        let visible = Rect::new(
+            shape.x - expansion,
+            shape.y - expansion,
+            shape.w + 2.0 * expansion,
+            shape.h + 2.0 * expansion,
+        );
+        if !shape.x.is_finite()
+            || !shape.y.is_finite()
+            || !shape.w.is_finite()
+            || !shape.h.is_finite()
+            || !visible.x.is_finite()
+            || !visible.y.is_finite()
+            || !visible.w.is_finite()
+            || !visible.h.is_finite()
+            || !radius.is_finite()
+            || !blur.is_finite()
+        {
+            return;
+        }
+        let area = self.clip_rect(visible);
+        if area.w <= 0.0 || area.h <= 0.0 {
+            return;
+        }
+        let opacity = self.state.current_opacity();
+        if opacity <= 0.0 {
+            return;
+        }
+
+        let half = (shape.w * 0.5, shape.h * 0.5);
+        let center = (shape.x + half.0, shape.y + half.1);
+        let radius = radius.clamp(0.0, half.0.min(half.1));
+        let x0 = area.x.floor() as i32;
+        let x1 = area.right().ceil() as i32;
+        let y0 = area.y.floor() as i32;
+        let y1 = area.bottom().ceil() as i32;
+        for y in y0..y1 {
+            let row = (y as u32 * self.width) as usize;
+            let py = y as f32 + 0.5;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let d =
+                    crate::sdf::rounded_rect_distance((px - center.0, py - center.1), half, radius);
+                let cov = crate::sdf::shadow_coverage(d, blur);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let pixel = pack(color, cov, opacity);
+                let index = row + x as usize;
+                if let Some(dst) = self.buf.get_mut(index) {
+                    *dst = blend(*dst, pixel);
+                }
+            }
+        }
+    }
+
+    fn fill_inner_shadow(
+        &mut self,
+        rect: Rect,
+        color: Color,
+        radius: f32,
+        offset: (f32, f32),
+        blur: f32,
+    ) {
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.w.is_finite()
+            || !rect.h.is_finite()
+            || rect.w <= 0.0
+            || rect.h <= 0.0
+            || !color.r.is_finite()
+            || !color.g.is_finite()
+            || !color.b.is_finite()
+            || !color.a.is_finite()
+            || color.a <= 0.0
+            || !radius.is_finite()
+            || !offset.0.is_finite()
+            || !offset.1.is_finite()
+            || !blur.is_finite()
+            || blur < 0.0
+        {
+            return;
+        }
+
+        let rect = self.map_rect(rect);
+        let scale = self.map_scale();
+        let radius = radius.max(0.0) * scale;
+        let (offset_x, offset_y) = (offset.0 * scale, offset.1 * scale);
+        let blur = blur * scale;
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.w.is_finite()
+            || !rect.h.is_finite()
+            || !radius.is_finite()
+            || !blur.is_finite()
+            || !offset_x.is_finite()
+            || !offset_y.is_finite()
+        {
+            return;
+        }
+        let area = self.clip_rect(rect);
+        if area.w <= 0.0 || area.h <= 0.0 {
+            return;
+        }
+        let opacity = self.state.current_opacity();
+        if opacity <= 0.0 {
+            return;
+        }
+
+        let half = (rect.w * 0.5, rect.h * 0.5);
+        let center = (rect.x + half.0, rect.y + half.1);
+        let shifted_center = (center.0 + offset_x, center.1 + offset_y);
+        let radius = radius.clamp(0.0, half.0.min(half.1));
+        let x0 = area.x.floor() as i32;
+        let x1 = area.right().ceil() as i32;
+        let y0 = area.y.floor() as i32;
+        let y1 = area.bottom().ceil() as i32;
+        for y in y0..y1 {
+            let row = (y as u32 * self.width) as usize;
+            let py = y as f32 + 0.5;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let inside_d =
+                    crate::sdf::rounded_rect_distance((px - center.0, py - center.1), half, radius);
+                let shifted_d = crate::sdf::rounded_rect_distance(
+                    (px - shifted_center.0, py - shifted_center.1),
+                    half,
+                    radius,
+                );
+                let cov = crate::sdf::inner_shadow_coverage(inside_d, shifted_d, blur);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let pixel = pack(color, cov, opacity);
+                let index = row + x as usize;
+                if let Some(dst) = self.buf.get_mut(index) {
+                    *dst = blend(*dst, pixel);
                 }
             }
         }
@@ -3053,6 +4451,21 @@ fn gradient_projection(rect: Rect, dir: (f32, f32)) -> Option<(f32, f32, f32)> {
     Some((dir.0 / (len2 * span), dir.1 / (len2 * span), -t_min / span))
 }
 
+fn finite_gradient_rect(rect: Rect) -> bool {
+    rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.w.is_finite()
+        && rect.h.is_finite()
+        && rect.right().is_finite()
+        && rect.bottom().is_finite()
+        && rect.w > 0.0
+        && rect.h > 0.0
+}
+
+fn finite_gradient_color(color: Color) -> bool {
+    color.r.is_finite() && color.g.is_finite() && color.b.is_finite() && color.a.is_finite()
+}
+
 #[cfg(all(test, feature = "shaping"))]
 mod shaped_text_tests {
     //! shaped 路径的端到端验证（软光栅器层）。
@@ -3088,6 +4501,72 @@ mod shaped_text_tests {
             w,
             h,
             Box::new(fixture_engine()),
+            y901_ui::Size::new(8.0, 16.0),
+            None,
+        )
+        .expect("soft")
+    }
+
+    fn locale_backend(w: u32, h: u32) -> SoftBackend {
+        use crate::backend_font::{
+            FaceSlot, FontCatalog, FontContext, FontSelectionRequest, VariationKey,
+        };
+        use y901_ui::{FontFamily, FontStyle, FontWeight};
+
+        let (cw, ch) = crate::cell_metrics_for(16.0);
+        let cell = Size::new(cw, ch);
+        let context = FontContext::new().expect("locale font context");
+        let slot = std::sync::Arc::new(
+            FaceSlot::from_bytes(
+                context.identity(),
+                crate::test_fonts::locale(),
+                0,
+                VariationKey::empty(),
+            )
+            .expect("locale face slot"),
+        );
+        let mut builder = FontCatalog::builder(context.identity());
+        builder
+            .add_face(
+                FontFamily::new("Y901 Locale Test"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                slot,
+            )
+            .expect("locale catalog entry");
+        context
+            .replace_catalog(builder.build())
+            .expect("publish locale catalog");
+        let request = FontSelectionRequest::new(
+            FontFamily::new("Y901 Locale Test"),
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+        );
+        let engine =
+            crate::MyFontEngine::from_font_context_with_request(&context, &request, 16.0, cell)
+                .expect("locale engine");
+        SoftBackend::new_with_font_context(w, h, Box::new(engine), cell, None, context)
+            .expect("locale soft backend")
+    }
+
+    fn public_report(entry: &CachedShapedLayout) -> &y901_ui::TextLayoutReport {
+        entry
+            .report
+            .as_deref()
+            .expect("shaped cache entry must retain its public mapping report")
+    }
+
+    fn failing_shaping_backend(w: u32, h: u32) -> SoftBackend {
+        let engine = crate::MyFontEngine::new(
+            crate::test_fonts::latin(),
+            16.0,
+            y901_ui::Size::new(8.0, 16.0),
+        )
+        .expect("engine");
+        SoftBackend::new(
+            w,
+            h,
+            Box::new(crate::test_fonts::FailingShapingEngine::new(engine)),
             y901_ui::Size::new(8.0, 16.0),
             None,
         )
@@ -3265,6 +4744,157 @@ mod shaped_text_tests {
         assert!(
             partial_width < whole_width - 0.01,
             "回退必须按 run 绘制，不能重新把完整文本交给 Auto Bidi"
+        );
+    }
+
+    #[test]
+    fn strict_shaping_failure_does_not_fall_back_to_cell_draw() {
+        let style = TextStyle::fg(y901_ui::Color::rgba(1.0, 1.0, 1.0, 1.0));
+        let text = "e\u{301}x";
+        let origin = y901_ui::Pos::new(2.0, 4.0);
+
+        let mut auto = failing_shaping_backend(240, 48);
+        assert!(y901_ui::TextMetrics::shaping_fail_closed(&auto));
+        assert_eq!(auto.draw_text(origin, text, &style), 0.0);
+        assert_eq!(ink_count(&auto), 0, "Auto shaping 失败不得退回 cell 绘制");
+
+        let mut directional = failing_shaping_backend(240, 48);
+        assert_eq!(
+            directional.draw_text_directional(origin, "abc", &style, TextDirection::Ltr),
+            0.0
+        );
+        assert_eq!(
+            ink_count(&directional),
+            0,
+            "显式方向 shaping 失败不得退回 cell 绘制"
+        );
+
+        let mut runs = failing_shaping_backend(240, 48);
+        let full_runs = [TextRun {
+            range: 0..text.len(),
+            direction: TextDirection::Ltr,
+        }];
+        assert_eq!(runs.draw_text_runs(origin, text, &style, &full_runs), 0.0);
+        assert_eq!(
+            ink_count(&runs),
+            0,
+            "完整覆盖的 runs shaping 失败不得逐 run 退回 cell"
+        );
+
+        let mut invalid = failing_shaping_backend(240, 48);
+        let invalid_runs = [TextRun {
+            range: 0..text.len() + 1,
+            direction: TextDirection::Ltr,
+        }];
+        assert_eq!(
+            invalid.draw_text_runs(origin, text, &style, &invalid_runs),
+            0.0
+        );
+        assert_eq!(
+            ink_count(&invalid),
+            0,
+            "非法 run 范围在严格后端必须 fail closed"
+        );
+    }
+
+    #[test]
+    fn strict_shaping_failure_zeros_metrics_and_carets_without_cell_fallback() {
+        let style = TextStyle::fg(y901_ui::Color::rgba(1.0, 1.0, 1.0, 1.0));
+        let backend = failing_shaping_backend(240, 48);
+        let text = "e\u{301}x";
+
+        let measured = TextMetrics::measure_text(&backend, text, &style);
+        assert_eq!(measured.w, 0.0, "复杂文本 shaped 失败不得回退 cell 宽度");
+        assert_eq!(measured.h, 16.0);
+        assert_eq!(
+            TextMetrics::caret_x(&backend, text, text.len(), &style),
+            0.0,
+            "复杂文本 shaped 失败不得回退逐字符 caret_x"
+        );
+        assert_eq!(
+            TextMetrics::caret_offset(&backend, text, 12.0, &style),
+            0,
+            "复杂文本 shaped 失败不得回退逐字符 caret_offset"
+        );
+
+        let ascii = "abc";
+        assert_eq!(
+            TextMetrics::measure_text(&backend, ascii, &style).w,
+            24.0,
+            "不触发 shaped 的纯 ASCII 仍保留 legacy cell 兼容度量"
+        );
+        assert_eq!(
+            TextMetrics::caret_x(&backend, ascii, 2, &style),
+            16.0,
+            "纯 ASCII caret 不应被复杂脚本 fail-closed 影响"
+        );
+        assert_eq!(TextMetrics::caret_offset(&backend, ascii, 16.0, &style), 2);
+    }
+
+    #[test]
+    fn shaped_layout_cache_preserves_entries_that_share_a_hash_slot() {
+        let backend = fixture_backend(240, 48);
+        let generation = backend.font_context.generation();
+        let identity = FontEngine::shaping_identity(backend.text.as_ref());
+        let px_key = 16.0f32.to_bits();
+        let mut buckets: [Option<String>; SHAPED_LAYOUT_SLOTS] = std::array::from_fn(|_| None);
+        let mut collision = None;
+        for index in 0..4096usize {
+            let candidate = format!("ab{index}");
+            let slot = shaped_layout_slot(
+                &candidate,
+                px_key,
+                TextDirection::Auto,
+                None,
+                generation,
+                identity,
+            );
+            if let Some(previous) = buckets[slot].take() {
+                collision = Some((previous, candidate));
+                break;
+            }
+            buckets[slot] = Some(candidate);
+        }
+        let (first_text, second_text) = collision.expect("64 槽中应能找到两个同槽文本");
+        assert_eq!(
+            shaped_layout_slot(
+                &first_text,
+                px_key,
+                TextDirection::Auto,
+                None,
+                generation,
+                identity,
+            ),
+            shaped_layout_slot(
+                &second_text,
+                px_key,
+                TextDirection::Auto,
+                None,
+                generation,
+                identity,
+            )
+        );
+
+        let first = backend
+            .cached_shaped_layout(&first_text, 16.0)
+            .expect("首个碰撞文本");
+        let second = backend
+            .cached_shaped_layout(&second_text, 16.0)
+            .expect("第二个碰撞文本");
+        assert!(!std::sync::Arc::ptr_eq(&first, &second));
+        let first_again = backend
+            .cached_shaped_layout(&first_text, 16.0)
+            .expect("首个碰撞文本仍须命中");
+        let second_again = backend
+            .cached_shaped_layout(&second_text, 16.0)
+            .expect("第二个碰撞文本仍须命中");
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &first_again),
+            "同哈希槽的新条目不得覆盖旧条目"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&second, &second_again),
+            "第二个条目必须保持缓存命中"
         );
     }
 
@@ -3485,9 +5115,9 @@ mod shaped_text_tests {
     }
 
     #[test]
-    fn shaped_cache_misses_for_actual_family_weight_and_style_requests() {
+    fn shaped_cache_misses_for_actual_family_weight_style_and_language_requests() {
         use crate::backend_font::{FaceSlot, VariationKey};
-        use y901_ui::{FontFamily, FontStyle, FontWeight};
+        use y901_ui::{FontFamily, FontLanguage, FontStyle, FontWeight};
 
         let b = backend(300, 40);
         let text = "مرحبا";
@@ -3501,18 +5131,20 @@ mod shaped_text_tests {
             )
             .expect("shared primary face"),
         );
-        let identity = |family: &str, weight: FontWeight, style: FontStyle| {
-            crate::MyFontEngine::from_face_slot(
-                std::sync::Arc::clone(&slot),
-                16.0,
-                Size::new(8.0, 16.0),
-            )
-            .expect("engine from shared face")
-            .with_font_selection(FontFamily::new(family), weight, style)
-            .shaping_identity()
-        };
+        let identity =
+            |family: &str, weight: FontWeight, style: FontStyle, language: Option<FontLanguage>| {
+                crate::MyFontEngine::from_face_slot(
+                    std::sync::Arc::clone(&slot),
+                    16.0,
+                    Size::new(8.0, 16.0),
+                )
+                .expect("engine from shared face")
+                .with_font_selection(FontFamily::new(family), weight, style)
+                .with_font_language(language)
+                .shaping_identity()
+            };
 
-        let base = identity("DejaVu Sans", FontWeight::NORMAL, FontStyle::Normal);
+        let base = identity("DejaVu Sans", FontWeight::NORMAL, FontStyle::Normal, None);
         let first = b
             .cached_shaped_layout_with_identity(text, 16.0, TextDirection::Auto, generation, base)
             .expect("base layout");
@@ -3520,15 +5152,24 @@ mod shaped_text_tests {
         for (label, changed) in [
             (
                 "family",
-                identity("Other", FontWeight::NORMAL, FontStyle::Normal),
+                identity("Other", FontWeight::NORMAL, FontStyle::Normal, None),
             ),
             (
                 "weight",
-                identity("DejaVu Sans", FontWeight::BOLD, FontStyle::Normal),
+                identity("DejaVu Sans", FontWeight::BOLD, FontStyle::Normal, None),
             ),
             (
                 "style",
-                identity("DejaVu Sans", FontWeight::NORMAL, FontStyle::Italic),
+                identity("DejaVu Sans", FontWeight::NORMAL, FontStyle::Italic, None),
+            ),
+            (
+                "language",
+                identity(
+                    "DejaVu Sans",
+                    FontWeight::NORMAL,
+                    FontStyle::Normal,
+                    Some(FontLanguage::parse("ar").expect("language")),
+                ),
             ),
         ] {
             assert_eq!(
@@ -3549,6 +5190,168 @@ mod shaped_text_tests {
                 "{label} 请求变化必须 miss"
             );
         }
+    }
+
+    #[test]
+    fn styled_language_request_isolates_shaped_cache_and_matches_locale_glyph_ids() {
+        use y901_ui::{FontFamily, FontLanguage, FontStyle, FontWeight};
+
+        let mut backend = locale_backend(240, 40);
+        assert!(
+            TextMetrics::styled_metrics_supported(&backend),
+            "catalog-backed engine must enable styled per-call selection"
+        );
+
+        let neutral = TypographyStyle::new("Y901 Locale Test").with_size(16.0);
+        let turkish = neutral
+            .clone()
+            .with_language(FontLanguage::parse("tr").expect("Turkish language tag"));
+        let neutral_request = typography_font_request(&neutral);
+        let turkish_request = typography_font_request(&turkish);
+
+        assert_eq!(
+            neutral_request,
+            crate::backend_font::FontSelectionRequest::new(
+                FontFamily::new("Y901 Locale Test"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+            )
+        );
+        assert_eq!(neutral_request.language(), None);
+        assert_eq!(
+            turkish_request.language().map(FontLanguage::as_str),
+            Some("tr")
+        );
+
+        let neutral_layout = TextMetrics::shaped_line_full_directional_styled(
+            &backend,
+            "a",
+            &neutral,
+            TextDirection::Auto,
+        )
+        .expect("neutral styled layout");
+        let turkish_layout = TextMetrics::shaped_line_full_directional_styled(
+            &backend,
+            "a",
+            &turkish,
+            TextDirection::Auto,
+        )
+        .expect("Turkish styled layout");
+
+        assert_eq!(neutral_layout.glyphs.len(), 1);
+        assert_eq!(turkish_layout.glyphs.len(), 1);
+        assert_eq!(neutral_layout.glyphs[0].face, 0);
+        assert_eq!(turkish_layout.glyphs[0].face, 0);
+        assert_eq!(
+            neutral_layout.glyphs[0].glyph, 1,
+            "language-neutral shaping must keep the cmap glyph id for a"
+        );
+        assert_eq!(
+            turkish_layout.glyphs[0].glyph, 2,
+            "TRK locl must map a to b under the Turkish request"
+        );
+
+        let neutral_cached = backend
+            .cached_shaped_layout_directional_styled(
+                &String::from("a"),
+                16.0,
+                TextDirection::Auto,
+                &neutral_request,
+            )
+            .expect("neutral cache entry");
+        let turkish_cached = backend
+            .cached_shaped_layout_directional_styled(
+                &String::from("a"),
+                16.0,
+                TextDirection::Auto,
+                &turkish_request,
+            )
+            .expect("Turkish cache entry");
+        assert!(
+            !std::sync::Arc::ptr_eq(&neutral_cached, &turkish_cached),
+            "different language requests must not share one shaped layout entry"
+        );
+        assert_eq!(neutral_cached.request.as_ref(), Some(&neutral_request));
+        assert_eq!(turkish_cached.request.as_ref(), Some(&turkish_request));
+        assert_eq!(neutral_cached.layout.glyphs[0].glyph, 1);
+        assert_eq!(turkish_cached.layout.glyphs[0].glyph, 2);
+
+        {
+            let cache = backend
+                .shaped_layouts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entries = cache
+                .iter()
+                .flatten()
+                .filter(|entry| entry.text == "a")
+                .collect::<Vec<_>>();
+            assert_eq!(entries.len(), 2);
+            assert!(entries
+                .iter()
+                .any(|entry| entry.request.as_ref() == Some(&neutral_request)));
+            assert!(entries
+                .iter()
+                .any(|entry| entry.request.as_ref() == Some(&turkish_request)));
+        }
+
+        let neutral_same_storage = backend
+            .cached_shaped_layout_directional_styled(
+                &"a".to_owned(),
+                16.0,
+                TextDirection::Auto,
+                &neutral_request,
+            )
+            .expect("same-content neutral hit");
+        let turkish_same_storage = backend
+            .cached_shaped_layout_directional_styled(
+                &"a".to_owned(),
+                16.0,
+                TextDirection::Auto,
+                &turkish_request,
+            )
+            .expect("same-content Turkish hit");
+        assert!(
+            std::sync::Arc::ptr_eq(&neutral_cached, &neutral_same_storage),
+            "equal text content must hit the neutral cache entry"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&turkish_cached, &turkish_same_storage),
+            "equal text content must hit the Turkish cache entry"
+        );
+
+        let red = TextStyle::fg(Color::rgba(1.0, 0.0, 0.0, 1.0));
+        let blue = TextStyle::fg(Color::rgba(0.0, 0.0, 1.0, 1.0));
+        let origin = Pos::new(4.0, 4.0);
+        let red_width = backend.draw_text_styled(origin, "a", &red, &neutral);
+        let blue_width = backend.draw_text_styled(origin, "a", &blue, &turkish);
+        assert!(red_width > 0.0 && blue_width > 0.0);
+        assert!(ink_count(&backend) > 0, "styled draw must land ink");
+
+        let neutral_after_draw = backend
+            .cached_shaped_layout_directional_styled(
+                "a",
+                16.0,
+                TextDirection::Auto,
+                &neutral_request,
+            )
+            .expect("neutral cache after draw");
+        let turkish_after_draw = backend
+            .cached_shaped_layout_directional_styled(
+                "a",
+                16.0,
+                TextDirection::Auto,
+                &turkish_request,
+            )
+            .expect("Turkish cache after draw");
+        assert!(
+            std::sync::Arc::ptr_eq(&neutral_cached, &neutral_after_draw),
+            "foreground color must not invalidate or duplicate the neutral layout"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&turkish_cached, &turkish_after_draw),
+            "foreground color must not invalidate or duplicate the Turkish layout"
+        );
     }
 
     #[test]
@@ -3683,29 +5486,41 @@ mod shaped_text_tests {
         let partial = b
             .cached_shaped_layout("中\u{301}", 16.0)
             .expect("partial cluster layout");
-        assert_eq!(partial.diagnostics.len(), 1);
+        let report = public_report(&partial);
+        assert_eq!(report.diagnostics.len(), 1);
         assert_eq!(
-            partial.ownership_completeness,
-            crate::text::OwnershipCompleteness::Complete
+            report.completeness.ownership_accounting,
+            y901_ui::TextOwnershipCompleteness::Complete
         );
         assert_eq!(
-            partial.association_completeness,
-            crate::text::AssociationCompleteness::Complete
+            report.completeness.association,
+            y901_ui::TextAssociationCompleteness::Complete
         );
-        let diagnostic = &partial.diagnostics[0];
+        let diagnostic = &report.diagnostics[0];
         assert_eq!(
             diagnostic.reason,
-            crate::text::MissingGlyphReason::NoSingleFaceCoversCluster
+            y901_ui::TextMissingGlyphReason::NoSingleFaceCoversCluster
         );
-        assert_eq!(diagnostic.fragment_id, Some(crate::text::FragmentId(0)));
+        assert_eq!(diagnostic.fragment_ordinal, Some(0));
         assert_eq!(diagnostic.direction, Some(TextDirection::Ltr));
-        assert_eq!(diagnostic.source_range.as_range(), 0.."中\u{301}".len());
-        let chosen = diagnostic.selected_face.as_ref().expect("selected face");
-        assert!(
-            diagnostic.candidate_faces.contains(chosen),
-            "缺字渲染面必须来自实际候选集合"
-        );
+        assert_eq!(diagnostic.source_range, 0.."中\u{301}".len());
+        assert_eq!(diagnostic.face_slot, Some(1));
+        assert_eq!(diagnostic.glyph_id, Some(0));
         assert!(diagnostic.notdef_count > 0);
+        let notdef = report.fragments[0]
+            .glyphs
+            .iter()
+            .find(|glyph| Some(glyph.glyph_ordinal) == diagnostic.glyph_ordinal)
+            .expect("diagnostic glyph ordinal must identify an ownership record");
+        assert_eq!(notdef.glyph_id, 0);
+        assert_eq!(notdef.face_slot, 1);
+        assert_eq!(notdef.source_range, diagnostic.source_range);
+        assert!(report.associations.iter().any(|association| {
+            association.fragment_ordinal == 0
+                && Some(association.glyph_ordinal) == diagnostic.glyph_ordinal
+                && association.source_range == diagnostic.source_range
+                && association.grapheme_ordinal == 0
+        }));
         assert!(partial
             .layout
             .glyphs
@@ -3716,19 +5531,21 @@ mod shaped_text_tests {
         let normal = b
             .cached_shaped_layout("e\u{301}", 16.0)
             .expect("fully covered cluster");
+        let normal_report = public_report(&normal);
         assert!(
-            normal.diagnostics.is_empty(),
+            normal_report.diagnostics.is_empty(),
             "完整覆盖不得生成缺字诊断：{:?}",
-            normal.diagnostics
+            normal_report.diagnostics
         );
 
         let family = b
             .cached_shaped_layout("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", 16.0)
             .expect("missing family sequence");
-        assert_eq!(family.diagnostics.len(), 1);
+        let family_report = public_report(&family);
+        assert_eq!(family_report.diagnostics.len(), 1);
         assert_eq!(
-            family.diagnostics[0].reason,
-            crate::text::MissingGlyphReason::MissingCmap
+            family_report.diagnostics[0].reason,
+            y901_ui::TextMissingGlyphReason::MissingCmap
         );
     }
 
@@ -3746,22 +5563,35 @@ mod shaped_text_tests {
             std::sync::Arc::ptr_eq(&first, &second),
             "相同文本与字号必须命中同一个 shaped cache entry"
         );
-        assert_eq!(first.diagnostics, second.diagnostics);
-        assert_eq!(first.diagnostics_dropped, second.diagnostics_dropped);
-        assert_eq!(first.ownership_completeness, second.ownership_completeness);
+        let first_report = public_report(&first);
+        let second_report = public_report(&second);
+        assert!(std::sync::Arc::ptr_eq(
+            first.report.as_ref().expect("first report"),
+            second.report.as_ref().expect("second report"),
+        ));
+        assert_eq!(first_report.diagnostics, second_report.diagnostics);
         assert_eq!(
-            first.association_completeness,
-            second.association_completeness
+            first_report.diagnostics_dropped,
+            second_report.diagnostics_dropped
+        );
+        assert_eq!(first_report.completeness, second_report.completeness);
+        assert_eq!(
+            first_report.completeness.ownership_accounting,
+            y901_ui::TextOwnershipCompleteness::Complete
         );
         assert_eq!(
-            first.ownership_completeness,
-            crate::text::OwnershipCompleteness::Complete
+            first_report.completeness.source,
+            y901_ui::TextSourceCompleteness::Complete
         );
         assert_eq!(
-            first.association_completeness,
-            crate::text::AssociationCompleteness::Complete
+            first_report.completeness.ownership_availability,
+            y901_ui::TextOwnershipAvailability::Available
         );
-        assert!(!first.diagnostics.is_empty());
+        assert_eq!(
+            first_report.completeness.association,
+            y901_ui::TextAssociationCompleteness::Complete
+        );
+        assert!(!first_report.diagnostics.is_empty());
 
         let capped_text = "\u{10FFFD}".repeat(crate::text::MAX_MISSING_GLYPH_DIAGNOSTICS + 2);
         let capped = b
@@ -3771,21 +5601,202 @@ mod shaped_text_tests {
             .cached_shaped_layout(&capped_text, 16.0)
             .expect("capped diagnostics cache hit");
         assert!(std::sync::Arc::ptr_eq(&capped, &capped_again));
+        let capped_report = public_report(&capped);
+        let capped_again_report = public_report(&capped_again);
         assert_eq!(
-            capped.diagnostics.len(),
+            capped_report.diagnostics.len(),
             crate::text::MAX_MISSING_GLYPH_DIAGNOSTICS
         );
-        assert_eq!(capped.diagnostics_dropped, 2);
-        assert_eq!(capped.diagnostics, capped_again.diagnostics);
-        assert_eq!(capped.diagnostics_dropped, capped_again.diagnostics_dropped);
+        assert_eq!(capped_report.diagnostics_dropped, 2);
+        assert_eq!(capped_report.diagnostics, capped_again_report.diagnostics);
         assert_eq!(
-            capped.ownership_completeness,
-            capped_again.ownership_completeness
+            capped_report.diagnostics_dropped,
+            capped_again_report.diagnostics_dropped
+        );
+        assert_eq!(capped_report.completeness, capped_again_report.completeness);
+    }
+
+    #[test]
+    fn shaped_diagnostics_survive_frames_and_reset_with_font_generation() {
+        let mut backend = fixture_backend(240, 48);
+        let text = "中\u{301}";
+        let first = backend
+            .cached_shaped_layout(text, 16.0)
+            .expect("partial cluster layout");
+        let first_report = public_report(&first);
+        let first_diagnostics = first_report.diagnostics.clone();
+        let first_dropped = first_report.diagnostics_dropped;
+        let first_generation = first.generation;
+        assert_eq!(first_diagnostics.len(), 1);
+        assert_eq!(first_diagnostics[0].notdef_count, 1);
+
+        RenderCtx::begin_frame(&mut backend);
+        let after_frame = backend
+            .cached_shaped_layout(text, 16.0)
+            .expect("cache hit after frame boundary");
+        assert!(std::sync::Arc::ptr_eq(&first, &after_frame));
+        let after_frame_report = public_report(&after_frame);
+        assert_eq!(after_frame_report.diagnostics, first_diagnostics);
+        assert_eq!(after_frame_report.diagnostics_dropped, first_dropped);
+        assert_eq!(after_frame.generation, first_generation);
+
+        backend.set_font(Box::new(fixture_engine()), y901_ui::Size::new(8.0, 16.0));
+        let new_generation = backend.font_context.generation();
+        assert_ne!(new_generation, first_generation);
+        let rebuilt = backend
+            .cached_shaped_layout(text, 16.0)
+            .expect("rebuilt layout after font replacement");
+        assert!(!std::sync::Arc::ptr_eq(&first, &rebuilt));
+        assert_eq!(rebuilt.generation, new_generation);
+        let rebuilt_report = public_report(&rebuilt);
+        assert_eq!(rebuilt_report.diagnostics.len(), 1);
+        assert_eq!(
+            rebuilt_report.diagnostics[0].reason,
+            first_diagnostics[0].reason
         );
         assert_eq!(
-            capped.association_completeness,
-            capped_again.association_completeness
+            rebuilt_report.diagnostics[0].source_range,
+            first_diagnostics[0].source_range
         );
+        assert_eq!(rebuilt_report.diagnostics_dropped, 0);
+    }
+
+    #[test]
+    fn metrics_and_proportional_engine_share_cached_layout_reports() {
+        let backend = fixture_backend(240, 48);
+        let style = TextStyle {
+            size: Some(16.0),
+            ..TextStyle::default()
+        };
+        let combining_text = "x\u{301}";
+        let first = y901_ui::TextMetrics::shaped_layout_report_directional(
+            &backend,
+            combining_text,
+            &style,
+            TextDirection::Auto,
+        );
+        let y901_ui::TextLayoutReportLookup::Available(first_report) = first else {
+            panic!("SoftBackend shaping report must be available on cache miss");
+        };
+        let second = y901_ui::TextMetrics::shaped_layout_report_directional(
+            &backend,
+            combining_text,
+            &style,
+            TextDirection::Auto,
+        );
+        let y901_ui::TextLayoutReportLookup::Available(second_report) = second else {
+            panic!("SoftBackend shaping report must remain available on cache hit");
+        };
+        assert!(std::sync::Arc::ptr_eq(&first_report, &second_report));
+        assert_eq!(first_report.text_len, combining_text.len());
+        assert_eq!(
+            first_report
+                .graphemes
+                .iter()
+                .map(|grapheme| (grapheme.ordinal, grapheme.source_range.clone()))
+                .collect::<Vec<_>>(),
+            vec![(0, 0..combining_text.len())]
+        );
+        assert_eq!(first_report.fragments.len(), 1);
+        let combining_fragment = &first_report.fragments[0];
+        assert_eq!(combining_fragment.source_range, 0..combining_text.len());
+        assert_eq!(combining_fragment.clusters.len(), 1);
+        assert_eq!(
+            combining_fragment.clusters[0].source_range,
+            0..combining_text.len()
+        );
+        assert_eq!(combining_fragment.clusters[0].grapheme_ordinals, vec![0]);
+        assert_eq!(
+            combining_fragment.clusters[0].glyph_ordinals,
+            combining_fragment
+                .glyphs
+                .iter()
+                .map(|glyph| glyph.glyph_ordinal)
+                .collect::<Vec<_>>()
+        );
+        assert!(combining_fragment.glyphs.len() >= 2);
+        assert!(combining_fragment.glyphs.iter().all(|glyph| {
+            glyph.source_range == (0..combining_text.len()) && glyph.face_slot == 0
+        }));
+        assert_eq!(
+            first_report.associations.len(),
+            combining_fragment.glyphs.len()
+        );
+        assert!(first_report.associations.iter().all(|association| {
+            association.source_range == (0..combining_text.len())
+                && association.grapheme_ordinal == 0
+                && association.cluster_ordinal == 0
+        }));
+        assert_eq!(
+            first_report.completeness,
+            y901_ui::TextLayoutCompleteness {
+                source: y901_ui::TextSourceCompleteness::Complete,
+                ownership_accounting: y901_ui::TextOwnershipCompleteness::Complete,
+                ownership_availability: y901_ui::TextOwnershipAvailability::Available,
+                association: y901_ui::TextAssociationCompleteness::Complete,
+            }
+        );
+        assert!(first_report.diagnostics.is_empty());
+        assert_eq!(first_report.diagnostics_dropped, 0);
+
+        let proportional = y901_ui::ProportionalEngine::new(&backend);
+        let y901_ui::TextLayoutReportLookup::Available(proportional_report) =
+            proportional.shaped_layout_report(combining_text, &style)
+        else {
+            panic!("ProportionalEngine must forward the renderer's report");
+        };
+        assert!(std::sync::Arc::ptr_eq(&first_report, &proportional_report));
+
+        let ligature_text = "fi";
+        let y901_ui::TextLayoutReportLookup::Available(ligature_report) =
+            y901_ui::TextMetrics::shaped_layout_report_directional(
+                &backend,
+                ligature_text,
+                &style,
+                TextDirection::Auto,
+            )
+        else {
+            panic!("forced full shaping must report Latin ligatures too");
+        };
+        assert_eq!(
+            ligature_report
+                .graphemes
+                .iter()
+                .map(|grapheme| grapheme.source_range.clone())
+                .collect::<Vec<_>>(),
+            vec![0..1, 1..2]
+        );
+        let ligature_fragment = &ligature_report.fragments[0];
+        assert_eq!(ligature_fragment.clusters.len(), 1);
+        assert_eq!(ligature_fragment.clusters[0].source_range, 0..2);
+        assert_eq!(ligature_fragment.clusters[0].grapheme_ordinals, vec![0, 1]);
+        assert_eq!(ligature_fragment.clusters[0].glyph_ordinals.len(), 1);
+        assert_eq!(ligature_fragment.glyphs.len(), 1);
+        assert_eq!(ligature_fragment.glyphs[0].source_range, 0..2);
+        assert_eq!(ligature_report.associations.len(), 2);
+        assert!(ligature_report.associations.iter().all(|association| {
+            association.glyph_ordinal == ligature_fragment.glyphs[0].glyph_ordinal
+                && association.source_range == (0..2)
+        }));
+        assert_eq!(
+            ligature_report.completeness.association,
+            y901_ui::TextAssociationCompleteness::Complete
+        );
+    }
+
+    #[test]
+    fn failed_shaping_report_is_explicitly_unavailable() {
+        let backend = failing_shaping_backend(240, 48);
+        let style = TextStyle::default();
+        assert!(matches!(
+            y901_ui::TextMetrics::shaped_layout_report_directional(
+                &backend,
+                "e\u{301}x",
+                &style,
+                TextDirection::Auto,
+            ),
+            y901_ui::TextLayoutReportLookup::Unavailable
+        ));
     }
 
     #[test]
@@ -4587,6 +6598,245 @@ mod font_context_tests {
         assert_eq!(repeat.lines[0].baseline, layout.lines[0].baseline);
     }
 
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn line_font_metrics_directional_and_runs_match_shaping_face_selection() {
+        let (cw, ch) = crate::cell_metrics_for(15.0);
+        let mut latin = crate::test_fonts::latin();
+        let mut cjk = crate::test_fonts::cjk();
+        // Distinct, non-zero primary/fallback line gaps also prove that the
+        // aggregated line gap always comes from the primary face.
+        patch_hhea_line_gap(&mut latin, 410);
+        patch_hhea_line_gap(&mut cjk, 900);
+        let mut engine = crate::MyFontEngine::new(latin, 15.0, Size::new(cw, ch)).expect("engine");
+        assert!(engine.push_fallback(cjk));
+        let backend =
+            SoftBackend::new_headless(128, 64, Box::new(engine), Size::new(cw, ch)).expect("soft");
+        let style = TextStyle::default();
+        let primary = backend.font_metrics(&style);
+        let fallback = backend
+            .font_engine()
+            .font_metrics_for_face(1, 15.0)
+            .expect("fallback metrics");
+        assert!(
+            fallback.ascent() > primary.ascent() && fallback.descent() < primary.descent(),
+            "fixture faces must have distinct ascent/descent"
+        );
+        assert_ne!(fallback.line_gap(), primary.line_gap());
+
+        // U+0645 (Arabic meem) is covered only by the Latin primary face;
+        // U+3001 (ideographic comma) is covered only by the CJK fallback face.
+        // Under Auto, both form one RTL Arabic/neutral segment, so the
+        // context-face tie keeps the primary face. Under explicit LTR, the
+        // trailing neutral becomes its own LTR run and uses the fallback face.
+        let text = "\u{0645}\u{3001}";
+        let auto = backend.line_font_metrics_directional(text, &style, TextDirection::Auto);
+        assert_eq!(
+            auto,
+            backend.line_font_metrics(text, &style),
+            "Auto directional metrics must preserve the legacy wrapper"
+        );
+        assert_eq!(auto, primary, "Auto context selects only the primary face");
+
+        let ltr = backend.line_font_metrics_directional(text, &style, TextDirection::Ltr);
+        assert_eq!(ltr.ascent(), primary.ascent().max(fallback.ascent()));
+        assert_eq!(ltr.descent(), primary.descent().max(fallback.descent()));
+        assert_eq!(
+            ltr.line_gap(),
+            primary.line_gap(),
+            "line gap must remain the primary face's gap"
+        );
+        assert_eq!(ltr.units_per_em(), primary.units_per_em());
+        assert_eq!(ltr.size_px(), 15.0);
+        assert!(
+            ltr.ascent() > auto.ascent(),
+            "explicit LTR must aggregate the selected fallback face"
+        );
+
+        let ltr_runs =
+            y901_ui::BidiParagraph::new(text, TextDirection::Ltr).runs_for_line(0..text.len());
+        assert_eq!(
+            ltr_runs.len(),
+            2,
+            "explicit LTR must split the trailing neutral into a separate run: {ltr_runs:?}"
+        );
+        let runs_metrics = backend.line_font_metrics_with_runs(text, &style, &ltr_runs);
+        assert_eq!(
+            runs_metrics, ltr,
+            "runs-aware metrics must match explicit-direction metrics"
+        );
+
+        let auto_shaped =
+            TextMetrics::shaped_line_full_directional(&backend, text, &style, TextDirection::Auto)
+                .expect("Auto shaping");
+        let ltr_shaped =
+            TextMetrics::shaped_line_full_directional(&backend, text, &style, TextDirection::Ltr)
+                .expect("LTR shaping");
+        let runs_shaped =
+            TextMetrics::shaped_line_full_with_runs(&backend, text, &style, &ltr_runs)
+                .expect("runs shaping")
+                .0;
+        assert!(
+            auto_shaped.glyphs.iter().all(|glyph| glyph.face == 0),
+            "Auto shaping must stay on the primary face: {:?}",
+            auto_shaped.glyphs
+        );
+        assert!(
+            ltr_shaped.glyphs.iter().any(|glyph| glyph.face == 1),
+            "explicit LTR shaping must select the fallback face: {:?}",
+            ltr_shaped.glyphs
+        );
+        let mut ltr_faces: Vec<u16> = ltr_shaped.glyphs.iter().map(|glyph| glyph.face).collect();
+        let mut runs_faces: Vec<u16> = runs_shaped.glyphs.iter().map(|glyph| glyph.face).collect();
+        ltr_faces.sort_unstable();
+        runs_faces.sort_unstable();
+        assert_eq!(
+            runs_faces, ltr_faces,
+            "runs shaping must select the same faces as explicit-direction shaping"
+        );
+
+        let auto_layout = y901_ui::ProportionalEngine::new(&backend)
+            .with_typography_geometry()
+            .layout_shared(text, &style, 0.0);
+        let ltr_layout = y901_ui::ProportionalEngine::new(&backend)
+            .with_typography_geometry()
+            .with_direction(TextDirection::Ltr)
+            .layout_shared(text, &style, 0.0);
+        assert_eq!(auto_layout.lines.len(), 1);
+        assert_eq!(ltr_layout.lines.len(), 1);
+        assert_eq!(auto_layout.lines[0].height, auto.natural_line_height());
+        assert_eq!(auto_layout.lines[0].baseline, auto.ascent());
+        assert_eq!(ltr_layout.lines[0].height, ltr.natural_line_height());
+        assert_eq!(ltr_layout.lines[0].baseline, ltr.ascent());
+        assert!(ltr_layout.lines[0].height > auto_layout.lines[0].height);
+        assert!(ltr_layout.lines[0].baseline > auto_layout.lines[0].baseline);
+        assert_eq!(
+            ltr_layout.lines[0].height,
+            ltr.ascent() + ltr.descent() + primary.line_gap(),
+            "Typography height must use selected faces plus primary line gap"
+        );
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn styled_multi_face_metrics_match_directional_runs_and_layout_geometry() {
+        use crate::backend_font::{
+            FaceSlot, FontCatalog, FontContext, FontSelectionRequest, VariationKey,
+        };
+        use y901_ui::{
+            FontFallback, FontFamily, FontPolicy, FontStyle, FontWeight, TextDirection,
+            TypographyStyle,
+        };
+
+        let mut latin = crate::test_fonts::latin();
+        let mut cjk = crate::test_fonts::cjk();
+        patch_hhea_line_gap(&mut latin, 410);
+        patch_hhea_line_gap(&mut cjk, 900);
+        let (cw, ch) = crate::cell_metrics_for(15.0);
+        let cell = Size::new(cw, ch);
+        let context = FontContext::with_policy(FontPolicy::new()).expect("font context");
+        let mut builder = FontCatalog::builder(context.identity());
+        for (family, bytes) in [("DejaVu Sans", latin), ("Noto Sans SC", cjk)] {
+            let slot = Arc::new(
+                FaceSlot::from_bytes(context.identity(), bytes, 0, VariationKey::empty())
+                    .expect("fixture face slot"),
+            );
+            builder
+                .add_face(
+                    FontFamily::new(family),
+                    FontWeight::NORMAL,
+                    FontStyle::Normal,
+                    slot,
+                )
+                .expect("catalog face");
+        }
+        context
+            .replace_catalog(builder.build())
+            .expect("publish fixture catalog");
+        let engine = crate::MyFontEngine::from_font_context(
+            &context,
+            &FontFamily::new("DejaVu Sans"),
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+            15.0,
+            cell,
+        )
+        .expect("context-backed engine");
+        let backend =
+            SoftBackend::new_with_font_context(128, 64, Box::new(engine), cell, None, context)
+                .expect("styled soft backend");
+        assert!(
+            TextMetrics::styled_metrics_supported(&backend),
+            "catalog-backed engine must enable styled per-call selection"
+        );
+
+        let style = TypographyStyle::new("DejaVu Sans")
+            .with_size(15.0)
+            .with_fallback(FontFallback::new([FontFamily::new("Noto Sans SC")]));
+        let request = typography_font_request(&style);
+        assert_eq!(
+            request,
+            FontSelectionRequest::new(
+                FontFamily::new("DejaVu Sans"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+            )
+            .with_fallback(FontFallback::new([FontFamily::new("Noto Sans SC")]))
+        );
+
+        let primary = backend.font_metrics_styled(&style);
+        let fallback = backend
+            .font_engine()
+            .font_metrics_for_face_styled(&request, 1, 15.0)
+            .expect("styled fallback face metrics");
+        assert!(fallback.ascent() > primary.ascent());
+        assert!(fallback.descent() < primary.descent());
+        assert_ne!(fallback.line_gap(), primary.line_gap());
+
+        let latin_only =
+            backend.line_font_metrics_directional_styled("Abc", &style, TextDirection::Auto);
+        assert_eq!(
+            latin_only, primary,
+            "primary-only text must keep the primary face metrics"
+        );
+
+        let auto = backend.line_font_metrics_directional_styled("A中", &style, TextDirection::Auto);
+        let ltr = backend.line_font_metrics_directional_styled("A中", &style, TextDirection::Ltr);
+        for metrics in [auto, ltr] {
+            assert_eq!(metrics.ascent(), primary.ascent().max(fallback.ascent()));
+            assert_eq!(metrics.descent(), primary.descent().max(fallback.descent()));
+            assert_eq!(
+                metrics.line_gap(),
+                primary.line_gap(),
+                "styled multi-face line gap must remain the primary face's gap"
+            );
+            assert_eq!(metrics.units_per_em(), primary.units_per_em());
+            assert_eq!(metrics.size_px(), 15.0);
+            assert!(
+                metrics.ascent() > primary.ascent(),
+                "the CJK fallback face must raise the styled line ascent"
+            );
+        }
+
+        let runs =
+            y901_ui::BidiParagraph::new("A中", TextDirection::Ltr).runs_for_line(0.."A中".len());
+        let runs_metrics = backend.line_font_metrics_with_runs_styled("A中", &style, &runs);
+        assert_eq!(
+            runs_metrics, ltr,
+            "styled runs-aware metrics must match explicit-direction metrics"
+        );
+
+        let mut cache = y901_ui::TextLayoutCache::new();
+        let layout = cache.layout_shared_typography(&backend, "A中", &style, 0.0);
+        assert_eq!(layout.lines.len(), 1);
+        assert_eq!(
+            layout.lines[0].height,
+            ltr.natural_line_height(),
+            "styled Typography line height must aggregate the selected faces"
+        );
+        assert_eq!(layout.lines[0].baseline, ltr.ascent());
+    }
+
     /// 在内存中改写 fixture 的 `hhea.lineGap`，证明非零 line_gap 从 FaceSlot
     /// 一路进入 T1 Typography 行盒；不新增或修改 fixture 文件。
     fn patch_hhea_line_gap(bytes: &mut [u8], line_gap: i16) {
@@ -4882,6 +7132,76 @@ mod clear_rects_tests {
             "矩形下边界外不应被清"
         );
     }
+
+    #[test]
+    fn non_finite_clear_rects_are_skipped_without_clearing_the_viewport() {
+        let mut backend = soft();
+        backend.clear();
+        let clear_px = backend.pixel(0, 0).expect("clear pixel");
+        let magenta = 0x00FF_00FF;
+        backend.fill_rect(
+            Rect::new(0.0, 0.0, 64.0, 64.0),
+            Color::rgba(1.0, 0.0, 1.0, 1.0),
+        );
+        let painted_hash = backend.frame_hash();
+
+        backend.clear_rects(&[
+            Rect::new(f32::NAN, 0.0, 64.0, 64.0),
+            Rect::new(0.0, 0.0, f32::INFINITY, 64.0),
+            Rect::new(0.0, 0.0, 32.0, f32::NAN),
+            Rect::new(f32::NEG_INFINITY, 0.0, 64.0, 64.0),
+        ]);
+        assert_eq!(
+            backend.frame_hash(),
+            painted_hash,
+            "全为非法矩形的清屏不得改动任何像素"
+        );
+        assert_eq!(
+            backend.pixel(0, 0).map(|px| px & 0x00FF_FFFF),
+            Some(magenta)
+        );
+        assert_eq!(
+            backend.pixel(63, 63).map(|px| px & 0x00FF_FFFF),
+            Some(magenta)
+        );
+
+        backend.clear_rects(&[
+            Rect::new(f32::NAN, 0.0, 64.0, 64.0),
+            Rect::new(f32::NEG_INFINITY, 0.0, f32::INFINITY, f32::INFINITY),
+            Rect::new(0.0, 0.0, 32.0, f32::NAN),
+        ]);
+        assert_eq!(
+            backend.frame_hash(),
+            painted_hash,
+            "与合法矩形混排的非法矩形也必须逐项 fail closed"
+        );
+
+        backend.clear_rects(&[
+            Rect::new(f32::NAN, 0.0, 64.0, 64.0),
+            Rect::new(8.0, 8.0, 16.0, 16.0),
+            Rect::new(0.0, 0.0, f32::INFINITY, 64.0),
+        ]);
+        assert_eq!(backend.pixel(8, 8), Some(clear_px));
+        assert_eq!(backend.pixel(23, 23), Some(clear_px));
+        assert_eq!(
+            backend.pixel(7, 8).map(|px| px & 0x00FF_FFFF),
+            Some(magenta)
+        );
+        assert_eq!(
+            backend.pixel(24, 8).map(|px| px & 0x00FF_FFFF),
+            Some(magenta)
+        );
+
+        let mut expected = soft();
+        expected.clear();
+        expected.fill_rect(
+            Rect::new(0.0, 0.0, 64.0, 64.0),
+            Color::rgba(1.0, 0.0, 1.0, 1.0),
+        );
+        expected.clear_rects(&[Rect::new(8.0, 8.0, 16.0, 16.0)]);
+        assert_eq!(backend.pixels(), expected.pixels());
+        assert_eq!(backend.frame_hash(), expected.frame_hash());
+    }
 }
 
 #[cfg(test)]
@@ -4889,7 +7209,7 @@ mod render_contract_tests {
     use y901_ui::image::ImageStyle;
     use y901_ui::{Color, Pos, Rect, RenderCtx, Size, TextStyle};
 
-    use super::SoftBackend;
+    use super::{SoftBackend, MAX_LAYER_DEPTH};
 
     const BLACK: u32 = 0xFF00_0000;
     const WHITE: u32 = 0xFFFF_FFFF;
@@ -4934,6 +7254,37 @@ mod render_contract_tests {
         assert_eq!(backend.pixel(2, 2), Some(GREEN));
         assert_eq!(backend.pixel(5, 4), Some(GREEN));
         assert_eq!(backend.pixel(10, 2), Some(BLACK));
+    }
+
+    #[test]
+    fn non_finite_rects_clips_and_opacity_fail_closed() {
+        let mut backend = black_background(16, 16);
+        backend.fill_rect(
+            Rect::new(f32::NAN, 0.0, 16.0, 16.0),
+            Color::rgb(1.0, 0.0, 0.0),
+        );
+        backend.fill_rect(
+            Rect::new(0.0, 0.0, f32::INFINITY, 16.0),
+            Color::rgb(1.0, 0.0, 0.0),
+        );
+        assert_eq!(backend.pixel(0, 0), Some(BLACK), "NaN/无穷矩形不得落墨");
+
+        backend.push_clip(Rect::new(f32::NAN, 0.0, 8.0, 8.0));
+        backend.fill_rect(Rect::new(0.0, 0.0, 16.0, 16.0), Color::rgb(0.0, 1.0, 0.0));
+        assert_eq!(backend.pixel(0, 0), Some(BLACK), "NaN 裁剪必须为空裁剪");
+        backend.pop_clip();
+
+        backend.push_opacity(f32::NAN);
+        backend.fill_rect(Rect::new(0.0, 0.0, 16.0, 16.0), Color::rgb(1.0, 1.0, 1.0));
+        assert_eq!(
+            backend.pixel(0, 0),
+            Some(BLACK),
+            "NaN 透明度必须 fail closed 为 0"
+        );
+        backend.pop_opacity();
+
+        backend.fill_rect(Rect::new(0.0, 0.0, 4.0, 4.0), Color::rgb(1.0, 0.0, 0.0));
+        assert_eq!(backend.pixel(0, 0), Some(RED), "弹栈后必须恢复正常绘制");
     }
 
     #[test]
@@ -5049,6 +7400,444 @@ mod render_contract_tests {
     }
 
     #[test]
+    fn radial_gradient_matches_pixel_centers_and_preserves_clipped_basis() {
+        let mut radial = black_background(24, 24);
+        radial.fill_radial_gradient(
+            Rect::new(4.0, 4.0, 16.0, 16.0),
+            Color::rgb(1.0, 0.0, 0.0),
+            Color::rgb(0.0, 0.0, 1.0),
+            (12.5, 12.5),
+            8.0,
+        );
+        assert_eq!(radial.pixel(12, 12), Some(RED), "圆心必须是 from 色");
+        assert_eq!(
+            radial.pixel(16, 12),
+            Some(0xFF80_0080),
+            "半径中点 t=0.5 必须精确插值"
+        );
+        assert_eq!(
+            radial.pixel(19, 12),
+            Some(0xFF20_00DF),
+            "t=7/8 必须逐像素插值，而不是分档近似"
+        );
+        assert_eq!(radial.pixel(4, 4), Some(BLUE), "超过半径必须钳到 to");
+        assert_eq!(radial.pixel(0, 0), Some(BLACK), "rect 外不得绘制");
+
+        let mut clipped = black_background(24, 24);
+        clipped.push_clip(Rect::new(8.0, 4.0, 8.0, 16.0));
+        clipped.fill_radial_gradient(
+            Rect::new(4.0, 4.0, 16.0, 16.0),
+            Color::rgb(1.0, 0.0, 0.0),
+            Color::rgb(0.0, 0.0, 1.0),
+            (12.5, 12.5),
+            8.0,
+        );
+        assert_eq!(
+            clipped.pixel(8, 12),
+            Some(0xFF80_0080),
+            "裁剪后 t 仍以原圆心/半径计算，不能按可见半区重定基"
+        );
+        assert_eq!(clipped.pixel(15, 12), Some(0xFF9F_0060));
+        assert_eq!(clipped.pixel(7, 12), Some(BLACK));
+
+        let mut scaled = black_background(24, 24);
+        scaled.push_transform(Pos::new(0.0, 0.0), 2.0);
+        scaled.push_opacity(0.5);
+        scaled.fill_radial_gradient(
+            Rect::new(2.0, 2.0, 8.0, 8.0),
+            Color::rgb(1.0, 0.0, 0.0),
+            Color::rgb(0.0, 0.0, 1.0),
+            (6.25, 6.25),
+            4.0,
+        );
+        assert_eq!(
+            scaled.pixel(12, 12),
+            Some(0xFF80_0000),
+            "圆心、半径和透明度必须一起随变换缩放"
+        );
+        assert_eq!(scaled.pixel(16, 12), Some(0xFF40_0040));
+    }
+
+    #[test]
+    fn conical_gradient_is_clockwise_wraps_and_preserves_clipped_basis() {
+        let mut conical = black_background(24, 24);
+        conical.fill_conical_gradient(
+            Rect::new(4.0, 4.0, 16.0, 16.0),
+            Color::rgb(1.0, 0.0, 0.0),
+            Color::rgb(0.0, 0.0, 1.0),
+            (12.5, 12.5),
+            0.0,
+        );
+        assert_eq!(conical.pixel(12, 12), Some(RED), "圆心定义为 t=0");
+        assert_eq!(conical.pixel(16, 12), Some(RED), "+x 方向为起点");
+        assert_eq!(
+            conical.pixel(12, 16),
+            Some(0xFFBF_0040),
+            "+y（视觉顺时针 90°）必须是 t=0.25"
+        );
+        assert_eq!(conical.pixel(8, 12), Some(0xFF80_0080), "180° 必须是 t=0.5");
+        assert_eq!(
+            conical.pixel(12, 8),
+            Some(0xFF40_00BF),
+            "270° 必须是 t=0.75"
+        );
+        assert_eq!(conical.pixel(0, 0), Some(BLACK));
+
+        let mut rotated = black_background(24, 24);
+        rotated.fill_conical_gradient(
+            Rect::new(4.0, 4.0, 16.0, 16.0),
+            Color::rgb(1.0, 0.0, 0.0),
+            Color::rgb(0.0, 0.0, 1.0),
+            (12.5, 12.5),
+            std::f32::consts::FRAC_PI_2,
+        );
+        assert_eq!(
+            rotated.pixel(16, 12),
+            Some(0xFF40_00BF),
+            "start_angle=π/2 必须把起点旋转到 +y"
+        );
+
+        let mut clipped = black_background(24, 24);
+        clipped.push_clip(Rect::new(12.0, 4.0, 8.0, 16.0));
+        clipped.fill_conical_gradient(
+            Rect::new(4.0, 4.0, 16.0, 16.0),
+            Color::rgb(1.0, 0.0, 0.0),
+            Color::rgb(0.0, 0.0, 1.0),
+            (12.5, 12.5),
+            0.0,
+        );
+        assert_eq!(
+            clipped.pixel(16, 12),
+            Some(RED),
+            "裁剪后角度仍相对原始圆心计算"
+        );
+        assert_eq!(clipped.pixel(11, 12), Some(BLACK));
+
+        let mut scaled = black_background(24, 24);
+        scaled.push_transform(Pos::new(0.0, 0.0), 2.0);
+        scaled.push_opacity(0.5);
+        scaled.fill_conical_gradient(
+            Rect::new(2.0, 2.0, 8.0, 8.0),
+            Color::rgb(1.0, 0.0, 0.0),
+            Color::rgb(0.0, 0.0, 1.0),
+            (6.25, 6.25),
+            0.0,
+        );
+        assert_eq!(scaled.pixel(16, 12), Some(0xFF80_0000));
+        assert_eq!(scaled.pixel(12, 16), Some(0xFF60_0020));
+    }
+
+    #[test]
+    fn radial_and_conical_gradients_reject_invalid_inputs() {
+        let mut backend = black_background(16, 16);
+        let before = backend.frame_hash();
+        let red = Color::rgb(1.0, 0.0, 0.0);
+        let blue = Color::rgb(0.0, 0.0, 1.0);
+        backend.fill_radial_gradient(Rect::new(0.0, 0.0, 8.0, 8.0), red, blue, (4.0, 4.0), 0.0);
+        backend.fill_radial_gradient(Rect::new(0.0, 0.0, 8.0, 8.0), red, blue, (4.0, 4.0), -2.0);
+        backend.fill_radial_gradient(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            red,
+            blue,
+            (f32::NAN, 4.0),
+            4.0,
+        );
+        backend.fill_radial_gradient(
+            Rect::new(f32::NAN, 0.0, 8.0, 8.0),
+            red,
+            blue,
+            (4.0, 4.0),
+            4.0,
+        );
+        backend.fill_radial_gradient(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            red,
+            Color::rgba(0.0, 0.0, f32::INFINITY, 1.0),
+            (4.0, 4.0),
+            4.0,
+        );
+        backend.fill_conical_gradient(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            red,
+            blue,
+            (4.0, 4.0),
+            f32::NAN,
+        );
+        backend.fill_conical_gradient(Rect::new(0.0, 0.0, 0.0, 8.0), red, blue, (4.0, 4.0), 0.0);
+        backend.fill_conical_gradient(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            red,
+            blue,
+            (4.0, f32::INFINITY),
+            0.0,
+        );
+        assert_eq!(backend.frame_hash(), before);
+    }
+
+    #[test]
+    fn shadow_falloff_matches_hand_computed_linear_profile() {
+        let mut backend = black_background(32, 32);
+        backend.fill_shadow(
+            Rect::new(8.0, 8.0, 16.0, 16.0),
+            Color::WHITE,
+            4.0,
+            (0.0, 0.0),
+            4.0,
+        );
+
+        // 左边界 x=8 在 y=16 处是直边；blur=4 → 总带宽 8，覆盖率从边界
+        // 0.5 线性衰减到外 4px 的 0、内 4px 的 1。像素中心为 x+0.5。
+        assert_eq!(backend.pixel(12, 16), Some(WHITE));
+        assert_eq!(backend.pixel(11, 16), Some(0xFFEF_EFEF));
+        assert_eq!(backend.pixel(10, 16), Some(0xFFCF_CFCF));
+        assert_eq!(backend.pixel(9, 16), Some(0xFFAF_AFAF));
+        assert_eq!(backend.pixel(8, 16), Some(0xFF8F_8F8F));
+        assert_eq!(backend.pixel(7, 16), Some(0xFF70_7070));
+        assert_eq!(backend.pixel(6, 16), Some(0xFF50_5050));
+        assert_eq!(backend.pixel(5, 16), Some(0xFF30_3030));
+        assert_eq!(backend.pixel(4, 16), Some(0xFF10_1010));
+        assert_eq!(backend.pixel(3, 16), Some(BLACK));
+
+        // (7,7) 同时受 x/y 圆角距离影响，必须明显低于同 inset 的直边像素，
+        // 防止实现把阴影误算成轴对齐矩形。
+        assert_eq!(backend.pixel(7, 7), Some(0xFF34_3434));
+    }
+
+    #[test]
+    fn shadow_offset_and_transform_scale_geometry() {
+        let mut offset = black_background(32, 32);
+        offset.fill_shadow(
+            Rect::new(8.0, 8.0, 16.0, 16.0),
+            Color::WHITE,
+            4.0,
+            (4.0, 0.0),
+            2.0,
+        );
+        assert_eq!(offset.pixel(11, 16), Some(0xFF60_6060));
+        assert_eq!(offset.pixel(10, 16), Some(0xFF20_2020));
+        assert_eq!(offset.pixel(9, 16), Some(BLACK));
+        assert_eq!(offset.pixel(8, 16), Some(BLACK));
+
+        let mut scaled = black_background(32, 32);
+        scaled.push_transform(Pos::new(0.0, 0.0), 2.0);
+        scaled.fill_shadow(
+            Rect::new(4.0, 4.0, 4.0, 4.0),
+            Color::WHITE,
+            1.0,
+            (1.0, 0.0),
+            2.0,
+        );
+        // rect→[8,8,8,8]；offset→2；shape 左边界 x=10；blur→4（softness 8）。
+        assert_eq!(scaled.pixel(8, 12), Some(0xFF50_5050));
+        assert_eq!(scaled.pixel(7, 12), Some(0xFF30_3030));
+        assert_eq!(scaled.pixel(6, 12), Some(0xFF10_1010));
+        assert_eq!(scaled.pixel(5, 12), Some(BLACK));
+    }
+
+    #[test]
+    fn shadow_clip_preserves_original_sdf_shape_and_rejects_invalid() {
+        let mut backend = black_background(32, 32);
+        backend.push_clip(Rect::new(10.0, 10.0, 4.0, 4.0));
+        backend.fill_shadow(
+            Rect::new(10.0, 10.0, 20.0, 20.0),
+            Color::WHITE,
+            8.0,
+            (0.0, 0.0),
+            2.0,
+        );
+        // (10,10) 在原始圆角之外（d≈2.61 > blur 2），覆盖率应为 0。
+        // 若错误地把 SDF 重定基到 4×4 裁剪矩形，会被裁成新的圆角并产生明显覆盖。
+        assert_eq!(backend.pixel(10, 10), Some(BLACK));
+        assert_eq!(backend.pixel(14, 10), Some(BLACK));
+        assert_eq!(backend.pixel(10, 14), Some(BLACK));
+
+        let mut invalid = black_background(16, 16);
+        let before = invalid.frame_hash();
+        invalid.fill_shadow(
+            Rect::new(f32::NAN, 0.0, 8.0, 8.0),
+            Color::WHITE,
+            2.0,
+            (0.0, 0.0),
+            2.0,
+        );
+        invalid.fill_shadow(
+            Rect::new(0.0, 0.0, 0.0, 8.0),
+            Color::WHITE,
+            2.0,
+            (0.0, 0.0),
+            2.0,
+        );
+        invalid.fill_shadow(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::rgba(0.0, 0.0, 0.0, 0.0),
+            2.0,
+            (0.0, 0.0),
+            2.0,
+        );
+        invalid.fill_shadow(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::WHITE,
+            f32::NAN,
+            (0.0, 0.0),
+            2.0,
+        );
+        invalid.fill_shadow(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::WHITE,
+            2.0,
+            (f32::INFINITY, 0.0),
+            2.0,
+        );
+        invalid.fill_shadow(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::WHITE,
+            2.0,
+            (0.0, 0.0),
+            -1.0,
+        );
+        invalid.fill_shadow(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::WHITE,
+            2.0,
+            (0.0, 0.0),
+            f32::NAN,
+        );
+        assert_eq!(invalid.frame_hash(), before);
+    }
+
+    #[test]
+    fn inner_shadow_falloff_matches_hand_computed_linear_profile() {
+        let mut backend = black_background(32, 32);
+        backend.fill_inner_shadow(
+            Rect::new(8.0, 8.0, 16.0, 16.0),
+            Color::WHITE,
+            4.0,
+            (0.0, 0.0),
+            4.0,
+        );
+
+        // 左边界 x=8 在 y=16 处是直边；blur=4 → softness=8。像素中心从边界
+        // 向内 0.5px 起，覆盖率按 0.5 + d/8 线性衰减到 4px 处归零。
+        assert_eq!(backend.pixel(8, 16), Some(0xFF70_7070));
+        assert_eq!(backend.pixel(9, 16), Some(0xFF50_5050));
+        assert_eq!(backend.pixel(10, 16), Some(0xFF30_3030));
+        assert_eq!(backend.pixel(11, 16), Some(0xFF10_1010));
+        assert_eq!(backend.pixel(12, 16), Some(BLACK));
+        // 圆角内收：角点像素应被原形状 SDF 裁剪为 0，而非按轴对齐矩形铺满。
+        assert_eq!(backend.pixel(8, 8), Some(BLACK));
+        // 形状外像素不产生任何覆盖。
+        assert_eq!(backend.pixel(7, 16), Some(BLACK));
+    }
+
+    #[test]
+    fn inner_shadow_offset_clip_and_transform_scale_geometry() {
+        let mut offset = black_background(32, 32);
+        offset.fill_inner_shadow(
+            Rect::new(8.0, 8.0, 16.0, 16.0),
+            Color::WHITE,
+            4.0,
+            (4.0, 0.0),
+            2.0,
+        );
+        // 平移 (+4,0) 后，左边界内侧 4px 完全落在平移形状之外；经过平移形状
+        // 左边界后按 softness=4 线性衰减。y=16 处为直边。
+        assert_eq!(offset.pixel(8, 16), Some(WHITE));
+        assert_eq!(offset.pixel(9, 16), Some(WHITE));
+        assert_eq!(offset.pixel(10, 16), Some(0xFFDF_DFDF));
+        assert_eq!(offset.pixel(11, 16), Some(0xFF9F_9F9F));
+        assert_eq!(offset.pixel(12, 16), Some(0xFF60_6060));
+        assert_eq!(offset.pixel(13, 16), Some(0xFF20_2020));
+        assert_eq!(offset.pixel(14, 16), Some(BLACK));
+
+        let mut clipped = black_background(48, 48);
+        clipped.push_clip(Rect::new(16.0, 16.0, 8.0, 8.0));
+        clipped.fill_inner_shadow(
+            Rect::new(8.0, 8.0, 32.0, 32.0),
+            Color::WHITE,
+            8.0,
+            (0.0, 0.0),
+            4.0,
+        );
+        // 裁剪只限制可见区域；像素 (16,20) 距离原形状边界约 8px，已超出
+        // blur 衰减范围，必须保持为 0。若错误地把 SDF 重定基到 8×8 裁剪矩形，
+        // 该点会被当成本地边界而出现明显覆盖。
+        assert_eq!(clipped.pixel(16, 20), Some(BLACK));
+        assert_eq!(clipped.pixel(15, 20), Some(BLACK));
+        assert_eq!(clipped.pixel(23, 20), Some(BLACK));
+
+        let mut scaled = black_background(24, 24);
+        scaled.push_transform(Pos::new(0.0, 0.0), 2.0);
+        scaled.push_opacity(0.5);
+        scaled.fill_inner_shadow(
+            Rect::new(4.0, 4.0, 8.0, 8.0),
+            Color::WHITE,
+            2.0,
+            (2.0, 0.0),
+            2.0,
+        );
+        // rect→[8,8,16,16]；offset→4；radius→4；blur→4（softness 8）；
+        // 透明度 0.5 在最终像素上相乘。
+        assert_eq!(scaled.pixel(8, 12), Some(0xFF78_7878));
+        assert_eq!(scaled.pixel(12, 12), Some(0xFF38_3838));
+    }
+
+    #[test]
+    fn inner_shadow_rejects_invalid_inputs() {
+        let mut backend = black_background(16, 16);
+        let before = backend.frame_hash();
+        backend.fill_inner_shadow(
+            Rect::new(f32::NAN, 0.0, 8.0, 8.0),
+            Color::WHITE,
+            2.0,
+            (0.0, 0.0),
+            2.0,
+        );
+        backend.fill_inner_shadow(
+            Rect::new(0.0, 0.0, 0.0, 8.0),
+            Color::WHITE,
+            2.0,
+            (0.0, 0.0),
+            2.0,
+        );
+        backend.fill_inner_shadow(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::rgba(0.0, 0.0, 0.0, 0.0),
+            2.0,
+            (0.0, 0.0),
+            2.0,
+        );
+        backend.fill_inner_shadow(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::WHITE,
+            f32::NAN,
+            (0.0, 0.0),
+            2.0,
+        );
+        backend.fill_inner_shadow(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::WHITE,
+            2.0,
+            (f32::INFINITY, 0.0),
+            2.0,
+        );
+        backend.fill_inner_shadow(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::WHITE,
+            2.0,
+            (0.0, 0.0),
+            -1.0,
+        );
+        backend.fill_inner_shadow(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::WHITE,
+            2.0,
+            (0.0, 0.0),
+            f32::NAN,
+        );
+        assert_eq!(backend.frame_hash(), before);
+    }
+
+    #[test]
     fn images_preserve_texels_and_apply_tint_and_clip() {
         let mut backend = black_background(8, 4);
         let texels = [
@@ -5153,5 +7942,288 @@ mod render_contract_tests {
             clipped.pixels().chunks_exact(4).any(|px| px[0] > 8),
             "裁剪区内必须有实际字形墨迹"
         );
+    }
+
+    #[test]
+    fn soft_group_isolation_overlap_composites_once() {
+        let mut backend = black_background(12, 4);
+
+        assert!(backend.push_layer(Rect::new(0.0, 0.0, 10.0, 4.0), 0.5));
+        backend.fill_rect(Rect::new(0.0, 0.0, 6.0, 4.0), Color::rgb(1.0, 0.0, 0.0));
+        backend.fill_rect(Rect::new(4.0, 0.0, 6.0, 4.0), Color::rgb(0.0, 0.0, 1.0));
+        backend.pop_layer();
+
+        // 组内红/蓝都完全不透明，重叠处蓝覆盖红；组只以 50% 合成到黑底一次。
+        assert_eq!(backend.pixel(0, 0), Some(0xFF80_0000));
+        assert_eq!(backend.pixel(9, 0), Some(0xFF00_0080));
+        assert_eq!(
+            backend.pixel(4, 0),
+            Some(0xFF00_0080),
+            "隔离层内蓝色应先覆盖红色，再整体以 50% 合成"
+        );
+        assert_ne!(
+            backend.pixel(4, 0),
+            Some(0xFF40_0080),
+            "不得退化为逐图元 50% 红后再 50% 蓝"
+        );
+        assert_eq!(backend.pixel(10, 0), Some(BLACK), "layer bounds 外不得落墨");
+        assert_eq!(backend.pixel(11, 3), Some(BLACK), "layer bounds 外不得落墨");
+    }
+
+    #[test]
+    fn soft_nested_group_opacity_multiplies_layer_alpha() {
+        let mut backend = black_background(8, 4);
+
+        assert!(backend.push_layer(Rect::new(0.0, 0.0, 8.0, 4.0), 0.5));
+        assert!(backend.push_layer(Rect::new(0.0, 0.0, 8.0, 4.0), 0.5));
+        backend.fill_rect(Rect::new(0.0, 0.0, 8.0, 4.0), Color::rgb(1.0, 0.0, 0.0));
+        backend.fill_rect(Rect::new(2.0, 0.0, 4.0, 4.0), Color::rgb(0.0, 0.0, 1.0));
+        backend.pop_layer();
+        backend.pop_layer();
+
+        // 子层 50% 进入父层，父层再 50% 进入黑底：最终 alpha 为 0.25。
+        assert_eq!(backend.pixel(0, 0), Some(0xFF40_0000));
+        assert_eq!(backend.pixel(3, 0), Some(0xFF00_0040));
+        assert_eq!(backend.pixel(7, 3), Some(0xFF40_0000));
+    }
+
+    #[test]
+    fn soft_translucent_primitives_composite_inside_layer_before_group_opacity() {
+        let mut backend = black_background(4, 2);
+
+        assert!(backend.push_layer(Rect::new(0.0, 0.0, 4.0, 2.0), 0.5));
+        backend.fill_rect(
+            Rect::new(0.0, 0.0, 4.0, 2.0),
+            Color::rgba(1.0, 0.0, 0.0, 0.5),
+        );
+        backend.fill_rect(
+            Rect::new(0.0, 0.0, 4.0, 2.0),
+            Color::rgba(0.0, 0.0, 1.0, 0.5),
+        );
+        backend.pop_layer();
+
+        // 手算：层内得到 straight-alpha 0xC05500AA；组 alpha 再乘 0.5 后
+        // 以 straight-alpha source-over 合成到不透明黑底，得到 0xFF200040。
+        assert_eq!(backend.pixel(0, 0), Some(0xFF20_0040));
+
+        let mut per_primitive = black_background(4, 2);
+        per_primitive.push_opacity(0.5);
+        per_primitive.fill_rect(
+            Rect::new(0.0, 0.0, 4.0, 2.0),
+            Color::rgba(1.0, 0.0, 0.0, 0.5),
+        );
+        per_primitive.fill_rect(
+            Rect::new(0.0, 0.0, 4.0, 2.0),
+            Color::rgba(0.0, 0.0, 1.0, 0.5),
+        );
+        per_primitive.pop_opacity();
+        assert_ne!(
+            backend.pixel(0, 0),
+            per_primitive.pixel(0, 0),
+            "layer group opacity 必须区别于既有逐图元 opacity"
+        );
+    }
+
+    #[test]
+    fn soft_layer_bounds_intersect_clip_and_restore_state() {
+        let mut backend = black_background(12, 4);
+        let outer_clip = Rect::new(2.0, 0.0, 8.0, 4.0);
+
+        backend.push_clip(outer_clip);
+        assert!(backend.push_layer(Rect::new(4.0, 0.0, 4.0, 4.0), 0.5));
+        backend.fill_rect(Rect::new(0.0, 0.0, 12.0, 4.0), Color::rgb(1.0, 0.0, 0.0));
+
+        // 故意在 layer 内遗留状态：pop_layer 必须全部丢弃，只保留压栈前的 outer clip。
+        backend.push_transform(Pos::new(0.0, 0.0), 0.5);
+        backend.push_clip(Rect::new(2.0, 0.0, 4.0, 4.0));
+        backend.push_opacity(0.25);
+        backend.pop_layer();
+
+        assert_eq!(backend.layer_depth(), 0);
+        assert_eq!(backend.state.clips(), &[outer_clip]);
+        assert!(backend.state.transforms().is_empty());
+        assert_eq!(backend.state.opacity_depth(), 0);
+        assert_eq!(
+            backend.pixel(2, 0),
+            Some(BLACK),
+            "outer clip 允许但 layer bounds 不包含"
+        );
+        assert_eq!(backend.pixel(3, 0), Some(BLACK));
+        assert_eq!(
+            backend.pixel(4, 0),
+            Some(0xFF80_0000),
+            "layer/clip 交集从 x=4 开始"
+        );
+        assert_eq!(backend.pixel(7, 3), Some(0xFF80_0000));
+        assert_eq!(backend.pixel(8, 0), Some(BLACK), "layer bounds 到 x=8 结束");
+
+        backend.fill_rect(Rect::new(0.0, 0.0, 12.0, 4.0), Color::rgb(0.0, 1.0, 0.0));
+        assert_eq!(backend.pixel(2, 0), Some(GREEN));
+        assert_eq!(backend.pixel(3, 0), Some(GREEN));
+        assert_eq!(backend.pixel(4, 0), Some(GREEN));
+        assert_eq!(
+            backend.pixel(9, 3),
+            Some(GREEN),
+            "遗留的 transform/clip/opacity 不得影响 layer 外绘制"
+        );
+        assert_eq!(backend.pixel(1, 0), Some(BLACK));
+        assert_eq!(backend.pixel(10, 0), Some(BLACK));
+
+        backend.pop_clip();
+        backend.fill_rect(Rect::new(0.0, 0.0, 12.0, 4.0), Color::rgb(0.0, 0.0, 1.0));
+        assert_eq!(backend.pixel(0, 0), Some(BLUE));
+        assert_eq!(backend.pixel(11, 3), Some(BLUE));
+    }
+
+    #[test]
+    fn soft_layer_invalid_bounds_fail_closed_and_keep_outer_state() {
+        let mut backend = black_background(8, 8);
+        let invalid = [
+            Rect::new(f32::NAN, 0.0, 4.0, 4.0),
+            Rect::new(0.0, 0.0, f32::INFINITY, 4.0),
+            Rect::new(0.0, 0.0, 0.0, 4.0),
+            Rect::new(0.0, 0.0, -1.0, 4.0),
+            Rect::new(-20.0, 0.0, 8.0, 8.0),
+        ];
+
+        for bounds in invalid {
+            assert!(!backend.push_layer(bounds, 0.5));
+            backend.fill_rect(Rect::new(0.0, 0.0, 8.0, 8.0), Color::rgb(1.0, 0.0, 0.0));
+            backend.pop_layer();
+            assert_eq!(backend.layer_depth(), 0);
+            assert!(backend.state.clips().is_empty());
+            assert!(backend.state.transforms().is_empty());
+            assert_eq!(backend.state.opacity_depth(), 0);
+            assert!(
+                (0..8).all(|y| (0..8).all(|x| backend.pixel(x, y) == Some(BLACK))),
+                "invalid bounds 必须丢弃全部 layer 内容: {bounds:?}"
+            );
+        }
+
+        let outer_clip = Rect::new(0.0, 0.0, 2.0, 2.0);
+        backend.push_clip(outer_clip);
+        assert!(
+            !backend.push_layer(Rect::new(4.0, 0.0, 4.0, 4.0), 0.5),
+            "与当前 clip 交集为空的 layer 必须 fail closed"
+        );
+        backend.fill_rect(Rect::new(0.0, 0.0, 8.0, 8.0), Color::rgb(0.0, 1.0, 0.0));
+        backend.pop_layer();
+        assert_eq!(backend.state.clips(), &[outer_clip]);
+        assert!(
+            (0..8).all(|y| (0..8).all(|x| backend.pixel(x, y) == Some(BLACK))),
+            "空交集 layer 不得绘制到父缓冲"
+        );
+        backend.pop_clip();
+    }
+
+    #[test]
+    fn soft_layer_frame_matches_full_clear_after_tiled_clear_oracle() {
+        fn paint_scene(backend: &mut SoftBackend) {
+            assert!(backend.push_layer(Rect::new(2.0, 2.0, 10.0, 6.0), 0.5));
+            backend.fill_rect(Rect::new(1.0, 1.0, 6.0, 8.0), Color::rgb(1.0, 0.0, 0.0));
+            backend.fill_rect(Rect::new(6.0, 1.0, 6.0, 8.0), Color::rgb(0.0, 0.0, 1.0));
+            backend.pop_layer();
+        }
+
+        let mut full_clear = backend(16, 12);
+        full_clear.clear();
+        paint_scene(&mut full_clear);
+
+        let mut tiled_clear = backend(16, 12);
+        tiled_clear.clear();
+        tiled_clear.clear_rects(&[
+            Rect::new(0.0, 0.0, 8.0, 6.0),
+            Rect::new(8.0, 0.0, 8.0, 6.0),
+            Rect::new(0.0, 6.0, 8.0, 6.0),
+            Rect::new(8.0, 6.0, 8.0, 6.0),
+        ]);
+        paint_scene(&mut tiled_clear);
+
+        assert_eq!(
+            full_clear.frame_hash(),
+            tiled_clear.frame_hash(),
+            "当前参考实现不做 partial-dirty layer 特化，分块清屏后必须与整帧清屏逐像素一致"
+        );
+        assert_eq!(full_clear.pixels(), tiled_clear.pixels());
+    }
+
+    #[test]
+    fn soft_layer_depth_limit_fails_closed_and_preserves_pairing() {
+        let mut backend = black_background(4, 2);
+        let bounds = Rect::new(0.0, 0.0, 4.0, 2.0);
+        for depth in 0..MAX_LAYER_DEPTH {
+            assert!(
+                backend.push_layer(bounds, 1.0),
+                "depth {depth} must be accepted"
+            );
+        }
+        assert_eq!(backend.layer_depth(), MAX_LAYER_DEPTH);
+        assert!(
+            !backend.push_layer(bounds, 1.0),
+            "layer beyond MAX_LAYER_DEPTH must be rejected"
+        );
+        assert_eq!(backend.layer_depth(), MAX_LAYER_DEPTH + 1);
+        backend.fill_rect(bounds, Color::rgb(1.0, 0.0, 0.0));
+        backend.pop_layer();
+        assert_eq!(backend.layer_depth(), MAX_LAYER_DEPTH);
+
+        backend.fill_rect(bounds, Color::rgb(0.0, 0.0, 1.0));
+        for _ in 0..MAX_LAYER_DEPTH {
+            backend.pop_layer();
+        }
+        assert_eq!(backend.layer_depth(), 0);
+        assert!(backend.state.clips().is_empty());
+        assert!(backend.state.transforms().is_empty());
+        assert_eq!(backend.state.opacity_depth(), 0);
+        assert_eq!(
+            backend.pixel(0, 0),
+            Some(BLUE),
+            "the rejected layer must not leak red into its parent layer"
+        );
+        assert_eq!(backend.pixel(3, 1), Some(BLUE));
+    }
+
+    #[test]
+    fn soft_layer_opacity_is_clamped_and_non_finite_discards_content() {
+        let mut backend = black_background(4, 2);
+        let bounds = Rect::new(0.0, 0.0, 4.0, 2.0);
+
+        assert!(backend.push_layer(bounds, 2.0));
+        backend.fill_rect(bounds, Color::rgb(1.0, 0.0, 0.0));
+        backend.pop_layer();
+        assert_eq!(backend.pixel(0, 0), Some(0xFFFF_0000));
+
+        for opacity in [0.0, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(backend.push_layer(bounds, opacity));
+            backend.fill_rect(bounds, Color::rgb(0.0, 1.0, 0.0));
+            backend.pop_layer();
+            assert_eq!(
+                backend.pixel(0, 0),
+                Some(0xFFFF_0000),
+                "opacity {opacity} must not change existing pixels"
+            );
+        }
+    }
+
+    #[test]
+    fn soft_begin_frame_discards_unpaired_layers_and_restores_parent_buffer() {
+        let mut backend = black_background(4, 2);
+        assert!(backend.push_layer(Rect::new(0.0, 0.0, 4.0, 2.0), 1.0));
+        backend.fill_rect(Rect::new(0.0, 0.0, 4.0, 2.0), Color::rgb(1.0, 0.0, 0.0));
+        assert_eq!(backend.layer_depth(), 1);
+
+        RenderCtx::begin_frame(&mut backend);
+
+        assert_eq!(backend.layer_depth(), 0);
+        assert!(backend.state.clips().is_empty());
+        assert!(backend.state.transforms().is_empty());
+        assert_eq!(backend.state.opacity_depth(), 0);
+        assert_eq!(
+            backend.pixel(0, 0),
+            Some(BLACK),
+            "an unpaired layer must be dropped without compositing"
+        );
+        backend.fill_rect(Rect::new(0.0, 0.0, 4.0, 2.0), Color::rgb(0.0, 1.0, 0.0));
+        assert_eq!(backend.pixel(0, 0), Some(GREEN));
     }
 }

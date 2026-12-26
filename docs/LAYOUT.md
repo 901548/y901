@@ -1,6 +1,6 @@
 # 布局指南（LAYOUT）
 
-> 事实基线：workspace `0.15.0` 为**已发布**（crates.io `0.15.0`）。本文描述当前源码中的布局契约与实现边界；平台状态以
+> 事实基线：crates.io 最新已发布版本为 `0.15.0`；当前工作树是未发布的 `0.16.0` 候选。本文描述当前源码中的布局契约与实现边界；平台状态以
 > [PLATFORMS.md](PLATFORMS.md) 为准，文本行盒见 [TEXT_PIPELINE.md](TEXT_PIPELINE.md)。
 > 布局正确性由单元测试与鲁棒性测试覆盖，但不代表完成了真实设备上的像素验收。
 
@@ -45,6 +45,23 @@
 - 布局对子项应用 `min`/`max`、margin、gap、padding 与百分比，所有数值保持有限。
 - `min > avail` 时 `clamp_axis` 退化为 `avail`，避免子项越出父容器；容器内容
   需要溢出的场景由滚动/裁切层处理。
+
+### 1.4 可见性与布局占位
+
+`Widget::visibility()` 返回 [`Visibility::Hidden`] 时，节点仍然参与父容器的
+测量与排布，因此保留原有布局槽位，不会让兄弟节点前移；它的整棵子树也会随
+祖先一起隐藏。隐藏状态只影响交互与呈现面：
+
+- 不绘制、不进入命中矩形索引、不参与焦点/Tab 遍历与指针捕获；
+- 不接收定向或广播事件（包括 `Tick`、`Resize`、拖放与文件放置），也不作为
+  拖放目标；
+- 不进入 snapshot、语义查询、无障碍快照与调试查询；隐藏浮层仍保持打开和
+  挂载状态，但不会拦截底层输入，直到显式关闭；
+- 既有订阅与挂载状态保留，重新显示后可以恢复；
+- 可见性翻转必须重建索引并标脏旧、新矩形，避免残影或无法重新出现。
+
+如果某个控件需要彻底不占位，应从父容器移除节点，走正常卸载与状态清理流程；
+不要用 `Visibility::Hidden` 模拟布局移除。
 
 ## 2. LayoutCache 与失效
 
@@ -106,7 +123,12 @@
 - `padding` 与 `gap` 接收 DIP，按 `TextMetrics::scale()` 缩放；`padding_fixed` /
   `gap_fixed` 是物理像素逃生舱；
 - `wrap(true)` 启用多行；
+- `direction(LayoutDirection)` 设置逻辑轴方向；`Rtl` 使水平主轴从右向左排列、
+  镜像竖向 Flex 的水平交叉轴起点/终点，并让多行纵向 wrap 的列顺序从右向左。
+  组件树顺序、测量尺寸与指针/焦点遍历不因方向改变；
 - `align(Align)` 控制交叉轴对齐，`justify(Justify)` 控制主轴分布；
+- `align(Align::Baseline)` 在水平 Flex 中按子控件首基线对齐；无基线的子控件按
+  底边（含下外边距）参与，竖向 Flex 与 `align_content` 中退化为 `Align::Start`。
 - `align_content(Align)` 控制多行 wrap 的**行带分布**（`Start`/`Center`/`End`/
   `Stretch`），`align_content_justify(Justify)` 提供 `SpaceBetween`/`SpaceAround`
   的行间剩余空间分配；默认 `Start` 保持历史布局；
@@ -125,24 +147,51 @@
 | `margin` | 逻辑像素外边距，按 DPI 缩放，计入占用空间 |
 | `aspect_ratio` | 正有限值生效；仅一轴确定时推导另一轴 |
 | `absolute` | `AbsolutePlacement`；脱离 flex 流，相对父内容盒定位/拉伸 |
+| `order` | Flex 视觉顺序（`i32`，默认 `0`）；值小者先排，相等时保持树序，绝对定位项不参与 |
+| `relative_offset` | `(x, y)` 视觉平移（DIP）；只移动最终子矩形，不参与测量或兄弟 flow |
 
 `Dimension::Flex(factor)` 表示 grow 因子。主轴分配顺序是：解析基准（`basis`、
-固定尺寸或内容）→ 计算剩余空间并按 grow 分配，或在溢出时按 `shrink × base`
-比例收缩且不低于 min → 回填宽度相关高度 → 应用对齐与 margin。百分比基准
-相对最终内容盒重新计算。
+固定尺寸或内容）→ 溢出时按 `shrink × base` 比例收缩且不低于 min，否则按
+grow 因子分配剩余空间；grow 遇到 min/max 时迭代冻结触底/触顶项，把剩余
+空间继续分给其他可增长项 → 回填宽度相关高度 → 应用对齐与 margin。
+`max < min` 沿用 `clamp_axis` 的上限胜出语义；`justify` 的空闲空间按 clamp
+后的最终主轴尺寸计算。百分比基准相对最终内容盒重新计算。
 
 绝对定位项不贡献容器自然尺寸、不参与换行分组，其 `aspect_ratio` 与 margin
 也相对父内容盒解析；`basis`/grow/shrink 不生效。`flex_measure` 与
 `flex_arrange` 是公开的底层入口，`Stack` 与自定义容器也可以复用 `LayoutCache`。
 
-### 3.3 明确不支持的 Flex 能力
+### 3.3 明确不支持的定位能力
 
 以下行为当前没有实现，文档和控件不得假定存在：
 
-- baseline 对齐；
-- `order`；
-- `relative` / `sticky` 定位；
-- RTL 逻辑轴与书写模式（文本内部的 Bidi 见 [I18N.md](I18N.md)）。
+- `relative` 的完整 CSS 语义与 `sticky` 定位；
+- CSS 书写模式（`writing-mode` 等）；`LayoutDirection` 只覆盖 Flex 逻辑轴，
+  文本内部的 Bidi 与段落方向见 [I18N.md](I18N.md)。
+
+`FlexItem::relative_offset(x, y)` 提供受控的视觉相对偏移：它只平移 Flex/Grid
+最终子矩形，不参与测量、兄弟 flow 或轨道分配；默认 `(0, 0)` 与历史布局一致。
+它不等同于完整的 CSS `position: relative`，也不会改变命中区域以外的树语义。
+
+多行 `Flex::wrap(true)` 的交叉轴行带分布已经实现，见
+`Flex::align_content` 与 `Flex::align_content_justify`；`Start`（默认）保持
+加入该能力前的布局结果。
+
+### 3.4 ScrollView
+
+`ScrollView` 默认只启用竖向滚动：内容以视口宽度为上限、竖向无界测量，文字仍可
+按可用宽度换行并产生竖向溢出。`.horizontal_scroll(true)` 显式启用水平轴后，
+内容改为按自然宽高测量，并同时提供水平/竖向偏移、两条滚动条与裁剪后的视口。
+
+- 正负逻辑像素 `ScrollDelta` 独立更新两个轴；只要任一轴实际移动就消费事件，
+  两轴都在对应边界时才放行给父容器做 scroll chaining。
+- 普通滚轮与上下键滚动竖向；Shift+滚轮与左右键滚动水平方向。只启用竖向滚动的
+  `ScrollView` 会把 Shift+滚轮放行给祖先，避免截断外层水平容器。
+- 水平滚动条占据底部 `BAR_WIDTH × scale` 的区域，启用后视口高度相应缩小；两条
+  滚动条同时出现时互不重叠。滚动条拖拽按实际滑块行程映射，因此拖到轨道两端
+  可以到达精确的 0 与最大偏移。
+- `save_state` / `restore_state` 同时保存 `offset_x` 与水平轴启用状态；关闭水平
+  滚动会把水平偏移归零。虚拟化窗口 API 仍明确为竖向窗口，不隐式解释为列。
 
 ## 4. Grid
 
@@ -152,20 +201,47 @@
 
 - `GridTrack::Fixed(px)`、`Fraction(fr)`、`Auto`、`MinMax { min, max }`；
 - 未显式定位的子项按树序从左到右、从上到下进入第一个可用格；
-- `place(id, col, row)` 显式定位，`span(id, cols, rows)` 声明自动流项的跨格；
-- 显式定位与自动流共享占用表，冲突在 `place`/`span` 时返回 `PlacementError`；
+- `place(id, col, row)` 显式定位，`span(id, cols, rows)` 声明自动流项的跨格。
+  两者互斥：`place` 成功会清除该 id 之前的 `span`；先 `place` 后 `span` 时
+  以 `place` 为准并忽略本次 `span`（只警告一次）；
+- 显式定位与自动流共享占用表，冲突在 `place` 时返回 `PlacementError`；
+  `span` 只校验 id、非零尺寸与列数上限；
+- 删除子项后，其旧 `placements` / `auto_spans` 会在下一次布局时清理，不再
+  撑开隐式行或占用格子；`placement_of` / `span_of` 对已删除 id 返回 `None`；
 - 行轨道用完后在底部追加隐式 `Auto` 行；列数由构造时的列轨道固定，不生成
-  隐式列；
+  隐式列。显式 `place` 可以把项目定位到声明行之后的隐式行（跨行区间同理），
+  自动流会尊重这些占用，且隐式行冲突仍返回 `Overlap`；
 - 非法轨道值（NaN、负值、非法 MinMax）在入口收敛，避免产生 NaN 矩形；
-- 跨格宽度超过网格列数时退化为单格，并只警告一次。
+- `span` 的列数超过网格列数时返回 `PlacementError::OutOfBounds`；只有内部
+  异常跨度记录才会防御性退化为 1×1 并只警告一次；
+- 跨格内容计入区间内部 `gap` 时只计算一次；轨道尺寸按单格基线、增长上限
+  （`Fixed` 不主动增长、`MinMax` 到 `max`、`Auto`/`Fraction` 无硬上限）分配
+  缺额，只有跨度内全部轨道触顶时才均摊超出部分，结果不依赖子项插入顺序。
+- `Fraction` 只按权重瓜分有界的剩余空间，不提供 CSS `minmax(auto, 1fr)` 的
+  自动 min-content 下限；空间不足时内容允许溢出。需要内容下限时改用 `Auto`
+  或 `MinMax`。在无确定可用空间的内在尺寸查询中，`Fraction` 按内容宽度计；
+- `min_content_size` / `max_content_size` 使用子项真实 min/max-content 尺寸与
+  轨道规则求自然尺寸（含跨格约束与 `MinMax` 夹取）；查询不提交正式
+  `measure`/`arrange` 快照，也不会改变后续布局结果；
 - `FlexItem::absolute` 的子项脱离网格流：不占格、不撑开 `Auto`/`MinMax`
   轨道，按 `left`/`right`/`top`/`bottom` 相对网格**内容盒**（去掉 padding）
   定位；两侧同时给出且该轴为 `Auto` 时拉伸。绝对定位子项允许溢出容器，
   不做逐格裁剪。
+- `gap`、`padding` 与 `Fixed`/`MinMax` 轨道值当前按传入数值直接参与轨道计算，
+  不额外乘 `TextMetrics::scale()`；`scale` 用于绝对定位偏移与子项 min/max 高度
+  约束。需要 DPI 缩放的调用方应自行按 scale 换算轨道与间距。
 
 跨行/跨列求解与单格路径在 `Grid` 内部统一通过 `LayoutCache` 访问子项，
 `child_rects()` 可取得最近一次布局的子矩形；`placement_revision()` 用于诊断
 与缓存失效。
+
+### 4.2 当前限制
+
+- 不实现 Grid dense packing 与 `grid-auto-flow: column`（自动流只有行优先、
+  `RowDense`/列流均未提供）；
+- 不实现完整 CSS Grid 轨道算法与 `minmax(auto, 1fr)` 自动下限；
+- 隐式行固定为 `Auto`，不生成隐式列；
+- Grid 轨道/间距不做自动 DIP→物理像素换算（见 4.1 的缩放约定）。
 
 ## 5. Stack 与 Wrap
 
@@ -203,8 +279,9 @@
   必须进入布局缓存键。
 - `FlexItem::height` 小于文本自然行高时，行盒允许重叠以保持历史几何契约；
   控件必须保证墨迹不越出脏区，文本细节见 [TEXT_PIPELINE.md](TEXT_PIPELINE.md)。
-- 主题切换由运行时调用 `window.set_theme(theme)` 并执行 `tree.invalidate_all()`；
-  若自定义控件的尺寸依赖主题 token，应在 `layout_version`/重排中反映变化。
+- 主题切换由运行时调用 `window.set_theme(theme)`，执行 `tree.invalidate_all()`
+  并在本帧布局前重排；`MetricIdentity` 包含 `ThemeTokens` 数值字段的精确
+  位模式，依赖 `TextMetrics::theme_tokens()` 的控件尺寸会自动重新测量。
 - 控件实现 `Widget::cache_key` 时只能返回 `id_key(id)` 的预算缓存；不要构造
   独立键，否则失效与布局会指向不同桶。
 
@@ -212,8 +289,9 @@
 
 - 布局是“约束测量 + 记忆化缓存”，不是布局动画或增量求解器；大幅结构变化仍会
   触发对应子树的重新测量。
-- 不支持 baseline 对齐、`align-content`、`order`、`relative`/`sticky` 与 RTL
-  逻辑轴。
+- 不支持完整 `relative`/`sticky` 语义与 CSS 书写模式；Flex 的 `order`、
+  `LayoutDirection`、baseline 对齐与多行 `align-content` 已支持，默认值保持
+  历史逐像素行为。
 - 真实多屏 DPI 切换、超大规模树性能与平台像素验收为 **NOT VERIFIED**；
   详细设备验证边界见 [PLATFORMS.md](PLATFORMS.md)。
 

@@ -14,14 +14,27 @@
 
 use std::sync::mpsc::Receiver;
 
+use y901_ui::{CompositionAttributeRange, TextStoreSnapshot};
+
 /// IBus 客户端实现（见 `ibus.rs`）。
 pub mod ibus;
 
 /// 一次来自输入法的文本事件。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImeEvent {
-    /// 预编辑串：**只显示不提交**（对应 `RawEvent::Ime { composition: true }`）。
-    Preedit(String),
+    /// 预编辑串：**只显示不提交**（对应 `RawEvent::ImePreedit`）。
+    ///
+    /// `cursor` 是 IBus 的字符光标位置，已转换成相对 `text` 的 UTF-8
+    /// 字节偏移；IBus 未提供时保持 `None`。`attributes` 是 IBus `IBusAttrList`
+    /// 中可映射为框架语义的 UTF-8 字节区间（下划线、错误、前景/背景色）。
+    Preedit {
+        /// 预编辑文本（UTF-8）。
+        text: String,
+        /// 预编辑内光标的 UTF-8 字节偏移；平台未提供时为 `None`。
+        cursor: Option<usize>,
+        /// 规范化前的 UTF-8 属性区间；后续由 `Composition` 统一排序/吸附。
+        attributes: Vec<CompositionAttributeRange>,
+    },
     /// 已提交文本：**插入到输入框**（对应 `RawEvent::Ime { composition: false }`）。
     Commit(String),
 }
@@ -52,6 +65,13 @@ pub trait ImeClient: Send {
 
     /// 告知输入法候选窗应该出现在哪里（输入框光标位置，屏幕坐标）。
     fn set_cursor_location(&mut self, x: i32, y: i32, w: i32, h: i32);
+
+    /// 更新围绕插入符的只读文本与选区快照。
+    ///
+    /// `None` 表示当前焦点控件无法提供安全文本存储（非文本控件、密码/禁用态、
+    /// 活动组合态或快照非法）；平台适配器必须 fail closed，不得沿用旧控件的
+    /// surrounding-text。不关心该能力的实现保持默认空操作。
+    fn set_surrounding_text(&mut self, _snapshot: Option<&TextStoreSnapshot>) {}
 
     /// 输入框获得焦点（IME 需要它来跟踪组字状态）。
     fn focus_in(&mut self);
@@ -107,8 +127,20 @@ pub(crate) fn drain(rx: &Receiver<ImeEvent>) -> Vec<ImeEvent> {
     let mut out = Vec::new();
     while let Ok(ev) = rx.try_recv() {
         // 连续相同预编辑串没有意义：去重可以省一次重绘。
-        if let (Some(ImeEvent::Preedit(prev)), ImeEvent::Preedit(next)) = (out.last(), &ev) {
-            if prev == next {
+        if let (
+            Some(ImeEvent::Preedit {
+                text: prev,
+                cursor: prev_cursor,
+                attributes: prev_attributes,
+            }),
+            ImeEvent::Preedit {
+                text: next,
+                cursor: next_cursor,
+                attributes: next_attributes,
+            },
+        ) = (out.last(), &ev)
+        {
+            if prev == next && prev_cursor == next_cursor && prev_attributes == next_attributes {
                 continue;
             }
         }
@@ -138,17 +170,40 @@ mod tests {
     #[test]
     fn drain_dedups_consecutive_identical_preedit() {
         let (tx, rx) = channel();
-        tx.send(ImeEvent::Preedit("ni".into())).unwrap();
-        tx.send(ImeEvent::Preedit("ni".into())).unwrap();
-        tx.send(ImeEvent::Preedit("nih".into())).unwrap();
+        tx.send(ImeEvent::Preedit {
+            text: "ni".into(),
+            cursor: Some(2),
+            attributes: Vec::new(),
+        })
+        .unwrap();
+        tx.send(ImeEvent::Preedit {
+            text: "ni".into(),
+            cursor: Some(2),
+            attributes: Vec::new(),
+        })
+        .unwrap();
+        tx.send(ImeEvent::Preedit {
+            text: "nih".into(),
+            cursor: Some(3),
+            attributes: Vec::new(),
+        })
+        .unwrap();
         tx.send(ImeEvent::Commit("\u{4f60}\u{597d}".into()))
             .unwrap();
         let evs = drain(&rx);
         assert_eq!(
             evs,
             vec![
-                ImeEvent::Preedit("ni".into()),
-                ImeEvent::Preedit("nih".into()),
+                ImeEvent::Preedit {
+                    text: "ni".into(),
+                    cursor: Some(2),
+                    attributes: Vec::new(),
+                },
+                ImeEvent::Preedit {
+                    text: "nih".into(),
+                    cursor: Some(3),
+                    attributes: Vec::new(),
+                },
                 ImeEvent::Commit("\u{4f60}\u{597d}".into()),
             ]
         );

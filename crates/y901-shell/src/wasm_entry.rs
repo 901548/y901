@@ -16,6 +16,7 @@ use y901_backend_web::font_registry::{
 };
 use y901_backend_web::WasmRuntime;
 use y901_backend_web::WasmState;
+use y901_render::backend_font::VariationKey;
 use y901_runtime::Host;
 use y901_ui::{Command, EventResult, FontFamily, FontStyle, FontWeight, Json, Size, UiEvent};
 
@@ -1781,6 +1782,43 @@ fn validate_font_family(family: &str) -> Result<FontFamily, JsValue> {
     Ok(FontFamily::new(family))
 }
 
+const MAX_FONT_VARIATION_AXES: usize = 63;
+
+/// 把 JS 边界的并行数组解析为 [`VariationKey`]。
+///
+/// tag 使用四字节大端整数（例如 `"wght"` = `0x77676874`），与 `values`
+/// 一一对应。数组长度不一致、超过上限、tag 重复或值非有限都在边界 fail closed；
+/// 轴是否存在及其范围仍由 `FaceSlot` 读取实际 `fvar` 后验证。
+fn parse_font_variation(tags: &[u32], values: &[f32]) -> Result<VariationKey, JsValue> {
+    if tags.len() != values.len() {
+        return Err(font_js_error(format!(
+            "variation tag 数量 {} 与 value 数量 {} 不一致",
+            tags.len(),
+            values.len()
+        )));
+    }
+    if tags.len() > MAX_FONT_VARIATION_AXES {
+        return Err(font_js_error(format!(
+            "variation 轴数量 {} 超过上限 {MAX_FONT_VARIATION_AXES}",
+            tags.len()
+        )));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut axes = Vec::with_capacity(tags.len());
+    for (&tag, &value) in tags.iter().zip(values) {
+        if !value.is_finite() {
+            return Err(font_js_error(format!(
+                "variation 轴 0x{tag:08X} 的值不是有限数"
+            )));
+        }
+        if !seen.insert(tag) {
+            return Err(font_js_error(format!("variation 轴 0x{tag:08X} 重复")));
+        }
+        axes.push((tag.to_be_bytes(), value));
+    }
+    Ok(VariationKey::new(axes))
+}
+
 /// 把注册表当前状态同步到后端；仅在上下文 revision 实际变化时重排并整窗失效。
 ///
 /// 返回 `true` 表示字体环境实际变化并已完成重排。
@@ -1889,6 +1927,37 @@ fn register_font_in(
     Ok(id.get())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn register_font_with_variation_in(
+    entry: &RuntimeEntry,
+    family: &str,
+    weight: u16,
+    style: u8,
+    role: u8,
+    face_index: Option<u32>,
+    variation_tags: &[u32],
+    variation_values: &[f32],
+    bytes: Vec<u8>,
+) -> Result<u32, JsValue> {
+    let family = validate_font_family(family)?;
+    let variation = parse_font_variation(variation_tags, variation_values)?;
+    let spec = FontRegistrationSpec {
+        family,
+        weight: parse_font_weight(weight)?,
+        style: parse_font_style(style)?,
+        role: parse_font_role(role)?,
+        face_index,
+    };
+    let id = entry
+        .fonts
+        .borrow_mut()
+        .register_with_variation(spec, bytes, variation)
+        .map_err(font_js_error)?;
+    apply_font_registry(entry)?;
+    Ok(id.get())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn replace_font_in(
     entry: &RuntimeEntry,
     registration_id: u32,
@@ -1913,6 +1982,41 @@ fn replace_font_in(
         .fonts
         .borrow_mut()
         .replace(id, spec, bytes)
+        .map_err(font_js_error)?;
+    if changed {
+        apply_font_registry(entry)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replace_font_with_variation_in(
+    entry: &RuntimeEntry,
+    registration_id: u32,
+    family: &str,
+    weight: u16,
+    style: u8,
+    role: u8,
+    face_index: Option<u32>,
+    variation_tags: &[u32],
+    variation_values: &[f32],
+    bytes: Vec<u8>,
+) -> Result<(), JsValue> {
+    let id = FontRegistrationId::from_raw(registration_id)
+        .ok_or_else(|| font_js_error("注册句柄 0 无效"))?;
+    let family = validate_font_family(family)?;
+    let variation = parse_font_variation(variation_tags, variation_values)?;
+    let spec = FontRegistrationSpec {
+        family,
+        weight: parse_font_weight(weight)?,
+        style: parse_font_style(style)?,
+        role: parse_font_role(role)?,
+        face_index,
+    };
+    let changed = entry
+        .fonts
+        .borrow_mut()
+        .replace_with_variation(id, spec, bytes, variation)
         .map_err(font_js_error)?;
     if changed {
         apply_font_registry(entry)?;
@@ -2042,6 +2146,64 @@ pub fn y901_font_register_for(
     register_font_in(&entry, family, weight, style, role, face_index, bytes)
 }
 
+/// 在默认实例显式注册带 OpenType variation 的字体实例，返回非零注册句柄。
+///
+/// `variation_tags` 与 `variation_values` 是等长并行数组；tag 为四字节大端整数
+/// （`"wght"` = `0x77676874`）。空数组等价于 `y901_font_register`。
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn y901_font_register_with_variation(
+    family: &str,
+    weight: u16,
+    style: u8,
+    role: u8,
+    face_index: Option<u32>,
+    variation_tags: Vec<u32>,
+    variation_values: Vec<f32>,
+    bytes: Vec<u8>,
+) -> Result<u32, JsValue> {
+    let entry = primary_runtime()?;
+    register_font_with_variation_in(
+        &entry,
+        family,
+        weight,
+        style,
+        role,
+        face_index,
+        &variation_tags,
+        &variation_values,
+        bytes,
+    )
+}
+
+/// 按实例显式注册带 OpenType variation 的字体实例，返回非零注册句柄。
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn y901_font_register_with_variation_for(
+    instance_id: &str,
+    family: &str,
+    weight: u16,
+    style: u8,
+    role: u8,
+    face_index: Option<u32>,
+    variation_tags: Vec<u32>,
+    variation_values: Vec<f32>,
+    bytes: Vec<u8>,
+) -> Result<u32, JsValue> {
+    let entry = runtime_by_id(instance_id)?;
+    register_font_with_variation_in(
+        &entry,
+        family,
+        weight,
+        style,
+        role,
+        face_index,
+        &variation_tags,
+        &variation_values,
+        bytes,
+    )
+}
+
 /// 替换默认实例的一个已注册 face（相同字节复用资源身份）。
 #[wasm_bindgen]
 pub fn y901_font_replace(
@@ -2068,6 +2230,7 @@ pub fn y901_font_replace(
 
 /// 按实例替换一个已注册 face。
 #[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
 pub fn y901_font_replace_for(
     instance_id: &str,
     registration_id: u32,
@@ -2087,6 +2250,65 @@ pub fn y901_font_replace_for(
         style,
         role,
         face_index,
+        bytes,
+    )
+}
+
+/// 替换默认实例的一个已注册字体实例（含 variation；仅轴值变化也复用资源）。
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn y901_font_replace_with_variation(
+    registration_id: u32,
+    family: &str,
+    weight: u16,
+    style: u8,
+    role: u8,
+    face_index: Option<u32>,
+    variation_tags: Vec<u32>,
+    variation_values: Vec<f32>,
+    bytes: Vec<u8>,
+) -> Result<(), JsValue> {
+    let entry = primary_runtime()?;
+    replace_font_with_variation_in(
+        &entry,
+        registration_id,
+        family,
+        weight,
+        style,
+        role,
+        face_index,
+        &variation_tags,
+        &variation_values,
+        bytes,
+    )
+}
+
+/// 按实例替换一个已注册字体实例（含 variation；仅轴值变化也复用资源）。
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn y901_font_replace_with_variation_for(
+    instance_id: &str,
+    registration_id: u32,
+    family: &str,
+    weight: u16,
+    style: u8,
+    role: u8,
+    face_index: Option<u32>,
+    variation_tags: Vec<u32>,
+    variation_values: Vec<f32>,
+    bytes: Vec<u8>,
+) -> Result<(), JsValue> {
+    let entry = runtime_by_id(instance_id)?;
+    replace_font_with_variation_in(
+        &entry,
+        registration_id,
+        family,
+        weight,
+        style,
+        role,
+        face_index,
+        &variation_tags,
+        &variation_values,
         bytes,
     )
 }

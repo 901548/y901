@@ -83,9 +83,13 @@ const UNPACK_SKIP_PIXELS: u32 = 0x0CF4;
 const UNPACK_SKIP_ROWS: u32 = 0x0CF3;
 const DEPTH_TEST: u32 = 0x0B71;
 const BLEND: u32 = 0x0BE2;
+const FRAMEBUFFER: u32 = 0x8D40;
+const COLOR_ATTACHMENT0: u32 = 0x8CE0;
+const FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
 const ONE: u32 = 1;
 const ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
 const COLOR_BUFFER_BIT: u32 = 0x4000;
+const MAX_LAYER_DEPTH: usize = 8;
 
 #[wasm_bindgen]
 extern "C" {
@@ -112,6 +116,9 @@ extern "C" {
     /// WebGL vertex array 对象。
     #[wasm_bindgen(js_name = "WebGLVertexArrayObject")]
     type WebGlVertexArrayObject;
+    /// WebGL framebuffer 对象。
+    #[wasm_bindgen(js_name = "WebGLFramebuffer")]
+    type WebGlFramebuffer;
     /// WebGL uniform location。
     #[wasm_bindgen(js_name = "WebGLUniformLocation")]
     type WebGlUniformLocation;
@@ -210,6 +217,12 @@ extern "C" {
     fn delete_texture(this: &WebGl2RenderingContext, texture: &WebGlTexture);
     #[wasm_bindgen(method, structural, js_name = "bindTexture")]
     fn bind_texture(this: &WebGl2RenderingContext, target: u32, texture: &WebGlTexture);
+    #[wasm_bindgen(method, structural, js_name = "bindTexture")]
+    fn bind_texture_optional(
+        this: &WebGl2RenderingContext,
+        target: u32,
+        texture: Option<&WebGlTexture>,
+    );
     #[wasm_bindgen(method, structural, js_name = "activeTexture")]
     fn active_texture(this: &WebGl2RenderingContext, texture: u32);
     #[wasm_bindgen(method, structural, js_name = "texParameteri")]
@@ -228,6 +241,20 @@ extern "C" {
         format: u32,
         kind: u32,
         pixels: &[u8],
+    );
+    #[wasm_bindgen(method, structural, js_name = "texImage2D")]
+    #[allow(clippy::too_many_arguments)]
+    fn tex_image_2d_rgba8_empty(
+        this: &WebGl2RenderingContext,
+        target: u32,
+        level: i32,
+        internal_format: i32,
+        width: i32,
+        height: i32,
+        border: i32,
+        format: u32,
+        kind: u32,
+        pixels: JsValue,
     );
     #[wasm_bindgen(method, structural, js_name = "texSubImage2D")]
     fn tex_sub_image_2d_rgba8(
@@ -267,6 +294,27 @@ extern "C" {
     );
     #[wasm_bindgen(method, structural, js_name = "isContextLost")]
     fn is_context_lost(this: &WebGl2RenderingContext) -> bool;
+    #[wasm_bindgen(method, structural, js_name = "createFramebuffer")]
+    fn create_framebuffer(this: &WebGl2RenderingContext) -> Option<WebGlFramebuffer>;
+    #[wasm_bindgen(method, structural, js_name = "deleteFramebuffer")]
+    fn delete_framebuffer(this: &WebGl2RenderingContext, framebuffer: &WebGlFramebuffer);
+    #[wasm_bindgen(method, structural, js_name = "bindFramebuffer")]
+    fn bind_framebuffer(
+        this: &WebGl2RenderingContext,
+        target: u32,
+        framebuffer: Option<&WebGlFramebuffer>,
+    );
+    #[wasm_bindgen(method, structural, js_name = "framebufferTexture2D")]
+    fn framebuffer_texture_2d(
+        this: &WebGl2RenderingContext,
+        target: u32,
+        attachment: u32,
+        textarget: u32,
+        texture: Option<&WebGlTexture>,
+        level: i32,
+    );
+    #[wasm_bindgen(method, structural, js_name = "checkFramebufferStatus")]
+    fn check_framebuffer_status(this: &WebGl2RenderingContext, target: u32) -> u32;
 }
 
 /// 浏览器 WebGL 上下文事件与 GPU 资源重建状态。
@@ -324,6 +372,11 @@ struct BlitResources {
     texture: WebGlTexture,
 }
 
+struct LayerTarget {
+    framebuffer: WebGlFramebuffer,
+    texture: WebGlTexture,
+}
+
 struct SceneResources {
     program: WebGlProgram,
     vertex_array: WebGlVertexArrayObject,
@@ -331,6 +384,8 @@ struct SceneResources {
     atlas: WebGlTexture,
     atlas_size: u32,
     images: std::collections::HashMap<u64, WebGlTexture>,
+    layer_targets: Vec<LayerTarget>,
+    layer_target_size: (u32, u32),
     u_viewport: WebGlUniformLocation,
     u_gamma: WebGlUniformLocation,
     u_image_mode: WebGlUniformLocation,
@@ -616,6 +671,7 @@ impl WebGlRenderer {
         upload_images(&self.gl, scene_res, meta)?;
 
         let viewport = scene.viewport();
+        self.gl.bind_framebuffer(FRAMEBUFFER, None);
         self.gl.bind_vertex_array(&scene_res.vertex_array);
         self.gl.bind_buffer(ARRAY_BUFFER, &scene_res.buffer);
         self.gl.use_program(&scene_res.program);
@@ -633,6 +689,10 @@ impl WebGlRenderer {
             clear.a.clamp(0.0, 1.0),
         );
         self.gl.clear(COLOR_BUFFER_BIT);
+
+        if scene.has_layers() {
+            return render_layered_scene(&self.gl, scene_res, scene, viewport, atlas_bytes);
+        }
 
         let mut drawn_instances = 0u32;
         let mut drawn_batches = 0u32;
@@ -720,6 +780,10 @@ fn delete_gl_resources(gl: &WebGl2RenderingContext, resources: GlResources) {
     if let Some(scene) = scene {
         for texture in scene.images.into_values() {
             gl.delete_texture(&texture);
+        }
+        for target in scene.layer_targets {
+            gl.delete_framebuffer(&target.framebuffer);
+            gl.delete_texture(&target.texture);
         }
         gl.delete_texture(&scene.atlas);
         gl.delete_buffer(&scene.buffer);
@@ -928,6 +992,8 @@ fn create_scene_resources(gl: &WebGl2RenderingContext) -> Result<SceneResources,
         atlas,
         atlas_size: 0,
         images: std::collections::HashMap::new(),
+        layer_targets: Vec::new(),
+        layer_target_size: (0, 0),
         u_viewport,
         u_gamma,
         u_image_mode,
@@ -1065,6 +1131,245 @@ fn release_images(
     }
 }
 
+fn create_layer_target(
+    gl: &WebGl2RenderingContext,
+    width: u32,
+    height: u32,
+) -> Result<LayerTarget, String> {
+    let Some(texture) = gl.create_texture() else {
+        return Err("WebGL2 layer createTexture 返回 null".to_string());
+    };
+    gl.active_texture(TEXTURE1);
+    gl.bind_texture(TEXTURE_2D, &texture);
+    gl.tex_parameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, NEAREST as i32);
+    gl.tex_parameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, NEAREST as i32);
+    gl.tex_parameteri(TEXTURE_2D, TEXTURE_WRAP_S, CLAMP_TO_EDGE as i32);
+    gl.tex_parameteri(TEXTURE_2D, TEXTURE_WRAP_T, CLAMP_TO_EDGE as i32);
+    gl.tex_image_2d_rgba8_empty(
+        TEXTURE_2D,
+        0,
+        RGBA8 as i32,
+        width as i32,
+        height as i32,
+        0,
+        RGBA,
+        UNSIGNED_BYTE,
+        JsValue::NULL,
+    );
+    let Some(framebuffer) = gl.create_framebuffer() else {
+        gl.delete_texture(&texture);
+        return Err("WebGL2 layer createFramebuffer 返回 null".to_string());
+    };
+    gl.bind_framebuffer(FRAMEBUFFER, Some(&framebuffer));
+    gl.framebuffer_texture_2d(
+        FRAMEBUFFER,
+        COLOR_ATTACHMENT0,
+        TEXTURE_2D,
+        Some(&texture),
+        0,
+    );
+    let status = gl.check_framebuffer_status(FRAMEBUFFER);
+    gl.bind_framebuffer(FRAMEBUFFER, None);
+    if status != FRAMEBUFFER_COMPLETE {
+        gl.delete_framebuffer(&framebuffer);
+        gl.delete_texture(&texture);
+        return Err(format!("WebGL2 layer framebuffer 不完整：0x{status:04x}"));
+    }
+    Ok(LayerTarget {
+        framebuffer,
+        texture,
+    })
+}
+
+fn clear_layer_targets(gl: &WebGl2RenderingContext, scene: &mut SceneResources) {
+    for target in scene.layer_targets.drain(..) {
+        gl.delete_framebuffer(&target.framebuffer);
+        gl.delete_texture(&target.texture);
+    }
+}
+
+fn ensure_layer_targets(
+    gl: &WebGl2RenderingContext,
+    scene: &mut SceneResources,
+    width: u32,
+    height: u32,
+    required: usize,
+) -> Result<(), String> {
+    let size = (width.max(1), height.max(1));
+    if scene.layer_target_size != size {
+        clear_layer_targets(gl, scene);
+        scene.layer_target_size = size;
+    }
+    let required = required.min(MAX_LAYER_DEPTH);
+    while scene.layer_targets.len() < required {
+        scene
+            .layer_targets
+            .push(create_layer_target(gl, size.0, size.1)?);
+    }
+    Ok(())
+}
+
+fn layer_composite_instance(
+    layer: &y901_render::GpuLayer,
+    viewport: y901_ui::Size,
+) -> y901_render::GpuInstance {
+    let viewport_w = viewport.w.max(1.0);
+    let viewport_h = viewport.h.max(1.0);
+    let bounds = layer.bounds;
+    let opacity = if layer.opacity.is_finite() {
+        layer.opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut instance = y901_render::GpuInstance::solid(
+        [bounds.x, bounds.y],
+        [bounds.w, bounds.h],
+        [
+            bounds.x / viewport_w,
+            1.0 - bounds.y / viewport_h,
+            bounds.right() / viewport_w,
+            1.0 - bounds.bottom() / viewport_h,
+        ],
+        [1.0, 1.0, 1.0, 1.0],
+    );
+    instance.params[3] = opacity;
+    instance
+}
+
+fn draw_layered_batch(
+    gl: &WebGl2RenderingContext,
+    scene_res: &SceneResources,
+    scene: &y901_render::GpuScene,
+    batch: y901_render::GpuBatch,
+) -> Option<u32> {
+    if batch.count == 0 {
+        return None;
+    }
+    match batch.image {
+        Some(id) => {
+            let texture = scene_res.images.get(&id)?;
+            gl.active_texture(TEXTURE1);
+            gl.bind_texture(TEXTURE_2D, texture);
+            gl.uniform1i(&scene_res.u_image_mode, 1);
+        }
+        None => {
+            gl.active_texture(TEXTURE0);
+            gl.bind_texture(TEXTURE_2D, &scene_res.atlas);
+            gl.uniform1i(&scene_res.u_image_mode, 0);
+        }
+    }
+    let instances = scene.batch_instances(batch);
+    let bytes = y901_render::instances_as_bytes(instances);
+    if bytes.is_empty() {
+        return None;
+    }
+    gl.buffer_data_bytes(ARRAY_BUFFER, bytes, DYNAMIC_DRAW);
+    gl.draw_arrays_instanced(
+        TRIANGLES,
+        0,
+        6,
+        instances.len().min(i32::MAX as usize) as i32,
+    );
+    Some(instances.len().min(u32::MAX as usize) as u32)
+}
+
+fn render_layered_scene(
+    gl: &WebGl2RenderingContext,
+    scene_res: &mut SceneResources,
+    scene: &y901_render::GpuScene,
+    viewport: y901_ui::Size,
+    atlas_bytes: u64,
+) -> Result<SceneSubmitStats, String> {
+    let width = viewport.w.max(1.0) as i32;
+    let height = viewport.h.max(1.0) as i32;
+    let result = (|| -> Result<SceneSubmitStats, String> {
+        let required = scene
+            .layers()
+            .iter()
+            .map(|layer| usize::from(layer.depth).saturating_add(1))
+            .max()
+            .unwrap_or(0)
+            .min(MAX_LAYER_DEPTH);
+        ensure_layer_targets(gl, scene_res, width as u32, height as u32, required)?;
+        gl.viewport(0, 0, width, height);
+
+        let mut active: Vec<y901_render::GpuLayer> = Vec::new();
+        let mut drawn_instances = 0u32;
+        let mut drawn_batches = 0u32;
+        for op in scene.render_ops() {
+            match op {
+                y901_render::GpuRenderOp::BeginLayer(layer) => {
+                    let depth = layer.depth as usize;
+                    if depth != active.len() || depth >= MAX_LAYER_DEPTH {
+                        return Err("WebGL2 layer 深度与嵌套栈不一致".to_string());
+                    }
+                    let target = scene_res
+                        .layer_targets
+                        .get(depth)
+                        .ok_or_else(|| "WebGL2 layer target 缺失".to_string())?;
+                    gl.bind_framebuffer(FRAMEBUFFER, Some(&target.framebuffer));
+                    gl.active_texture(TEXTURE1);
+                    gl.bind_texture_optional(TEXTURE_2D, None);
+                    gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                    gl.clear(COLOR_BUFFER_BIT);
+                    active.push(layer);
+                }
+                y901_render::GpuRenderOp::Draw(batch) => {
+                    if let Some(count) = draw_layered_batch(gl, scene_res, scene, batch) {
+                        drawn_instances = drawn_instances.saturating_add(count);
+                        drawn_batches = drawn_batches.saturating_add(1);
+                    }
+                }
+                y901_render::GpuRenderOp::EndLayer(layer) => {
+                    let Some(opened) = active.pop() else {
+                        return Err("WebGL2 layer 结束指令缺少开始指令".to_string());
+                    };
+                    if opened != layer {
+                        return Err("WebGL2 layer 结束指令与栈顶不匹配".to_string());
+                    }
+                    let depth = layer.depth as usize;
+                    let target = scene_res
+                        .layer_targets
+                        .get(depth)
+                        .ok_or_else(|| "WebGL2 layer target 缺失".to_string())?;
+                    let parent = active.last().and_then(|opened| {
+                        scene_res
+                            .layer_targets
+                            .get(opened.depth as usize)
+                            .map(|parent| &parent.framebuffer)
+                    });
+                    gl.bind_framebuffer(FRAMEBUFFER, parent);
+                    gl.viewport(0, 0, width, height);
+
+                    let instance = layer_composite_instance(&layer, viewport);
+                    gl.active_texture(TEXTURE1);
+                    gl.bind_texture(TEXTURE_2D, &target.texture);
+                    gl.uniform1i(&scene_res.u_image_mode, 2);
+                    let bytes = y901_render::instances_as_bytes(core::slice::from_ref(&instance));
+                    gl.buffer_data_bytes(ARRAY_BUFFER, bytes, DYNAMIC_DRAW);
+                    gl.draw_arrays_instanced(TRIANGLES, 0, 6, 1);
+                }
+            }
+        }
+        if !active.is_empty() {
+            return Err("WebGL2 layer 指令流在帧末仍未闭合".to_string());
+        }
+        Ok(SceneSubmitStats {
+            atlas_bytes,
+            instances: scene.instances().len().min(u32::MAX as usize) as u32,
+            instances_drawn: drawn_instances,
+            batches: drawn_batches,
+        })
+    })();
+
+    gl.bind_framebuffer(FRAMEBUFFER, None);
+    gl.viewport(0, 0, width, height);
+    gl.active_texture(TEXTURE0);
+    gl.bind_texture(TEXTURE_2D, &scene_res.atlas);
+    gl.uniform1i(&scene_res.u_image_mode, 0);
+    result
+}
+
 fn compile_shader(
     gl: &WebGl2RenderingContext,
     kind: u32,
@@ -1102,6 +1407,14 @@ mod tests {
         assert!(FRAGMENT_SHADER.contains("texture(u_tex, v_uv)"));
         assert!(FRAGMENT_SHADER.contains("out_color = vec4(c.b, c.g, c.r, c.a)"));
         assert!(!FRAGMENT_SHADER.contains("blend"));
+        assert!(
+            SCENE_FRAGMENT_SHADER.contains("if (u_image_mode == 2)"),
+            "场景 shader 必须包含预乘图层合成分支"
+        );
+        assert!(
+            SCENE_FRAGMENT_SHADER.contains("out_color = texture(u_image, v_uv) * v_params.w;"),
+            "图层合成只能乘一次组透明度，不能再次预乘 RGB"
+        );
     }
 
     #[test]
@@ -1110,6 +1423,9 @@ mod tests {
         assert_eq!(RGBA8, 0x8058);
         assert_eq!(UNPACK_ROW_LENGTH, 0x0CF2);
         assert_eq!(TRIANGLE_STRIP, 0x0005);
+        assert_eq!(FRAMEBUFFER, 0x8D40);
+        assert_eq!(COLOR_ATTACHMENT0, 0x8CE0);
+        assert_eq!(FRAMEBUFFER_COMPLETE, 0x8CD5);
     }
 
     #[test]
@@ -1117,6 +1433,112 @@ mod tests {
         assert_eq!(VERTICES.len(), 8);
         assert!(VERTICES.contains(&-1.0));
         assert!(VERTICES.contains(&1.0));
+    }
+
+    #[test]
+    fn layer_composite_quad_flips_v_and_applies_group_opacity_once() {
+        let layer = y901_render::GpuLayer {
+            start: 0,
+            end: 1,
+            bounds: y901_ui::Rect::new(10.0, 20.0, 100.0, 50.0),
+            opacity: 0.25,
+            depth: 0,
+        };
+        let instance = layer_composite_instance(&layer, y901_ui::Size::new(320.0, 200.0));
+        assert_eq!(instance.pos, [10.0, 20.0]);
+        assert_eq!(instance.size, [100.0, 50.0]);
+        assert_eq!(
+            instance.uv_rect,
+            [
+                10.0 / 320.0,
+                1.0 - 20.0 / 200.0,
+                110.0 / 320.0,
+                1.0 - 70.0 / 200.0
+            ]
+        );
+        assert_eq!(instance.color, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(instance.params[3], 0.25);
+
+        let normalized = layer_composite_instance(
+            &y901_render::GpuLayer {
+                opacity: f32::NAN,
+                ..layer
+            },
+            y901_ui::Size::new(320.0, 200.0),
+        );
+        assert_eq!(normalized.params[3], 0.0);
+    }
+
+    #[test]
+    fn layered_render_uses_planar_ops_and_always_restores_default_target() {
+        let src = include_str!("webgl.rs");
+        let start = src
+            .find("fn render_layered_scene")
+            .expect("render_layered_scene 存在");
+        let end = src[start..]
+            .find("fn compile_shader")
+            .map(|offset| start + offset)
+            .expect("compile_shader 紧随图层渲染");
+        let body = &src[start..end];
+        for required in [
+            "for op in scene.render_ops()",
+            "GpuRenderOp::BeginLayer(layer)",
+            "gl.clear_color(0.0, 0.0, 0.0, 0.0)",
+            "gl.bind_texture_optional(TEXTURE_2D, None)",
+            "GpuRenderOp::EndLayer(layer)",
+            "gl.uniform1i(&scene_res.u_image_mode, 2)",
+            "gl.bind_framebuffer(FRAMEBUFFER, parent)",
+            "gl.bind_framebuffer(FRAMEBUFFER, None)",
+            "gl.viewport(0, 0, width, height)",
+        ] {
+            assert!(body.contains(required), "图层渲染缺少：{required}");
+        }
+        let result_start = body
+            .find("let result = (||")
+            .expect("图层执行必须收束为一个 Result");
+        let mut cursor = body[result_start..]
+            .find("})();")
+            .map(|offset| result_start + offset + "})();".len())
+            .expect("图层 Result 闭包必须结束");
+        for required in [
+            "gl.bind_framebuffer(FRAMEBUFFER, None)",
+            "gl.viewport(0, 0, width, height)",
+            "gl.active_texture(TEXTURE0)",
+            "gl.bind_texture(TEXTURE_2D, &scene_res.atlas)",
+            "gl.uniform1i(&scene_res.u_image_mode, 0)",
+        ] {
+            let at = body[cursor..]
+                .find(required)
+                .map(|offset| cursor + offset)
+                .unwrap_or_else(|| panic!("Result 闭包结束后缺少状态恢复：{required}"));
+            cursor = at + required.len();
+        }
+    }
+
+    #[test]
+    fn layer_targets_are_complete_and_released_on_rebuild_and_drop() {
+        let src = include_str!("webgl.rs");
+        for required in [
+            "create_framebuffer",
+            "delete_framebuffer",
+            "framebuffer_texture_2d",
+            "check_framebuffer_status",
+            "FRAMEBUFFER_COMPLETE",
+            "clear_layer_targets(gl, scene)",
+            "for target in scene.layer_targets",
+        ] {
+            assert!(src.contains(required), "图层目标生命周期缺少：{required}");
+        }
+        let start = src
+            .find("fn delete_gl_resources")
+            .expect("delete_gl_resources 存在");
+        let end = src[start..]
+            .find("impl Drop for WebGlRenderer")
+            .map(|offset| start + offset)
+            .expect("Drop 紧随资源清理");
+        let cleanup = &src[start..end];
+        assert!(cleanup.contains("delete_framebuffer"));
+        assert!(cleanup.contains("delete_texture(&target.texture)"));
     }
 
     /// WebGL2 没有 StartInstance；多批次必须逐批上传 `GpuScene::batch_instances`
@@ -1193,5 +1615,81 @@ mod tests {
             assert!(cleanup.contains(call), "Drop 路径必须释放 {call}");
         }
         assert!(cleanup.contains("scene.images.into_values()"));
+    }
+
+    #[test]
+    fn resource_generation_only_advances_after_all_resources_are_published() {
+        let src = include_str!("webgl.rs");
+        let start = src
+            .find("fn create_resources(&mut self)")
+            .expect("create_resources 存在");
+        let end = src[start..]
+            .find("fn rebuild_after_loss")
+            .map(|offset| start + offset)
+            .expect("create_resources 方法体结束");
+        let body = &src[start..end];
+        let blit = body
+            .find("let blit = create_blit_resources(gl)?;")
+            .expect("必须重新创建 blit 资源");
+        let scene = body
+            .find("let (scene, scene_error) = match create_scene_resources(gl)")
+            .expect("必须重新创建场景资源或明确回退");
+        let publish = body
+            .find("self.resources = Some(GlResources { blit, scene });")
+            .expect("完整资源构造成功后才能发布");
+        let generation = body
+            .find("self.resources_generation = self.resources_generation.wrapping_add(1);")
+            .expect("发布资源后必须推进代次");
+        let cleared = body
+            .find("self.saw_loss = false;")
+            .expect("重建成功必须清除丢失状态");
+        assert!(
+            blit < scene && scene < publish && publish < generation && generation < cleared,
+            "资源代次只能在 blit + scene 资源构造并发布之后推进"
+        );
+    }
+
+    #[test]
+    fn context_loss_drops_gl_resources_without_deleting_on_a_lost_context() {
+        let src = include_str!("webgl.rs");
+        let start = src.find("fn mark_lost(&mut self)").expect("mark_lost 存在");
+        let end = src[start..]
+            .find("fn upload(")
+            .map(|offset| start + offset)
+            .expect("mark_lost 方法体结束");
+        let mark_lost = &src[start..end];
+        assert!(mark_lost.contains("self.saw_loss = true;"));
+        assert!(mark_lost.contains("self.resources = None;"));
+        assert!(mark_lost.contains("self.size = (0, 0);"));
+        assert!(
+            !mark_lost.contains("delete_"),
+            "上下文丢失路径不得对失效的 GL 对象发 delete 调用"
+        );
+        assert!(
+            !mark_lost.contains("GpuScene"),
+            "渲染器不拥有持久 GpuScene，丢失/重建不得清空实例与 CPU 图片阴影"
+        );
+
+        let rebuild_start = src
+            .find("fn rebuild_after_loss(&mut self)")
+            .expect("rebuild_after_loss 存在");
+        let rebuild_end = src[rebuild_start..]
+            .find("fn mark_lost")
+            .map(|offset| rebuild_start + offset)
+            .expect("rebuild_after_loss 方法体结束");
+        let rebuild = &src[rebuild_start..rebuild_end];
+        assert!(
+            rebuild.contains("self.create_resources()?;"),
+            "恢复时必须创建一整套新的 GL 对象，不能复用旧对象"
+        );
+
+        let drop_start = src.find("impl Drop for WebGlRenderer").expect("Drop 存在");
+        let drop_end = src[drop_start..]
+            .find("fn link_program")
+            .map(|offset| drop_start + offset)
+            .expect("Drop 方法体结束");
+        let drop_body = &src[drop_start..drop_end];
+        assert!(drop_body.contains("if !self.gl.is_context_lost()"));
+        assert!(drop_body.contains("delete_gl_resources(&self.gl, resources)"));
     }
 }

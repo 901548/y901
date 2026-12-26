@@ -4,13 +4,17 @@
 //! `y901_runtime` 的两个 trait。另一半（`PlatformRuntime`）还需要一个**平台无关的软渲染器**，
 //! 而它目前还在 `y901-backend-win32` 里（见报告的阻塞项）。
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+use std::cell::RefCell;
 #[cfg(feature = "a11y")]
 use std::collections::HashSet;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use y901_render::{soft::SoftBackend, GpuCanvas};
+use y901_render::{soft::SoftBackend, GpuCanvas, GpuScene};
 use y901_runtime::render_stats::{BackendKind, RenderStats, StageId};
 use y901_runtime::window::{RenderOutcome, WindowBackend};
 use y901_runtime::{
@@ -22,11 +26,11 @@ use y901_ui::theme::Theme;
 use y901_ui::tree::{NativePopupLayer, NativePopupStack, MAX_NATIVE_POPUP_LAYERS};
 use y901_ui::{
     Cursor, Key, Modifiers, MouseButton, PopupFocusOwner, PopupHosting, PopupImeAnchor,
-    PopupPointerOwner, Pos, Size, UiTree,
+    PopupPointerOwner, Pos, Rect, Size, TextStoreCapabilities, TextStoreSnapshot, UiTree,
 };
 
 use crate::compose::{ComposeFeed, ComposeState};
-use crate::conn::Connection;
+use crate::conn::{Connection, ConnectionEvent};
 use crate::encode::{
     encode_change_property, encode_configure_window, encode_create_gc, encode_create_window,
     encode_map_window, ConfigureMask, CreateWindowArgs, GcMask, PropMode, ValueMask, WindowClass,
@@ -36,6 +40,7 @@ use crate::ime::{ImeClient, KeyOutcome};
 use crate::popup_surface::{NativePopupSurface, NativePopupSurfaceIdentity, PopupInput, PopupPoll};
 
 use crate::keys::{is_modifier_keysym, keysym_to_key, modifiers_from_state, Keymap};
+use crate::xkb::XkbKeymap;
 use crate::X11Event;
 
 /// 焦点恢复是异步收口，不在事件热路径阻塞；失败后最多每 100ms 重试一次。
@@ -57,6 +62,33 @@ fn x11_gpu_retry_delay(failures: u32) -> Duration {
 
 fn cap_wait_for_gpu_retry(wait_ms: u32, retry_cap_ms: Option<u32>) -> u32 {
     retry_cap_ms.map_or(wait_ms, |cap| wait_ms.min(cap))
+}
+
+/// 把 IME 候选锚点与控件级 caret 矩形统一成待投影的本地矩形。
+///
+/// 只有当锚点 `(x, y)` 恰好落在完整 caret 矩形底边（`ime_anchor()` 的既有
+/// 契约位置）且矩形尺寸有限为正时才使用 caret 矩形；显式 pending 候选点、
+/// 被宿主改写的坐标或缺少 caret 矩形的控件继续退回 1×1 锚点，避免改变既有
+/// 弹窗定位。
+fn ime_cursor_rect(x: f32, y: f32, caret: Option<Rect>) -> (f32, f32, f32, f32) {
+    let Some(caret) = caret else {
+        return (x, y, 1.0, 1.0);
+    };
+    if !caret.x.is_finite()
+        || !caret.y.is_finite()
+        || !caret.w.is_finite()
+        || !caret.h.is_finite()
+        || caret.w <= 0.0
+        || caret.h <= 0.0
+    {
+        return (x, y, 1.0, 1.0);
+    }
+    let bottom = caret.y + caret.h;
+    if (caret.x - x).abs() <= 0.5 && (bottom - y).abs() <= 0.5 {
+        (caret.x, caret.y, caret.w, caret.h)
+    } else {
+        (x, y, 1.0, 1.0)
+    }
 }
 
 /// 一次 GPU 失败后的恢复决策。
@@ -793,6 +825,8 @@ pub struct X11Window {
     pending_client_size: Option<PendingClientSize>,
     depth: u8,
     keymap: Keymap,
+    /// XKEYBOARD 可用时的多 group keymap；`None` 时回退 core `keymap`。
+    xkb_keymap: Option<XkbKeymap>,
     /// `WM_PROTOCOLS` 原子：只有它承载的 ClientMessage 才允许触发关窗。
     wm_protocols: u32,
     /// `WM_DELETE_WINDOW` 原子。
@@ -823,6 +857,11 @@ pub struct X11Window {
     soft: SoftBackend,
     /// 可选 EGL/GLES3 场景后端；失败或 `Y901_FORCE_SOFT` 时为 `None`。
     gpu: Option<X11GpuBackend>,
+    /// 跨 GPU 后端重建保留的场景身份（实例、图片纹理 id、主题与视口）。
+    ///
+    /// `TextureId` 由控件树缓存，不能随 EGL/GLES3 资源重建而复位；
+    /// 新后端会通过 `request_image_reupload_all()` 按原 id 恢复全部存活图片。
+    gpu_scene: Option<GpuScene>,
     /// GPU 有界重试状态与跨后端重建保留的累计统计。
     gpu_runtime: X11GpuRuntimeState,
     /// GPU 初始化/提交失败原因（诊断用；CPU 回退仍然可用）。
@@ -889,6 +928,10 @@ pub struct X11Window {
     main_pointer_grab_failures: u32,
     /// 已要求释放主 grab，但 Ungrab+Sync 尚未确认成功；用于跨帧重试。
     main_pointer_release_pending: bool,
+    /// 服务器支持 XInput2 2.2+ 且主窗口已成功选择 TouchBegin/Update/End。
+    xinput2_touch_enabled: bool,
+    /// 主窗口的多触点生命周期状态机（触控使用非零独立 `PointerId`）。
+    xinput2_touch: crate::xinput2::TouchTracker,
     /// 主连接轮询错误的聚合计数（首条/每 8 条日志）。
     main_poll_error_count: u64,
     /// 下一次允许打印主连接轮询错误的时间。
@@ -988,6 +1031,22 @@ pub struct X11Window {
     ///
     /// 失败时本地继续使用旧缩放；下一次轮询会重试，因此这里保留诊断而不停止跟随。
     scale_error: Option<String>,
+    /// 系统字体热刷新配方（`None` = 不探测，行为与旧版一致）。
+    ///
+    /// 仅在 Linux 由 runtime 注入；闭包自行负责签名比较，签名不变时返回
+    /// `Ok(None)`，窗口不会重建软后端。
+    font_refresh: Option<FontRefreshFactory>,
+    /// 最近一次系统字体热刷新失败原因；恢复成功或检测到无变化后清空。
+    font_refresh_error: Option<String>,
+    /// 上次检查系统字体签名的时间（与 DPI/主题轮询分开，默认 1 次/秒）。
+    last_font_check: std::time::Instant,
+    /// 应用当前逻辑字体；运行期缩放、弹层与系统字体刷新都从这里读取。
+    ///
+    /// 只有 `set_font` 成功提交新软后端后才更新，因此失败时后续重建不会
+    /// 被半途切到新字体。
+    font_config: Rc<RefCell<FontConfig>>,
+    /// 运行期切换字体的重建配方（`None` = 仅支持启动时固定字体）。
+    font_change: Option<FontChangeFactory>,
     /// 配置请求已发出但连接无法确认结果；此时本地与服务器状态可能分叉。
     ///
     /// 置位后后端会请求强制关闭，绝不再用旧的本地尺寸继续渲染。
@@ -1153,6 +1212,8 @@ struct XdndDrag {
     version: u32,
     /// 源是否提供了我们支持的格式（`text/uri-list`）。
     accept: bool,
+    /// 最近一次 `XdndPosition` 是否请求了我们唯一支持的 `XdndActionCopy`。
+    action_copy: bool,
     /// 最近一次 `XdndPosition` 换算出的客户区落点。
     drop_pos: (f32, f32),
 }
@@ -1235,6 +1296,21 @@ pub type RescaleFactory = Box<dyn FnMut(f32) -> Result<SoftBackend, String>>;
 /// 主窗口与原生弹层共用同一套字体、字号与主题；由 runtime 注入，窗口层不替
 /// 应用决定字体。返回 `Err` 时原生弹层回退窗口内 Overlay，不影响主窗口。
 pub type SoftFactory = Box<dyn FnMut(u32, u32, f32) -> Result<SoftBackend, String>>;
+
+/// "系统字体变化后重建软后端"的配方：输入当前物理宽高、缩放与主题。
+///
+/// 返回 `Ok(None)` 表示字体环境未变化（窗口不重建）；`Ok(Some(soft))` 必须
+/// 保持尺寸/缩放/主题与请求一致，窗口才原子替换；`Err` 时窗口保留旧后端，
+/// 下一轮节流轮询继续重试。
+pub(crate) type FontRefreshFactory =
+    Box<dyn FnMut(u32, u32, f32, Theme) -> Result<Option<SoftBackend>, String>>;
+
+/// 运行期切换字体时重建软后端的配方：输入物理尺寸、缩放、当前主题与**逻辑字体**。
+///
+/// 返回的新软后端必须保持尺寸、缩放与主题一致，窗口才会原子替换并提交
+/// `font_config`；任何失败都保留旧字体、旧软后端与后续重建配方。
+pub(crate) type FontChangeFactory =
+    Box<dyn FnMut(u32, u32, f32, Theme, &y901_runtime::FontConfig) -> Result<SoftBackend, String>>;
 
 /// 为每个原生弹层创建独立 IME 上下文的工厂。
 ///
@@ -2113,6 +2189,13 @@ impl X11Window {
             .saturating_sub(info.min_keycode)
             .saturating_add(1);
         let keymap = conn.get_keyboard_mapping(info.min_keycode, count)?;
+        let xkb_keymap = match conn.get_xkb_keymap() {
+            Ok(map) => map,
+            Err(error) => {
+                eprintln!("[y901] XKB 键盘映射查询失败（回退 core mapping）：{error}");
+                None
+            }
+        };
 
         // MIT-SHM 探测：支持就用，不支持（或失败）静默回退
         let shm = match try_enable_shm(&mut conn, base | 0x10, width, height, info.root_depth) {
@@ -2148,6 +2231,16 @@ impl X11Window {
         };
         let cursor_applied = cursors.as_ref().map(|_| CursorShape::Default);
 
+        // XInput2 触控是可选增强：服务器不支持或协商失败时保留传统核心指针路径，
+        // 绝不让触控选择失败阻止窗口创建。
+        let xinput2_touch_enabled = match conn.enable_xinput2_touch(wid) {
+            Ok(enabled) => enabled,
+            Err(error) => {
+                eprintln!("[y901] XInput2 触控选择失败（继续核心指针路径）：{error}");
+                false
+            }
+        };
+
         Ok(Self {
             conn,
             display_name: display.to_string(),
@@ -2160,6 +2253,7 @@ impl X11Window {
             pending_client_size: None,
             depth: info.root_depth,
             keymap,
+            xkb_keymap,
             wm_protocols,
             wm_delete_window,
             woken: Arc::new(AtomicBool::new(false)),
@@ -2171,6 +2265,7 @@ impl X11Window {
             cursor_applied,
             soft,
             gpu: None,
+            gpu_scene: None,
             gpu_runtime: X11GpuRuntimeState::default(),
             gpu_error: None,
             frame: Vec::new(),
@@ -2186,6 +2281,11 @@ impl X11Window {
             last_theme_check: std::time::Instant::now(),
             layout_cache_invalidation_pending: false,
             scale_error: None,
+            font_refresh: None,
+            font_refresh_error: None,
+            last_font_check: std::time::Instant::now(),
+            font_config: Rc::new(RefCell::new(FontConfig::default())),
+            font_change: None,
             state_uncertain: false,
             #[cfg(test)]
             scale_configure_wid_override: None,
@@ -2226,6 +2326,8 @@ impl X11Window {
             main_pointer_grab_retry_at: None,
             main_pointer_grab_failures: 0,
             main_pointer_release_pending: false,
+            xinput2_touch_enabled,
+            xinput2_touch: crate::xinput2::TouchTracker::default(),
             main_poll_error_count: 0,
             next_main_poll_log_at: None,
             pointer_capture_lost_pending: None,
@@ -2278,6 +2380,33 @@ impl X11Window {
     /// 到窗口内 Overlay（保证测试替身和旧调用点行为不变）。
     pub fn set_soft_factory(&mut self, factory: SoftFactory) {
         self.soft_factory = Some(factory);
+    }
+
+    /// 注入系统字体变化后的重建配方（Linux P2.3）。
+    ///
+    /// 由 `runtime` 在创建窗口后调用；未注入时 `wait_events` 完全不探测系统
+    /// 字体（默认零开销）。注入后按 `Y901_X11_FONT_POLL_MS`（默认 1000ms）
+    /// 节流检查；闭包返回 `Ok(None)` 表示签名未变，窗口不重建。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn set_font_refresh_factory(&mut self, factory: FontRefreshFactory) {
+        self.font_refresh = Some(factory);
+        self.font_refresh_error = None;
+        // 注入时字体目录刚刚扫描过；推迟一个轮询周期再检查。
+        self.last_font_check = std::time::Instant::now();
+    }
+
+    /// 安装当前逻辑字体并返回共享状态；runtime 的缩放/弹层/热刷新配方读取它。
+    ///
+    /// 在安装这些配方之前调用一次。返回值由调用方闭包持有，使运行期
+    /// `set_font` 成功后所有重建路径自动使用新字体。
+    pub(crate) fn install_font_config(&mut self, font: FontConfig) -> Rc<RefCell<FontConfig>> {
+        *self.font_config.borrow_mut() = font;
+        Rc::clone(&self.font_config)
+    }
+
+    /// 注入运行期切换字体的重建配方（Linux 与测试共享）。
+    pub(crate) fn set_font_change_factory(&mut self, factory: FontChangeFactory) {
+        self.font_change = Some(factory);
     }
 
     /// 设置主题模式；`Some(ThemeMode::System)` 启用 XSettings 主题轮询。
@@ -3288,15 +3417,15 @@ impl X11Window {
         // 窗口失焦不经过控件级 `Focus(false)`，IBus 的 Reset 也只清自己
         // 的预编辑串；必须显式给一条空 `Compose` 才能清掉控件 preedit。
         if was_ime_focused {
-            out.push(RawEvent::Ime {
-                text: String::new(),
-                composition: true,
+            out.push(RawEvent::ImePreedit {
+                preedit: y901_ui::Composition::empty(),
                 epoch: self.ime_epoch.current(),
             });
         }
         // 外部失焦收不到 KeyRelease，清掉按下位与 Compose 待定序列，避免
         // 回来后首次按键被误判 repeat，或死键序列跨窗口泄漏。
         self.reset_key_input_state();
+        out.extend(self.xinput2_touch.cancel_all());
         self.request_pointer_capture_lost();
         self.dismiss_native_popups = true;
         if let Some(event) = lifecycle_transition(&mut self.active, false) {
@@ -3654,10 +3783,11 @@ impl X11Window {
         self.pointer_refresh_pending = true;
         if let Some(gpu) = self.gpu.as_mut() {
             // 新字体引擎的图集内容与旧纹理无关；主题/视口也按新配方同步。
-            let theme = *self.soft.theme();
-            gpu.set_theme(theme);
-            gpu.set_viewport(nw as u32, nh as u32);
             gpu.mark_font_rebuilt();
+        }
+        if let Some(scene) = self.gpu_scene.as_mut() {
+            scene.set_theme(*self.soft.theme());
+            scene.set_viewport(nw as u32, nh as u32);
         }
         // 尺寸变了 → 旧共享内存段与新缓冲不匹配。**先让服务端 detach 再丢弃**，
         // 然后立刻按新尺寸建一段新的：否则后面每一帧都退化成分块 PutImage
@@ -3694,6 +3824,151 @@ impl X11Window {
         self.rescale = Some(factory);
         self.mark_state_uncertain(&error);
         None
+    }
+
+    /// 检查系统字体签名是否变化；变化时原子替换软后端。
+    ///
+    /// 返回 `Some((w, h))` 表示已替换为按新字体建好的软后端，且需要按当前
+    /// 客户区强制重排/重绘（`wait_events` 会合成一个同尺寸 `Resize`）。
+    /// 尺寸、缩放、窗口属性与主题均保持不变；任何失败都保留旧软后端、旧字体
+    /// 上下文与旧主题，并恢复工厂供下一轮节流轮询重试。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn refresh_fonts_now(&mut self) -> Option<(u16, u16)> {
+        let mut factory = self.font_refresh.take()?;
+        let width = self.soft.width();
+        let height = self.soft.height();
+        let theme = *self.soft.theme();
+        let scale = self.dpi_scale;
+        let soft = match factory(width, height, scale, theme) {
+            Ok(Some(soft)) => soft,
+            Ok(None) => {
+                self.font_refresh = Some(factory);
+                self.font_refresh_error = None;
+                return None;
+            }
+            Err(error) => {
+                self.font_refresh = Some(factory);
+                self.record_font_refresh_failure(format!("重建软后端失败：{error}"));
+                return None;
+            }
+        };
+        if let Err(error) =
+            Self::validate_rebuilt_soft(&soft, width, height, scale, theme, "字体热刷新工厂")
+        {
+            self.font_refresh = Some(factory);
+            self.record_font_refresh_failure(error);
+            return None;
+        }
+        self.install_replaced_soft(soft, theme);
+        self.font_refresh = Some(factory);
+        self.font_refresh_error = None;
+        eprintln!(
+            "[y901] X11 系统字体已热刷新：保持 {width}x{height}（scale={scale:.2}），将整树重排重绘"
+        );
+        Some((self.width, self.height))
+    }
+
+    /// 校验运行期重建出的软后端仍与当前视口、缩放和主题一致。
+    fn validate_rebuilt_soft(
+        soft: &SoftBackend,
+        width: u32,
+        height: u32,
+        scale: f32,
+        theme: Theme,
+        factory_name: &str,
+    ) -> Result<(), String> {
+        if soft.width() != width || soft.height() != height {
+            return Err(format!(
+                "{factory_name}返回的缓冲尺寸 {}x{} 与当前缓冲 {width}x{height} 不一致",
+                soft.width(),
+                soft.height()
+            ));
+        }
+        if *soft.theme() != theme {
+            return Err(format!("{factory_name}未保留当前主题"));
+        }
+        if !soft.dpi_scale().is_finite() || (soft.dpi_scale() - scale).abs() > 0.01 {
+            return Err(format!(
+                "{factory_name}返回的缩放 {} 与当前缩放 {scale} 不一致",
+                soft.dpi_scale()
+            ));
+        }
+        Ok(())
+    }
+
+    /// 提交已校验的新软后端，并同步图集、布局缓存与原生弹层生命周期。
+    fn install_replaced_soft(&mut self, soft: SoftBackend, theme: Theme) {
+        let width = soft.width();
+        let height = soft.height();
+        // 尺寸/缩放/窗口属性均未变化；只有软后端（及其字体上下文/图集）被替换。
+        self.soft = soft;
+        // 新字体度量可能改变折行与控件尺寸：下一次 relayout 必须清空布局缓存，
+        // 按当前视口完整重排并整树失效。
+        self.layout_cache_invalidation_pending = true;
+        // 原生弹层持有旧字体引擎；销毁后由下一次渲染按新字体配方重建。
+        self.drop_all_native_popup_surfaces();
+        self.popup_applied_generation = None;
+        self.popup_applied_id = None;
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.mark_font_rebuilt();
+        }
+        if let Some(scene) = self.gpu_scene.as_mut() {
+            scene.set_theme(theme);
+            scene.set_viewport(width, height);
+        }
+    }
+
+    /// 原子切换逻辑字体：失败时保留旧字体、旧软后端与后续重建配方。
+    fn set_font_inner(&mut self, font: &FontConfig) -> Result<(), String> {
+        if self.terminated {
+            return Err("窗口已终止，无法切换字体".to_string());
+        }
+        if font.family().trim().is_empty() {
+            return Err("字体族名不能为空".to_string());
+        }
+        if !font.size().is_finite() || font.size() <= 0.0 {
+            return Err(format!("字体字号必须为有限正数，实际为 {}", font.size()));
+        }
+        let mut factory = self
+            .font_change
+            .take()
+            .ok_or_else(|| "X11 后端未注入字体切换配方".to_string())?;
+        let width = self.soft.width();
+        let height = self.soft.height();
+        let theme = *self.soft.theme();
+        let scale = self.dpi_scale;
+        let soft = match factory(width, height, scale, theme, font) {
+            Ok(soft) => soft,
+            Err(error) => {
+                self.font_change = Some(factory);
+                return Err(format!("重建字体软后端失败：{error}"));
+            }
+        };
+        if let Err(error) =
+            Self::validate_rebuilt_soft(&soft, width, height, scale, theme, "字体切换工厂")
+        {
+            self.font_change = Some(factory);
+            return Err(error);
+        }
+        self.install_replaced_soft(soft, theme);
+        *self.font_config.borrow_mut() = font.clone();
+        self.font_change = Some(factory);
+        self.font_refresh_error = None;
+        eprintln!(
+            "[y901] X11 字体已切换：family={} size={}（保持 {width}x{height}，scale={scale:.2}）",
+            font.family(),
+            font.size()
+        );
+        Ok(())
+    }
+
+    /// 记录热刷新失败，并对重复失败去重日志（仍保留诊断并允许下一轮重试）。
+    fn record_font_refresh_failure(&mut self, error: String) {
+        let is_new = self.font_refresh_error.as_deref() != Some(error.as_str());
+        if is_new {
+            eprintln!("[y901] X11 系统字体热刷新失败：{error}（保持旧字体与旧缓冲）");
+        }
+        self.font_refresh_error = Some(error);
     }
 
     /// 请求可能已部分到达服务器、又无法同步确认时，禁止继续使用本地旧状态。
@@ -4029,6 +4304,24 @@ impl X11Window {
         }
     }
 
+    fn set_ime_surrounding_on_target(
+        &mut self,
+        target: &ImeTarget,
+        snapshot: Option<&TextStoreSnapshot>,
+    ) {
+        match target {
+            ImeTarget::Main => self.ime.set_surrounding_text(snapshot),
+            ImeTarget::Popup(id) => {
+                if let Some(entry) = self.popup_surfaces.find_mut(id) {
+                    if let Some(ime) = entry.ime.as_mut() {
+                        ime.set_surrounding_text(snapshot);
+                    }
+                }
+            }
+            ImeTarget::Unavailable => {}
+        }
+    }
+
     /// 只读光栅器（命令行工具 / 测试用）。
     pub fn soft(&self) -> &SoftBackend {
         &self.soft
@@ -4055,15 +4348,19 @@ impl X11Window {
             return false;
         }
         let theme = *self.soft.theme();
-        match X11GpuBackend::new(
-            &self.display_name,
-            self.wid,
-            self.visual,
-            self.soft.width(),
-            self.soft.height(),
-            theme,
-        ) {
+        let (width, height) = (self.soft.width(), self.soft.height());
+        match X11GpuBackend::new(&self.display_name, self.wid, self.visual, width, height) {
             Ok(gpu) => {
+                let scene = self.gpu_scene.get_or_insert_with(|| {
+                    let mut scene = GpuScene::new(Some(theme));
+                    scene.set_viewport(width, height);
+                    scene
+                });
+                scene.set_theme(theme);
+                scene.set_viewport(width, height);
+                // 新 EGL 上下文没有任何旧 GL 纹理；保留 scene 里的 TextureId，
+                // 下一帧 finish 会把全部存活图片加入上传列表。
+                scene.request_image_reupload_all();
                 eprintln!(
                     "[y901] X11 GPU 已启用：EGL {} / {} / GLSL {} / {}（{}）",
                     gpu.egl_version(),
@@ -4089,6 +4386,7 @@ impl X11Window {
     }
 
     fn record_gpu_failure(&mut self, stage: &str, error: String) {
+        // 只丢弃设备侧资源；`gpu_scene` 是跨重建的稳定身份，必须保留。
         self.gpu = None;
         let decision = self.gpu_runtime.record_failure(Instant::now());
         match decision {
@@ -4267,12 +4565,16 @@ impl X11Window {
     /// 成功时由本函数交付统计；失败时不交付半截统计，交由 `render_tree`
     /// 丢弃并走同帧 CPU 回退。
     fn render_gpu_frame(&mut self, tree: &mut UiTree, dirty_rects: u32) -> Result<(), String> {
+        let scene = self
+            .gpu_scene
+            .as_mut()
+            .ok_or_else(|| "没有可用的 X11 GPU 场景".to_string())?;
         let mut gpu = self
             .gpu
             .take()
             .ok_or_else(|| "没有可用的 X11 GPU 后端".to_string())?;
         let (w, h) = (self.soft.width(), self.soft.height());
-        gpu.set_viewport(w, h);
+        scene.set_viewport(w, h);
 
         let t_prepare = self.stats.mark();
         tree.invalidate_all();
@@ -4283,7 +4585,7 @@ impl X11Window {
         #[cfg(feature = "desktop-debug")]
         let inspector_overlay = self.inspector_overlay.clone();
         {
-            let mut canvas = GpuCanvas::new(&mut self.soft, gpu.scene_mut());
+            let mut canvas = GpuCanvas::new(&mut self.soft, scene);
             tree.render(&mut canvas);
             // 必须画在主树之后、提交之前，保证 Inspector 位于业务内容之上。
             #[cfg(feature = "desktop-debug")]
@@ -4293,11 +4595,11 @@ impl X11Window {
         }
         self.stats.record(StageId::CommandGen, t_command);
 
-        let meta = gpu.finish(self.soft.font_engine_mut());
+        let meta = scene.finish(self.soft.font_engine_mut());
         let pushed = meta.instance_count.min(u32::MAX as usize) as u32;
         let (atlas, atlas_size) = self.soft.font_atlas();
-        let clear = gpu.scene().clear_color();
-        let times = gpu.submit(atlas, atlas_size, &meta, clear)?;
+        let clear = scene.clear_color();
+        let times = gpu.submit(scene, atlas, atlas_size, &meta, clear)?;
 
         self.stats.record_elapsed(StageId::Upload, times.upload);
         self.stats
@@ -4311,6 +4613,19 @@ impl X11Window {
         self.gpu_error = None;
         self.gpu = Some(gpu);
         Ok(())
+    }
+
+    fn resize_gpu_surface(&mut self, width: u32, height: u32) {
+        if let Some(scene) = self.gpu_scene.as_mut() {
+            scene.set_viewport(width, height);
+        }
+        let result = self
+            .gpu
+            .as_mut()
+            .map(|gpu| gpu.resize_surface(width, height));
+        if let Some(Err(error)) = result {
+            self.record_gpu_failure("surface resize", error);
+        }
     }
 
     /// CPU 整窗路径（无 GPU、强制软渲染或 GPU 失败后的回退）。
@@ -4445,6 +4760,10 @@ impl X11Window {
 
     /// 因 `MappingNotify` 重新向服务器拉取完整键盘映射。
     ///
+    /// 桌面切换布局时 XKB 的 `MapNotify` / `NewKeyboardNotify` 已在连接层
+    /// 归一化为 `MappingNotify`；`get_xkb_keymap` 会重新订阅事件并拉取完整
+    /// client map。
+    ///
     /// 失败时保留旧表并记一条诊断；不会 panic，也不让事件循环中断。
     fn reload_keymap(&mut self) {
         self.reset_compose_pending();
@@ -4454,9 +4773,32 @@ impl X11Window {
             .saturating_sub(info.min_keycode)
             .saturating_add(1);
         match self.conn.get_keyboard_mapping(info.min_keycode, count) {
-            Ok(keymap) => self.keymap = keymap,
+            Ok(keymap) => {
+                self.keymap = keymap;
+                self.xkb_keymap = match self.conn.get_xkb_keymap() {
+                    Ok(map) => map,
+                    Err(error) => {
+                        eprintln!("[y901] XKB 键盘映射刷新失败（回退 core mapping）：{error}");
+                        None
+                    }
+                };
+            }
             Err(error) => eprintln!("[y901] X11 刷新键盘映射失败：{error}"),
         }
+    }
+
+    /// 按当前可用的映射表解析 keysym。
+    ///
+    /// XKB map 覆盖该 keycode 时以 XKB 为准：即使它返回 NoSymbol 也不能再回退
+    /// core 表，否则会在 AltGr/group 组合下复活一个本应无输出的键。只有 XKB
+    /// 不存在或 keycode 超出其覆盖范围时，才使用 core mapping。
+    fn keysym_for_state(&self, keycode: u8, state: u16) -> Option<u32> {
+        if let Some(xkb) = &self.xkb_keymap {
+            if xkb.contains_keycode(keycode) {
+                return xkb.keysym_for_state(keycode, state);
+            }
+        }
+        self.keymap.keysym_for_state(keycode, state)
     }
 
     /// 把 X11 事件翻译成平台无关事件；不关心的返回 `None`。
@@ -4527,6 +4869,11 @@ impl X11Window {
                 message_type, data, ..
             } if *message_type == atoms.enter => {
                 let info = crate::xdnd::parse_enter(*data);
+                // 规范 §Protecting against malfunctioning programs：源版本高于
+                // 目标支持版本时应忽略该源。
+                if info.version > crate::xdnd::XDND_VERSION {
+                    return XdndStep::Consumed;
+                }
                 // 格式列表：多于 3 种时在源的 `XdndTypeList` 属性里（规范 §XdndEnter）。
                 let types: Vec<u32> = if info.has_type_list {
                     match self.conn.get_property_all(
@@ -4551,6 +4898,8 @@ impl X11Window {
                     source: info.source,
                     version: info.version,
                     accept,
+                    // v0/v1 没有 action 字段，默认就是 copy。
+                    action_copy: info.version < 2,
                     drop_pos: (0.0, 0.0),
                 });
                 XdndStep::Consumed
@@ -4560,17 +4909,21 @@ impl X11Window {
             X11Event::ClientMessage {
                 message_type, data, ..
             } if *message_type == atoms.position => {
+                let info = crate::xdnd::parse_position(*data);
                 let Some(mut drag) = self.xdnd_drag else {
                     return XdndStep::Consumed;
                 };
-                // `data[2]` 低 16 位 = 根窗口 x，高 16 位 = 根窗口 y。
+                // 规范 §Protecting：会话进行中必须忽略其他源窗口的消息。
+                if info.source != drag.source {
+                    return XdndStep::Consumed;
+                }
+                drag.action_copy = drag.version < 2 || info.action == atoms.action_copy;
+                // `data[2]` 高 16 位 = 根窗口 x，低 16 位 = 根窗口 y。
                 // 拖放源抓着指针，目标收不到 MotionNotify；必须用协议往返换算，
                 // 不能继续依赖 `last_motion`（它通常停在拖入前的旧位置）。
-                let root_x = (data[2] & 0xFFFF) as u16 as i16;
-                let root_y = (data[2] >> 16) as u16 as i16;
-                if let Ok((x, y)) = self
-                    .conn
-                    .translate_coordinates(self.root, self.wid, root_x, root_y)
+                if let Ok((x, y)) =
+                    self.conn
+                        .translate_coordinates(self.root, self.wid, info.root.0, info.root.1)
                 {
                     drag.drop_pos = (
                         (x as f32).clamp(0.0, (self.width.saturating_sub(1)) as f32),
@@ -4580,13 +4933,18 @@ impl X11Window {
                         current.drop_pos = drag.drop_pos;
                     }
                 }
-                // 不提供占位矩形（`None`）：矩形只影响源的视觉，不影响正确性。
-                let ev_bytes = crate::xdnd::encode_status(
+                let accepted = drag.accept && drag.action_copy;
+                self.xdnd_drag = Some(drag);
+                // 不提供占位矩形（空矩形）：只影响源的视觉，不影响正确性；
+                // 始终请求后续 position，以便用户切换修饰键改变 action。
+                let ev_bytes = crate::xdnd::encode_status_with_action(
                     atoms.status,
                     drag.source,
                     self.wid,
-                    drag.accept,
+                    accepted,
+                    true,
                     None,
+                    if accepted { atoms.action_copy } else { 0 },
                 );
                 // 发回给源；失败只记日志 —— 拖放本就没成，不该打断事件循环。
                 let _ =
@@ -4597,8 +4955,12 @@ impl X11Window {
             }
 
             // ---- 拖出窗口 / 取消：清掉状态，绝不当作关窗 ----
-            X11Event::ClientMessage { message_type, .. } if *message_type == atoms.leave => {
-                self.xdnd_drag = None;
+            X11Event::ClientMessage {
+                message_type, data, ..
+            } if *message_type == atoms.leave => {
+                if self.xdnd_drag.is_some_and(|drag| drag.source == data[0]) {
+                    self.xdnd_drag = None;
+                }
                 XdndStep::Consumed
             }
 
@@ -4609,18 +4971,20 @@ impl X11Window {
                 let Some(drag) = self.xdnd_drag else {
                     return XdndStep::Consumed;
                 };
-                if !drag.accept {
+                if data[0] != drag.source {
+                    return XdndStep::Consumed;
+                }
+                if !(drag.accept && drag.action_copy) {
                     // 格式不支持：明确回执失败，让源自己收拾。
-                    // **版本 < 5 不发**：`XdndFinished` 是 v5 才有的回执，
-                    // 给老源发未知消息只会让它困惑（规范 §版本兼容）。
-                    if drag.version >= 5 {
-                        let ev_bytes = crate::xdnd::encode_finished(
-                            atoms.finished,
-                            drag.source,
-                            self.wid,
-                            false,
-                            atoms.action_copy,
-                        );
+                    // v0/v1 没有 `XdndFinished`；v2+ 按各自版本字段编码。
+                    if let Some(ev_bytes) = crate::xdnd::encode_finished_for_version(
+                        atoms.finished,
+                        drag.source,
+                        self.wid,
+                        drag.version,
+                        false,
+                        atoms.action_copy,
+                    ) {
                         let _ = self.conn.send(&crate::encode::encode_send_event(
                             drag.source,
                             0,
@@ -4652,7 +5016,8 @@ impl X11Window {
                 ..
             } if *requestor == self.wid
                 && *selection == atoms.selection
-                && *target == atoms.uri_list =>
+                && *target == atoms.uri_list
+                && (*property == 0 || *property == atoms.data_prop) =>
             {
                 let Some(drag) = self.xdnd_drag.take() else {
                     return XdndStep::Consumed;
@@ -4676,15 +5041,14 @@ impl X11Window {
                     }
                 };
                 let ok = !paths.is_empty();
-                // 同上：`XdndFinished` 只对协议版本 ≥ 5 的源有意义。
-                if drag.version >= 5 {
-                    let ev_bytes = crate::xdnd::encode_finished(
-                        atoms.finished,
-                        drag.source,
-                        self.wid,
-                        ok,
-                        atoms.action_copy,
-                    );
+                if let Some(ev_bytes) = crate::xdnd::encode_finished_for_version(
+                    atoms.finished,
+                    drag.source,
+                    self.wid,
+                    drag.version,
+                    ok,
+                    atoms.action_copy,
+                ) {
                     let _ = self.conn.send(&crate::encode::encode_send_event(
                         drag.source,
                         0,
@@ -4790,7 +5154,7 @@ impl X11Window {
         state: u16,
         pressed: bool,
     ) -> bool {
-        let Some(ks) = self.keymap.keysym_for_state(keycode, state) else {
+        let Some(ks) = self.keysym_for_state(keycode, state) else {
             return false;
         };
         let keyval = crate::keys::ibus_keyval(ks);
@@ -4854,7 +5218,7 @@ impl X11Window {
             self.note_key_release(keycode);
             return;
         }
-        let Some(ks) = self.keymap.keysym_for_state(keycode, state) else {
+        let Some(ks) = self.keysym_for_state(keycode, state) else {
             return;
         };
         if pressed {
@@ -4907,6 +5271,36 @@ impl X11Window {
                 key,
                 mods: modifiers_from_state(state),
             });
+        }
+    }
+
+    /// 把一条已解码的 XI2 触控事件归一化为统一 `RawEvent::Pointer*`。
+    ///
+    /// 只接受发往本主窗口且未被来源栅栏判定为过期的触控序列。坐标是相对
+    /// 事件窗口的 FP1616；重复 Begin、未配对 Update/End 与非有限坐标由
+    /// [`crate::xinput2::TouchTracker`] fail closed。
+    fn translate_xinput2_touch(
+        &mut self,
+        touch: &crate::xinput2::Xi2TouchEvent,
+    ) -> Option<RawEvent> {
+        if !self.xinput2_touch_enabled
+            || touch.event != self.wid
+            || !self.main_pointer_event_is_current(touch.sequence, false)
+        {
+            return None;
+        }
+        let key = crate::xinput2::TouchKey {
+            device_id: touch.device_id,
+            source_id: touch.source_id,
+            touch_id: touch.touch_id,
+        };
+        let x = crate::xinput2::fp1616_to_f32(touch.event_x);
+        let y = crate::xinput2::fp1616_to_f32(touch.event_y);
+        let mods = crate::xinput2::modifiers_from_effective(touch.mods_effective);
+        match touch.kind {
+            crate::xinput2::Xi2TouchKind::Begin => self.xinput2_touch.begin(key, x, y, mods),
+            crate::xinput2::Xi2TouchKind::Update => self.xinput2_touch.update(key, x, y),
+            crate::xinput2::Xi2TouchKind::End => self.xinput2_touch.end(key, x, y, mods),
         }
     }
 
@@ -5464,6 +5858,15 @@ impl X11Window {
         }
         let previous = std::mem::replace(&mut self.active_pointer_source, next.clone());
         self.active_pointer_source_epoch = self.active_pointer_source_epoch.wrapping_add(1);
+        if matches!(
+            next,
+            PointerRoutingMode::Popup { .. } | PointerRoutingMode::Lost
+        ) {
+            let cancelled = self.xinput2_touch.cancel_all();
+            if !cancelled.is_empty() {
+                self.pending_window_events.extend(cancelled);
+            }
+        }
 
         match previous {
             PointerRoutingMode::MainGesture => {
@@ -5651,6 +6054,10 @@ impl X11Window {
         }
         self.active_pointer_source = PointerRoutingMode::Lost;
         self.active_pointer_source_epoch = self.active_pointer_source_epoch.wrapping_add(1);
+        let cancelled = self.xinput2_touch.cancel_all();
+        if !cancelled.is_empty() {
+            self.pending_window_events.extend(cancelled);
+        }
         if self.release_main_pointer_grab_checked("pointer capture lost") {
             self.main_pointer_buttons = 0;
         }
@@ -5721,13 +6128,20 @@ impl X11Window {
         }
     }
 
-    /// 把客户区坐标里的 IME 候选点换算成根窗口坐标后交给 IBus。
-    fn set_ime_position(&mut self, x: f32, y: f32, target: &ImeTarget) {
+    /// 把客户区坐标里的 IME 候选点/完整 caret 矩形换算成根窗口坐标后交给 IBus。
+    ///
+    /// `caret` 仅在主窗口 owner 且锚点与 caret 底边一致时替换为完整矩形；
+    /// 原生弹层 owner 继续使用 1×1 锚点，避免混用主树坐标与 owner-local 坐标。
+    fn set_ime_position(&mut self, x: f32, y: f32, caret: Option<Rect>, target: &ImeTarget) {
         match self.current_owner_origin() {
             Ok((origin_x, origin_y)) => {
-                let screen_x = origin_x as i32 + x.round() as i32;
-                let screen_y = origin_y as i32 + y.round() as i32;
-                self.set_ime_cursor_on_target(target, screen_x, screen_y, 1, 1);
+                let caret = matches!(target, ImeTarget::Main).then_some(caret).flatten();
+                let (local_x, local_y, width, height) = ime_cursor_rect(x, y, caret);
+                let screen_x = origin_x as i32 + local_x.round() as i32;
+                let screen_y = origin_y as i32 + local_y.round() as i32;
+                let width = (width.round().max(1.0)) as i32;
+                let height = (height.round().max(1.0)) as i32;
+                self.set_ime_cursor_on_target(target, screen_x, screen_y, width, height);
             }
             Err(error) => {
                 eprintln!("[y901] X11 IME 候选窗坐标换算失败：{error}");
@@ -5788,12 +6202,27 @@ impl EventSource for X11Window {
         let mut out = Vec::new();
         loop {
             let slice = if timeout_ms == 0 { 0 } else { 8 };
-            match self.conn.poll_events(slice) {
+            match self.conn.poll_input_events(slice) {
                 Ok((events, errors)) => {
                     self.note_main_poll_errors(&errors);
-                    for e in &events {
-                        // 桌面切换键盘布局 / xmodmap 改映射时刷新表；
-                        // 旧 keymap 会把后续按键译成错误字符或功能键。
+                    for connection_event in &events {
+                        let e = match connection_event {
+                            ConnectionEvent::Touch(touch) => {
+                                if let Some(raw) = self.translate_xinput2_touch(touch) {
+                                    out.push(raw);
+                                }
+                                continue;
+                            }
+                            ConnectionEvent::Core(event) => event,
+                        };
+                        if let X11Event::Unmapped { window, .. } = e {
+                            if *window == self.wid {
+                                out.extend(self.xinput2_touch.cancel_all());
+                            }
+                        }
+                        // 桌面切换键盘布局 / xmodmap 改映射时刷新表；旧 keymap
+                        // 会把后续按键译成错误字符或功能键。XKB 映射通知已在
+                        // 连接层归一化为 `MappingNotify`，这里统一处理。
                         if let X11Event::MappingNotify { .. } = e {
                             self.reload_keymap();
                             continue;
@@ -5911,6 +6340,7 @@ impl EventSource for X11Window {
                     if self.forced_close {
                         // 同批已解码的普通事件照常交付；但不要继续轮询、IME 或弹层，
                         // 更不能在超时循环里把已经不可恢复的窗口伪装成“暂时没事件”。
+                        out.extend(self.xinput2_touch.cancel_all());
                         return out;
                     }
                     // 原生弹层是独立连接：主连接空闲时也必须轮询**整张表**，
@@ -6152,6 +6582,7 @@ impl EventSource for X11Window {
                         );
                         self.forced_close = true;
                         self.terminated = true;
+                        out.extend(self.xinput2_touch.cancel_all());
                     }
                     return out;
                 }
@@ -6173,22 +6604,29 @@ impl EventSource for X11Window {
 
 /// 把 IME 客户端里已到达的事件转成 `RawEvent`（**非阻塞**）。
 ///
-/// - `Preedit` → `RawEvent::Ime { composition: true }`（只画不插入）
+/// - `Preedit` → `RawEvent::ImePreedit`（只画不插入，带可选光标）
 /// - `Commit`  → `RawEvent::Ime { composition: false }`（正式插入）
 ///
 /// 为何放在这里而不在 `map_event`：IME 事件不来自 X11 事件序列，
 /// 而来自 IBus 信号线程，它们只能在“每轮轮询结尾”统一并入。
 fn push_ime_events(ime: &mut Box<dyn crate::ime::ImeClient>, out: &mut Vec<RawEvent>, epoch: u64) {
     for ev in ime.take_events() {
-        let (text, composition) = match ev {
-            crate::ime::ImeEvent::Preedit(t) => (t, true),
-            crate::ime::ImeEvent::Commit(t) => (t, false),
-        };
-        out.push(RawEvent::Ime {
-            text,
-            composition,
-            epoch,
-        });
+        match ev {
+            crate::ime::ImeEvent::Preedit {
+                text,
+                cursor,
+                attributes,
+            } => {
+                let mut preedit = y901_ui::Composition::empty();
+                preedit.set_with_metadata(text, None, cursor, attributes, []);
+                out.push(RawEvent::ImePreedit { preedit, epoch });
+            }
+            crate::ime::ImeEvent::Commit(text) => out.push(RawEvent::Ime {
+                text,
+                composition: false,
+                epoch,
+            }),
+        }
     }
 }
 
@@ -6297,16 +6735,7 @@ impl Presenter for X11Window {
         self.pending_client_size = None;
         self.width = width;
         self.height = height;
-        if self.gpu.is_some() {
-            let result = self
-                .gpu
-                .as_mut()
-                .expect("gpu checked above")
-                .resize_surface(width as u32, height as u32);
-            if let Err(error) = result {
-                self.record_gpu_failure("surface resize", error);
-            }
-        }
+        self.resize_gpu_surface(width as u32, height as u32);
         Ok(())
     }
 
@@ -6503,6 +6932,20 @@ impl WindowBackend for X11Window {
                 }
             }
         }
+        // **系统字体热刷新（Linux）**：与 DPI/主题共用节流轮询；签名不变时
+        // 闭包直接返回 `Ok(None)`，不重建软后端。默认 1 秒一次，可用
+        // `Y901_X11_FONT_POLL_MS` 覆盖（测试/诊断用）。
+        let mut fonts_refreshed = None;
+        if self.font_refresh.is_some() {
+            let interval = std::env::var("Y901_X11_FONT_POLL_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(1000);
+            if self.last_font_check.elapsed().as_millis() as u64 >= interval {
+                self.last_font_check = std::time::Instant::now();
+                fonts_refreshed = self.refresh_fonts_now();
+            }
+        }
         let mut raws = self.poll(wait_ms);
         if !early.is_empty() {
             early.extend(raws);
@@ -6514,6 +6957,18 @@ impl WindowBackend for X11Window {
                 w: w as u32,
                 h: h as u32,
             });
+        }
+        if let Some((w, h)) = fonts_refreshed {
+            // 字体刷新不改变窗口尺寸/缩放，但必须让 run_loop 走 relayout
+            //（清布局缓存 + 按新度量完整重排 + 整树失效）；同尺寸 Resize 是
+            // 现有后端统一的重排触发信号。若本轮缩放刷新已发出同一尺寸，
+            // 不重复合成事件。
+            if resized != Some((w, h)) {
+                raws.push(RawEvent::Resize {
+                    w: w as u32,
+                    h: h as u32,
+                });
+            }
         }
         Some(raws)
     }
@@ -6543,16 +6998,7 @@ impl WindowBackend for X11Window {
         // 软缓冲（帧缓冲）必须与窗口同尺寸：`present` 按 `soft.pixels()` 的
         // 长度上传，缓冲小于窗口就只会画出左上角。
         self.soft.resize(w as u32, h as u32);
-        if self.gpu.is_some() {
-            let result = self
-                .gpu
-                .as_mut()
-                .expect("gpu checked above")
-                .resize_surface(w as u32, h as u32);
-            if let Err(error) = result {
-                self.record_gpu_failure("surface resize", error);
-            }
-        }
+        self.resize_gpu_surface(w as u32, h as u32);
         // MIT-SHM 段是**按尺寸**建的：尺寸一变，旧段就不能再用（`present` 会因
         // `state.w != w` 掉到分块 PutImage 的慢路径）。这里重建一次，保住快路径。
         // 为什么不在 `present` 里就地重建：`present` 拿不到"这是新尺寸第一次上屏"
@@ -6600,6 +7046,18 @@ impl WindowBackend for X11Window {
         Ok(())
     }
 
+    /// 程序化窗口状态切换（EWMH 最大化 / ICCCM 最小化 / Map 恢复）。
+    ///
+    /// 后台协议只负责“请求”：真正的状态转换由窗口管理器实施，随后由
+    /// [`Self::refresh_window_state`] 读取 `WM_STATE` / `_NET_WM_STATE` 并上报
+    /// [`WindowEvent::StateChanged`]。这里不伪造事件；无 WM 时请求被忽略。
+    fn set_window_state(&mut self, state: WindowState) -> Result<(), String> {
+        if self.terminated {
+            return Err("窗口已终止，无法切换窗口状态".to_string());
+        }
+        request_window_state(&mut self.conn, self.wid, self.root, state)
+    }
+
     fn set_theme(&mut self, theme: Theme) -> Result<(), String> {
         if self.terminated {
             return Err("窗口已终止，无法切换主题".to_string());
@@ -6608,8 +7066,8 @@ impl WindowBackend for X11Window {
         for entry in self.popup_surfaces.iter_mut() {
             entry.surface.set_theme(theme)?;
         }
-        if let Some(gpu) = self.gpu.as_mut() {
-            gpu.set_theme(theme);
+        if let Some(scene) = self.gpu_scene.as_mut() {
+            scene.set_theme(theme);
         }
         Ok(())
     }
@@ -6625,6 +7083,12 @@ impl WindowBackend for X11Window {
     fn after_frame(&mut self, tree: &mut UiTree, host: &mut dyn Host) {
         if self.terminated {
             return;
+        }
+        if let Some(font) = host.take_font_request() {
+            match self.set_font_inner(&font) {
+                Ok(()) => self.relayout(tree),
+                Err(error) => eprintln!("[y901] X11 切换字体失败：{error}"),
+            }
         }
         // 平台丢失/owner 切换时旧 grab 的 Ungrab+Sync 可能暂时失败。保持
         // main_pointer_grabbed 与按键位，不跨帧遗忘；确认成功后才清状态。
@@ -6730,7 +7194,7 @@ impl WindowBackend for X11Window {
                         // 最后一个可见浮层已关闭时树不再发布栈/anchor；此时任何仍存活的
                         // popup owner 都已被 prune 或 close 清理，剩余 pending 只可能是
                         // 同帧主树新候选。
-                        self.set_ime_position(pos.x, pos.y, &ime_target);
+                        self.set_ime_position(pos.x, pos.y, None, &ime_target);
                     }
                 }
             }
@@ -6743,8 +7207,18 @@ impl WindowBackend for X11Window {
                 // 下一帧把旧点再次套到新几何上。
                 let _ = tree.take_pending_ime();
             } else if let Some((x, y)) = host.ime_position(tree) {
-                self.set_ime_position(x, y, &ime_target);
+                let caret = tree.focused_ime_caret_rect();
+                self.set_ime_position(x, y, caret, &ime_target);
             }
+        }
+
+        // surrounding-text 与候选窗定位同属帧边界投影。活动组合态、密码/禁用态
+        // 与非文本控件的快照为 `None`，平台层据此清理旧文本；过渡帧（等待新原生
+        // 表面创建）不提交，避免把旧 owner 的上下文提前钉到新上下文。
+        if !awaiting_surface && self.ime_focused && !matches!(ime_target, ImeTarget::Unavailable) {
+            let snapshot =
+                tree.focused_ime_text_store_snapshot(TextStoreCapabilities::READ_ONLY_SURROUNDING);
+            self.set_ime_surrounding_on_target(&ime_target, snapshot.as_ref());
         }
 
         if self.pointer_refresh_pending {
@@ -6793,10 +7267,9 @@ impl WindowBackend for X11Window {
         self.stats.take()
     }
 
-    /// X11 后端启动时固定字体（与 Win32 的软后端一致：重建引擎需换字体路径，
-    /// 本轮不做运行时切换）。保留默认实现即可，这里显式说明能力缺省。
-    fn set_font(&mut self, _font: &FontConfig) -> Result<(), String> {
-        Err("X11 后端不支持运行时切换字体（启动时固定）".to_string())
+    /// 运行期切换字体；成功后弹层在下一帧按新字体配方重建，调用方需重排。
+    fn set_font(&mut self, font: &FontConfig) -> Result<(), String> {
+        self.set_font_inner(font)
     }
 }
 
@@ -6958,6 +7431,522 @@ fn fullscreen_atoms(conn: &mut Connection, wid: u32, root: u32, add: bool) -> Re
         &ev,
     ))?;
     Ok(())
+}
+
+/// 程序化窗口状态请求的协议计划。
+///
+/// 与 X server 解耦，便于离线单测：`request_window_state` 只负责按计划发请求，
+/// 真正的状态转换由窗口管理器完成，随后由 [`X11Window::refresh_window_state`]
+/// 读取 `WM_STATE` / `_NET_WM_STATE` 上报 `StateChanged`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowStatePlan {
+    /// `Some(true)` = EWMH `_NET_WM_STATE_ADD`（双轴最大化）；
+    /// `Some(false)` = `_NET_WM_STATE_REMOVE`；`None` = 不改 EWMH 状态。
+    maximize_pair: Option<bool>,
+    /// 发送 ICCCM `WM_CHANGE_STATE` + `IconicState`（请求最小化）。
+    iconic: bool,
+    /// 发送 `MapWindow`：ICCCM 允许客户端用 map 请求取消最小化。
+    map: bool,
+}
+
+/// 目标状态 → 协议请求计划（纯函数）。
+///
+/// 为什么 `Normal` 也要发 `MapWindow`：最小化中的窗口必须先被 map 才能由
+/// 客户端恢复；对已映射窗口这是无副作用的空操作。
+fn plan_window_state(state: WindowState) -> WindowStatePlan {
+    match state {
+        WindowState::Normal => WindowStatePlan {
+            maximize_pair: Some(false),
+            iconic: false,
+            map: true,
+        },
+        WindowState::Minimized => WindowStatePlan {
+            maximize_pair: None,
+            iconic: true,
+            map: false,
+        },
+        WindowState::Maximized => WindowStatePlan {
+            maximize_pair: Some(true),
+            iconic: false,
+            map: true,
+        },
+    }
+}
+
+/// 按计划发送窗口状态请求；无 WM 时 EWMH/ICCCM 消息会被忽略（不报错）。
+///
+/// 顺序：先 `MapWindow`（若需要）取消最小化，再发 EWMH 最大化/恢复，
+/// 最后发 ICCCM 最小化。反序会让 WM 在 iconic 窗口上丢弃状态变更。
+fn request_window_state(
+    conn: &mut Connection,
+    wid: u32,
+    root: u32,
+    state: WindowState,
+) -> Result<(), String> {
+    let plan = plan_window_state(state);
+    // SubstructureRedirectMask = 1<<20, SubstructureNotifyMask = 1<<19
+    const ROOT_MASK: u32 = (1 << 20) | (1 << 19);
+    if plan.map {
+        conn.send(&crate::encode_map_window(wid))?;
+    }
+    if let Some(add) = plan.maximize_pair {
+        let state_atom = intern(conn, b"_NET_WM_STATE")?;
+        let vert = intern(conn, b"_NET_WM_STATE_MAXIMIZED_VERT")?;
+        let horz = intern(conn, b"_NET_WM_STATE_MAXIMIZED_HORZ")?;
+        // data[0]: 1 = _NET_WM_STATE_ADD，0 = _NET_WM_STATE_REMOVE（EWMH §7.6）
+        let action = if add { 1 } else { 0 };
+        let ev = crate::encode::client_message_event(wid, state_atom, [action, vert, horz, 0, 0]);
+        conn.send(&crate::encode::encode_send_event(root, ROOT_MASK, &ev))?;
+    }
+    if plan.iconic {
+        let change_state = intern(conn, b"WM_CHANGE_STATE")?;
+        // ICCCM §4.1.4：WM_CHANGE_STATE 的 data[0] 使用 IconicState(3)。
+        let ev = crate::encode::client_message_event(wid, change_state, [3, 0, 0, 0, 0]);
+        conn.send(&crate::encode::encode_send_event(root, ROOT_MASK, &ev))?;
+    }
+    conn.flush()?;
+    let errors = conn.sync()?;
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("窗口状态请求发送失败：{errors:?}"))
+    }
+}
+
+#[cfg(test)]
+mod window_state_plan_tests {
+    use super::{plan_window_state, WindowStatePlan};
+    use y901_runtime::WindowState;
+
+    #[test]
+    fn maximize_maps_then_adds_both_ewmh_axes() {
+        assert_eq!(
+            plan_window_state(WindowState::Maximized),
+            WindowStatePlan {
+                maximize_pair: Some(true),
+                iconic: false,
+                map: true,
+            }
+        );
+    }
+
+    #[test]
+    fn minimize_only_sends_icccm_iconic_request() {
+        assert_eq!(
+            plan_window_state(WindowState::Minimized),
+            WindowStatePlan {
+                maximize_pair: None,
+                iconic: true,
+                map: false,
+            },
+            "最小化不得同时发送恢复/最大化请求"
+        );
+    }
+
+    #[test]
+    fn normal_maps_and_removes_both_ewmh_axes() {
+        assert_eq!(
+            plan_window_state(WindowState::Normal),
+            WindowStatePlan {
+                maximize_pair: Some(false),
+                iconic: false,
+                map: true,
+            }
+        );
+    }
+}
+
+/// XInput2 触控在窗口层的协商、翻译与取消路径。
+#[cfg(all(test, target_os = "linux"))]
+mod xinput2_window_tests {
+    use super::{CreateArgs, PointerRoutingMode, X11Window};
+    use crate::conn::Connection;
+    use crate::encode::encode_send_event;
+    use crate::xinput2::{encode_query_version, Xi2TouchEvent, Xi2TouchKind};
+    use std::time::{Duration, Instant};
+    use y901_runtime::{EventSource, RawEvent};
+    use y901_ui::{Modifiers, MouseButton, PointerId, PointerKind, Size};
+
+    fn require_display(test_name: &str) -> Option<String> {
+        match std::env::var("DISPLAY") {
+            Ok(display) if !display.is_empty() => Some(display),
+            _ => {
+                if std::env::var_os("CI").is_some() {
+                    panic!("{test_name} 需要 DISPLAY；CI 必须运行在 Xvfb 下");
+                }
+                eprintln!("[x11-test] 跳过 {test_name}：没有 DISPLAY");
+                None
+            }
+        }
+    }
+
+    fn touch_window(display: &str) -> X11Window {
+        let (cell_w, cell_h) = y901_render::cell_metrics_for(15.0);
+        let cell = Size::new(cell_w, cell_h);
+        let engine = y901_render::MyFontEngine::new(crate::test_fonts::latin(), 15.0, cell)
+            .expect("字形引擎");
+        let soft = y901_render::soft::SoftBackend::new(240, 160, Box::new(engine), cell, None)
+            .expect("软光栅器");
+        X11Window::create(CreateArgs {
+            display,
+            width: 240,
+            height: 160,
+            title: "xinput2 touch test",
+            soft,
+            fullscreen: false,
+        })
+        .expect("建窗")
+    }
+
+    /// 构造一条发往 `event` 窗口的 XI2 触控事件；默认 master/slave 设备固定为 5/7。
+    fn touch(
+        kind: Xi2TouchKind,
+        sequence: u16,
+        touch_id: u32,
+        event: u32,
+        event_x: i32,
+        event_y: i32,
+        mods_effective: u32,
+    ) -> Xi2TouchEvent {
+        Xi2TouchEvent {
+            kind,
+            sequence,
+            device_id: 5,
+            source_id: 7,
+            touch_id,
+            event,
+            event_x,
+            event_y,
+            mods_effective,
+        }
+    }
+
+    fn drain_window(window: &mut X11Window) {
+        for _ in 0..16 {
+            if window.poll(10).is_empty() {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn window_xinput2_negotiation_matches_server_version() {
+        let Some(display) = require_display("window_xinput2_negotiation_matches_server_version")
+        else {
+            return;
+        };
+        let window = touch_window(&display);
+        let mut probe = Connection::connect(&display).expect("探测连接");
+        let expected = match probe
+            .query_extension(b"XInputExtension")
+            .expect("QueryExtension")
+        {
+            None => false,
+            Some(opcode) => {
+                probe
+                    .send(&encode_query_version(opcode, 2, 2))
+                    .expect("发送 XIQueryVersion");
+                probe.flush().expect("flush XIQueryVersion");
+                let raw = probe.read_reply_u32().expect("读取 XIQueryVersion 响应");
+                let major = (raw & 0xFFFF) as u16;
+                let minor = (raw >> 16) as u16;
+                (major, minor) >= (2, 2)
+            }
+        };
+        assert_eq!(
+            window.xinput2_touch_enabled, expected,
+            "主窗口的触控启用状态必须与服务器实际协商的 XInput 版本一致"
+        );
+    }
+
+    #[test]
+    fn touch_translation_emits_exact_pointer_lifecycle() {
+        let Some(display) = require_display("touch_translation_emits_exact_pointer_lifecycle")
+        else {
+            return;
+        };
+        let mut window = touch_window(&display);
+        window.xinput2_touch_enabled = true;
+        let wid = window.wid;
+
+        let down = touch(Xi2TouchKind::Begin, 12, 0x101, wid, 65_536, -16_384, 0x0D);
+        assert_eq!(
+            window.translate_xinput2_touch(&down),
+            Some(RawEvent::PointerDown {
+                pointer: PointerId::new(1),
+                kind: PointerKind::Touch,
+                x: 1.0,
+                y: -0.25,
+                button: MouseButton::Left,
+                mods: Modifiers {
+                    shift: true,
+                    ctrl: true,
+                    alt: true,
+                },
+            })
+        );
+
+        let moved = touch(Xi2TouchKind::Update, 13, 0x101, wid, 131_072, 32_768, 0);
+        assert_eq!(
+            window.translate_xinput2_touch(&moved),
+            Some(RawEvent::PointerMove {
+                pointer: PointerId::new(1),
+                kind: PointerKind::Touch,
+                x: 2.0,
+                y: 0.5,
+            })
+        );
+
+        let up = touch(Xi2TouchKind::End, 14, 0x101, wid, 0, 0, 0);
+        assert_eq!(
+            window.translate_xinput2_touch(&up),
+            Some(RawEvent::PointerUp {
+                pointer: PointerId::new(1),
+                kind: PointerKind::Touch,
+                x: 0.0,
+                y: 0.0,
+                button: MouseButton::Left,
+                mods: Modifiers::default(),
+            })
+        );
+
+        assert_eq!(
+            window.translate_xinput2_touch(&up),
+            None,
+            "结束后的重复 End 必须被状态机拒绝"
+        );
+        assert_eq!(
+            window.translate_xinput2_touch(&moved),
+            None,
+            "结束后的 Update 必须被拒绝"
+        );
+        assert!(window.xinput2_touch.is_empty());
+    }
+
+    #[test]
+    fn touch_translation_rejects_disabled_wrong_window_lost_owner_and_stale_sequence() {
+        let Some(display) = require_display(
+            "touch_translation_rejects_disabled_wrong_window_lost_owner_and_stale_sequence",
+        ) else {
+            return;
+        };
+        let mut window = touch_window(&display);
+        let wid = window.wid;
+        let begin = touch(Xi2TouchKind::Begin, 20, 0x202, wid, 0, 0, 0);
+
+        window.xinput2_touch_enabled = false;
+        assert_eq!(
+            window.translate_xinput2_touch(&begin),
+            None,
+            "未启用触控时必须拒绝"
+        );
+        window.xinput2_touch_enabled = true;
+
+        let wrong_window = touch(Xi2TouchKind::Begin, 21, 0x202, wid.wrapping_add(1), 0, 0, 0);
+        assert_eq!(
+            window.translate_xinput2_touch(&wrong_window),
+            None,
+            "发往其他窗口的触控必须拒绝"
+        );
+        assert!(window.xinput2_touch.is_empty());
+
+        window.active_pointer_source = PointerRoutingMode::Lost;
+        assert_eq!(
+            window.translate_xinput2_touch(&begin),
+            None,
+            "owner Lost 期间必须拒绝"
+        );
+        window.active_pointer_source = PointerRoutingMode::Free;
+
+        window.main_pointer_source_floor = Some(100);
+        let stale = touch(Xi2TouchKind::Begin, 99, 0x202, wid, 0, 0, 0);
+        assert_eq!(
+            window.translate_xinput2_touch(&stale),
+            None,
+            "早于来源栅栏的序列必须丢弃"
+        );
+        let current = touch(Xi2TouchKind::Begin, 100, 0x202, wid, 0, 0, 0);
+        assert!(
+            window.translate_xinput2_touch(&current).is_some(),
+            "序列等于栅栏时仍须接受"
+        );
+        assert!(!window.xinput2_touch.is_empty());
+        let _ = window.xinput2_touch.cancel_all();
+    }
+
+    #[test]
+    fn multiple_touches_receive_distinct_pointer_ids() {
+        let Some(display) = require_display("multiple_touches_receive_distinct_pointer_ids") else {
+            return;
+        };
+        let mut window = touch_window(&display);
+        window.xinput2_touch_enabled = true;
+        let wid = window.wid;
+
+        let first = touch(Xi2TouchKind::Begin, 1, 10, wid, 65_536, 0, 0);
+        let second = touch(Xi2TouchKind::Begin, 2, 11, wid, 131_072, 0, 0);
+        let mut other_source = touch(Xi2TouchKind::Begin, 3, 10, wid, 196_608, 0, 0);
+        other_source.source_id = 8;
+
+        assert!(matches!(
+            window.translate_xinput2_touch(&first),
+            Some(RawEvent::PointerDown { pointer, .. }) if pointer == PointerId::new(1)
+        ));
+        assert!(matches!(
+            window.translate_xinput2_touch(&second),
+            Some(RawEvent::PointerDown { pointer, .. }) if pointer == PointerId::new(2)
+        ));
+        assert!(matches!(
+            window.translate_xinput2_touch(&other_source),
+            Some(RawEvent::PointerDown { pointer, .. }) if pointer == PointerId::new(3)
+        ));
+
+        assert_eq!(
+            window.xinput2_touch.cancel_all(),
+            vec![
+                RawEvent::PointerCancel {
+                    pointer: PointerId::new(1),
+                    kind: PointerKind::Touch,
+                    x: 1.0,
+                    y: 0.0,
+                },
+                RawEvent::PointerCancel {
+                    pointer: PointerId::new(2),
+                    kind: PointerKind::Touch,
+                    x: 2.0,
+                    y: 0.0,
+                },
+                RawEvent::PointerCancel {
+                    pointer: PointerId::new(3),
+                    kind: PointerKind::Touch,
+                    x: 3.0,
+                    y: 0.0,
+                },
+            ],
+            "不同 touch id 与不同 slave source 都必须分配独立 PointerId"
+        );
+        assert!(window.xinput2_touch.is_empty());
+    }
+
+    #[test]
+    fn external_focus_loss_cancels_active_touches_once() {
+        let Some(display) = require_display("external_focus_loss_cancels_active_touches_once")
+        else {
+            return;
+        };
+        let mut window = touch_window(&display);
+        window.xinput2_touch_enabled = true;
+        let wid = window.wid;
+        let first = touch(Xi2TouchKind::Begin, 1, 0x11, wid, 65_536, 32_768, 0);
+        let second = touch(Xi2TouchKind::Begin, 2, 0x12, wid, 131_072, -32_768, 0);
+        let update = touch(Xi2TouchKind::Update, 3, 0x12, wid, 98_304, 0, 0);
+        assert!(window.translate_xinput2_touch(&first).is_some());
+        assert!(window.translate_xinput2_touch(&second).is_some());
+        assert!(window.translate_xinput2_touch(&update).is_some());
+
+        let mut out = Vec::new();
+        window.request_native_popup_dismiss_on_external_focus_loss(&mut out);
+        let cancels: Vec<RawEvent> = out
+            .into_iter()
+            .filter(|event| matches!(event, RawEvent::PointerCancel { .. }))
+            .collect();
+        assert_eq!(
+            cancels,
+            vec![
+                RawEvent::PointerCancel {
+                    pointer: PointerId::new(1),
+                    kind: PointerKind::Touch,
+                    x: 1.0,
+                    y: 0.5,
+                },
+                RawEvent::PointerCancel {
+                    pointer: PointerId::new(2),
+                    kind: PointerKind::Touch,
+                    x: 1.5,
+                    y: 0.0,
+                },
+            ],
+            "失焦必须按稳定 PointerId 顺序取消所有活动触点并保留最后已知位置"
+        );
+        assert!(window.xinput2_touch.is_empty());
+
+        let mut repeat = Vec::new();
+        window.request_native_popup_dismiss_on_external_focus_loss(&mut repeat);
+        assert!(
+            repeat
+                .iter()
+                .all(|event| !matches!(event, RawEvent::PointerCancel { .. })),
+            "重复失焦不得重复合成取消事件：{repeat:?}"
+        );
+    }
+
+    #[test]
+    fn unmapped_event_cancels_active_touch_through_window_poll() {
+        let Some(display) =
+            require_display("unmapped_event_cancels_active_touch_through_window_poll")
+        else {
+            return;
+        };
+        let mut window = touch_window(&display);
+        let wid = window.wid;
+        let mut injector = Connection::connect(&display).expect("注入连接");
+        drain_window(&mut window);
+
+        window.xinput2_touch_enabled = true;
+        assert!(window
+            .translate_xinput2_touch(&touch(
+                Xi2TouchKind::Begin,
+                1,
+                0x21,
+                wid,
+                196_608,
+                131_072,
+                0,
+            ))
+            .is_some());
+
+        let mut unmapped = [0u8; 32];
+        unmapped[0] = crate::event_code::UNMAP_NOTIFY;
+        unmapped[4..8].copy_from_slice(&wid.to_le_bytes());
+        unmapped[8..12].copy_from_slice(&wid.to_le_bytes());
+        injector
+            .send(&encode_send_event(wid, 0, &unmapped))
+            .expect("发送 UnmapNotify");
+        injector.flush().expect("flush UnmapNotify");
+        let errors = injector.sync().expect("同步注入");
+        assert!(
+            errors.is_empty(),
+            "注入 UnmapNotify 不应产生 X 错误：{errors:?}"
+        );
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut events = Vec::new();
+        while Instant::now() < deadline {
+            let remaining = (deadline - Instant::now()).as_millis().clamp(1, 50) as u32;
+            events.extend(window.poll(remaining));
+            if events
+                .iter()
+                .any(|event| matches!(event, RawEvent::PointerCancel { .. }))
+            {
+                break;
+            }
+        }
+        let cancels: Vec<&RawEvent> = events
+            .iter()
+            .filter(|event| matches!(event, RawEvent::PointerCancel { .. }))
+            .collect();
+        assert_eq!(
+            cancels,
+            vec![&RawEvent::PointerCancel {
+                pointer: PointerId::new(1),
+                kind: PointerKind::Touch,
+                x: 3.0,
+                y: 2.0,
+            }],
+            "目标主窗口收到 UnmapNotify 时必须取消活动触点"
+        );
+        assert!(window.xinput2_touch.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -7124,6 +8113,58 @@ mod gpu_retry_tests {
         assert_eq!(cap_wait_for_gpu_retry(100, None), 100);
         assert_eq!(state.wait_cap_ms(t0 + Duration::from_millis(249)), Some(1));
         assert_eq!(state.wait_cap_ms(t0 + Duration::from_millis(250)), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod ime_cursor_rect_tests {
+    use super::ime_cursor_rect;
+    use y901_ui::Rect;
+
+    #[test]
+    fn ime_cursor_rect_uses_full_caret_only_when_anchor_matches_bottom_left() {
+        assert_eq!(
+            ime_cursor_rect(24.0, 20.0, None),
+            (24.0, 20.0, 1.0, 1.0),
+            "缺少 caret 矩形时保持 1×1 锚点"
+        );
+        assert_eq!(
+            ime_cursor_rect(24.0, 20.0, Some(Rect::new(24.0, 4.0, 2.0, 16.0))),
+            (24.0, 4.0, 2.0, 16.0),
+            "锚点落在 caret 底边时投影完整矩形"
+        );
+        assert_eq!(
+            ime_cursor_rect(24.0, 20.0, Some(Rect::new(24.4, 4.0, 2.0, 15.6))),
+            (24.4, 4.0, 2.0, 15.6),
+            "亚像素舍入误差不得丢失完整矩形"
+        );
+        assert_eq!(
+            ime_cursor_rect(30.0, 20.0, Some(Rect::new(24.0, 4.0, 2.0, 16.0))),
+            (30.0, 20.0, 1.0, 1.0),
+            "宿主改写的锚点与 caret x 不一致时退回 1×1"
+        );
+        assert_eq!(
+            ime_cursor_rect(24.0, 12.0, Some(Rect::new(24.0, 4.0, 2.0, 16.0))),
+            (24.0, 12.0, 1.0, 1.0),
+            "锚点不在 caret 底边时退回 1×1"
+        );
+    }
+
+    #[test]
+    fn ime_cursor_rect_rejects_non_finite_or_non_positive_caret_geometry() {
+        let cases = [
+            Rect::new(f32::NAN, 4.0, 2.0, 16.0),
+            Rect::new(24.0, f32::INFINITY, 2.0, 16.0),
+            Rect::new(24.0, 4.0, 0.0, 16.0),
+            Rect::new(24.0, 4.0, 2.0, -1.0),
+        ];
+        for caret in cases {
+            assert_eq!(
+                ime_cursor_rect(24.0, 20.0, Some(caret)),
+                (24.0, 20.0, 1.0, 1.0),
+                "非法 caret 几何必须退回 1×1：{caret:?}"
+            );
+        }
     }
 }
 
@@ -8199,6 +9240,574 @@ mod runtime_scale_update_tests {
         assert!(window.terminated);
         assert!(window.take_forced_close());
     }
+
+    struct RefreshFontFixtures {
+        paths: Vec<std::path::PathBuf>,
+    }
+
+    impl RefreshFontFixtures {
+        fn new() -> Self {
+            static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+            let seq = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let base = std::env::temp_dir();
+            let mut paths = Vec::new();
+            for (label, bytes) in [
+                ("latin", crate::test_fonts::latin()),
+                ("cjk", crate::test_fonts::cjk()),
+            ] {
+                let path = base.join(format!(
+                    "y901-x11-font-refresh-{}-{}-{}.ttf",
+                    std::process::id(),
+                    seq,
+                    label
+                ));
+                std::fs::write(&path, bytes).expect("write refresh font fixture");
+                paths.push(path);
+            }
+            Self { paths }
+        }
+    }
+
+    impl Drop for RefreshFontFixtures {
+        fn drop(&mut self) {
+            for path in &self.paths {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// 用真实 fixture 字节构建带有主字体 + CJK fallback 的软后端；
+    /// 与 runtime 的 `build_soft` 走同一条 FontContext/FontCatalog/engine 链。
+    fn catalog_soft_with_new_face(
+        width: u32,
+        height: u32,
+        scale: f32,
+        theme: Theme,
+        paths: &[std::path::PathBuf],
+    ) -> Result<SoftBackend, String> {
+        use y901_render::backend_font::FontContext;
+        use y901_ui::{FontFallback, FontFamily, FontPolicy, FontStyle, FontWeight};
+
+        let policy =
+            FontPolicy::with_fallback(FontFallback::new([FontFamily::new("Noto Sans SC")]));
+        let context = FontContext::with_policy(policy).map_err(|error| error.to_string())?;
+        let mut locator = crate::font_locator::LinuxFontLocator::new();
+        let faces = vec![
+            crate::font_locator::DiscoveredFace {
+                path: paths[0].clone(),
+                face_index: 0,
+                family: "DejaVu Sans".to_string(),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+            crate::font_locator::DiscoveredFace {
+                path: paths[1].clone(),
+                face_index: 0,
+                family: "Noto Sans SC".to_string(),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+        ];
+        let selected = [
+            FontFamily::new("DejaVu Sans"),
+            FontFamily::new("Noto Sans SC"),
+        ];
+        locator
+            .refresh_selected_from_faces(&faces, &selected, &context)
+            .map_err(|error| error.to_string())?;
+        let (cw, ch) = y901_render::cell_metrics_for(15.0 * scale);
+        let cell = Size::new(cw, ch);
+        let engine = y901_render::MyFontEngine::from_font_context(
+            &context,
+            &FontFamily::new("DejaVu Sans"),
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+            15.0 * scale,
+            cell,
+        )?;
+        let mut soft = SoftBackend::new_with_font_context(
+            width,
+            height,
+            Box::new(engine),
+            cell,
+            Some(theme),
+            context,
+        )?;
+        soft.set_dpi_scale(scale);
+        Ok(soft)
+    }
+
+    /// 按指定逻辑字体族与物理字号构造软后端（测试运行期字体切换）。
+    fn catalog_soft_for_family(
+        width: u32,
+        height: u32,
+        scale: f32,
+        theme: Theme,
+        paths: &[std::path::PathBuf],
+        family: &str,
+        physical_size: f32,
+    ) -> Result<SoftBackend, String> {
+        use y901_render::backend_font::FontContext;
+        use y901_ui::{FontFallback, FontFamily, FontPolicy, FontStyle, FontWeight};
+
+        let requested = FontFamily::new(family);
+        let fallback = FontFamily::new(if family == "Noto Sans SC" {
+            "DejaVu Sans"
+        } else {
+            "Noto Sans SC"
+        });
+        let policy = FontPolicy::with_fallback(FontFallback::new([fallback.clone()]));
+        let context = FontContext::with_policy(policy).map_err(|error| error.to_string())?;
+        let mut locator = crate::font_locator::LinuxFontLocator::new();
+        let faces = vec![
+            crate::font_locator::DiscoveredFace {
+                path: paths[0].clone(),
+                face_index: 0,
+                family: "DejaVu Sans".to_string(),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+            crate::font_locator::DiscoveredFace {
+                path: paths[1].clone(),
+                face_index: 0,
+                family: "Noto Sans SC".to_string(),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+        ];
+        let selected = [requested.clone(), fallback];
+        locator
+            .refresh_selected_from_faces(&faces, &selected, &context)
+            .map_err(|error| error.to_string())?;
+        let (cw, ch) = y901_render::cell_metrics_for(physical_size);
+        let cell = Size::new(cw, ch);
+        let engine = y901_render::MyFontEngine::from_font_context(
+            &context,
+            &requested,
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+            physical_size,
+            cell,
+        )?;
+        let mut soft = SoftBackend::new_with_font_context(
+            width,
+            height,
+            Box::new(engine),
+            cell,
+            Some(theme),
+            context,
+        )?;
+        soft.set_dpi_scale(scale);
+        Ok(soft)
+    }
+
+    #[test]
+    fn font_refresh_rebuilds_backend_and_preserves_size_scale_theme() {
+        let Some(display) =
+            require_display("font_refresh_rebuilds_backend_and_preserves_size_scale_theme")
+        else {
+            return;
+        };
+        let mut window = create_window(&display, "font refresh");
+        window.set_rescale_factory(
+            1.5,
+            Box::new(|_| Err("rescale disabled in test".to_string())),
+        );
+        window.last_dpi_check = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        window.soft_mut().set_dpi_scale(1.5);
+        window.set_theme(Theme::LIGHT).expect("切换到浅色主题");
+
+        let old_identity = window.soft().font_context().identity();
+        let old_catalog = window.soft().font_context().catalog();
+        assert_eq!(*window.soft().theme(), Theme::LIGHT);
+        assert_eq!(window.soft().font_engine().face_for('中'), None);
+
+        let fixtures = RefreshFontFixtures::new();
+        let fixture_paths = fixtures.paths.clone();
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&factory_calls);
+        window.set_font_refresh_factory(Box::new(move |width, height, scale, theme| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!((width, height), (BASE_W as u32, BASE_H as u32));
+            assert!((scale - 1.5).abs() < 0.001, "factory scale: {scale}");
+            assert_eq!(theme, Theme::LIGHT);
+            catalog_soft_with_new_face(width, height, scale, theme, &fixture_paths).map(Some)
+        }));
+
+        let mut tree = UiTree::new(Box::new(y901_ui::layout::Flex::column("font-refresh-root")));
+        window.relayout(&mut tree);
+        assert!(
+            !tree.layout_stats().skipped && tree.layout_stats().measured > 0,
+            "替换前必须建立旧字体的布局缓存"
+        );
+
+        window.last_font_check = std::time::Instant::now() - std::time::Duration::from_secs(2);
+        let events = window.wait_events(0).expect("窗口应仍存活");
+        assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                RawEvent::Resize { w, h } if *w == BASE_W as u32 && *h == BASE_H as u32
+            )),
+            "字体热刷新必须合成同尺寸 Resize 以驱动重排：{events:?}"
+        );
+        assert_eq!(window.size(), (BASE_W, BASE_H), "客户区尺寸必须保持");
+        assert!((window.dpi_scale() - 1.5).abs() < 0.001, "缩放必须保持");
+        assert_eq!(
+            (window.soft().width(), window.soft().height()),
+            (BASE_W as u32, BASE_H as u32)
+        );
+        assert!((window.soft().dpi_scale() - 1.5).abs() < 0.001);
+        assert_eq!(*window.soft().theme(), Theme::LIGHT, "主题必须保持");
+
+        let new_identity = window.soft().font_context().identity();
+        assert_ne!(new_identity, old_identity, "字体刷新必须替换字体上下文");
+        let new_catalog = window.soft().font_context().catalog();
+        assert!(!Arc::ptr_eq(&old_catalog, &new_catalog));
+        assert_eq!(
+            new_catalog.len(),
+            2,
+            "新 catalog 必须包含新安装的 fallback face"
+        );
+        assert!(new_catalog
+            .resolve(
+                &y901_ui::FontFamily::new("Noto Sans SC"),
+                y901_ui::FontWeight::NORMAL,
+                y901_ui::FontStyle::Normal,
+            )
+            .is_some());
+        assert_eq!(
+            window.soft().font_engine().font_context_identity(),
+            Some(new_identity)
+        );
+        assert_eq!(
+            window.soft().font_engine().face_for('中'),
+            Some(1),
+            "新引擎的 fallback face 链必须包含 CJK"
+        );
+        assert!(
+            window.layout_cache_invalidation_pending,
+            "替换后必须等待 relayout 清理布局缓存"
+        );
+
+        window.relayout(&mut tree);
+        assert!(!window.layout_cache_invalidation_pending);
+        let after = tree.layout_stats();
+        assert!(
+            !after.skipped && after.measured > 0,
+            "字体刷新后的首次 relayout 必须完整重排：{after:?}"
+        );
+        assert!(tree.dirty().is_full(), "字体刷新必须触发整树重绘");
+        assert_eq!(tree.root().rect().w, BASE_W as f32);
+        assert_eq!(tree.root().rect().h, BASE_H as f32);
+    }
+
+    #[test]
+    fn font_refresh_skips_unchanged_and_retries_after_failure_without_half_apply() {
+        let Some(display) = require_display(
+            "font_refresh_skips_unchanged_and_retries_after_failure_without_half_apply",
+        ) else {
+            return;
+        };
+        let mut window = create_window(&display, "font refresh failure");
+        let fixtures = RefreshFontFixtures::new();
+        let fixture_paths = fixtures.paths.clone();
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&factory_calls);
+        window.set_font_refresh_factory(Box::new(move |width, height, scale, theme| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            match call {
+                0 => Ok(None),
+                1 => Err("font scan failed".to_string()),
+                _ => catalog_soft_with_new_face(width, height, scale, theme, &fixture_paths)
+                    .map(Some),
+            }
+        }));
+
+        let old_identity = window.soft().font_context().identity();
+        let old_catalog = window.soft().font_context().catalog();
+        let old_revision = window.soft().font_context().revision();
+
+        // 1. 签名未变：工厂返回 None，旧后端保持不变。
+        window.last_font_check = std::time::Instant::now() - std::time::Duration::from_secs(2);
+        let _ = window.wait_events(0).expect("窗口应仍存活");
+        assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(window.soft().font_context().identity(), old_identity);
+        assert_eq!(window.soft().font_context().revision(), old_revision);
+        assert!(Arc::ptr_eq(
+            &old_catalog,
+            &window.soft().font_context().catalog()
+        ));
+        assert!(!window.layout_cache_invalidation_pending);
+        assert!(window.font_refresh_error.is_none());
+
+        // 2. 重建失败：保留旧软后端/字体上下文并记录诊断，下一轮仍可重试。
+        window.last_font_check = std::time::Instant::now() - std::time::Duration::from_secs(2);
+        let _ = window.wait_events(0).expect("窗口应仍存活");
+        assert_eq!(factory_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(window.soft().font_context().identity(), old_identity);
+        assert_eq!(window.soft().font_context().revision(), old_revision);
+        assert!(
+            Arc::ptr_eq(&old_catalog, &window.soft().font_context().catalog()),
+            "失败路径不得替换旧 catalog"
+        );
+        assert!(!window.layout_cache_invalidation_pending);
+        assert!(window
+            .font_refresh_error
+            .as_deref()
+            .is_some_and(|error| error.contains("font scan failed")));
+        assert_eq!(window.size(), (BASE_W, BASE_H));
+        assert!((window.dpi_scale() - 1.0).abs() < 0.001);
+
+        // 3. 重试成功：提交新软后端并清空错误；旧尺寸/缩放保持。
+        window.last_font_check = std::time::Instant::now() - std::time::Duration::from_secs(2);
+        let events = window.wait_events(0).expect("窗口应仍存活");
+        assert_eq!(factory_calls.load(Ordering::SeqCst), 3);
+        assert_ne!(window.soft().font_context().identity(), old_identity);
+        assert!(window.font_refresh_error.is_none());
+        assert!(window.layout_cache_invalidation_pending);
+        assert_eq!(window.size(), (BASE_W, BASE_H));
+        assert!((window.dpi_scale() - 1.0).abs() < 0.001);
+        assert_eq!(
+            (window.soft().width(), window.soft().height()),
+            (BASE_W as u32, BASE_H as u32)
+        );
+        assert_eq!(window.soft().font_engine().face_for('中'), Some(1));
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                RawEvent::Resize { w, h } if *w == BASE_W as u32 && *h == BASE_H as u32
+            )),
+            "重试成功后必须驱动同尺寸重排：{events:?}"
+        );
+    }
+
+    #[test]
+    fn font_refresh_rejects_mismatched_scale_without_replacing_backend() {
+        let Some(display) = require_display("font_refresh_rejects_mismatched_scale") else {
+            return;
+        };
+        let mut window = create_window(&display, "font refresh mismatch");
+        let fixtures = RefreshFontFixtures::new();
+        let fixture_paths = fixtures.paths.clone();
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&factory_calls);
+        window.set_font_refresh_factory(Box::new(move |width, height, scale, theme| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            let mut soft = catalog_soft_with_new_face(width, height, scale, theme, &fixture_paths)?;
+            if call == 0 {
+                soft.set_dpi_scale(scale + 0.25);
+            }
+            Ok(Some(soft))
+        }));
+
+        let old_identity = window.soft().font_context().identity();
+        let old_catalog = window.soft().font_context().catalog();
+        let old_scale = window.dpi_scale();
+
+        window.last_font_check = std::time::Instant::now() - std::time::Duration::from_secs(2);
+        let _ = window.wait_events(0).expect("窗口应仍存活");
+        assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            window.soft().font_context().identity(),
+            old_identity,
+            "缩放不一致时必须保留旧字体上下文"
+        );
+        assert!(
+            Arc::ptr_eq(&old_catalog, &window.soft().font_context().catalog()),
+            "缩放不一致时必须保留旧 catalog"
+        );
+        assert!(!window.layout_cache_invalidation_pending);
+        assert!(
+            window
+                .font_refresh_error
+                .as_deref()
+                .is_some_and(|error| error.contains("缩放")),
+            "必须记录缩放不一致诊断：{:?}",
+            window.font_refresh_error
+        );
+        assert!((window.dpi_scale() - old_scale).abs() < 0.001);
+        assert!((window.soft().dpi_scale() - old_scale).abs() < 0.001);
+
+        window.last_font_check = std::time::Instant::now() - std::time::Duration::from_secs(2);
+        let events = window.wait_events(0).expect("窗口应仍存活");
+        assert_eq!(factory_calls.load(Ordering::SeqCst), 2);
+        assert_ne!(window.soft().font_context().identity(), old_identity);
+        assert!(window.font_refresh_error.is_none());
+        assert!(window.layout_cache_invalidation_pending);
+        assert!((window.soft().dpi_scale() - old_scale).abs() < 0.001);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                RawEvent::Resize { w, h } if *w == BASE_W as u32 && *h == BASE_H as u32
+            )),
+            "修正缩放后的重试成功必须驱动同尺寸重排：{events:?}"
+        );
+    }
+
+    #[test]
+    fn set_font_rebuilds_shared_state_and_rejects_failure_atomically() {
+        let Some(display) = require_display("set_font_rebuilds_shared_state") else {
+            return;
+        };
+        let mut window = create_window(&display, "font switch");
+        let initial_font = FontConfig::new("DejaVu Sans", 15.0);
+        let font_state = window.install_font_config(initial_font.clone());
+        let fixtures = RefreshFontFixtures::new();
+        let fixture_paths = fixtures.paths.clone();
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&factory_calls);
+        window.set_font_change_factory(Box::new(move |width, height, scale, theme, font| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                return Err("injected font switch failure".to_string());
+            }
+            let mut soft = catalog_soft_for_family(
+                width,
+                height,
+                scale,
+                theme,
+                &fixture_paths,
+                font.family(),
+                (font.size() * scale).max(1.0),
+            )?;
+            if call == 1 {
+                soft.set_dpi_scale(scale + 0.25);
+            }
+            Ok(soft)
+        }));
+
+        let old_identity = window.soft().font_context().identity();
+        let old_catalog = window.soft().font_context().catalog();
+        let old_cell = window.soft().cell_size();
+        let old_size = window.size();
+        let old_scale = window.dpi_scale();
+        let old_theme = *window.soft().theme();
+
+        for invalid in [
+            FontConfig::new("", 15.0),
+            FontConfig::new("DejaVu Sans", 0.0),
+            FontConfig::new("DejaVu Sans", f32::NAN),
+        ] {
+            let error = WindowBackend::set_font(&mut window, &invalid)
+                .expect_err("非法字体配置必须 fail closed");
+            assert!(error.contains("字体"), "错误应说明字体配置：{error}");
+        }
+        assert_eq!(
+            factory_calls.load(Ordering::SeqCst),
+            0,
+            "输入校验失败不得调用重建配方"
+        );
+
+        let target = FontConfig::new("Noto Sans SC", 21.0);
+        let error =
+            WindowBackend::set_font(&mut window, &target).expect_err("工厂失败必须返回 Err");
+        assert!(error.contains("injected font switch failure"));
+        assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(window.soft().font_context().identity(), old_identity);
+        assert!(Arc::ptr_eq(
+            &old_catalog,
+            &window.soft().font_context().catalog()
+        ));
+        assert_eq!(window.soft().cell_size(), old_cell);
+        assert_eq!(window.size(), old_size);
+        assert_eq!(*window.soft().theme(), old_theme);
+        assert_eq!(font_state.borrow().family(), initial_font.family());
+        assert_eq!(font_state.borrow().size(), initial_font.size());
+        assert!(!window.layout_cache_invalidation_pending);
+
+        let error = WindowBackend::set_font(&mut window, &target).expect_err("缩放不一致必须拒绝");
+        assert!(error.contains("缩放"), "应报告缩放不一致：{error}");
+        assert_eq!(factory_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(window.soft().font_context().identity(), old_identity);
+        assert!(Arc::ptr_eq(
+            &old_catalog,
+            &window.soft().font_context().catalog()
+        ));
+        assert_eq!(font_state.borrow().family(), initial_font.family());
+        assert!(!window.layout_cache_invalidation_pending);
+
+        WindowBackend::set_font(&mut window, &target).expect("合法字体切换应成功");
+        assert_eq!(factory_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(font_state.borrow().family(), target.family());
+        assert_eq!(font_state.borrow().size(), target.size());
+        assert_ne!(window.soft().font_context().identity(), old_identity);
+        assert_eq!(
+            window.soft().font_engine().font_context_identity(),
+            Some(window.soft().font_context().identity())
+        );
+        let (cw, ch) = y901_render::cell_metrics_for(target.size() * old_scale);
+        assert_eq!(window.soft().cell_size(), Size::new(cw, ch));
+        assert_ne!(window.soft().cell_size(), old_cell);
+        assert_eq!(window.size(), old_size);
+        assert!((window.dpi_scale() - old_scale).abs() < 0.001);
+        assert_eq!(*window.soft().theme(), old_theme);
+        assert!(window.layout_cache_invalidation_pending);
+    }
+
+    struct FontRequestHost {
+        request: Option<FontConfig>,
+    }
+
+    impl Host for FontRequestHost {
+        fn idle(&mut self, _tree: &mut UiTree) {}
+
+        fn command(&mut self, _tree: &mut UiTree, _cmd: y901_ui::Command) -> bool {
+            false
+        }
+
+        fn take_font_request(&mut self) -> Option<FontConfig> {
+            self.request.take()
+        }
+    }
+
+    #[test]
+    fn font_request_at_after_frame_relayouts_with_new_font() {
+        let Some(display) = require_display("font_request_at_after_frame") else {
+            return;
+        };
+        let mut window = create_window(&display, "font request");
+        window.install_font_config(FontConfig::new("DejaVu Sans", 15.0));
+        let fixtures = RefreshFontFixtures::new();
+        let fixture_paths = fixtures.paths.clone();
+        window.set_font_change_factory(Box::new(move |width, height, scale, theme, font| {
+            catalog_soft_for_family(
+                width,
+                height,
+                scale,
+                theme,
+                &fixture_paths,
+                font.family(),
+                (font.size() * scale).max(1.0),
+            )
+        }));
+
+        let mut tree = UiTree::new(Box::new(y901_ui::layout::Flex::column("font-request-root")));
+        window.relayout(&mut tree);
+        assert!(!window.layout_cache_invalidation_pending);
+        let old_identity = window.soft().font_context().identity();
+        let old_cell = window.soft().cell_size();
+        let mut host = FontRequestHost {
+            request: Some(FontConfig::new("Noto Sans SC", 22.0)),
+        };
+        WindowBackend::after_frame(&mut window, &mut tree, &mut host);
+
+        assert!(host.request.is_none(), "after_frame 必须消费字体请求");
+        assert_ne!(window.soft().font_context().identity(), old_identity);
+        assert_ne!(window.soft().cell_size(), old_cell);
+        assert!(!window.layout_cache_invalidation_pending);
+        assert!(tree.dirty().is_full(), "字体切换后必须整树重绘");
+        let stats = tree.layout_stats();
+        assert!(
+            !stats.skipped && stats.measured > 0,
+            "after_frame 消费字体请求后必须立即完整重排：{stats:?}"
+        );
+        assert_eq!(window.size(), (BASE_W, BASE_H));
+        assert_eq!(
+            (window.soft().width(), window.soft().height()),
+            (BASE_W as u32, BASE_H as u32)
+        );
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -9146,6 +10755,7 @@ mod compose_key_tests {
         })
         .expect("建窗");
         window.keymap = test_keymap();
+        window.xkb_keymap = None;
         window.compose = ComposeState::from_test_source(TEST_COMPOSE);
         window.compose_pressed.fill(false);
         window
@@ -9506,5 +11116,186 @@ mod compose_key_tests {
             ],
             "IME 取消后的死键序列不得残留"
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod xkb_group_tests {
+    use super::{CreateArgs, X11Window};
+    use crate::keys::Keymap;
+    use crate::xkb::parse_get_map_reply;
+    use crate::xkb::test_support::{build_reply, push_key, push_type};
+    use y901_render::soft::SoftBackend;
+    use y901_runtime::RawEvent;
+    use y901_ui::{Key, Modifiers, Size};
+
+    const KC_A: u8 = 38;
+    const KC_B: u8 = 39;
+    const GROUP1: u16 = 1 << 13;
+
+    fn require_display(test_name: &str) -> Option<String> {
+        match std::env::var("DISPLAY") {
+            Ok(display) if !display.is_empty() => Some(display),
+            _ => {
+                if std::env::var_os("CI").is_some() {
+                    panic!("{test_name} 需要 DISPLAY；CI 必须运行在 Xvfb 下");
+                }
+                eprintln!("[x11-test] 跳过 {test_name}：没有 DISPLAY");
+                None
+            }
+        }
+    }
+
+    fn xkb_keymap() -> crate::xkb::XkbKeymap {
+        let mut payload = Vec::new();
+        // type 0：单级无修饰（供未使用槽位引用）。
+        push_type(&mut payload, 0, 1, &[], false);
+        // type 1：group0 两级字母键，Shift / Lock 选 level 1。
+        push_type(
+            &mut payload,
+            0x03,
+            2,
+            &[(true, 0x01, 1), (true, 0x02, 1)],
+            false,
+        );
+        // type 2：group1 四级键，Mod5（AltGr）切换到扩展级。
+        // Shift+Lock（0x03）不匹配任何 entry 时必须回落到 level 0。
+        push_type(
+            &mut payload,
+            0x83,
+            4,
+            &[
+                (true, 0x00, 0),
+                (true, 0x01, 1),
+                (true, 0x02, 1),
+                (true, 0x80, 2),
+                (true, 0x81, 3),
+                (true, 0x82, 3),
+            ],
+            false,
+        );
+        push_key(
+            &mut payload,
+            [1, 2, 0, 0],
+            0x02,
+            4,
+            &[0x61, 0x41, 0, 0, 0x71, 0x51, 0x40, 0x0100_03A9],
+        );
+        push_key(
+            &mut payload,
+            [1, 2, 0, 0],
+            0x02,
+            4,
+            &[0x62, 0x42, 0, 0, 0, 0, 0, 0],
+        );
+        let (head, extra) = build_reply(KC_A, KC_B, 3, 2, 16, &payload);
+        parse_get_map_reply(&head, &extra).expect("测试 XKB map 必须合法")
+    }
+
+    fn core_keymap() -> Keymap {
+        let mut keysyms = Vec::new();
+        for row in [[0x61u32, 0x41, 0, 0], [0x62, 0x42, 0, 0]] {
+            keysyms.extend_from_slice(&row);
+        }
+        Keymap {
+            first_keycode: KC_A,
+            keysyms_per_keycode: 4,
+            keysyms,
+        }
+    }
+
+    fn test_window(display: &str) -> X11Window {
+        let (cell_w, cell_h) = y901_render::cell_metrics_for(15.0);
+        let cell = Size::new(cell_w, cell_h);
+        let engine = y901_render::MyFontEngine::new(crate::test_fonts::latin(), 15.0, cell)
+            .expect("字形引擎");
+        let soft = SoftBackend::new(240, 160, Box::new(engine), cell, None).expect("软光栅器");
+        let mut window = X11Window::create(CreateArgs {
+            display,
+            width: 240,
+            height: 160,
+            title: "xkb group test",
+            soft,
+            fullscreen: false,
+        })
+        .expect("建窗");
+        window.keymap = core_keymap();
+        window.xkb_keymap = Some(xkb_keymap());
+        window
+    }
+
+    fn assert_tap(window: &mut X11Window, keycode: u8, state: u16, expected: Key, shift: bool) {
+        let mods = Modifiers {
+            shift,
+            ..Modifiers::default()
+        };
+        // 清掉上一次“快速重按”判定与按下位，让每次 tap 独立于调用时序。
+        window.reset_key_input_state();
+        let mut out = Vec::new();
+        window.handle_key_event(true, keycode, state, false, &mut out);
+        assert_eq!(
+            out,
+            vec![RawEvent::KeyDown {
+                key: expected,
+                mods,
+                repeat: false,
+            }],
+            "state={state:#06x} 按下"
+        );
+        out.clear();
+        window.handle_key_event(false, keycode, state, false, &mut out);
+        assert_eq!(
+            out,
+            vec![RawEvent::KeyUp {
+                key: expected,
+                mods,
+            }],
+            "state={state:#06x} 松开"
+        );
+    }
+
+    #[test]
+    fn xkb_group_one_selects_symbols_and_modifiers() {
+        let Some(display) = require_display("xkb_group_one_selects_symbols_and_modifiers") else {
+            return;
+        };
+        let mut window = test_window(&display);
+
+        // group1 level 0/1：Shift 选 level 1；Lock 也选 level 1。
+        assert_tap(&mut window, KC_A, GROUP1, Key::Char('q'), false);
+        assert_tap(&mut window, KC_A, GROUP1 | 0x01, Key::Char('Q'), true);
+        assert_tap(&mut window, KC_A, GROUP1 | 0x02, Key::Char('Q'), false);
+        // Shift+Lock 无匹配 entry，回落 level 0；物理 Shift 仍在 state 中。
+        assert_tap(&mut window, KC_A, GROUP1 | 0x03, Key::Char('q'), true);
+        // AltGr（Mod5）与 Shift+AltGr 取扩展级。
+        assert_tap(&mut window, KC_A, GROUP1 | 0x80, Key::Char('@'), false);
+        assert_tap(&mut window, KC_A, GROUP1 | 0x81, Key::Char('Ω'), true);
+        // group 3 越界：groupInfo=0x02 按 wrap 回到 group1，绝不能退回 core 的 'a'。
+        assert_tap(&mut window, KC_A, 3 << 13, Key::Char('q'), false);
+        // group0 / Shift 仍使用 XKB 的 a/A。
+        assert_tap(&mut window, KC_A, 0, Key::Char('a'), false);
+        assert_tap(&mut window, KC_A, 0x01, Key::Char('A'), true);
+    }
+
+    #[test]
+    fn xkb_covered_key_with_no_symbol_does_not_fall_back_to_core() {
+        let Some(display) =
+            require_display("xkb_covered_key_with_no_symbol_does_not_fall_back_to_core")
+        else {
+            return;
+        };
+        let mut window = test_window(&display);
+
+        // kc39 在 XKB group1 覆盖 8 个 NoSymbol；若错误地回退 core，会得到 'b'。
+        for pressed in [true, false] {
+            let mut out = Vec::new();
+            window.handle_key_event(pressed, KC_B, GROUP1, false, &mut out);
+            assert!(
+                out.is_empty(),
+                "XKB 覆盖的 NoSymbol 键不得回退 core（pressed={pressed}）"
+            );
+        }
+        // group0 的 XKB 条目仍然有 'b'。
+        assert_tap(&mut window, KC_B, 0, Key::Char('b'), false);
     }
 }

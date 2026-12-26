@@ -15,7 +15,7 @@ use crate::color::TextStyle;
 use crate::geometry::{Pos, Rect, Size};
 use crate::json::Json;
 use crate::proportional::ProportionalEngine;
-use crate::typography::{FontGeneration, TypographyStyle, TypographyStyleKey};
+use crate::typography::{FontGeneration, TypographyMetrics, TypographyStyle, TypographyStyleKey};
 use crate::widget::{TextCaret, TextDirection, TextGlyph, TextMetrics, TextRun};
 use crate::wrap::WrapMode;
 
@@ -113,6 +113,7 @@ impl TextLayoutOptions {
                 TextAlign::Left => 0,
                 TextAlign::Center => 1,
                 TextAlign::Right => 2,
+                TextAlign::Justify => 3,
             },
             first_line_indent: self.first_line_indent.to_bits(),
             paragraph_spacing: self.paragraph_spacing.to_bits(),
@@ -163,6 +164,8 @@ pub enum TextAlign {
     Center,
     /// 靠右；需要有限的正可用宽度。
     Right,
+    /// 两端对齐；软换行行分配剩余空间，段落末行按左对齐处理。
+    Justify,
 }
 
 /// 一个视觉行盒。
@@ -607,13 +610,38 @@ impl TextLayoutCache {
         style: &TypographyStyle,
         max_width: f32,
     ) -> Arc<LaidOutText> {
-        let legacy_style = style.legacy_text_style();
-        self.layout_shared_inner(
+        self.layout_shared_typography_with_options(
             metrics,
+            text,
+            style,
+            TextLayoutOptions::new(),
+            max_width,
+        )
+    }
+
+    /// 返回带控件级排版选项的 Typography 样式共享排版结果。
+    ///
+    /// 度量、shaping、光标与行度量都通过 [`TypographyMetrics`] 绑定到同一个
+    /// [`TypographyStyle`]；支持 styled 路径的后端会按 family / weight / style /
+    /// fallback / language 解析实际候选与 shaping 语言。未覆盖 styled hooks 的
+    /// 后端按旧 `legacy_text_style()` 路径工作，输出与
+    /// [`TextLayoutCache::layout_shared_with_options`] 一致。
+    pub fn layout_shared_typography_with_options<M: TextMetrics + ?Sized>(
+        &mut self,
+        metrics: &M,
+        text: &str,
+        style: &TypographyStyle,
+        options: TextLayoutOptions,
+        max_width: f32,
+    ) -> Arc<LaidOutText> {
+        let legacy_style = style.legacy_text_style();
+        let styled = TypographyMetrics::new(metrics, style);
+        self.layout_shared_inner(
+            &styled,
             text,
             &legacy_style,
             Some(style),
-            TextLayoutOptions::new(),
+            options,
             max_width,
         )
     }
@@ -801,7 +829,7 @@ impl<M: TextMetrics + ?Sized> TextLayoutEngine for CellGridEngine<'_, M> {
         let x = caret_x_in_line(line, offset);
         CaretRect {
             line: line_index,
-            offset: line.start + nearest_cluster_offset(line, offset - line.start).0,
+            offset: line.start + nearest_cluster_offset(line, offset.saturating_sub(line.start)).0,
             rect: Rect::new(x, line.top, 0.0, line.height),
             baseline: line.baseline,
         }
@@ -1494,6 +1522,22 @@ mod tests {
     }
 
     #[test]
+    fn caret_inside_excluded_paragraph_separator_snaps_without_underflow() {
+        let metrics = mono();
+        let engine = CellGridEngine::new(&metrics);
+        let style = TextStyle::default();
+
+        for (text, probe, expected) in [("a\r\nb", 2, 3), ("a\u{2028}b", 2, 4)] {
+            let layout = engine.layout(text, &style, 100.0);
+            let caret = engine.caret_position(&layout, probe);
+
+            assert_eq!(caret.offset, expected, "text={text:?}, probe={probe}");
+            assert!(text.is_char_boundary(caret.offset));
+            assert!(crate::cluster_boundaries(text).contains(&caret.offset));
+        }
+    }
+
+    #[test]
     fn selection_spans_three_lines_with_one_rect_each() {
         let metrics = mono();
         let engine = CellGridEngine::new(&metrics);
@@ -1778,6 +1822,46 @@ mod tests {
             cache.layout_shared_with_options(&metrics, "ab cd", &style, no_wrap, 16.0);
         assert_eq!(no_wrap_layout.lines.len(), 1, "NoWrap 不得自动折行");
         assert_eq!(no_wrap_layout.lines[0].width, 50.0);
+    }
+
+    #[test]
+    fn typography_layout_counts_visible_soft_hyphen_width_at_break() {
+        let metrics = mono();
+        let mut cache = TextLayoutCache::new();
+        let style = TypographyStyle::new("Mono").with_size(16.0);
+        let text = "hy\u{00AD}phen";
+
+        let fitted = cache.layout_shared_typography_with_options(
+            &metrics,
+            text,
+            &style,
+            TextLayoutOptions::new(),
+            30.0,
+        );
+        let fitted_ranges: Vec<_> = fitted
+            .lines
+            .iter()
+            .map(|line| (line.start, line.end))
+            .collect();
+        let fitted_widths: Vec<_> = fitted.lines.iter().map(|line| line.width).collect();
+        assert_eq!(fitted_ranges, vec![(0, 4), (4, 7), (7, 8)]);
+        assert_eq!(fitted_widths, vec![30.0, 30.0, 10.0]);
+
+        let tight = cache.layout_shared_typography_with_options(
+            &metrics,
+            text,
+            &style,
+            TextLayoutOptions::new(),
+            20.0,
+        );
+        let tight_ranges: Vec<_> = tight
+            .lines
+            .iter()
+            .map(|line| (line.start, line.end))
+            .collect();
+        let tight_widths: Vec<_> = tight.lines.iter().map(|line| line.width).collect();
+        assert_eq!(tight_ranges, vec![(0, 2), (2, 6), (6, 8)]);
+        assert_eq!(tight_widths, vec![20.0, 20.0, 20.0]);
     }
 
     #[test]

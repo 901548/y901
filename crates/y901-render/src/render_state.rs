@@ -25,6 +25,29 @@ use y901_ui::animation::AnimSnapshot;
 use y901_ui::theme::Theme;
 use y901_ui::{Color, Pos, Rect, Role};
 
+/// 返回可用于裁剪/绘制的有限矩形；任一坐标、尺寸或边界非有限时返回 `None`。
+///
+/// `Rect::intersect` 对 NaN 的 `f32::max/min` 语义会把不可见矩形"宽恕"成
+/// 另一个操作数（例如视口），因此必须在进入相交运算前显式拒绝非有限值。
+pub(crate) fn finite_rect(rect: Rect) -> Option<Rect> {
+    (rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.w.is_finite()
+        && rect.h.is_finite()
+        && rect.right().is_finite()
+        && rect.bottom().is_finite())
+    .then_some(rect)
+}
+
+/// 归一化单层透明度：NaN 按 `0.0`（完全透明）fail closed，±∞ 按 clamp 饱和。
+fn normalize_opacity(opacity: f32) -> f32 {
+    if opacity.is_nan() {
+        0.0
+    } else {
+        opacity.clamp(0.0, 1.0)
+    }
+}
+
 /// 两个后端共享的渲染状态。
 ///
 /// 全部字段私有：读写都走方法，保证两个后端的行为一致。
@@ -57,8 +80,10 @@ impl RenderState {
     // ---- 裁剪栈 ----
 
     /// 压入一个裁剪矩形（与栈顶求交由调用方决定，保持与既有后端一致：这里只入栈）。
+    ///
+    /// 非有限矩形（NaN / ±∞ / 边界溢出）按空矩形压栈，保证后续绘制全部被丢弃。
     pub fn push_clip(&mut self, rect: Rect) {
-        self.clips.push(rect);
+        self.clips.push(finite_rect(rect).unwrap_or(Rect::ZERO));
     }
 
     /// 弹出栈顶裁剪矩形；空栈时是无操作（两个后端的原实现都是 `pop`，空栈不会 panic）。
@@ -178,8 +203,9 @@ impl RenderState {
     /// 压入一层不透明度（自动 clamp 到 `[0, 1]`）。
     ///
     /// 嵌套时是**乘积**：push(0.5) 两次 → `current_opacity() == 0.25`。
+    /// NaN 归一化为 `0.0`（完全透明）；±∞ 分别饱和到 `0.0` / `1.0`。
     pub fn push_opacity(&mut self, opacity: f32) {
-        self.opacity_stack.push(opacity.clamp(0.0, 1.0));
+        self.opacity_stack.push(normalize_opacity(opacity));
     }
 
     /// 弹出栈顶不透明度；空栈时无操作。
@@ -189,7 +215,12 @@ impl RenderState {
 
     /// 当前不透明度 = 栈中所有值的乘积；空栈为 `1.0`。
     pub fn current_opacity(&self) -> f32 {
-        self.opacity_stack.iter().product::<f32>().clamp(0.0, 1.0)
+        let opacity = self.opacity_stack.iter().product::<f32>();
+        if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     }
 
     /// 不透明度栈深度（诊断用）。
@@ -287,5 +318,35 @@ mod tests {
         s.pop_opacity();
         s.push_opacity(2.0);
         assert_eq!(s.current_opacity(), 1.0);
+    }
+
+    #[test]
+    fn non_finite_clip_is_pushed_as_empty_rect() {
+        let mut s = state();
+        s.push_clip(Rect::new(f32::NAN, 0.0, 10.0, 10.0));
+        assert_eq!(s.current_clip(), Some(Rect::ZERO));
+        s.push_clip(Rect::new(0.0, 0.0, f32::INFINITY, 10.0));
+        assert_eq!(s.current_clip(), Some(Rect::ZERO));
+        s.push_clip(Rect::new(1.0, 2.0, 3.0, 4.0));
+        assert_eq!(s.current_clip(), Some(Rect::new(1.0, 2.0, 3.0, 4.0)));
+    }
+
+    #[test]
+    fn nan_opacity_is_closed_and_keeps_stack_pairing() {
+        let mut s = state();
+        s.push_opacity(0.5);
+        s.push_opacity(f32::NAN);
+        assert_eq!(s.opacity_depth(), 2);
+        assert!(s.current_opacity().is_finite());
+        assert_eq!(s.current_opacity(), 0.0, "NaN 透明度必须 fail closed 为 0");
+        s.pop_opacity();
+        assert_eq!(s.current_opacity(), 0.5);
+        s.pop_opacity();
+
+        s.push_opacity(f32::INFINITY);
+        assert_eq!(s.current_opacity(), 1.0, "正无穷饱和到 1");
+        s.pop_opacity();
+        s.push_opacity(f32::NEG_INFINITY);
+        assert_eq!(s.current_opacity(), 0.0, "负无穷饱和到 0");
     }
 }

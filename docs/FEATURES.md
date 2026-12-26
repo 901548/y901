@@ -1,6 +1,6 @@
 # Feature 矩阵与依赖边界
 
-> 当前事实基线：workspace 版本为 `0.15.0`（**已发布**，crates.io `0.15.0`）。本文描述当前工作树的 feature 合同；
+> 当前事实基线：crates.io 最新已发布版本为 `0.15.0`；当前工作树是未发布的 `0.16.0` 候选。本文描述当前工作树的 feature 合同；
 > 发布状态见 [STATUS.md](STATUS.md)，API 稳定性规则见
 > [API_STABILITY.md](API_STABILITY.md)。
 
@@ -30,7 +30,7 @@ Y901 的可选能力全部采用显式 feature。默认构建只保留通用 GUI
 |---|---|---|---|
 | `default` | 所有 `y901*` crate | 空 feature 集；不启用 shaping、a11y、terminal、WebGL 或 Web 可编辑镜像 | 开启（空） |
 | `shaping` | `y901`、`y901-shell`、`y901-render`、各平台后端、`y901-widgets`（仅测试） | `y901/shaping -> y901-render/shaping + y901-shell/shaping`；`y901-shell/shaping -> y901-render/shaping + y901-backend-win32/shaping + y901-backend-x11/shaping + y901-backend-wayland?/shaping + y901-backend-web/shaping`；`y901-render/shaping => dep:rustybuzz`；各后端 `shaping -> y901-render/shaping` | 关 |
-| `a11y` | `y901`、`y901-shell`、平台后端、`y901-a11y`（平台适配器） | `y901/a11y -> dep:y901-a11y + y901-shell/a11y`；`y901-shell/a11y -> win32/a11y + x11/a11y + web/a11y`；`win32/a11y -> y901-a11y/windows-uia => dep:accesskit_windows + dep:windows`；`x11/a11y -> y901-a11y/unix-atspi => dep:accesskit_unix`；`web/a11y => dep:y901-a11y`（隐藏 ARIA 镜像） | 关 |
+| `a11y` | `y901`、`y901-shell`、平台后端、`y901-a11y`（平台适配器） | `y901/a11y -> dep:y901-a11y + y901-shell/a11y`；`y901-shell/a11y -> win32/a11y + x11/a11y + wayland?/a11y + web/a11y`；`win32/a11y -> y901-a11y/windows-uia => dep:accesskit_windows + dep:windows`；`x11/a11y`、`wayland/a11y` -> `y901-a11y/unix-atspi => dep:accesskit_unix`；`web/a11y => dep:y901-a11y`（隐藏 ARIA 镜像） | 关 |
 | `terminal` | `y901` | `y901/terminal => dep:y901-extras`；启用终端控件、Grid、VT 与 PTY 能力 | 关 |
 | `extras` | `y901` | `y901/extras -> y901/terminal`；历史兼容别名 | 关 |
 | `devtools` | `y901`、`y901-shell` | `y901/devtools -> y901-shell/devtools`；shell 向 native 转发 `desktop-debug`，并在 wasm32 编译 Web 调试导出 | 关 |
@@ -54,6 +54,10 @@ Y901 的可选能力全部采用显式 feature。默认构建只保留通用 GUI
 - `y901/a11y` 同时启用 `y901-a11y` 与 shell 转发；每个平台后端只连接宿主对应的
   AccessKit 适配器：Windows `accesskit_windows`，Linux `accesskit_unix`，
   Web 将语义树映射到隐藏 ARIA 镜像。
+- Linux 原生 Wayland 只有同时启用 `wayland,a11y` 时才编译实验性 AT-SPI
+  适配器（由 shell 弱转发）；仅启用 `a11y` 不会顺带启用 Wayland 后端。该路径
+  仅覆盖主 surface、使用 surface-local 物理像素 bounds，真实 GNOME/KDE/Orca
+  验收仍为 **NOT VERIFIED**。
 - 默认构建不引入 `accesskit`、`accesskit_windows`、`accesskit_unix`。
 - 已知边界：原生 AccessKit 已映射文本 selection/caret（`TextRun` +
   `SetTextSelection`），Web 只读 ARIA 镜像不复制选区；`sensitive` 节点有脱敏
@@ -104,9 +108,14 @@ Y901 的可选能力全部采用显式 feature。默认构建只保留通用 GUI
 - `DISPLAY` 与 `WAYLAND_DISPLAY` 同时存在时选 X11/XWayland；想用原生 Wayland
   必须显式指定。未编译本 feature 时显式请求 Wayland 返回可读错误，不静默回退。
 - 能力与缺口见 [design/wayland-backend.md](design/wayland-backend.md)。不要把
-  实验性窗口/`wl_shm`/基础 seat、私有 XKB keymap 与 dead-key Compose、UTF-8 文本
-  剪贴板/客户端指针光标/`wp_presentation` 反馈诊断等同于完整 Wayland 桌面支持；
-  完整 IME、非 Latin 布局、真实桌面多布局切换与自适应帧调度等仍未实现或验收。
+  实验性窗口/`wl_shm`/基础 seat、基础原生 `xdg_popup`（无 grab）、私有 XKB
+  keymap 与 dead-key Compose、UTF-8 文本
+  剪贴板/机会式 `wp_cursor_shape_v1`（客户端 Xcursor 回退）/`wp_presentation`
+  反馈诊断等同于完整 Wayland 桌面支持；
+  完整 IME、非 Latin 布局、真实桌面多布局切换、AT-SPI 无障碍与自适应帧调度等
+  仍未实现或验收。同时启用 `wayland,a11y` 会启用实验性主窗口 AT-SPI 适配器
+  （surface-local 物理像素 bounds、`wl_keyboard` 焦点与直接动作回派，无
+  `xdg_popup` 独立根）；真实 GNOME/KDE/Orca 验收仍为 **NOT VERIFIED**。
 
 ## 3. 默认依赖图与平台隔离
 
@@ -169,7 +178,7 @@ shaping = ["y901-render/shaping"]
 | `y901-backend-web` | 默认目标 `wasm32-unknown-unknown`；`features = ["a11y", "web-editable-mirror", "webgl", "shaping"]` |
 | `y901-backend-win32` | 默认目标 `x86_64-pc-windows-msvc`；`features = ["a11y", "shaping", "desktop-debug"]` |
 | `y901-backend-x11` | `features = ["a11y", "shaping", "desktop-debug"]` |
-| `y901-backend-wayland` | `features = ["shaping", "a11y"]`（仅 Linux；`a11y` 尚未接入运行时） |
+| `y901-backend-wayland` | `features = ["shaping", "a11y"]`（仅 Linux；`a11y` 为实验性 AT-SPI） |
 | `y901-core`、`y901-extras`、`y901-runtime`、`y901-ui`、`y901-widgets` | `all-features = true` |
 
 ## 6. Web 体积预算与构建门禁
@@ -179,13 +188,15 @@ Web release 构建由 `scripts/web-build.ps1 -Profile release` 执行。脚本�
 
 | Bundle | 硬预算 |
 |---|---:|
-| `www/pkg` | 1.5 MiB |
-| `www/pkg-a11y` | 1.75 MiB |
-| `www/pkg-shaping` | 2.25 MiB |
-| `www/pkg-webgl` | 1.5 MiB |
+| `www/pkg` | 1.75 MiB |
+| `www/pkg-a11y` | 2.1 MiB |
+| `www/pkg-shaping` | 2.5 MiB |
+| `www/pkg-webgl` | 1.9 MiB |
 
 补充规则：
 
+- `-Profile release` 默认使用 `opt-level=z`、`LTO=fat` 与 `codegen-units=1`；
+  预算按 2026-12-26 的 0.16 实测体积重设，保留约 15–20% 回归余量。
 - 实验性 `www/pkg-a11y-editable` 由 `-EditableMirror` 单独构建，**不在**上述
   release 预算矩阵内。
 - `-Profile dev` 只报告实际大小并打印 `SKIP_RELEASE_BUDGET`，不能作为发布证据。
@@ -198,8 +209,9 @@ Web release 构建由 `scripts/web-build.ps1 -Profile release` 执行。脚本�
   设置专用 target 目录。
 - 构建产物位于 `www/pkg`、`www/pkg-a11y`、`www/pkg-shaping`、`www/pkg-webgl`、
   `www/pkg-a11y-editable`，不进入版本控制。
-- 当前没有自动浏览器 smoke 或真实读屏器验收脚本；浏览器运行、IME、读屏器和
-  WebGL2 真实设备验收均为 **NOT VERIFIED**。
+- 当前已有可选的无头 Chrome 启动/首帧、ARIA DOM+AXTree 与
+  WebGL2/SwiftShader smoke 脚本；真实浏览器 GPU、IME、真实输入、跨浏览器与
+  真人读屏器验收仍为 **NOT VERIFIED**，自动 smoke 不能替代这些验收。
 
 详细构建与运行步骤见 [WASM.md](WASM.md)、[runbooks/web.md](runbooks/web.md)；
 体积基线说明见 [PERFORMANCE.md](PERFORMANCE.md)。

@@ -33,6 +33,7 @@ use rustbus::connection::rpc_conn::RpcConn;
 use rustbus::connection::Timeout;
 use rustbus::message_builder::{MarshalledMessage, MessageBuilder};
 use rustbus::params::{Base, Container, Param};
+use y901_ui::{CompositionAttribute, CompositionAttributeRange, TextStoreSnapshot};
 
 use super::{drain, ImeClient, ImeEvent, KeyOutcome};
 
@@ -41,8 +42,9 @@ const SERVICE: &str = "org.freedesktop.IBus";
 const ROOT: &str = "/org/freedesktop/IBus";
 const IFACE: &str = "org.freedesktop.IBus.InputContext";
 const SERVICE_IFACE: &str = "org.freedesktop.IBus.Service";
-/// 能力位：`PREEDIT_TEXT = 1<<0`、`FOCUS = 1<<1`。必须先设，否则 `FocusIn` 报 not support focus。
-const CAPS: u32 = 1 | 2;
+/// 能力位：`PREEDIT_TEXT = 1<<0`、`FOCUS = 1<<1`、`SURROUNDING_TEXT = 1<<2`。
+/// 必须先设，否则 `FocusIn` 报 not support focus。
+const CAPS: u32 = 1 | 2 | 4;
 
 /// 一次 IBus 连接调用的超时（信号轮询也用这个粒度，保证主循环不被卡住）。
 const POLL_MS: u64 = 10;
@@ -62,6 +64,12 @@ enum Cmd {
     },
     /// 候选窗位置（输入框光标所在的屏幕坐标）。
     Cursor { x: i32, y: i32, w: i32, h: i32 },
+    /// 只读 surrounding-text 与选区（`cursor`/`anchor` 为 IBus 字符索引）。
+    SurroundingText {
+        text: String,
+        cursor: u32,
+        anchor: u32,
+    },
     /// 输入框获得焦点。
     FocusIn,
     /// 输入框失去焦点。
@@ -75,12 +83,54 @@ enum Cmd {
     Shutdown { reply: Option<SyncSender<bool>> },
 }
 
+/// 一次发送给 IBus 的 surrounding-text 载荷。
+///
+/// 值模型只接受校验后的 UTF-8 窗口与字节偏移；IBus `SetSurroundingText`
+/// 使用 Unicode 标量索引，因此转换在平台边界完成并固定为 `u32`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SurroundingText {
+    text: String,
+    cursor: u32,
+    anchor: u32,
+}
+
+/// 把只读文本存储快照转换成 IBus 载荷；任何契约不满足都返回 `None`。
+///
+/// - 仅可编辑正文且显式声明 surrounding-text 能力才可发送；
+/// - 选区偏移必须完整落在快照窗口内且位于 UTF-8 字符边界；
+/// - 窗口内偏移（UTF-8 字节）转换为字符索引，溢出时 fail closed。
+fn surrounding_text_payload(snapshot: &TextStoreSnapshot) -> Option<SurroundingText> {
+    if !snapshot.is_editable() || !snapshot.capabilities().surrounding_text {
+        return None;
+    }
+    let text = snapshot.text();
+    let window_start = snapshot.window_start();
+    let selection = snapshot.selection();
+    let cursor = selection.cursor().checked_sub(window_start)?;
+    let anchor = selection.anchor().checked_sub(window_start)?;
+    if cursor > text.len() || anchor > text.len() {
+        return None;
+    }
+    if !text.is_char_boundary(cursor) || !text.is_char_boundary(anchor) {
+        return None;
+    }
+    let cursor = u32::try_from(text[..cursor].chars().count()).ok()?;
+    let anchor = u32::try_from(text[..anchor].chars().count()).ok()?;
+    Some(SurroundingText {
+        text: text.to_string(),
+        cursor,
+        anchor,
+    })
+}
+
 /// IBus 输入法客户端。
 pub struct IbusIme {
     tx: Sender<Cmd>,
     rx: Receiver<ImeEvent>,
     ctx_path: String,
     thread: Option<JoinHandle<()>>,
+    last_surrounding: Option<SurroundingText>,
+    composition_active: bool,
 }
 
 impl IbusIme {
@@ -118,6 +168,8 @@ impl IbusIme {
             rx,
             ctx_path,
             thread: Some(thread),
+            last_surrounding: None,
+            composition_active: false,
         })
     }
 
@@ -195,20 +247,73 @@ impl ImeClient for IbusIme {
         self.send(Cmd::Cursor { x, y, w, h });
     }
 
+    fn set_surrounding_text(&mut self, snapshot: Option<&TextStoreSnapshot>) {
+        // 组合期间预编辑串尚未提交，旧 surrounding-text 仍对应正文；此时发送
+        // 新快照会截断输入法上下文。事件观察到组合结束后下一帧会补齐。
+        if self.composition_active {
+            return;
+        }
+        let payload = snapshot.and_then(surrounding_text_payload);
+        match payload {
+            Some(payload) => {
+                if self.last_surrounding.as_ref() == Some(&payload) {
+                    return;
+                }
+                self.send(Cmd::SurroundingText {
+                    text: payload.text.clone(),
+                    cursor: payload.cursor,
+                    anchor: payload.anchor,
+                });
+                self.last_surrounding = Some(payload);
+            }
+            None => self.clear_surrounding_text(),
+        }
+    }
+
     fn focus_in(&mut self) {
+        self.last_surrounding = None;
+        self.composition_active = false;
         self.send(Cmd::FocusIn);
     }
 
     fn focus_out(&mut self) {
+        self.last_surrounding = None;
+        self.composition_active = false;
         self.send(Cmd::FocusOut);
     }
 
     fn reset(&mut self) {
+        self.composition_active = false;
         self.send(Cmd::Reset);
+        self.clear_surrounding_text();
     }
 
     fn take_events(&mut self) -> Vec<ImeEvent> {
-        drain(&self.rx)
+        let events = drain(&self.rx);
+        for event in &events {
+            match event {
+                ImeEvent::Preedit { text, .. } => {
+                    self.composition_active = !text.is_empty();
+                }
+                ImeEvent::Commit(_) => {
+                    self.composition_active = false;
+                }
+            }
+        }
+        events
+    }
+}
+
+impl IbusIme {
+    /// 清空已发送给 IBus 的 surrounding-text；未发送过时不产生额外 D-Bus 调用。
+    fn clear_surrounding_text(&mut self) {
+        if self.last_surrounding.take().is_some() {
+            self.send(Cmd::SurroundingText {
+                text: String::new(),
+                cursor: 0,
+                anchor: 0,
+            });
+        }
     }
 }
 
@@ -436,6 +541,25 @@ fn conn_loop(mut conn: RpcConn, ctx_path: String, cmd_rx: Receiver<Cmd>, evt_tx:
                         },
                     );
                 }
+                Cmd::SurroundingText {
+                    text,
+                    cursor,
+                    anchor,
+                } => {
+                    let _ = call_simple_with_timeout(
+                        &mut conn,
+                        "SetSurroundingText",
+                        &ctx_path,
+                        IFACE,
+                        SERVICE,
+                        CONTROL_TIMEOUT,
+                        |m| {
+                            m.body.push_param(text.as_str()).ok();
+                            m.body.push_param(cursor).ok();
+                            m.body.push_param(anchor).ok();
+                        },
+                    );
+                }
                 Cmd::FocusIn => {
                     let _ = call_simple_with_timeout(
                         &mut conn,
@@ -508,15 +632,29 @@ fn conn_loop(mut conn: RpcConn, ctx_path: String, cmd_rx: Receiver<Cmd>, evt_tx:
                         }
                     }
                 }
-                "UpdatePreeditText" => {
-                    if let Some(text) = text_of(&parsed.params) {
-                        if evt_tx.send(ImeEvent::Preedit(text)).is_err() {
+                "UpdatePreeditText" | "UpdatePreeditTextWithMode" => {
+                    if let Some((text, cursor, attributes)) = preedit_of(&parsed.params) {
+                        if evt_tx
+                            .send(ImeEvent::Preedit {
+                                text,
+                                cursor,
+                                attributes,
+                            })
+                            .is_err()
+                        {
                             return;
                         }
                     }
                 }
                 "HidePreeditText" => {
-                    if evt_tx.send(ImeEvent::Preedit(String::new())).is_err() {
+                    if evt_tx
+                        .send(ImeEvent::Preedit {
+                            text: String::new(),
+                            cursor: None,
+                            attributes: Vec::new(),
+                        })
+                        .is_err()
+                    {
                         return;
                     }
                 }
@@ -540,6 +678,174 @@ fn conn_loop(mut conn: RpcConn, ctx_path: String, cmd_rx: Receiver<Cmd>, evt_tx:
 /// 规则与 M1 一致：**跳过 `IBus*` 类名与空串**，取第一个真正的字符串。
 fn text_of(params: &[Param<'_, '_>]) -> Option<String> {
     params.iter().find_map(find_text)
+}
+
+/// 提取 `UpdatePreeditText` / `UpdatePreeditTextWithMode` 的文本、光标与属性。
+///
+/// IBus 信号参数按接口定义固定为 `(IBusText, u32 cursor_pos, bool visible)`；
+/// `cursor_pos` 是**字符索引**，这里立即换算成 UTF-8 字节偏移，避免把字符数
+/// 当成字节数切坏多字节文本。`IBusText` 内的 `IBusAttrList` 会解析为 UTF-8
+/// 字节区间；未知属性类型和畸形区间会被保守忽略。
+fn preedit_of(
+    params: &[Param<'_, '_>],
+) -> Option<(String, Option<usize>, Vec<CompositionAttributeRange>)> {
+    let text = text_of(params)?;
+    let cursor = params
+        .get(1)
+        .and_then(param_u32)
+        .map(|char_offset| char_offset_to_byte(&text, char_offset as usize));
+    let attributes = ibus_attributes(&text, params);
+    Some((text, cursor, attributes))
+}
+
+fn param_u32(param: &Param<'_, '_>) -> Option<u32> {
+    match param {
+        Param::Base(Base::Uint32(value)) => Some(*value),
+        Param::Base(Base::Int32(value)) => u32::try_from(*value).ok(),
+        Param::Base(Base::Uint16(value)) => Some(u32::from(*value)),
+        Param::Base(Base::Int16(value)) => u32::try_from(*value).ok(),
+        _ => None,
+    }
+}
+
+fn ibus_attributes(text: &str, params: &[Param<'_, '_>]) -> Vec<CompositionAttributeRange> {
+    let mut raw = Vec::new();
+    for param in params {
+        collect_ibus_attributes(param, &mut raw);
+    }
+    raw.into_iter()
+        .filter_map(|(kind, value, start_index, end_index)| {
+            let attribute = match kind {
+                1 if value == 0 => return None,
+                1 if value == 4 => CompositionAttribute::UnderlineError,
+                1 => CompositionAttribute::Underline,
+                2 => CompositionAttribute::Foreground(value),
+                3 => CompositionAttribute::Background(value),
+                _ => return None,
+            };
+            let start = char_offset_to_byte(text, start_index as usize);
+            let end = char_offset_to_byte(text, end_index as usize);
+            (start < end).then_some(CompositionAttributeRange {
+                start,
+                end,
+                attribute,
+            })
+        })
+        .collect()
+}
+
+fn collect_ibus_attributes(param: &Param<'_, '_>, out: &mut Vec<(u32, u32, u32, u32)>) {
+    match param {
+        Param::Base(_) => {}
+        Param::Container(Container::Variant(variant)) => {
+            collect_ibus_attributes(&variant.value, out)
+        }
+        Param::Container(Container::Struct(fields)) => {
+            collect_ibus_attributes_fields(fields, out);
+        }
+        Param::Container(Container::StructRef(fields)) => {
+            collect_ibus_attributes_fields(fields, out);
+        }
+        Param::Container(Container::Array(array)) => {
+            for value in &array.values {
+                collect_ibus_attributes(value, out);
+            }
+        }
+        Param::Container(Container::ArrayRef(array)) => {
+            for value in array.values {
+                collect_ibus_attributes(value, out);
+            }
+        }
+        Param::Container(Container::Dict(dict)) => {
+            for value in dict.map.values() {
+                collect_ibus_attributes(value, out);
+            }
+        }
+        Param::Container(Container::DictRef(dict)) => {
+            for value in dict.map.values() {
+                collect_ibus_attributes(value, out);
+            }
+        }
+    }
+}
+
+fn collect_ibus_attributes_fields(fields: &[Param<'_, '_>], out: &mut Vec<(u32, u32, u32, u32)>) {
+    if matches!(
+        fields.first(),
+        Some(Param::Base(Base::String(name))) if name == "IBusAttribute"
+    ) {
+        let mut values = Vec::new();
+        for field in fields.iter().skip(2) {
+            collect_numeric_parameters(field, &mut values);
+        }
+        if values.len() >= 4 {
+            out.push((values[0], values[1], values[2], values[3]));
+        }
+        return;
+    }
+    for field in fields {
+        collect_ibus_attributes(field, out);
+    }
+}
+
+fn collect_numeric_parameters(param: &Param<'_, '_>, out: &mut Vec<u32>) {
+    match param {
+        Param::Base(value) => {
+            if let Some(number) = match value {
+                Base::Uint32(value) => Some(*value),
+                Base::Int32(value) => u32::try_from(*value).ok(),
+                Base::Uint16(value) => Some(u32::from(*value)),
+                Base::Int16(value) => u32::try_from(*value).ok(),
+                _ => None,
+            } {
+                out.push(number);
+            }
+        }
+        Param::Container(Container::Variant(variant)) => {
+            collect_numeric_parameters(&variant.value, out)
+        }
+        Param::Container(Container::Struct(fields)) => {
+            collect_numeric_fields(fields, out);
+        }
+        Param::Container(Container::StructRef(fields)) => {
+            collect_numeric_fields(fields, out);
+        }
+        Param::Container(Container::Array(array)) => {
+            for value in &array.values {
+                collect_numeric_parameters(value, out);
+            }
+        }
+        Param::Container(Container::ArrayRef(array)) => {
+            for value in array.values {
+                collect_numeric_parameters(value, out);
+            }
+        }
+        Param::Container(Container::Dict(dict)) => {
+            for value in dict.map.values() {
+                collect_numeric_parameters(value, out);
+            }
+        }
+        Param::Container(Container::DictRef(dict)) => {
+            for value in dict.map.values() {
+                collect_numeric_parameters(value, out);
+            }
+        }
+    }
+}
+
+fn collect_numeric_fields(fields: &[Param<'_, '_>], out: &mut Vec<u32>) {
+    for field in fields {
+        collect_numeric_parameters(field, out);
+    }
+}
+
+/// 字符索引 → UTF-8 字节偏移；越界钳制到串尾，落在代理项等异常位置时
+/// 回退到最近的合法字符边界。
+pub(crate) fn char_offset_to_byte(text: &str, char_offset: usize) -> usize {
+    text.char_indices()
+        .nth(char_offset)
+        .map(|(byte, _)| byte)
+        .unwrap_or(text.len())
 }
 
 fn find_text(p: &Param<'_, '_>) -> Option<String> {
@@ -570,10 +876,14 @@ fn find_text_in_container(c: &Container<'_, '_>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_text, IbusIme};
+    use super::{char_offset_to_byte, find_text, preedit_of, surrounding_text_payload, IbusIme};
     use crate::ime::ImeClient;
-    use rustbus::params::{Base, Container, Param, Variant};
+    use rustbus::params::{Array, Base, Container, Dict, Param, Variant};
     use rustbus::signature::Type;
+    use y901_ui::{
+        CompositionAttribute, CompositionAttributeRange, DocumentSelection, TextStoreCapabilities,
+        TextStoreRevision, TextStoreSnapshot,
+    };
 
     fn boxed_variant(value: Param<'static, 'static>) -> Param<'static, 'static> {
         Param::Container(Container::Variant(Box::new(Variant {
@@ -584,6 +894,67 @@ mod tests {
                 .expect("one type"),
             value,
         })))
+    }
+
+    fn signature(description: &str) -> Type {
+        Type::parse_description(description)
+            .expect("sig")
+            .into_iter()
+            .next()
+            .expect("one type")
+    }
+
+    fn empty_dict() -> Param<'static, 'static> {
+        Param::Container(Container::Dict(Dict {
+            key_sig: rustbus::signature::Base::String,
+            value_sig: signature("v"),
+            map: std::collections::HashMap::new(),
+        }))
+    }
+
+    fn ibus_attribute(
+        kind: u32,
+        value: u32,
+        start: u32,
+        end: u32,
+        boxed_numbers: bool,
+    ) -> Param<'static, 'static> {
+        let number = |value: u32| {
+            let param = Param::Base(Base::Uint32(value));
+            if boxed_numbers {
+                boxed_variant(param)
+            } else {
+                param
+            }
+        };
+        Param::Container(Container::Struct(vec![
+            Param::Base(Base::String("IBusAttribute".into())),
+            empty_dict(),
+            number(kind),
+            number(value),
+            number(start),
+            number(end),
+        ]))
+    }
+
+    fn ibus_text_with_attributes(
+        text: &str,
+        attributes: Vec<Param<'static, 'static>>,
+    ) -> Param<'static, 'static> {
+        let attr_list = Param::Container(Container::Struct(vec![
+            Param::Base(Base::String("IBusAttrList".into())),
+            empty_dict(),
+            Param::Container(Container::Array(Array {
+                element_sig: signature("v"),
+                values: attributes.into_iter().map(boxed_variant).collect(),
+            })),
+        ]));
+        Param::Container(Container::Struct(vec![
+            Param::Base(Base::String("IBusText".into())),
+            empty_dict(),
+            Param::Base(Base::String(text.into())),
+            boxed_variant(attr_list),
+        ]))
     }
 
     /// IBus 文本对象：`('IBusText', {}, '你好', Variant(...))`
@@ -609,6 +980,174 @@ mod tests {
             Param::Base(Base::String(String::new())),
         ]));
         assert_eq!(find_text(&obj), None);
+    }
+
+    #[test]
+    fn preedit_extracts_text_and_character_cursor_as_utf8_bytes() {
+        let text_obj = Param::Container(Container::Struct(vec![
+            Param::Base(Base::String("IBusText".into())),
+            Param::Base(Base::String(String::new())),
+            Param::Base(Base::String("\u{4E2D}a".into())),
+        ]));
+        let params = [
+            boxed_variant(text_obj),
+            Param::Base(Base::Uint32(1)),
+            Param::Base(Base::Boolean(true)),
+        ];
+        assert_eq!(
+            preedit_of(&params),
+            Some(("\u{4E2D}a".to_string(), Some(3), Vec::new())),
+            "IBus 的字符光标必须换算成 UTF-8 字节偏移"
+        );
+        assert_eq!(char_offset_to_byte("\u{4E2D}a", 0), 0);
+        assert_eq!(char_offset_to_byte("\u{4E2D}a", 1), 3);
+        assert_eq!(char_offset_to_byte("\u{4E2D}a", 2), 4);
+        assert_eq!(char_offset_to_byte("\u{4E2D}a", 99), 4);
+    }
+
+    #[test]
+    fn preedit_without_numeric_cursor_keeps_none() {
+        let text_obj = Param::Container(Container::Struct(vec![
+            Param::Base(Base::String("IBusText".into())),
+            Param::Base(Base::String("ni".into())),
+        ]));
+        assert_eq!(
+            preedit_of(&[boxed_variant(text_obj)]),
+            Some(("ni".to_string(), None, Vec::new()))
+        );
+    }
+
+    #[test]
+    fn preedit_extracts_attribute_ranges_and_drops_unknown_or_invalid_ones() {
+        let text_obj = ibus_text_with_attributes(
+            "\u{4E2D}a\u{1F600}",
+            vec![
+                ibus_attribute(1, 1, 0, 2, true),
+                ibus_attribute(1, 4, 1, 2, false),
+                ibus_attribute(2, 0x0012_3456, 1, 3, true),
+                ibus_attribute(3, 0x0065_4321, 2, 3, true),
+                ibus_attribute(99, 7, 0, 1, true),
+                ibus_attribute(1, 1, 7, 8, true),
+                ibus_attribute(1, 0, 0, 1, true),
+            ],
+        );
+        let params = [
+            boxed_variant(text_obj),
+            Param::Base(Base::Uint32(2)),
+            Param::Base(Base::Boolean(true)),
+        ];
+        assert_eq!(
+            preedit_of(&params),
+            Some((
+                "\u{4E2D}a\u{1F600}".to_string(),
+                Some(4),
+                vec![
+                    CompositionAttributeRange {
+                        start: 0,
+                        end: 4,
+                        attribute: CompositionAttribute::Underline,
+                    },
+                    CompositionAttributeRange {
+                        start: 3,
+                        end: 4,
+                        attribute: CompositionAttribute::UnderlineError,
+                    },
+                    CompositionAttributeRange {
+                        start: 3,
+                        end: 8,
+                        attribute: CompositionAttribute::Foreground(0x0012_3456),
+                    },
+                    CompositionAttributeRange {
+                        start: 4,
+                        end: 8,
+                        attribute: CompositionAttribute::Background(0x0065_4321),
+                    },
+                ],
+            )),
+            "IBus 字符索引必须换算为 UTF-8 字节区间；非法/未知属性不得伪造"
+        );
+    }
+
+    /// 值模型以 UTF-8 字节与字素边界为准；IBus `SetSurroundingText` 需要
+    /// 相对窗口起点的**字符索引**，并且必须保留选区方向。
+    #[test]
+    fn surrounding_text_payload_uses_window_relative_character_offsets() {
+        let document = "\u{524D}\u{7F00}e\u{0301}\u{4E2D}x\u{540E}";
+        // "前" 0..3, "缀" 3..6, "e\u{0301}" 6..9, "中" 9..12, "x" 12..13, "后" 13..16
+        assert_eq!(document.len(), 16);
+        let selection = DocumentSelection::new(9, 13);
+        let capabilities = TextStoreCapabilities::READ_ONLY_SURROUNDING;
+        let snapshot = TextStoreSnapshot::capture(
+            TextStoreRevision::new(3),
+            document,
+            6..16,
+            selection,
+            true,
+            false,
+            capabilities,
+        )
+        .expect("窗口包含完整选区且两端都是字素边界");
+
+        let payload = surrounding_text_payload(&snapshot).expect("可编辑 surrounding 快照");
+        assert_eq!(payload.text, "e\u{0301}\u{4E2D}x\u{540E}");
+        assert_eq!(payload.anchor, 2, "anchor 相对窗口起点是 2 个标量");
+        assert_eq!(
+            payload.cursor, 4,
+            "cursor 位于 x 之后，相对窗口起点是 4 个标量"
+        );
+
+        let reversed = DocumentSelection::new(13, 9);
+        let snapshot = TextStoreSnapshot::capture(
+            TextStoreRevision::new(4),
+            document,
+            6..16,
+            reversed,
+            true,
+            false,
+            capabilities,
+        )
+        .expect("反向选区同样合法");
+        let payload = surrounding_text_payload(&snapshot).expect("可编辑 surrounding 快照");
+        assert_eq!(payload.anchor, 4);
+        assert_eq!(payload.cursor, 2);
+    }
+
+    #[test]
+    fn surrounding_text_payload_fails_closed_without_editable_or_capability() {
+        let document = "e\u{0301}x";
+        let selection = DocumentSelection::new(0, 3);
+        let writable = TextStoreCapabilities::READ_ONLY_SURROUNDING;
+        let readonly_caps = writable.with_surrounding_text(false);
+
+        let readonly_snapshot = TextStoreSnapshot::capture(
+            TextStoreRevision::new(1),
+            document,
+            0..document.len(),
+            selection,
+            false,
+            false,
+            writable,
+        )
+        .expect("快照捕获只校验结构");
+        assert!(
+            surrounding_text_payload(&readonly_snapshot).is_none(),
+            "只读/密码控件不得发送 surrounding-text"
+        );
+
+        let no_capability = TextStoreSnapshot::capture(
+            TextStoreRevision::new(2),
+            document,
+            0..document.len(),
+            selection,
+            true,
+            false,
+            readonly_caps,
+        )
+        .expect("快照捕获只校验结构");
+        assert!(
+            surrounding_text_payload(&no_capability).is_none(),
+            "未协商 surrounding-text 能力时不得发送"
+        );
     }
 
     /// 显式要求真实 IBus 时，验证两个弹层上下文各自创建独立 InputContext，

@@ -90,9 +90,13 @@ pub struct AriaNode {
     pub attrs: Vec<(String, String)>,
     /// 元素的**文本内容**。
     ///
-    /// 目前只有 `textbox` 使用：ARIA 没有给普通 textbox 提供 `aria-valuetext`，
-    /// Chrome / Core-AAM 从元素的文本子树计算可访问值。范围型角色仍通过
-    /// `aria-valuetext` / `aria-valuenow` 表达，不写文本内容。
+    /// 两类节点使用它：
+    /// - `textbox`：ARIA 没有给普通 textbox 提供 `aria-valuetext`，
+    ///   Chrome / Core-AAM 从元素的文本子树计算可访问值。范围型角色仍通过
+    ///   `aria-valuetext` / `aria-valuenow` 表达，不写文本内容；
+    /// - 应用级 live announcement 虚拟节点（`UiTree::announce`）：live region
+    ///   的标准播报触发方式是**文本内容变化**，因此公告文本写进这里而不是
+    ///   `aria-label`。
     pub text: String,
     /// 子节点（顺序即 DOM 顺序）。
     pub children: Vec<AriaNode>,
@@ -106,6 +110,16 @@ impl AriaNode {
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_str())
     }
+}
+
+/// 是否是 `UiTree::announce` 生成的应用级 live 公告虚拟节点。
+///
+/// 依据是语义快照里公开约定的 `props["kind"] == "announcement"`（与控件
+/// 自己的 `kind` 属性区分；虚拟节点的 id/role/live 都由框架统一生成）。
+fn is_live_announcement(sem: &Semantics) -> bool {
+    sem.props
+        .iter()
+        .any(|(name, value)| name == "kind" && value == "announcement")
 }
 
 /// 把 Y901 节点 id 编码成稳定、HTML 安全的 `id`。
@@ -147,6 +161,7 @@ pub fn aria_role(role: y901_ui::Role) -> &'static str {
         "text" => "text",
         "button" => "button",
         "text_input" => "textbox",
+        "search_input" => "searchbox",
         "number_input" => "spinbutton",
         "list" => "list",
         "list_item" => "listitem",
@@ -207,7 +222,7 @@ pub(crate) fn semantics_multiline(sem: &Semantics) -> bool {
 /// - `sensitive` 节点整张表都不输出。参数表最终会写进 DOM 属性，
 ///   因此**敏感值必须标记 `sensitive` 或不要放进参数表**。
 fn action_args_attr(sem: &Semantics) -> Option<String> {
-    if sem.sensitive {
+    if sem.sensitive || sem.disabled {
         return None;
     }
     let table = sem.state.get(ACTION_ARGS_STATE_KEY)?;
@@ -241,8 +256,13 @@ fn action_args_attr(sem: &Semantics) -> Option<String> {
 /// 把语义状态翻译成 `aria-*` 属性。
 fn aria_attrs(sem: &Semantics, role: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
-    if !sem.label.is_empty() {
+    // 应用级 live 公告的文本走元素文本内容（live region 的标准播报来源），
+    // 不再重复写 `aria-label`，避免读屏器把同一段公告念两遍。
+    if !sem.label.is_empty() && !is_live_announcement(sem) {
         out.push(("aria-label".into(), sem.label.clone()));
+    }
+    if is_live_announcement(sem) {
+        out.push(("aria-atomic".into(), "true".into()));
     }
     if !sem.description.is_empty() {
         out.push((
@@ -293,13 +313,13 @@ fn aria_attrs(sem: &Semantics, role: &str) -> Vec<(String, String)> {
     // 注意：这里只描述控件语义，不把镜像节点变成可聚焦/可编辑 DOM；也不改变
     // 焦点归属。可编辑镜像的完整设计见
     // `docs/design/web-editable-a11y-mirror.md`。
-    if role == "textbox" || role == "spinbutton" {
+    if role == "textbox" || role == "searchbox" || role == "spinbutton" {
         out.push((
             "aria-readonly".into(),
             if sem.disabled { "true" } else { "false" }.into(),
         ));
     }
-    if role == "textbox" {
+    if role == "textbox" || role == "searchbox" {
         let multiline = semantics_multiline(sem);
         out.push((
             "aria-multiline".into(),
@@ -367,7 +387,7 @@ fn aria_attrs(sem: &Semantics, role: &str) -> Vec<(String, String)> {
     // 私有动作清单：ARIA 本身没有"可执行动作名列表"属性，但 Web 后端的
     // 委托激活需要知道目标是否真的声明了 click / expand / collapse，不能
     // 靠角色猜。动作名必须是空格分隔的 token（框架内建动作都满足）。
-    if !sem.actions.is_empty() {
+    if !sem.disabled && !sem.actions.is_empty() {
         let actions = sem
             .actions
             .iter()
@@ -467,12 +487,14 @@ fn to_aria_tree_with_ids(root: &NodeInfo, ids: &HashSet<String>) -> Option<AriaN
         // DOM 的焦点用属性标记；真正的 element.focus() 由后端决定（见平台说明）。
         attrs.push(("data-y901-focused".into(), "true".into()));
     }
-    let text = if role == "textbox" && !root.semantics.value.is_empty() {
+    let text = if matches!(role, "textbox" | "searchbox") && !root.semantics.value.is_empty() {
         if root.semantics.sensitive {
             SENSITIVE_VALUE_PLACEHOLDER.to_string()
         } else {
             root.semantics.value.clone()
         }
+    } else if is_live_announcement(&root.semantics) {
+        root.semantics.label.clone()
     } else {
         String::new()
     };
@@ -558,6 +580,7 @@ mod tests {
     fn roles_map_to_aria_names() {
         assert_eq!(aria_role(Role("button")), "button");
         assert_eq!(aria_role(Role("text_input")), "textbox");
+        assert_eq!(aria_role(Role::SEARCH_INPUT), "searchbox");
         assert_eq!(aria_role(Role::NUMBER_INPUT), "spinbutton");
         assert_eq!(aria_role(Role("window")), "application");
         assert_eq!(aria_role(Role("dialog")), "dialog");
@@ -575,6 +598,17 @@ mod tests {
         assert_eq!(aria_role(Role::GROUP), "group");
         assert_eq!(aria_role(Role::STATUS), "status");
         assert_eq!(aria_role(Role::SPLITTER), "separator");
+    }
+
+    #[test]
+    fn search_input_maps_to_searchbox_and_mirrors_text_value() {
+        let mut n = node("search", "search_input");
+        n.semantics = n.semantics.label("查找").value("query");
+        let a = to_aria_tree(&n).expect("tree");
+        assert_eq!(a.role, "searchbox");
+        assert_eq!(a.attr("aria-readonly"), Some("false"));
+        assert_eq!(a.attr("aria-multiline"), Some("false"));
+        assert_eq!(a.text, "query");
     }
 
     #[test]
@@ -624,6 +658,35 @@ mod tests {
         assert_eq!(a.attr("aria-selected"), Some("true"));
         assert_eq!(a.attr("aria-level"), Some("2"));
         assert_eq!(a.attr("aria-live"), Some("polite"));
+    }
+
+    #[test]
+    fn live_announcement_uses_text_content_and_aria_atomic() {
+        let mut polite = node("__y901_live_polite", "status");
+        polite.semantics = polite
+            .semantics
+            .label("Saved")
+            .live(LiveRegion::Polite)
+            .prop("kind", "announcement");
+        let a = to_aria_tree(&polite).expect("polite announcement");
+        assert_eq!(a.role, "status");
+        assert_eq!(a.attr("aria-live"), Some("polite"));
+        assert_eq!(a.attr("aria-atomic"), Some("true"));
+        assert_eq!(a.attr("aria-label"), None);
+        assert_eq!(a.text, "Saved");
+
+        let mut assertive = node("__y901_live_assertive", "alert");
+        assertive.semantics = assertive
+            .semantics
+            .label("Disk full")
+            .live(LiveRegion::Assertive)
+            .prop("kind", "announcement");
+        let a = to_aria_tree(&assertive).expect("assertive announcement");
+        assert_eq!(a.role, "alert");
+        assert_eq!(a.attr("aria-live"), Some("assertive"));
+        assert_eq!(a.attr("aria-atomic"), Some("true"));
+        assert_eq!(a.attr("aria-label"), None);
+        assert_eq!(a.text, "Disk full");
     }
 
     #[test]
@@ -718,6 +781,24 @@ mod tests {
             Some("collapse click expand"),
             "动作顺序必须原样保留；Web 端据此决定激活映射"
         );
+    }
+
+    #[test]
+    fn disabled_nodes_never_export_action_attributes() {
+        let mut n = node("disabled", "button");
+        n.semantics = n
+            .semantics
+            .disabled(true)
+            .action("click")
+            .action_spec("select_row", InputKind::Number)
+            .state(
+                ACTION_ARGS_STATE_KEY,
+                Json::obj().set("select_row", Json::obj().set("value", 1)),
+            );
+        let a = to_aria_tree(&n).expect("tree");
+        assert_eq!(a.attr("aria-disabled"), Some("true"));
+        assert_eq!(a.attr(ACTIONS_ATTR), None);
+        assert_eq!(a.attr(ACTION_ARGS_ATTR), None);
     }
 
     #[test]

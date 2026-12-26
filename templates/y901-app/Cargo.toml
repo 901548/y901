@@ -13,7 +13,7 @@ repository = "https://github.com/901548/y901"
 resolver = "2"
 
 [dependencies]
-y901 = { path = "../../crates/y901", version = "0.15.0" }
+y901 = { path = "../../crates/y901", version = "0.16.0" }
 
 [features]
 # 模板本地开发/自动化验收用；生产构建保持关闭。

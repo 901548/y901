@@ -16,6 +16,13 @@ use crate::backend_font::ResolvedFaceId;
 #[doc(hidden)]
 pub const MAX_MISSING_GLYPH_DIAGNOSTICS: usize = 64;
 
+/// 单条诊断允许保留的估算 payload 上限（字节）。
+///
+/// 该预算覆盖诊断结构本身、`codepoints`、`glyph_evidence_ids`、
+/// `candidate_faces` 以及变体轴数组；它不是进程内存精确测量，而是防止
+/// 超长 cluster / 海量 glyph evidence 撑大缓存与报告的有界契约。
+const MAX_MISSING_GLYPH_DIAGNOSTIC_BYTES: usize = 16 * 1024;
+
 /// 一次 shaped 布局内按输入 fragment 顺序分配的私有身份。
 ///
 /// 与 `mapping` 模块共用，避免诊断身份和 ownership ledger 身份漂移。
@@ -245,31 +252,160 @@ impl MissingGlyphDiagnostic {
         }
         self.candidate_faces = candidate_faces;
     }
+
+    /// 估算该诊断被报告和缓存持有时占用的有界 payload 字节数。
+    pub(super) fn retained_payload_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes = bytes.saturating_add(
+            self.codepoints
+                .len()
+                .saturating_mul(std::mem::size_of::<u32>()),
+        );
+        bytes = bytes.saturating_add(
+            self.glyph_evidence_ids
+                .len()
+                .saturating_mul(std::mem::size_of::<GlyphEvidenceId>()),
+        );
+        bytes = bytes.saturating_add(self.faces_payload_bytes());
+        bytes
+    }
+
+    fn faces_payload_bytes(&self) -> usize {
+        let face_bytes = |face: &ResolvedFaceId| {
+            std::mem::size_of::<ResolvedFaceId>().saturating_add(
+                face.variation()
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(u32, u32)>()),
+            )
+        };
+        self.primary_face
+            .iter()
+            .chain(self.selected_face.iter())
+            .map(face_bytes)
+            .chain(self.candidate_faces.iter().map(face_bytes))
+            .fold(0usize, usize::saturating_add)
+    }
 }
 
 /// 单次布局的有界诊断收集器。
 #[derive(Debug, Default)]
 pub(super) struct MissingGlyphDiagnosticSink {
     pub(super) diagnostics: Vec<MissingGlyphDiagnostic>,
-    pub(super) dropped: usize,
+    /// 因数量或 payload 上限而未被保留的诊断事件数。
+    ///
+    /// 这是事件计数而非去重后的全局唯一身份计数：达到上限后不再维护
+    /// 无界去重表，同一未保留事件再次出现仍会计数；已保留身份仍可合并。
+    pub(super) dropped_events: usize,
 }
 
 impl MissingGlyphDiagnosticSink {
     /// 稳定去重并受上限约束地接收一条诊断。
     pub(super) fn push(&mut self, mut diagnostic: MissingGlyphDiagnostic) {
+        if diagnostic.retained_payload_bytes() > MAX_MISSING_GLYPH_DIAGNOSTIC_BYTES {
+            self.dropped_events = self.dropped_events.saturating_add(1);
+            return;
+        }
         diagnostic.canonicalize();
         if let Some(existing) = self
             .diagnostics
             .iter_mut()
             .find(|existing| existing.same_identity(&diagnostic))
         {
+            let merged_bytes = existing
+                .retained_payload_bytes()
+                .saturating_add(diagnostic.retained_payload_bytes());
+            if merged_bytes > MAX_MISSING_GLYPH_DIAGNOSTIC_BYTES {
+                self.dropped_events = self.dropped_events.saturating_add(1);
+                return;
+            }
             existing.merge(diagnostic);
             return;
         }
         if self.diagnostics.len() < MAX_MISSING_GLYPH_DIAGNOSTICS {
             self.diagnostics.push(diagnostic);
         } else {
-            self.dropped = self.dropped.saturating_add(1);
+            self.dropped_events = self.dropped_events.saturating_add(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(text: &str, range: Range<usize>, codepoint: u32) -> MissingGlyphDiagnostic {
+        MissingGlyphDiagnostic {
+            source_range: SourceRange::from_text_range(text, range).expect("valid source range"),
+            codepoints: vec![codepoint],
+            script: Some(Script::Latin),
+            direction: Some(TextDirection::Ltr),
+            fragment_id: Some(FragmentId(0)),
+            glyph_evidence_ids: vec![GlyphEvidenceId::new(FragmentId(0), 0)],
+            primary_face: None,
+            candidate_faces: Vec::new(),
+            selected_face: None,
+            reason: MissingGlyphReason::MissingCmap,
+            notdef_count: 0,
+        }
+    }
+
+    #[test]
+    fn dropped_events_unify_docs_and_retained_identities_still_merge() {
+        let text = "x".repeat(MAX_MISSING_GLYPH_DIAGNOSTICS + 4);
+        let mut sink = MissingGlyphDiagnosticSink::default();
+        for index in 0..MAX_MISSING_GLYPH_DIAGNOSTICS {
+            let mut diagnostic = sample(&text, index..index + 1, 0xE000 + index as u32);
+            diagnostic.notdef_count = 1;
+            sink.push(diagnostic);
+        }
+        assert_eq!(sink.diagnostics.len(), MAX_MISSING_GLYPH_DIAGNOSTICS);
+        assert_eq!(sink.dropped_events, 0);
+
+        let mut duplicate = sample(&text, 0..1, 0xE000);
+        duplicate.glyph_evidence_ids = vec![GlyphEvidenceId::new(FragmentId(0), 1)];
+        duplicate.notdef_count = 2;
+        sink.push(duplicate);
+        assert_eq!(sink.diagnostics.len(), MAX_MISSING_GLYPH_DIAGNOSTICS);
+        assert_eq!(sink.diagnostics[0].notdef_count, 3);
+        assert_eq!(sink.dropped_events, 0);
+
+        let dropped = MAX_MISSING_GLYPH_DIAGNOSTICS;
+        for _ in 0..2 {
+            sink.push(sample(&text, dropped..dropped + 1, 0xE000 + dropped as u32));
+        }
+        assert_eq!(sink.dropped_events, 2);
+    }
+
+    #[test]
+    fn diagnostic_payload_budget_rejects_oversized_entries_and_merges() {
+        let text = "x".repeat(MAX_MISSING_GLYPH_DIAGNOSTIC_BYTES / 4 + 16);
+        let mut oversized = sample(&text, 0..1, 0xE000);
+        oversized.codepoints = vec![0xE001; MAX_MISSING_GLYPH_DIAGNOSTIC_BYTES / 4 + 1];
+        assert!(oversized.retained_payload_bytes() > MAX_MISSING_GLYPH_DIAGNOSTIC_BYTES);
+
+        let mut sink = MissingGlyphDiagnosticSink::default();
+        sink.push(oversized);
+        assert!(sink.diagnostics.is_empty());
+        assert_eq!(sink.dropped_events, 1);
+
+        let evidence_count = MAX_MISSING_GLYPH_DIAGNOSTIC_BYTES / 8 / 2 + 64;
+        let mut first = sample(&text, 0..1, 0xE002);
+        first.glyph_evidence_ids = (0..evidence_count)
+            .map(|index| GlyphEvidenceId::new(FragmentId(0), index as u32))
+            .collect();
+        assert!(first.retained_payload_bytes() <= MAX_MISSING_GLYPH_DIAGNOSTIC_BYTES);
+        sink.push(first);
+        let retained_before = sink.diagnostics[0].clone();
+
+        let mut second = sample(&text, 0..1, 0xE002);
+        second.glyph_evidence_ids = (evidence_count..evidence_count * 2)
+            .map(|index| GlyphEvidenceId::new(FragmentId(1), index as u32))
+            .collect();
+        assert!(second.retained_payload_bytes() <= MAX_MISSING_GLYPH_DIAGNOSTIC_BYTES);
+        sink.push(second);
+        assert_eq!(sink.diagnostics.len(), 1);
+        assert_eq!(sink.diagnostics[0], retained_before);
+        assert_eq!(sink.dropped_events, 2);
+        assert!(sink.diagnostics[0].retained_payload_bytes() <= MAX_MISSING_GLYPH_DIAGNOSTIC_BYTES);
     }
 }

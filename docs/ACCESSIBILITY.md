@@ -1,6 +1,6 @@
 # 无障碍集成指南
 
-> 事实基线：workspace `0.15.0` 为**已发布**（crates.io `0.15.0`）；`y901::app` 为实验性 v1。本文描述当前源码的无障碍映射与平台接线，
+> 事实基线：crates.io 最新已发布版本为 `0.15.0`；当前工作树是未发布的 `0.16.0` 候选；`y901::app` 为实验性 v1。本文描述当前源码的无障碍映射与平台接线，
 > 不把旧版本验收日志当成当前版本的证据。所有真实读屏器验收以
 > [PLATFORMS.md](PLATFORMS.md) 与 [STATUS.md](STATUS.md) 为准。
 
@@ -35,6 +35,11 @@ Widget::semantics / UiTree 语义树
 | `controls` / `active_descendant` / `labelled_by` / `described_by` | 节点关系 |
 | `live` / `modal` / `required` / `invalid` | 实时区域、模态、必填与校验状态 |
 | `text_selection` | 文本编辑控件的选区/光标（UTF-8 字节偏移，相对 `value`） |
+
+`level` 约定为 1-based（与 ARIA `aria-level` 一致）。AccessKit 0.25 的
+`Node::level()` 是 0-based，映射层会把正值 `level - 1` 后再写入 AccessKit；
+`level(0)` 不会写入。`TreeView` 虚拟项以 `depth + 1` 设置 `level`，同时保留
+0-based 的 `level` 兼容 prop。
 
 ### 1.2 角色映射
 
@@ -87,6 +92,29 @@ AccessKit 的 `NodeId` 由 Y901 节点 id 的 FNV-1a 64 哈希生成，碰撞时
 稳定。这样列表删行不会让后续节点的动作落到邻居；但动作仍必须使用当帧 `NodeIdMap`
 校验，旧节点被删除后不能命中。
 
+### 1.6 应用级 live announcements
+
+`UiTree::announce(text, priority)` 提供有界的应用级公告队列，`priority` 为
+`AnnouncementPriority::Polite` 或 `Assertive`：
+
+- 文本首尾空白会被去除；空文本忽略并返回 `0`。连续重复的同优先级同文本返回
+  上一次序号（去重），否则分配单调递增序号；`clear_announcements()` 只清空历史，
+  不回退序号。
+- 历史窗口上限为 32 条（`announcements()` / `latest_announcement(priority)` 可查），
+  无界增长不会泄漏内存。
+- 有公告时，`UiTree::snapshot()` 在根节点末尾暴露两个**稳定虚拟节点**：
+  `__y901_live_polite`（`status` + `LiveRegion::Polite`）与
+  `__y901_live_assertive`（`alert` + `LiveRegion::Assertive`），文本取对应优先级
+  最新公告；`state["sequence"]` 携带序号供平台层判断是否已消费。无公告时不会
+  凭空多出节点；若用户控件占用了保留 id，虚拟节点让位而不是制造重复 id。
+- AccessKit 出口导出为 `Role::Status` / `Role::Alert` 与
+  `Live::Polite` / `Live::Assertive`；ARIA 出口导出为 `role="status|alert"`、
+  `aria-live`、`aria-atomic="true"`，并把公告文本写进**元素文本内容**（不写
+  `aria-label`），以标准的 live region 内容变化触发浏览器播报。
+- 平台桥仍依赖现有的“帧后推送语义快照”路径：`announce` 会请求整窗重绘，下一帧
+  的语义变化经各后端适配器推给 UIA / AT-SPI / DOM。真实 Narrator / Orca /
+  浏览器读屏器的朗读效果仍未人工验收（**NOT VERIFIED**）。
+
 ## 2. 平台适配器
 
 ### 2.1 Windows UIA
@@ -106,6 +134,11 @@ AccessKit 的 `NodeId` 由 Y901 节点 id 的 FNV-1a 64 哈希生成，碰撞时
 
 - 使用 `accesskit_unix::Adapter` 经 D-Bus 暴露 AT-SPI，不绑定具体窗口类型。
 - 已接入主窗口与原生弹层的独立 AT-SPI root bounds 与 window focused 状态。
+- 实验性原生 Wayland 后端在同时启用 `wayland,a11y` 后接入同一个
+  `accesskit_unix` 桥，仅暴露主 surface；Wayland 没有全局窗口原点，因此根
+  bounds 固定为 surface-local 物理像素 `(0,0)..(width,height)`，不能当作真实
+  桌面全局坐标。键盘焦点来自 `wl_keyboard` 的 enter/leave，动作经该窗口最近一次
+  推送的 `NodeIdMap` 回派，未知或已删除节点直接丢弃。适配器失败不影响窗口生命周期。
 - 弹层 adapter 未激活或提交失败时 fail-open：弹层仍保留在主树，不因无障碍失败阻断
   原生弹层；动作队列与 UIA 同类，上限 256。
 - 同时存在 IBus raw D-Bus 与 AT-SPI D-Bus 两套连接，二者职责独立。
@@ -117,6 +150,9 @@ AccessKit 的 `NodeId` 由 Y901 节点 id 的 FNV-1a 64 哈希生成，碰撞时
 - 该脚本证明 AT-SPI 自动化客户端能看到并操作真实 AccessKit 适配器树，但没有
   启动 Orca；读屏器朗读、焦点顺序、真实桌面会话与原生弹层多根验收仍未执行
   （**NOT VERIFIED**）。
+- Wayland 的 AT-SPI 适配器目前只有 crate 级单测覆盖（surface-local bounds、
+  焦点同步、最近映射动作回派与 fail-open），尚未在真实 GNOME/KDE compositor
+  或 Orca 下验收（**NOT VERIFIED**）。
 
 ### 2.3 Web ARIA 镜像
 
@@ -130,7 +166,9 @@ AccessKit 的 `NodeId` 由 Y901 节点 id 的 FNV-1a 64 哈希生成，碰撞时
   校验。
 - 容器上使用不随树重建而替换的委托 `click` 将 AT 激活转成 `UiEvent::Action`。
 - live region 仅用于校验错误公告（固定 `role="alert"` 区域，`data-y901-live-region`），
-  不是通用 live announcement 队列。
+  承载输入校验的即时错误；`UiTree::announce` 的应用级公告则作为语义镜像里的
+  稳定 `status`/`alert` 节点同步（文本内容 + `aria-live` + `aria-atomic`）。
+  浏览器是否朗读仍受其自身 live region 策略约束，未做真实读屏器验收（**NOT VERIFIED**）。
 - `scripts/web-smoke.mjs --page a11y-form` 通过 Chrome DevTools Protocol 的
   `Accessibility.getFullAXTree` 断言真实浏览器无障碍树中的 application/alert/
   textbox/table/row/cell/columnheader 角色、required/invalid 属性和活动单元格；
@@ -160,6 +198,8 @@ AccessKit 的 `NodeId` 由 Y901 节点 id 的 FNV-1a 64 哈希生成，碰撞时
   `UiTree`。
 - `focused` 由 UI 树焦点路径注入，语义变化后应通过现有帧/刷新流程推送，不要从
   平台适配器反推并写回框架焦点。
+- 应用级公告通过 `UiTree::announce` 进入同一份语义快照；普通动画帧不得每帧调用
+  `announce`，否则会反复触发 live region 播报与整窗重绘。
 
 ## 4. Widget 集成清单
 
@@ -169,6 +209,8 @@ AccessKit 的 `NodeId` 由 Y901 节点 id 的 FNV-1a 64 哈希生成，碰撞时
    `sensitive = true`。
 3. 按控件实际语义声明角色、`actions` 与状态字段（`expanded`、`checked`、`selected`、
    `value_range`、`value_step`、`orientation`、`modal`、`required`、`invalid` 等）。
+   编辑态校验失败时应同时设置 `invalid = true` 与可读的 `description`（Table
+   编辑单元格还会导出 `error` prop），避免只把错误显示在像素上。
 4. 需要关联时填写 `labelled_by` / `described_by` / `controls` / `active_descendant`，
    目标必须在同一棵已暴露语义树内；虚拟化列表/表格/菜单按现有控件的虚拟子节点约定
    提供语义，不要伪造父容器动作。
@@ -183,14 +225,18 @@ AccessKit 的 `NodeId` 由 Y901 节点 id 的 FNV-1a 64 哈希生成，碰撞时
 
 - Web 只读 ARIA 镜像不镜像文本选区；Web 的选区语义由隐藏原生 `<input>` /
   `<textarea>` 代理提供，字符级选区几何（屏幕放大镜）未验证。
-- 没有通用 live announcement 队列；Web 仅校验错误有固定 live region，其他平台依赖
-  节点的 live 语义，不承诺任意文本主动播报。
+- `UiTree::announce` 只提供公告队列与快照节点，不做平台级播报优先级调度或打断；
+  真实 Narrator / Orca / 浏览器读屏器对公告的实际朗读尚未人工验收（**NOT VERIFIED**）。
 - 平台对 `described_by` 的解析不保证完整；复杂关系应以平台最低公共能力为准。
 - macOS `NSAccessibility` 未实现，因此 macOS 没有无障碍后端。
-- 真实 Windows UIA 自动化冒烟已在当前源码上通过（覆盖范围见 §6），但 Narrator
-  人工朗读、焦点顺序与完整控件矩阵仍未验收（**NOT VERIFIED**）。Linux
-  AT-SPI 自动化树/动作冒烟已在当前源码上通过，但 Orca 人工朗读与真实桌面验收
-  仍未执行；Web 当前浏览器读屏器验收也未重跑（**NOT VERIFIED**）。
+- 真实 Windows UIA 自动化冒烟已在当前源码上通过（按钮 Invoke、复选框 Toggle、
+  文本 Value、密码脱敏、滑块 RangeValue，见 §6），但 Narrator 人工朗读、焦点
+  顺序与完整控件矩阵仍未验收（**NOT VERIFIED**）。Linux AT-SPI 自动化树/动作
+  冒烟在历史环境中已通过、本轮未重跑；Orca 人工朗读与真实桌面验收仍未执行；
+  Web 当前浏览器读屏器验收也未重跑（**NOT VERIFIED**）。
+- 实验性 Wayland AT-SPI 只覆盖主 surface，且 bounds 为 surface-local 坐标；
+  没有 `xdg_popup` 独立 AT-SPI 根，也没有真实 GNOME/KDE/Orca 验收
+  （**NOT VERIFIED**）。
   [A11Y_ACCEPTANCE.md](A11Y_ACCEPTANCE.md) 是已归档说明，不能作为新版本证据。
 
 ## 6. 测试方法
@@ -199,6 +245,9 @@ AccessKit 的 `NodeId` 由 Y901 节点 id 的 FNV-1a 64 哈希生成，碰撞时
 
 1. **纯映射测试**：在普通单元测试中构造 `Semantics`/`NodeInfo`，断言 AccessKit
    角色、动作、关系、敏感脱敏、`NodeId` 稳定性与 ARIA 属性映射。
+   `crates/y901-widgets/src/a11y_tests.rs` 提供真实 `UiTree::snapshot()` 到最终
+   AccessKit `TreeUpdate` 与 ARIA 镜像的集成测试，覆盖 11 类基础控件、动态增删
+   与值/焦点/选择/Live region 更新，以及 AccessKit 动作回派。
 2. **平台适配器测试**：在对应后端测试动作队列、弹层独立根、fail-open、销毁顺序与
    合成事件；这些测试仍不等同于真实系统读屏器。
 3. **真实平台自动化冒烟**：Windows 运行

@@ -1,8 +1,8 @@
 # Y901 架构入口
 
-> 本文是架构文档的总入口，描述当前 `0.15.0` 候选工作树的真实分层与边界。
+> 本文是架构文档的总入口，描述当前 `0.16.0` 候选工作树的真实分层与边界。
 > 更细的契约、模块白名单和历史设计记录分别见文末链接。crates.io 最新已发布
-> 版本仍是 `0.14.0`；发布状态以 [STATUS.md](STATUS.md) 为准。
+> 版本是 `0.15.0`；发布状态以 [STATUS.md](STATUS.md) 为准。
 
 ## 1. 目标与硬约束
 
@@ -42,7 +42,7 @@ y901-shell（组合根、平台选择、剪贴板/文件对话框/通知/密钥/
 | `y901-a11y`（feature-gated） | `Semantics` → AccessKit，Windows UIA / Linux AT-SPI 桥 | 不拥有控件、不参与布局 |
 | `y901-backend-win32` | Win32、D3D11/WARP、IME、DPI、原生弹层、UIA | 实现 runtime 契约；不反向污染 UI |
 | `y901-backend-x11` | 自研 X11 协议、EGL/GLES3（运行期加载）、软件上屏、AT-SPI | 不链接 Xlib/xcb，不编译 C |
-| `y901-backend-wayland` | 实验性 `xdg-shell`、`wl_shm` 软件上屏、基础 `wl_seat`、UTF-8 `wl_data_device` 剪贴板、机会式 text-input/DnD | 仅 Linux；默认不启用；不是 X11 的等价替代 |
+| `y901-backend-wayland` | 实验性 `xdg-shell`、`wl_shm` 软件上屏、基础 `wl_seat`、UTF-8 `wl_data_device` 剪贴板、机会式 text-input/DnD、可选实验性 AT-SPI | 仅 Linux；默认不启用；不是 X11 的等价替代 |
 | `y901-backend-web` | wasm32、Canvas 2D / WebGL2、DOM 输入、显式字体注册、ARIA | 目标条件依赖；桌面不编译 |
 | `y901-extras` | 可选终端 Grid/VT/PTY | 仅 `terminal`/`extras` feature 进入依赖图 |
 | `y901-shell` | 后端选择、`create_runtime()`、剪贴板/文件对话框/通知等 OS 适配、Web 导出入口 | composition root，不承载业务逻辑 |
@@ -106,7 +106,7 @@ y901-shell（组合根、平台选择、剪贴板/文件对话框/通知/密钥/
 |---|---|---|
 | Windows 10/11 + Win32/D3D11 | T1 | 参考平台；CI 编译/单测/集成；本轮真实 GPU/Narrator 未重验 |
 | Linux + X11（含 XWayland） | T2 | 尽力支持；CI 编译/单测；真实 X11/Orca 未重验 |
-| Linux + 原生 Wayland | Experimental | 独立 opt-in 后端；Weston 首帧/presentation feedback/seat/双窗口剪贴板/六形状光标/German keymap 冒烟通过；私有 XKB keymap/dead-key Compose 已接入；剪贴板仅 UTF-8 文本，`wp_presentation` 仅作诊断且未实现自适应调度，真实桌面光标主题/高 DPI、完整 IME/非 Latin 与真实桌面多布局切换/无障碍等未完成 |
+| Linux + 原生 Wayland | Experimental | 独立 opt-in 后端；Weston 首帧/presentation feedback/seat/双窗口剪贴板/六形状光标回退/German keymap 冒烟通过；私有 XKB keymap/dead-key Compose、机会式 `wp_cursor_shape_v1` 与可选实验性 AT-SPI 已接入；剪贴板仅 UTF-8 文本，`wp_presentation` 仅作诊断且未实现自适应调度，支持 `wp_cursor_shape_v1` 的真实 compositor 路径、真实桌面光标主题/高 DPI、完整 IME/非 Latin、真实桌面多布局切换与真实 GNOME/KDE/Orca 无障碍验收仍未完成 |
 | Web / wasm32 | T3 | 编译/feature 矩阵/release 体积门禁；真实浏览器/IME/读屏器 NOT VERIFIED |
 | macOS | 不支持 | 无后端，仅有设计说明 |
 
@@ -118,8 +118,8 @@ y901-shell（组合根、平台选择、剪贴板/文件对话框/通知/密钥/
 - Workspace 的 `default` feature 为空；能力由 `y901` 转发到 shell 与对应后端。
 - `shaping` 转发到 render 与 Win32/X11/Wayland/Web 后端（Wayland 为弱转发）；
   `wayland` 只影响 Linux 目标；`webgl`、`web-editable-mirror` 只影响 Web 目标；
-  `terminal` 隔离 PTY/VT 依赖；`a11y` 按平台启用 UIA/AT-SPI/ARIA（Wayland
-  后端尚未接入 AT-SPI）。
+  `terminal` 隔离 PTY/VT 依赖；`a11y` 按平台启用 UIA/AT-SPI/ARIA；原生 Wayland
+  需同时启用 `wayland,a11y` 才编译实验性 AT-SPI 适配器（弱转发，不启用空后端）。
 - 原生依赖通过 `cfg(target_os)` / `cfg(target_arch)` 隔离，WASM 不引入原生后端。
 - 完整矩阵与自动守卫见 [FEATURES.md](FEATURES.md) 与
   `scripts/check-feature-graph.ps1`。
@@ -137,16 +137,27 @@ feature graph、架构白名单、文档链接、版本一致性、打包检查�
 
 ## 9. 明确未完成项
 
-- 完整 deterministic 跨平台 fallback 验收、平台 locator 发现真实系统 CFF OTC
-  与 variable font 验证；
+- 完整 deterministic 跨平台 fallback 验收、平台 locator 发现真实系统 CFF OTC，
+  以及真实系统 variable font 命名实例运行验收（显式 bytes 轴实例化与平台
+  locator 展开已由固定 fixture 测试，但尚未在真实设备字体集合上验收）；
   macOS 仍无 locator；Wayland 后端暂用保守的 `resolve_font_path` /
-  `platform_fallback_paths`，不宣称已接入 LinuxFontLocator；系统字体后台热更新
-  与真实设备验收未完成。
-- 实时系统主题监听与完整触摸/笔/Raw Input。
-- X11 完整 XKB group 切换、真实驱动下的 GPU 恢复验收及跨屏 DPI 全面验收。
+  `platform_fallback_paths`，不宣称已接入 LinuxFontLocator；Win32/X11 系统字体
+  热刷新与 X11 运行期 `set_font` 已接线，但真实 X11/设备验收未完成
+  （**NOT VERIFIED**）。
+- Raw Input 与真实触控/笔硬件验收；Win32 已将 `WM_POINTER*` 的
+  `PT_TOUCH`/`PT_PEN` 接触、取消与笔悬停映射到统一 `RawEvent::Pointer*`，
+  Linux/X11 已通过 XInput2 2.2+ 接入主窗口触控（低版本降级核心指针），但真实
+  触摸硬件、驱动手势、笔设备、`TouchOwnership` 与多设备热插拔、压力/倾斜/
+  橡皮擦、手掌拒绝与 Windows Ink 手势仍未验收（**NOT VERIFIED**）。实时系统
+  主题监听已由 Win32/X11/Web 的 opt-in `ThemeMode::System` 路径提供，但真实
+  设备验收仍为 **NOT VERIFIED**。
+- X11 真实桌面/硬件下的 XKB 多 group 布局切换验收、真实驱动下的 GPU 恢复验收及
+  跨屏 DPI 全面验收。
 - macOS、Android、iOS 后端；原生 Wayland 的完整剪贴板（图像/富文本/PRIMARY）/
-  完整 IME/非 Latin 布局与真实桌面多布局切换/无障碍/GPU/真实桌面 Xcursor 主题视觉
-  与高 DPI 光标渲染等生产级能力。
+  完整 IME/非 Latin 布局与真实桌面多布局切换/GPU/支持 `wp_cursor_shape_v1` 的
+  真实 compositor 路径/真实桌面 Xcursor 主题视觉与高
+  DPI 光标渲染等生产级能力；Wayland AT-SPI 仅为主 surface 实验实现，真实
+  GNOME/KDE/Orca 验收尚未完成。
 - 真实设备/屏幕阅读器/浏览器性能与兼容性验收。
 
 这些项目不得在发布说明或文档中被描述成已经支持。

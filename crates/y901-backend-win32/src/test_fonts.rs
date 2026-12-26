@@ -21,6 +21,10 @@ pub(crate) const CJK: &[u8] =
     include_bytes!("../../y901-render/testdata/fonts/NotoSansSC-test.ttf");
 pub(crate) const EMOJI: &[u8] =
     include_bytes!("../../y901-render/testdata/fonts/NotoEmoji-test.ttf");
+pub(crate) const LOCALE: &[u8] =
+    include_bytes!("../../y901-render/testdata/fonts/Y901Locale-test.ttf");
+pub(crate) const VARIABLE: &[u8] =
+    include_bytes!("../../y901-render/testdata/fonts/NotoSansVar-test.ttf");
 
 pub(crate) fn latin() -> Vec<u8> {
     LATIN.to_vec()
@@ -38,12 +42,21 @@ pub(crate) fn emoji() -> Vec<u8> {
     EMOJI.to_vec()
 }
 
+pub(crate) fn locale() -> Vec<u8> {
+    LOCALE.to_vec()
+}
+
+pub(crate) fn variable() -> Vec<u8> {
+    VARIABLE.to_vec()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FixtureFace {
     Latin,
     LatinMono,
     Cjk,
     Emoji,
+    Variable,
 }
 
 impl FixtureFace {
@@ -53,6 +66,7 @@ impl FixtureFace {
             Self::LatinMono => "DejaVuSansMono.ttf",
             Self::Cjk => "NotoSansSC-test.ttf",
             Self::Emoji => "NotoEmoji-test.ttf",
+            Self::Variable => "NotoSansVar-test.ttf",
         }
     }
 
@@ -62,6 +76,7 @@ impl FixtureFace {
             Self::LatinMono => "DejaVu Sans Mono",
             Self::Cjk => "Noto Sans SC",
             Self::Emoji => "Noto Emoji",
+            Self::Variable => "Noto Sans",
         }
     }
 
@@ -193,6 +208,7 @@ mod tests {
             FixtureFace::LatinMono,
             FixtureFace::Cjk,
             FixtureFace::Emoji,
+            FixtureFace::Variable,
         ] {
             let fixture = fixture_collection(&[face]).expect("fixture collection");
             let family_count = unsafe { fixture.collection.GetFontFamilyCount() };

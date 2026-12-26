@@ -31,6 +31,14 @@ pub(crate) const COLLECTION: &[u8] = include_bytes!("../testdata/fonts/DejaVu-te
 /// faces use `CFF ` outlines and deliberately different advances/outlines so
 /// collection face selection can be verified through shaping and rasterization.
 pub(crate) const CFF_COLLECTION: &[u8] = include_bytes!("../testdata/fonts/Y901Cff-test.otc");
+/// Nine-glyph subset of the OFL Noto Sans variable font. Keeps `fvar`, `gvar`,
+/// `HVAR`, `MVAR` and `avar`, so weight instancing changes real advances and
+/// outlines rather than only metadata.
+pub(crate) const VARIABLE: &[u8] = include_bytes!("../testdata/fonts/NotoSansVar-test.ttf");
+/// Tiny deterministic font with a `TRK ` language-system `locl` substitution
+/// (`a -> b`), used to verify language-aware shaping and fallback request
+/// identity without depending on host fonts.
+pub(crate) const LOCALE: &[u8] = include_bytes!("../testdata/fonts/Y901Locale-test.ttf");
 
 pub(crate) fn latin() -> Vec<u8> {
     LATIN.to_vec()
@@ -92,6 +100,124 @@ pub(crate) fn cff_collection() -> Vec<u8> {
     CFF_COLLECTION.to_vec()
 }
 
+pub(crate) fn variable() -> Vec<u8> {
+    VARIABLE.to_vec()
+}
+
+pub(crate) fn locale() -> Vec<u8> {
+    LOCALE.to_vec()
+}
+
+/// Test-only engine whose cluster resolution always fails.
+///
+/// It keeps the production `FontContextIdentity` so the real shaped path is
+/// selected, then refuses every cluster lookup. This lets backend tests prove
+/// that a strict shaping failure stops the new pipeline instead of silently
+/// falling back to the legacy cell path.
+pub(crate) struct FailingShapingEngine {
+    inner: crate::MyFontEngine,
+}
+
+impl FailingShapingEngine {
+    pub(crate) fn new(inner: crate::MyFontEngine) -> Self {
+        Self { inner }
+    }
+}
+
+impl crate::font::FontEngine for FailingShapingEngine {
+    fn glyph(&mut self, ch: char) -> Option<&crate::font::GlyphInfo> {
+        crate::font::FontEngine::glyph(&mut self.inner, ch)
+    }
+
+    fn cell_span(&self, ch: char) -> u32 {
+        crate::font::FontEngine::cell_span(&self.inner, ch)
+    }
+
+    fn atlas(&self) -> &[u8] {
+        crate::font::FontEngine::atlas(&self.inner)
+    }
+
+    fn atlas_size(&self) -> u32 {
+        crate::font::FontEngine::atlas_size(&self.inner)
+    }
+
+    fn size_px(&self) -> f32 {
+        crate::font::FontEngine::size_px(&self.inner)
+    }
+
+    fn advance(&self, ch: char, px: f32) -> f32 {
+        crate::font::FontEngine::advance(&self.inner, ch, px)
+    }
+
+    fn take_dirty(&mut self) -> (bool, Vec<crate::font::DirtyRect>) {
+        crate::font::FontEngine::take_dirty(&mut self.inner)
+    }
+
+    fn begin_frame(&mut self) {
+        crate::font::FontEngine::begin_frame(&mut self.inner)
+    }
+
+    fn ascent(&self) -> f32 {
+        crate::font::FontEngine::ascent(&self.inner)
+    }
+
+    fn descent(&self) -> f32 {
+        crate::font::FontEngine::descent(&self.inner)
+    }
+
+    fn cell_width(&self) -> f32 {
+        crate::font::FontEngine::cell_width(&self.inner)
+    }
+
+    fn cell_height(&self) -> f32 {
+        crate::font::FontEngine::cell_height(&self.inner)
+    }
+
+    fn font_context_identity(&self) -> Option<crate::backend_font::FontContextIdentity> {
+        crate::font::FontEngine::font_context_identity(&self.inner)
+    }
+
+    fn shaping_identity(&self) -> crate::font::ShapingIdentity {
+        crate::font::FontEngine::shaping_identity(&self.inner)
+    }
+
+    fn shaping_face(&self, face: u16) -> Option<crate::text::ShapingFace<'_>> {
+        crate::font::FontEngine::shaping_face(&self.inner, face)
+    }
+
+    fn resolve_cluster(&self, _cluster: &str) -> Option<crate::font::ClusterResolution> {
+        None
+    }
+
+    fn resolve_cluster_in_text(
+        &self,
+        _text: &str,
+        _range: std::ops::Range<usize>,
+    ) -> Option<crate::font::ClusterResolution> {
+        None
+    }
+
+    #[cfg(feature = "shaping")]
+    fn resolve_cluster_in_text_with_runs(
+        &self,
+        _text: &str,
+        _runs: &[crate::text::ShapingRun],
+        _range: std::ops::Range<usize>,
+    ) -> Option<crate::font::ClusterResolution> {
+        None
+    }
+
+    #[cfg(feature = "shaping")]
+    fn resolve_cluster_in_text_directional(
+        &self,
+        _text: &str,
+        _direction: y901_ui::TextDirection,
+        _range: std::ops::Range<usize>,
+    ) -> Option<crate::font::ClusterResolution> {
+        None
+    }
+}
+
 pub(crate) fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("testdata")
@@ -132,7 +258,7 @@ mod tests {
             );
             checked += 1;
         }
-        assert_eq!(checked, 15, "SHA256SUMS must cover all font payloads");
+        assert_eq!(checked, 17, "SHA256SUMS must cover all font payloads");
     }
 
     #[test]
@@ -305,6 +431,63 @@ mod tests {
         assert!(
             emoji_no_zwj.glyph_index('\u{200D}').is_none(),
             "family subset intentionally omits ZWJ so sequence shaping fails"
+        );
+
+        let variable = ttf_parser::Face::parse(VARIABLE, 0).expect("parse variable fixture");
+        for ch in ['A', 'B', 'H', 'I', 'a', 'b', 'h', 'i', 'x'] {
+            assert!(
+                variable.glyph_index(ch).is_some(),
+                "Noto Sans variable subset must cover U+{:04X}",
+                ch as u32
+            );
+        }
+        let weight = variable
+            .variation_axes()
+            .into_iter()
+            .find(|axis| axis.tag.to_bytes() == *b"wght")
+            .expect("variable fixture must expose a wght axis");
+        assert_eq!(
+            (weight.min_value, weight.def_value, weight.max_value),
+            (100.0, 400.0, 900.0),
+            "wght axis range must stay stable for deterministic tests"
+        );
+        assert!(
+            variable.tables().gvar.is_some()
+                && variable.tables().hvar.is_some()
+                && variable.tables().mvar.is_some(),
+            "variable fixture must keep gvar/HVAR/MVAR"
+        );
+        let gid = variable.glyph_index('H').expect("H glyph");
+        let default_advance = variable.glyph_hor_advance(gid).expect("default advance");
+        let mut bold = ttf_parser::Face::parse(VARIABLE, 0).expect("parse second instance");
+        assert!(
+            bold.set_variation(ttf_parser::Tag::from_bytes(b"wght"), 700.0)
+                .is_some(),
+            "wght 700 must be a valid instance"
+        );
+        let bold_advance = bold.glyph_hor_advance(gid).expect("varied advance");
+        assert_ne!(
+            default_advance, bold_advance,
+            "wght 400 vs 700 must change the H advance"
+        );
+
+        let locale = ttf_parser::Face::parse(LOCALE, 0).expect("parse locale fixture");
+        for (ch, expected_name) in [('a', "a"), ('b', "b"), ('x', "x")] {
+            assert!(
+                locale.glyph_index(ch).is_some(),
+                "locale fixture must cover {expected_name}"
+            );
+        }
+        assert!(
+            locale.glyph_index('c').is_none(),
+            "locale fixture must not silently gain unrelated coverage"
+        );
+        assert!(
+            locale
+                .raw_face()
+                .table(ttf_parser::Tag::from_bytes(b"GSUB"))
+                .is_some(),
+            "locale fixture must retain GSUB for language-system tests"
         );
     }
 }

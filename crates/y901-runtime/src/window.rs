@@ -3,7 +3,7 @@
 //! 设计原则：只收两个后端**同名且语义相同**的能力。语义不同的一律不进 trait，
 //! 留给后端自己实现（见各方法说明里的"语义"一条）。
 
-use crate::{FontConfig, RawEvent};
+use crate::{FontConfig, RawEvent, WindowState};
 use y901_ui::theme::Theme;
 use y901_ui::UiTree;
 
@@ -432,6 +432,22 @@ pub trait WindowBackend {
         Ok(())
     }
 
+    /// 请求操作系统把窗口切换到指定状态。
+    ///
+    /// - [`WindowState::Normal`]：从最小化/最大化恢复为普通窗口；
+    /// - [`WindowState::Minimized`]：最小化；
+    /// - [`WindowState::Maximized`]：最大化。
+    ///
+    /// 方法与目标状态相同时应是无副作用的成功操作。平台可能异步完成状态
+    /// 转换；实现应在 API 能同步验证时确认最终状态，无法验证时也不得伪造
+    /// [`crate::WindowEvent::StateChanged`]，真实转换仍由平台消息上报。
+    ///
+    /// 默认实现明确返回 unsupported；旧后端和测试替身无需修改。Web 单
+    /// canvas 与不提供桌面窗口管理的后端应继续返回该错误。
+    fn set_window_state(&mut self, _state: WindowState) -> Result<(), String> {
+        Err("set_window_state: 该后端不支持运行期窗口状态切换".to_string())
+    }
+
     /// 切换主题。失败不影响后续帧，调用方只记录日志。
     fn set_theme(&mut self, theme: Theme) -> Result<(), String>;
 
@@ -442,7 +458,8 @@ pub trait WindowBackend {
     /// 的主题阶段调用一次：
     ///
     /// - `Some(theme)`：调用 [`WindowBackend::set_theme`]，成功后
-    ///   `UiTree::invalidate_all()` 并通知 `Host::on_system_theme_changed`；
+    ///   `UiTree::invalidate_all()`、在本帧布局前请求重排，并通知
+    ///   `Host::on_system_theme_changed`；
     /// - 与 `Host::take_theme_request` 同帧出现时，应用显式请求优先，自动更新
     ///   被丢弃（后端下一轮系统变化会重新产生）。
     ///

@@ -27,6 +27,7 @@ const GL_LINEAR: i32 = 0x2601;
 const GL_TEXTURE_WRAP_S: u32 = 0x2802;
 const GL_TEXTURE_WRAP_T: u32 = 0x2803;
 const GL_CLAMP_TO_EDGE: i32 = 0x812F;
+const GL_NEAREST: i32 = 0x2600;
 const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
 const GL_UNPACK_ROW_LENGTH: u32 = 0x0CF2;
 const GL_UNPACK_SKIP_PIXELS: u32 = 0x0CF4;
@@ -37,10 +38,14 @@ const GL_ONE: u32 = 1;
 const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
 const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
 const GL_TRIANGLES: u32 = 0x0004;
+const GL_FRAMEBUFFER: u32 = 0x8D40;
+const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
+const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
 const GL_VERSION: u32 = 0x1F02;
 const GL_VENDOR: u32 = 0x1F00;
 const GL_RENDERER: u32 = 0x1F01;
 const GL_SHADING_LANGUAGE_VERSION: u32 = 0x8B8C;
+const MAX_LAYER_DEPTH: usize = 8;
 
 type GlGetStringFn = unsafe extern "C" fn(u32) -> *const u8;
 type GlGetErrorFn = unsafe extern "C" fn() -> u32;
@@ -87,6 +92,11 @@ type GlTexSubImage2DFn =
     unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
 type GlPixelStoreiFn = unsafe extern "C" fn(u32, i32);
 type GlDrawArraysInstancedFn = unsafe extern "C" fn(u32, i32, i32, i32);
+type GlGenFramebuffersFn = unsafe extern "C" fn(i32, *mut u32);
+type GlBindFramebufferFn = unsafe extern "C" fn(u32, u32);
+type GlDeleteFramebuffersFn = unsafe extern "C" fn(i32, *const u32);
+type GlFramebufferTexture2DFn = unsafe extern "C" fn(u32, u32, u32, u32, i32);
+type GlCheckFramebufferStatusFn = unsafe extern "C" fn(u32) -> u32;
 
 /// GLES3 函数表。
 pub(crate) struct Gl {
@@ -134,6 +144,11 @@ pub(crate) struct Gl {
     tex_sub_image_2d: GlTexSubImage2DFn,
     pixel_storei: GlPixelStoreiFn,
     draw_arrays_instanced: GlDrawArraysInstancedFn,
+    gen_framebuffers: GlGenFramebuffersFn,
+    bind_framebuffer: GlBindFramebufferFn,
+    delete_framebuffers: GlDeleteFramebuffersFn,
+    framebuffer_texture_2d: GlFramebufferTexture2DFn,
+    check_framebuffer_status: GlCheckFramebufferStatusFn,
 }
 
 impl Gl {
@@ -183,6 +198,11 @@ impl Gl {
             tex_sub_image_2d: egl.gl_symbol("glTexSubImage2D")?,
             pixel_storei: egl.gl_symbol("glPixelStorei")?,
             draw_arrays_instanced: egl.gl_symbol("glDrawArraysInstanced")?,
+            gen_framebuffers: egl.gl_symbol("glGenFramebuffers")?,
+            bind_framebuffer: egl.gl_symbol("glBindFramebuffer")?,
+            delete_framebuffers: egl.gl_symbol("glDeleteFramebuffers")?,
+            framebuffer_texture_2d: egl.gl_symbol("glFramebufferTexture2D")?,
+            check_framebuffer_status: egl.gl_symbol("glCheckFramebufferStatus")?,
         })
     }
 
@@ -230,6 +250,11 @@ impl Gl {
     }
 }
 
+struct LayerTarget {
+    framebuffer: u32,
+    texture: u32,
+}
+
 /// 场景着色器、实例缓冲与纹理的 GL 句柄。
 pub(crate) struct SceneResources {
     program: u32,
@@ -238,6 +263,8 @@ pub(crate) struct SceneResources {
     atlas: u32,
     atlas_size: u32,
     images: HashMap<u64, u32>,
+    layer_targets: Vec<LayerTarget>,
+    layer_target_size: (u32, u32),
     u_viewport: i32,
     u_gamma: i32,
     u_image_mode: i32,
@@ -382,6 +409,8 @@ impl SceneResources {
             atlas,
             atlas_size: 0,
             images: HashMap::new(),
+            layer_targets: Vec::new(),
+            layer_target_size: (0, 0),
             u_viewport,
             u_gamma,
             u_image_mode,
@@ -390,10 +419,24 @@ impl SceneResources {
 
     pub(crate) fn destroy(&mut self, gl: &Gl) {
         let images: Vec<u32> = self.images.drain().map(|(_, texture)| texture).collect();
+        let (layer_framebuffers, layer_textures): (Vec<u32>, Vec<u32>) = self
+            .layer_targets
+            .drain(..)
+            .map(|target| (target.framebuffer, target.texture))
+            .unzip();
         // SAFETY: 所有句柄都由本对象创建且只销毁一次。
         unsafe {
             if !images.is_empty() {
                 (gl.delete_textures)(images.len() as i32, images.as_ptr());
+            }
+            if !layer_framebuffers.is_empty() {
+                (gl.delete_framebuffers)(
+                    layer_framebuffers.len() as i32,
+                    layer_framebuffers.as_ptr(),
+                );
+            }
+            if !layer_textures.is_empty() {
+                (gl.delete_textures)(layer_textures.len() as i32, layer_textures.as_ptr());
             }
             if self.atlas != 0 {
                 (gl.delete_textures)(1, &self.atlas);
@@ -410,6 +453,7 @@ impl SceneResources {
         }
         self.atlas = 0;
         self.atlas_size = 0;
+        self.layer_target_size = (0, 0);
         self.buffer = 0;
         self.vertex_array = 0;
         self.program = 0;
@@ -434,10 +478,269 @@ pub(crate) fn upload(
     upload_images(gl, resources, meta)
 }
 
+fn create_layer_target(gl: &Gl, width: u32, height: u32) -> Result<LayerTarget, String> {
+    let mut texture = 0;
+    let mut framebuffer = 0;
+    unsafe {
+        (gl.gen_textures)(1, &mut texture);
+        if texture == 0 {
+            return Err("图层 glGenTextures 返回 0".to_string());
+        }
+        (gl.active_texture)(GL_TEXTURE1);
+        (gl.bind_texture)(GL_TEXTURE_2D, texture);
+        (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        (gl.tex_image_2d)(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA8,
+            width as i32,
+            height as i32,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            std::ptr::null(),
+        );
+        (gl.gen_framebuffers)(1, &mut framebuffer);
+        if framebuffer == 0 {
+            (gl.delete_textures)(1, &texture);
+            return Err("图层 glGenFramebuffers 返回 0".to_string());
+        }
+        (gl.bind_framebuffer)(GL_FRAMEBUFFER, framebuffer);
+        (gl.framebuffer_texture_2d)(
+            GL_FRAMEBUFFER,
+            GL_COLOR_ATTACHMENT0,
+            GL_TEXTURE_2D,
+            texture,
+            0,
+        );
+    }
+    let status = unsafe { (gl.check_framebuffer_status)(GL_FRAMEBUFFER) };
+    unsafe {
+        (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+    }
+    if status != GL_FRAMEBUFFER_COMPLETE {
+        unsafe {
+            (gl.delete_framebuffers)(1, &framebuffer);
+            (gl.delete_textures)(1, &texture);
+        }
+        return Err(format!("图层 FBO 不完整：{status:#x}"));
+    }
+    if let Err(error) = gl.check_error("图层目标初始化") {
+        unsafe {
+            (gl.delete_framebuffers)(1, &framebuffer);
+            (gl.delete_textures)(1, &texture);
+        }
+        return Err(error);
+    }
+    Ok(LayerTarget {
+        framebuffer,
+        texture,
+    })
+}
+
+fn clear_layer_targets(gl: &Gl, resources: &mut SceneResources) {
+    let (framebuffers, textures): (Vec<u32>, Vec<u32>) = resources
+        .layer_targets
+        .drain(..)
+        .map(|target| (target.framebuffer, target.texture))
+        .unzip();
+    unsafe {
+        if !framebuffers.is_empty() {
+            (gl.delete_framebuffers)(framebuffers.len() as i32, framebuffers.as_ptr());
+        }
+        if !textures.is_empty() {
+            (gl.delete_textures)(textures.len() as i32, textures.as_ptr());
+        }
+    }
+}
+
+fn ensure_layer_targets(
+    gl: &Gl,
+    resources: &mut SceneResources,
+    width: u32,
+    height: u32,
+    required: usize,
+) -> Result<(), String> {
+    let size = (width.max(1), height.max(1));
+    if resources.layer_target_size != size {
+        clear_layer_targets(gl, resources);
+        resources.layer_target_size = size;
+    }
+    let required = required.min(MAX_LAYER_DEPTH);
+    while resources.layer_targets.len() < required {
+        resources
+            .layer_targets
+            .push(create_layer_target(gl, size.0, size.1)?);
+    }
+    Ok(())
+}
+
+fn layer_composite_instance(
+    layer: &y901_render::GpuLayer,
+    viewport: y901_ui::Size,
+) -> y901_render::GpuInstance {
+    let viewport_w = viewport.w.max(1.0);
+    let viewport_h = viewport.h.max(1.0);
+    let bounds = layer.bounds;
+    let opacity = if layer.opacity.is_finite() {
+        layer.opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut instance = y901_render::GpuInstance::solid(
+        [bounds.x, bounds.y],
+        [bounds.w, bounds.h],
+        [
+            bounds.x / viewport_w,
+            1.0 - bounds.y / viewport_h,
+            bounds.right() / viewport_w,
+            1.0 - bounds.bottom() / viewport_h,
+        ],
+        [1.0, 1.0, 1.0, 1.0],
+    );
+    instance.params[3] = opacity;
+    instance
+}
+
+fn draw_layered(
+    gl: &Gl,
+    resources: &mut SceneResources,
+    scene: &GpuScene,
+    viewport: y901_ui::Size,
+    vw: f32,
+    vh: f32,
+) -> Result<(u32, u32), String> {
+    let width = vw as i32;
+    let height = vh as i32;
+    let result = (|| -> Result<(u32, u32), String> {
+        let required = scene
+            .layers()
+            .iter()
+            .map(|layer| usize::from(layer.depth).saturating_add(1))
+            .max()
+            .unwrap_or(0)
+            .min(MAX_LAYER_DEPTH);
+        ensure_layer_targets(gl, resources, width as u32, height as u32, required)?;
+        let resources_ref: &SceneResources = resources;
+        let mut active: Vec<y901_render::GpuLayer> = Vec::new();
+        let mut drawn_batches = 0u32;
+
+        for op in scene.render_ops() {
+            match op {
+                y901_render::GpuRenderOp::BeginLayer(layer) => {
+                    let depth = layer.depth as usize;
+                    if depth != active.len() || depth >= MAX_LAYER_DEPTH {
+                        return Err("GLES3 layer 深度与嵌套栈不一致".to_string());
+                    }
+                    let target = resources_ref
+                        .layer_targets
+                        .get(depth)
+                        .ok_or_else(|| "GLES3 layer target 缺失".to_string())?;
+                    unsafe {
+                        (gl.bind_framebuffer)(GL_FRAMEBUFFER, target.framebuffer);
+                        (gl.active_texture)(GL_TEXTURE1);
+                        (gl.bind_texture)(GL_TEXTURE_2D, 0);
+                        (gl.viewport)(0, 0, width, height);
+                        (gl.clear_color)(0.0, 0.0, 0.0, 0.0);
+                        (gl.clear)(GL_COLOR_BUFFER_BIT);
+                    }
+                    active.push(layer);
+                }
+                y901_render::GpuRenderOp::Draw(batch) => {
+                    if batch.count == 0 {
+                        continue;
+                    }
+                    drawn_batches = drawn_batches.saturating_add(1);
+                    if !bind_batch_texture(gl, resources_ref, &batch)? {
+                        continue;
+                    }
+                    let instances = scene.batch_instances(batch);
+                    let bytes = y901_render::instances_as_bytes(instances);
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    unsafe {
+                        (gl.buffer_data)(
+                            GL_ARRAY_BUFFER,
+                            bytes.len() as isize,
+                            bytes.as_ptr() as *const c_void,
+                            GL_DYNAMIC_DRAW,
+                        );
+                        (gl.draw_arrays_instanced)(
+                            GL_TRIANGLES,
+                            0,
+                            6,
+                            instances.len().min(i32::MAX as usize) as i32,
+                        );
+                    }
+                }
+                y901_render::GpuRenderOp::EndLayer(layer) => {
+                    let Some(opened) = active.pop() else {
+                        return Err("GLES3 layer 结束指令缺少开始指令".to_string());
+                    };
+                    if opened != layer {
+                        return Err("GLES3 layer 结束指令与栈顶不匹配".to_string());
+                    }
+                    let depth = layer.depth as usize;
+                    let target = resources_ref
+                        .layer_targets
+                        .get(depth)
+                        .ok_or_else(|| "GLES3 layer target 缺失".to_string())?;
+                    let parent = active
+                        .last()
+                        .and_then(|opened| {
+                            resources_ref
+                                .layer_targets
+                                .get(opened.depth as usize)
+                                .map(|target| target.framebuffer)
+                        })
+                        .unwrap_or(0);
+                    let instance = layer_composite_instance(&layer, viewport);
+                    let bytes = y901_render::instances_as_bytes(core::slice::from_ref(&instance));
+                    unsafe {
+                        (gl.bind_framebuffer)(GL_FRAMEBUFFER, parent);
+                        (gl.viewport)(0, 0, width, height);
+                        (gl.active_texture)(GL_TEXTURE1);
+                        (gl.bind_texture)(GL_TEXTURE_2D, target.texture);
+                        (gl.uniform1i)(resources_ref.u_image_mode, 2);
+                        (gl.buffer_data)(
+                            GL_ARRAY_BUFFER,
+                            bytes.len() as isize,
+                            bytes.as_ptr() as *const c_void,
+                            GL_DYNAMIC_DRAW,
+                        );
+                        (gl.draw_arrays_instanced)(GL_TRIANGLES, 0, 6, 1);
+                    }
+                }
+            }
+        }
+        if !active.is_empty() {
+            return Err("GLES3 layer 指令流在帧末仍未闭合".to_string());
+        }
+        gl.check_error("图层场景绘制")?;
+        Ok((
+            scene.instances().len().min(u32::MAX as usize) as u32,
+            drawn_batches,
+        ))
+    })();
+
+    unsafe {
+        (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+        (gl.viewport)(0, 0, width, height);
+        (gl.active_texture)(GL_TEXTURE0);
+        (gl.bind_texture)(GL_TEXTURE_2D, resources.atlas);
+        (gl.uniform1i)(resources.u_image_mode, 0);
+    }
+    result
+}
+
 /// 绑定实例缓冲并绘制当前 GpuScene。
 pub(crate) fn draw(
     gl: &Gl,
-    resources: &SceneResources,
+    resources: &mut SceneResources,
     scene: &GpuScene,
     clear: y901_ui::Color,
 ) -> Result<(u32, u32), String> {
@@ -448,6 +751,7 @@ pub(crate) fn draw(
         (gl.bind_vertex_array)(resources.vertex_array);
         (gl.bind_buffer)(GL_ARRAY_BUFFER, resources.buffer);
         (gl.use_program)(resources.program);
+        (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
         (gl.uniform2f)(resources.u_viewport, vw, vh);
         (gl.uniform1f)(resources.u_gamma, 1.0 / 2.2);
         (gl.viewport)(0, 0, vw as i32, vh as i32);
@@ -461,6 +765,10 @@ pub(crate) fn draw(
             clear.a.clamp(0.0, 1.0),
         );
         (gl.clear)(GL_COLOR_BUFFER_BIT);
+    }
+
+    if scene.has_layers() {
+        return draw_layered(gl, resources, scene, viewport, vw, vh);
     }
 
     let mut drawn_batches = 0u32;
@@ -746,6 +1054,8 @@ fn gl_error_name(code: u32) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// 场景绘制不得为了批次统计每帧收集 `Vec`；绘图与统计共用
     /// `batches_iter()` 的同一次遍历，且批次计数保持"每个发出的批次一次"。
     #[test]
@@ -769,5 +1079,94 @@ mod tests {
             body.contains("drawn_batches = drawn_batches.saturating_add(1)"),
             "批次计数必须在迭代中累加"
         );
+    }
+
+    #[test]
+    fn layer_composite_quad_flips_v_and_applies_group_opacity_once() {
+        let layer = y901_render::GpuLayer {
+            start: 0,
+            end: 1,
+            bounds: y901_ui::Rect::new(10.0, 20.0, 100.0, 50.0),
+            opacity: 0.25,
+            depth: 0,
+        };
+        let instance = layer_composite_instance(&layer, y901_ui::Size::new(320.0, 200.0));
+        assert_eq!(instance.pos, [10.0, 20.0]);
+        assert_eq!(instance.size, [100.0, 50.0]);
+        assert_eq!(
+            instance.uv_rect,
+            [
+                10.0 / 320.0,
+                1.0 - 20.0 / 200.0,
+                110.0 / 320.0,
+                1.0 - 70.0 / 200.0
+            ]
+        );
+        assert_eq!(instance.params[3], 0.25);
+    }
+
+    #[test]
+    fn layered_draw_uses_planar_ops_and_always_restores_default_target() {
+        let src = include_str!("gl.rs");
+        let start = src.find("fn draw_layered(").expect("draw_layered 存在");
+        let end = src[start..]
+            .find("/// 绑定实例缓冲")
+            .map(|offset| start + offset)
+            .expect("draw 紧随图层绘制");
+        let body = &src[start..end];
+        for required in [
+            "for op in scene.render_ops()",
+            "y901_render::GpuRenderOp::BeginLayer(layer)",
+            "(gl.bind_texture)(GL_TEXTURE_2D, 0)",
+            "(gl.clear_color)(0.0, 0.0, 0.0, 0.0)",
+            "y901_render::GpuRenderOp::EndLayer(layer)",
+            "(gl.uniform1i)(resources_ref.u_image_mode, 2)",
+            "(gl.bind_framebuffer)(GL_FRAMEBUFFER, 0)",
+        ] {
+            assert!(body.contains(required), "图层绘制缺少：{required}");
+        }
+        let result_start = body
+            .find("let result = (||")
+            .expect("图层执行必须收束为一个 Result");
+        let mut cursor = body[result_start..]
+            .find("})();")
+            .map(|offset| result_start + offset + "})();".len())
+            .expect("图层 Result 闭包必须结束");
+        for required in [
+            "(gl.bind_framebuffer)(GL_FRAMEBUFFER, 0)",
+            "(gl.viewport)(0, 0, width, height)",
+            "(gl.active_texture)(GL_TEXTURE0)",
+            "(gl.bind_texture)(GL_TEXTURE_2D, resources.atlas)",
+            "(gl.uniform1i)(resources.u_image_mode, 0)",
+        ] {
+            let at = body[cursor..]
+                .find(required)
+                .map(|offset| cursor + offset)
+                .unwrap_or_else(|| panic!("Result 闭包结束后缺少状态恢复：{required}"));
+            cursor = at + required.len();
+        }
+    }
+
+    #[test]
+    fn layer_targets_are_created_and_destroyed_with_scene_resources() {
+        let src = include_str!("gl.rs");
+        for required in [
+            "gl_symbol(\"glGenFramebuffers\")",
+            "gl_symbol(\"glDeleteFramebuffers\")",
+            "gl_symbol(\"glFramebufferTexture2D\")",
+            "gl_symbol(\"glCheckFramebufferStatus\")",
+            "GL_FRAMEBUFFER_COMPLETE",
+        ] {
+            assert!(src.contains(required), "图层目标生命周期缺少：{required}");
+        }
+        let start = src.find("pub(crate) fn destroy").expect("destroy 存在");
+        let end = src[start..]
+            .find("pub(crate) fn atlas_size")
+            .map(|offset| start + offset)
+            .expect("atlas_size 紧随 destroy");
+        let body = &src[start..end];
+        assert!(body.contains("self.layer_targets"));
+        assert!(body.contains("(gl.delete_framebuffers)"));
+        assert!(body.contains("layer_textures"));
     }
 }

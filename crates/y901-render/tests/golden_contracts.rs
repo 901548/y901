@@ -7,7 +7,7 @@
 use std::fmt::Write as _;
 
 use y901_render::soft::SoftBackend;
-use y901_render::{rasterize_glyph, MyFontEngine};
+use y901_render::{rasterize_glyph, GpuCanvas, GpuScene, MyFontEngine};
 use y901_ui::layout::LayoutCache;
 use y901_ui::{
     layout_tree, Align, CellGridEngine, Color, Constraints, Dimension, Edges, EventCtx,
@@ -364,6 +364,19 @@ fn compositing_golden() -> String {
     out
 }
 
+fn opaque_black_oracle(width: u32, height: u32) -> SoftBackend {
+    let cell = Size::new(9.0, 18.0);
+    let engine = MyFontEngine::new(LATIN.to_vec(), 15.0, cell).expect("fixture font");
+    let mut backend =
+        SoftBackend::new_headless(width, height, Box::new(engine), cell).expect("soft backend");
+    backend.clear();
+    backend.fill_rect(
+        Rect::new(0.0, 0.0, width as f32, height as f32),
+        Color::BLACK,
+    );
+    backend
+}
+
 #[test]
 fn layout_geometry_matches_golden() {
     golden("layout_geometry", layout_geometry_golden());
@@ -392,4 +405,256 @@ fn selection_matches_golden() {
 #[test]
 fn compositing_matches_golden() {
     golden("compositing", compositing_golden());
+}
+
+#[test]
+fn overlapping_primitives_in_opacity_scope_double_blend_without_group_isolation() {
+    let mut backend = opaque_black_oracle(10, 4);
+
+    backend.push_opacity(0.5);
+    backend.fill_rect(Rect::new(0.0, 0.0, 6.0, 4.0), Color::rgb(1.0, 0.0, 0.0));
+    backend.fill_rect(Rect::new(4.0, 0.0, 6.0, 4.0), Color::rgb(0.0, 0.0, 1.0));
+    backend.pop_opacity();
+
+    // Current contract limitation: opacity is applied per primitive, not to an
+    // isolated offscreen group. Both primitives blend at 50% over the framebuffer,
+    // so the overlap double-blends instead of compositing the group once.
+    assert_eq!(
+        backend.pixel(0, 0),
+        Some(0xFF80_0000),
+        "single 50%-opacity red primitive over opaque black"
+    );
+    assert_eq!(
+        backend.pixel(9, 0),
+        Some(0xFF00_0080),
+        "single 50%-opacity blue primitive over opaque black"
+    );
+    assert_eq!(
+        backend.pixel(4, 0),
+        Some(0xFF40_0080),
+        "overlap must record sequential 50% red then 50% blue blending"
+    );
+    assert_ne!(
+        backend.pixel(4, 0),
+        Some(0xFF00_0080),
+        "group isolation would composite opaque blue once at 50% over black instead"
+    );
+}
+
+#[test]
+fn clip_transform_and_gradient_keep_device_clip_and_transformed_basis() {
+    let mut backend = opaque_black_oracle(32, 12);
+
+    backend.push_transform(Pos::new(2.0, 2.0), 2.0);
+    backend.push_clip(Rect::new(3.0, 1.0, 22.0, 6.0));
+    backend.fill_gradient_rect_dir(
+        Rect::new(0.0, 0.0, 10.0, 4.0),
+        Color::BLACK,
+        Color::WHITE,
+        (1.0, 0.0),
+    );
+    backend.pop_clip();
+    backend.pop_transform();
+
+    // Logical [0, 10) x [0, 4) maps to device [-2, 18) x [-2, 6); the device-space
+    // clip [3, 25) x [1, 7) limits visibility to [3, 18) x [1, 6) without re-basing
+    // the gradient. A pixel center x therefore uses t = (x + 0.5 - (-2)) / 20.
+    assert_eq!(
+        backend.pixel(2, 2),
+        Some(0xFF00_0000),
+        "left of device clip"
+    );
+    assert_eq!(
+        backend.pixel(3, 1),
+        Some(0xFF46_4646),
+        "first visible pixel"
+    );
+    assert_eq!(
+        backend.pixel(10, 3),
+        Some(0xFF9F_9F9F),
+        "interior gradient pixel"
+    );
+    assert_eq!(
+        backend.pixel(17, 5),
+        Some(0xFFF9_F9F9),
+        "last transformed pixel"
+    );
+    assert_eq!(
+        backend.pixel(18, 3),
+        Some(0xFF00_0000),
+        "past transformed right edge"
+    );
+    assert_eq!(backend.pixel(3, 0), Some(0xFF00_0000), "above device clip");
+    assert_eq!(
+        backend.pixel(3, 6),
+        Some(0xFF00_0000),
+        "past transformed bottom edge"
+    );
+    assert_eq!(
+        backend.pixel(3, 5),
+        Some(0xFF46_4646),
+        "gradient phase must stay constant down a column"
+    );
+}
+
+#[test]
+fn dirty_rect_clear_and_rerender_matches_full_oracle_with_opacity_and_transform() {
+    const WIDTH: u32 = 32;
+    const HEIGHT: u32 = 24;
+    let dirty = Rect::new(8.0, 6.0, 16.0, 12.0);
+    let mut backend = opaque_black_oracle(WIDTH, HEIGHT);
+
+    backend.fill_rect(Rect::new(1.0, 1.0, 4.0, 4.0), Color::rgb(0.0, 0.0, 1.0));
+    let old_pixels: Vec<Vec<u32>> = (0..HEIGHT)
+        .map(|y| {
+            (0..WIDTH)
+                .map(|x| backend.pixel(x, y).expect("old pixel in bounds"))
+                .collect()
+        })
+        .collect();
+
+    // Leave stale frame state open to prove clear_rects starts a fresh frame before
+    // the dirty region is rebuilt under the new opacity/transform stack.
+    backend.push_clip(Rect::new(12.0, 12.0, 8.0, 8.0));
+    backend.push_transform(Pos::new(0.0, 0.0), 0.5);
+    backend.push_opacity(0.25);
+    backend.clear_rects(&[dirty]);
+
+    assert_eq!(
+        backend.pixel(8, 6),
+        Some(0xFF05_0508),
+        "dirty corner is cleared"
+    );
+    assert_eq!(
+        backend.pixel(23, 17),
+        Some(0xFF05_0508),
+        "dirty far corner is cleared"
+    );
+    assert_eq!(
+        backend.pixel(24, 17),
+        Some(0xFF00_0000),
+        "outside dirty rect is preserved"
+    );
+
+    backend.push_clip(dirty);
+    backend.fill_rect(
+        Rect::new(0.0, 0.0, WIDTH as f32, HEIGHT as f32),
+        Color::BLACK,
+    );
+    backend.pop_clip();
+
+    backend.push_clip(dirty);
+    backend.push_transform(Pos::new(16.0, 12.0), 1.5);
+    backend.push_opacity(0.5);
+    backend.fill_rect(Rect::new(12.0, 8.0, 12.0, 8.0), Color::rgb(1.0, 0.0, 0.0));
+    backend.fill_rect(Rect::new(16.0, 10.0, 8.0, 4.0), Color::rgb(0.0, 0.0, 1.0));
+    backend.pop_opacity();
+    backend.pop_transform();
+    backend.pop_clip();
+
+    let mut full_reference = opaque_black_oracle(WIDTH, HEIGHT);
+    full_reference.push_transform(Pos::new(16.0, 12.0), 1.5);
+    full_reference.push_opacity(0.5);
+    full_reference.fill_rect(Rect::new(12.0, 8.0, 12.0, 8.0), Color::rgb(1.0, 0.0, 0.0));
+    full_reference.fill_rect(Rect::new(16.0, 10.0, 8.0, 4.0), Color::rgb(0.0, 0.0, 1.0));
+    full_reference.pop_opacity();
+    full_reference.pop_transform();
+
+    assert_eq!(
+        backend.pixel(9, 10),
+        Some(0xFF00_0000),
+        "dirty region black base"
+    );
+    assert_eq!(
+        backend.pixel(11, 7),
+        Some(0xFF80_0000),
+        "transformed 50% red"
+    );
+    assert_eq!(
+        backend.pixel(17, 10),
+        Some(0xFF40_0080),
+        "overlapping 50% red/blue"
+    );
+    assert_eq!(
+        backend.pixel(23, 17),
+        Some(0xFF80_0000),
+        "lower-right red-only"
+    );
+    assert_eq!(
+        backend.pixel(25, 7),
+        Some(0xFF00_0000),
+        "outside dirty keeps old black"
+    );
+    assert_eq!(
+        backend.pixel(2, 2),
+        Some(0xFF00_00FF),
+        "outside dirty keeps old marker"
+    );
+    assert_eq!(
+        full_reference.pixel(25, 7),
+        Some(0xFF80_0000),
+        "full render would paint outside the dirty rect"
+    );
+
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let actual = backend.pixel(x, y).expect("actual pixel in bounds");
+            if (8..24).contains(&x) && (6..18).contains(&y) {
+                assert_eq!(
+                    actual,
+                    full_reference
+                        .pixel(x, y)
+                        .expect("reference pixel in bounds"),
+                    "dirty pixel ({x},{y}) must match a clean full re-render"
+                );
+            } else {
+                assert_eq!(
+                    actual, old_pixels[y as usize][x as usize],
+                    "outside-dirty pixel ({x},{y}) must stay untouched"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn gpu_scene_recording_carries_opacity_clip_and_transform_into_instance() {
+    let cell = Size::new(9.0, 18.0);
+    let engine = MyFontEngine::new(LATIN.to_vec(), 15.0, cell).expect("fixture font");
+    let mut soft = SoftBackend::new_headless(32, 24, Box::new(engine), cell).expect("soft backend");
+    let mut scene = GpuScene::new(None);
+
+    {
+        let mut canvas = GpuCanvas::new(&mut soft, &mut scene);
+        canvas.begin_frame();
+        canvas.push_transform(Pos::new(4.0, 4.0), 2.0);
+        canvas.push_clip(Rect::new(6.0, 5.0, 20.0, 20.0));
+        canvas.push_opacity(0.5);
+        canvas.push_opacity(0.25);
+        canvas.fill_rect(
+            Rect::new(2.0, 2.0, 8.0, 8.0),
+            Color::rgba(1.0, 0.0, 0.0, 1.0),
+        );
+        canvas.pop_opacity();
+        canvas.pop_opacity();
+        canvas.pop_clip();
+        canvas.pop_transform();
+    }
+
+    assert_eq!(scene.instances().len(), 1);
+    let instance = scene.instances()[0];
+    assert_eq!(
+        instance.pos,
+        [6.0, 5.0],
+        "device clip must bake the visible left/top edges into the instance"
+    );
+    assert_eq!(
+        instance.size,
+        [10.0, 11.0],
+        "transform scales the rect to [0,16)x[0,16), then clip cuts it to [6,16)x[5,16)"
+    );
+    assert_eq!(
+        instance.params[3], 0.125,
+        "nested opacity stack must bake current opacity into the instance"
+    );
 }

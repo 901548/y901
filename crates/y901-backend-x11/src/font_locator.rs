@@ -85,6 +85,94 @@ struct CachedResource {
     snapshot: Arc<FontResourceSnapshot>,
 }
 
+/// 一次系统字体环境快照的结构化签名。
+///
+/// 签名由路径、条目类型与文件/目录元数据（长度 + mtime）组成，不读取字体
+/// 内容，也不使用未经碰撞处理的短哈希：比较是逐条目的精确相等。任何字体或
+/// 配置目录的增删/改名，以及已发现字体文件的元数据变化都会改变签名。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SystemFontSignature {
+    entries: Vec<SignatureEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SignatureEntry {
+    path: PathBuf,
+    kind: SignatureKind,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SignatureKind {
+    Missing,
+    File,
+    Directory,
+    SymlinkFile,
+    SymlinkDirectory,
+    Other,
+}
+
+impl SystemFontSignature {
+    /// 采集 `roots`（递归目录树）与 `files`（上次发现的字体文件）的元数据签名。
+    ///
+    /// 目录树记录每个目录与条目的路径/类型/长度/mtime，因此即使文件系统的
+    /// 目录 mtime 粒度较粗，新增或删除文件也会改变条目集合；`files` 额外覆盖
+    /// 字体发现层报告、但不在标准字体目录下的字体文件。
+    pub(crate) fn capture(roots: &[PathBuf], files: &[PathBuf]) -> Self {
+        let mut entries = Vec::new();
+        let mut seen_roots = HashSet::new();
+        for root in roots {
+            if !seen_roots.insert(root.clone()) {
+                continue;
+            }
+            collect_watched_tree(root, &mut entries, &mut Vec::new(), 0);
+        }
+        let mut seen_files = HashSet::new();
+        for file in files {
+            if !seen_files.insert(file.clone()) {
+                continue;
+            }
+            entries.push(signature_entry_for_path(file).0);
+        }
+        entries.sort_by(|left, right| {
+            left.path
+                .cmp(&right.path)
+                .then_with(|| left.kind.cmp(&right.kind))
+        });
+        entries.dedup();
+        Self { entries }
+    }
+
+    #[cfg(test)]
+    fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn contains_path(&self, path: &Path) -> bool {
+        self.entries.iter().any(|entry| entry.path == path)
+    }
+}
+
+/// 仅当系统字体签名与上次成功应用的不同时才执行 `rebuild`。
+///
+/// `rebuild` 失败时不会推进 `applied`，因此下一轮轮询会安全重试；成功时
+/// `applied` 记录的是**重建发起前**观察到的签名，重建期间发生的新变化仍会在
+/// 下一轮被发现并再次刷新。
+pub(crate) fn refresh_if_signature_changed<T, E>(
+    applied: &mut Option<SystemFontSignature>,
+    current: SystemFontSignature,
+    rebuild: impl FnOnce() -> Result<T, E>,
+) -> Result<Option<T>, E> {
+    if applied.as_ref() == Some(&current) {
+        return Ok(None);
+    }
+    let rebuilt = rebuild()?;
+    *applied = Some(current);
+    Ok(Some(rebuilt))
+}
+
 /// Linux 系统字体定位器：按文件元数据缓存资源快照并构建/发布 `FontCatalog`。
 ///
 /// 未变化的字体文件复用同一个 [`FontResourceSnapshot`]，因此重复刷新保持
@@ -158,7 +246,7 @@ impl LinuxFontLocator {
             let Some(snapshot) = self.snapshot_for(&face.path)? else {
                 continue;
             };
-            let slot = match FaceSlot::from_resource(
+            let base_slot = match FaceSlot::from_resource(
                 context,
                 snapshot,
                 face.face_index,
@@ -170,13 +258,38 @@ impl LinuxFontLocator {
                 }
                 Err(_) => continue,
             };
-            builder.add_face_with_metadata(
-                FontFamily::new(face.family),
-                face.weight,
-                face.style,
-                FontSource::System,
-                slot,
-            )?;
+            // 命名实例元数据损坏时只保留已经验证的默认 face；不让单个系统
+            // 字体的可选实例表错误污染整个目录，也不提交任何载荷实例。
+            let named_slots = base_slot.named_instance_slots().unwrap_or_default();
+            let family = FontFamily::new(face.family);
+            let base_weight = base_slot.default_variation_weight().unwrap_or(face.weight);
+            let instances = named_slots.into_iter().filter_map(|instance| {
+                let weight = match instance.variation_weight() {
+                    Some(weight) => weight,
+                    None if instance
+                        .id()
+                        .variation()
+                        .iter()
+                        .any(|(tag, _)| tag == *b"wght") =>
+                    {
+                        return None;
+                    }
+                    None => base_weight,
+                };
+                let style = instance.variation_style().unwrap_or(face.style);
+                Some((weight, style, Arc::new(instance)))
+            });
+            let candidates =
+                std::iter::once((base_weight, face.style, Arc::clone(&base_slot))).chain(instances);
+            for (weight, style, slot) in candidates {
+                builder.add_face_with_metadata(
+                    family.clone(),
+                    weight,
+                    style,
+                    FontSource::System,
+                    slot,
+                )?;
+            }
         }
 
         Ok(builder.build())
@@ -258,6 +371,20 @@ impl LinuxFontLocator {
         let result = self.refresh_selected_from_faces(&faces, families, context);
         self.system_faces = Some(faces);
         result
+    }
+
+    /// 当前系统字体环境的结构化签名（Linux 热刷新探测用）。
+    ///
+    /// 除标准字体/配置目录树外，还纳入上次 `fontdb` 发现结果中的字体文件
+    /// 元数据，覆盖发现层可能使用的额外目录。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn system_font_signature(&self) -> SystemFontSignature {
+        let files: Vec<PathBuf> = self
+            .system_faces
+            .as_ref()
+            .map(|faces| faces.iter().map(|face| face.path.clone()).collect())
+            .unwrap_or_default();
+        SystemFontSignature::capture(&system_font_watch_roots(), &files)
     }
 
     #[cfg(test)]
@@ -350,6 +477,146 @@ fn preferred_family_name(families: &[(String, fontdb::Language)]) -> Option<Stri
         .map(|(name, _)| name.clone())
 }
 
+const MAX_WATCH_DEPTH: usize = 32;
+
+fn collect_watched_tree(
+    path: &Path,
+    entries: &mut Vec<SignatureEntry>,
+    ancestors: &mut Vec<PathBuf>,
+    depth: usize,
+) {
+    let (entry, is_dir, canonical) = signature_entry_for_path(path);
+    entries.push(entry);
+    if !is_dir || depth >= MAX_WATCH_DEPTH {
+        return;
+    }
+    let Some(canonical) = canonical else {
+        return;
+    };
+    if ancestors.iter().any(|ancestor| ancestor == &canonical) {
+        return;
+    }
+    let Ok(read_dir) = std::fs::read_dir(path) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = read_dir
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect();
+    children.sort();
+    ancestors.push(canonical);
+    for child in children {
+        collect_watched_tree(&child, entries, ancestors, depth + 1);
+    }
+    ancestors.pop();
+}
+
+fn signature_entry_for_path(path: &Path) -> (SignatureEntry, bool, Option<PathBuf>) {
+    let link_meta = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(_) => {
+            return (
+                SignatureEntry {
+                    path: path.to_path_buf(),
+                    kind: SignatureKind::Missing,
+                    len: 0,
+                    modified: None,
+                },
+                false,
+                None,
+            );
+        }
+    };
+    let is_symlink = link_meta.file_type().is_symlink();
+    let target_meta = std::fs::metadata(path).ok();
+    let metadata = target_meta.as_ref().unwrap_or(&link_meta);
+    let is_dir = metadata.is_dir();
+    let kind = if is_symlink {
+        if target_meta.is_none() {
+            SignatureKind::Other
+        } else if is_dir {
+            SignatureKind::SymlinkDirectory
+        } else {
+            SignatureKind::SymlinkFile
+        }
+    } else if is_dir {
+        SignatureKind::Directory
+    } else if metadata.is_file() {
+        SignatureKind::File
+    } else {
+        SignatureKind::Other
+    };
+    let canonical = if is_dir {
+        std::fs::canonicalize(path).ok()
+    } else {
+        None
+    };
+    (
+        SignatureEntry {
+            path: path.to_path_buf(),
+            kind,
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        },
+        is_dir,
+        canonical,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn system_font_watch_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let home = std::env::var_os("HOME").filter(|value| !value.is_empty());
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+        roots.push(PathBuf::from(data_home).join("fonts"));
+    }
+    if let Some(home) = home.as_ref() {
+        // `fontdb::Database::load_system_fonts` 在关闭 fontconfig feature 时
+        // 无条件扫描 `~/.local/share/fonts` 与 `~/.fonts`；即使 XDG_DATA_HOME
+        // 已设置，也不能省略前者。
+        roots.push(
+            PathBuf::from(home.as_os_str())
+                .join(".local")
+                .join("share")
+                .join("fonts"),
+        );
+        roots.push(PathBuf::from(home.as_os_str()).join(".fonts"));
+    }
+    let mut data_dirs = Vec::new();
+    if let Some(xdg_data_dirs) = std::env::var_os("XDG_DATA_DIRS").filter(|value| !value.is_empty())
+    {
+        for dir in std::env::split_paths(&xdg_data_dirs) {
+            if !dir.as_os_str().is_empty() {
+                data_dirs.push(dir);
+            }
+        }
+    }
+    for default_dir in ["/usr/local/share", "/usr/share"] {
+        let dir = PathBuf::from(default_dir);
+        if !data_dirs.contains(&dir) {
+            data_dirs.push(dir);
+        }
+    }
+    for dir in data_dirs {
+        roots.push(dir.join("fonts"));
+    }
+    roots.push(PathBuf::from("/usr/share/X11/fonts"));
+    if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty())
+    {
+        roots.push(PathBuf::from(config_home).join("fontconfig"));
+    } else if let Some(home) = home.as_ref() {
+        roots.push(
+            PathBuf::from(home.as_os_str())
+                .join(".config")
+                .join("fontconfig"),
+        );
+    }
+    if let Some(home) = home.as_ref() {
+        roots.push(PathBuf::from(home.as_os_str()).join(".fonts.conf"));
+    }
+    roots.push(PathBuf::from("/etc/fonts"));
+    roots
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,6 +663,34 @@ mod tests {
     impl Drop for TempFontFile {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    struct TempFontDir {
+        path: PathBuf,
+    }
+
+    impl TempFontDir {
+        fn new(label: &str) -> Self {
+            let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "y901-x11-font-watch-{}-{}-{}",
+                std::process::id(),
+                seq,
+                label
+            ));
+            std::fs::create_dir_all(&path).expect("create temp font dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempFontDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
         }
     }
 
@@ -468,6 +763,116 @@ mod tests {
             )
             .expect("resolved face");
         assert_eq!(resolved.face_index(), 0);
+    }
+
+    #[test]
+    fn catalog_expands_variable_named_instances_and_resolves_weight_axes() {
+        let variable = TempFontFile::new("variable", &test_fonts::variable());
+        let faces = vec![face(
+            variable.path(),
+            0,
+            "Noto Sans",
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+        )];
+        let context = FontContext::new().expect("font context");
+        let mut locator = LinuxFontLocator::new();
+        locator
+            .refresh_from_faces(&faces, &context)
+            .expect("variable catalog");
+        let catalog = context.catalog();
+
+        assert_eq!(
+            catalog.len(),
+            10,
+            "catalog must contain the default face plus nine named instances"
+        );
+        assert_eq!(
+            catalog.face_table().len(),
+            10,
+            "every cataloged variable instance must have a unique face identity"
+        );
+        assert!(catalog.faces().any(|slot| slot.id().variation().is_empty()));
+        let mut named_weights: Vec<u16> = catalog
+            .faces()
+            .filter_map(|slot| slot.variation_weight())
+            .map(FontWeight::get)
+            .collect();
+        named_weights.sort_unstable();
+        assert_eq!(
+            named_weights,
+            vec![100, 200, 300, 400, 500, 600, 700, 800, 900]
+        );
+
+        let family = FontFamily::new("Noto Sans");
+        let policy = context.policy();
+        let resolver = FontResolver::new(catalog.as_ref(), &policy);
+        let thin_weight = FontWeight::new(100).expect("thin weight");
+        let thin_variation = VariationKey::new([(*b"wdth", 100.0), (*b"wght", 100.0)]);
+        let bold_variation = VariationKey::new([(*b"wdth", 100.0), (*b"wght", 700.0)]);
+        let (thin, thin_source) = resolver
+            .resolve_with_metadata(&family, thin_weight, FontStyle::Normal, FontStretch::NORMAL)
+            .expect("resolved Thin named instance");
+        let (bold, bold_source) = resolver
+            .resolve_with_metadata(
+                &family,
+                FontWeight::BOLD,
+                FontStyle::Normal,
+                FontStretch::NORMAL,
+            )
+            .expect("resolved Bold named instance");
+        let (regular, regular_source) = resolver
+            .resolve_with_metadata(
+                &family,
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                FontStretch::NORMAL,
+            )
+            .expect("resolved default face");
+
+        assert_eq!(thin_source, FontSource::System);
+        assert_eq!(bold_source, FontSource::System);
+        assert_eq!(regular_source, FontSource::System);
+        assert!(regular.face_id().variation().is_empty());
+        assert_eq!(thin.face_id().variation(), &thin_variation);
+        assert_eq!(bold.face_id().variation(), &bold_variation);
+        assert_eq!(thin.data().as_ref(), test_fonts::VARIABLE);
+        assert_eq!(bold.data().as_ref(), test_fonts::VARIABLE);
+        assert_eq!(thin.face_id().face_index(), 0);
+        assert_eq!(bold.face_id().face_index(), 0);
+        assert_eq!(thin.face_id().resource(), bold.face_id().resource());
+        let thin_slot = thin.face_slot().expect("thin face slot");
+        let bold_slot = bold.face_slot().expect("bold face slot");
+        assert!(Arc::ptr_eq(thin_slot.resource(), bold_slot.resource()));
+        assert_ne!(thin.face_id(), bold.face_id());
+
+        let (cell_width, cell_height) = y901_render::cell_metrics_for(16.0);
+        let cell = y901_ui::Size::new(cell_width, cell_height);
+        let mut thin_engine = MyFontEngine::from_font_context(
+            &context,
+            &family,
+            thin_weight,
+            FontStyle::Normal,
+            16.0,
+            cell,
+        )
+        .expect("engine for Thin named instance");
+        let mut bold_engine = MyFontEngine::from_font_context(
+            &context,
+            &family,
+            FontWeight::BOLD,
+            FontStyle::Normal,
+            16.0,
+            cell,
+        )
+        .expect("engine for Bold named instance");
+        let thin_advance = thin_engine.glyph('H').expect("Thin H glyph").advance;
+        let bold_advance = bold_engine.glyph('H').expect("Bold H glyph").advance;
+        assert!(
+            thin_advance < bold_advance,
+            "weight-driven named-instance selection must rasterize distinct HVAR advances \
+             (thin={thin_advance}, bold={bold_advance})"
+        );
     }
 
     #[test]
@@ -887,5 +1292,304 @@ mod tests {
         assert_eq!(context.revision(), revision);
         assert!(Arc::ptr_eq(&published, &context.catalog()));
         assert_eq!(locator.cached_resource_count(), resource_count);
+    }
+
+    #[test]
+    fn signature_detects_added_removed_and_modified_font_files() {
+        let dir = TempFontDir::new("signature");
+        let first = dir.path().join("first.ttf");
+        std::fs::write(&first, test_fonts::latin()).expect("write first font");
+        let roots = vec![dir.path().to_path_buf()];
+        let files = vec![first.clone()];
+
+        let initial = SystemFontSignature::capture(&roots, &files);
+        let repeated = SystemFontSignature::capture(&roots, &files);
+        assert_eq!(
+            initial, repeated,
+            "unchanged directory tree must produce an identical signature"
+        );
+        assert!(initial.contains_path(&first));
+        assert!(
+            initial.entry_count() >= 2,
+            "root directory and font file must both be tracked"
+        );
+
+        let added = dir.path().join("added.ttf");
+        std::fs::write(&added, test_fonts::cjk()).expect("write added font");
+        let after_add = SystemFontSignature::capture(&roots, &files);
+        assert_ne!(
+            after_add, initial,
+            "adding a font file must change the signature"
+        );
+        assert!(after_add.contains_path(&added));
+
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).expect("create nested dir");
+        std::fs::write(nested.join("deep.ttf"), test_fonts::emoji()).expect("write nested font");
+        let after_nested = SystemFontSignature::capture(&roots, &files);
+        assert_ne!(
+            after_nested, after_add,
+            "adding a font in a nested directory must change the signature"
+        );
+
+        let bumped = SystemTime::now() + Duration::from_secs(30);
+        {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&first)
+                .expect("open first font");
+            file.set_modified(bumped).expect("bump first font mtime");
+        }
+        let after_metadata = SystemFontSignature::capture(&roots, &files);
+        assert_ne!(
+            after_metadata, after_nested,
+            "font file metadata change must change the signature"
+        );
+
+        std::fs::remove_file(&added).expect("remove added font");
+        let after_remove = SystemFontSignature::capture(&roots, &files);
+        assert_ne!(
+            after_remove, after_metadata,
+            "removing a font file must change the signature"
+        );
+        assert!(!after_remove.contains_path(&added));
+    }
+
+    #[test]
+    fn signature_detects_root_creation_and_outside_discovered_files() {
+        let dir = TempFontDir::new("root-created");
+        let missing_root = dir.path().join("fonts");
+        let before = SystemFontSignature::capture(std::slice::from_ref(&missing_root), &[]);
+        std::fs::create_dir(&missing_root).expect("create watched root");
+        let after = SystemFontSignature::capture(std::slice::from_ref(&missing_root), &[]);
+        assert_ne!(
+            before, after,
+            "creating a previously missing font root must change the signature"
+        );
+
+        let outside = TempFontFile::new("outside", &test_fonts::latin());
+        let discovered = SystemFontSignature::capture(&[], std::slice::from_ref(&outside.path));
+        assert!(discovered.contains_path(&outside.path));
+        let bumped = SystemTime::now() + Duration::from_secs(30);
+        {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&outside.path)
+                .expect("open outside font");
+            file.set_modified(bumped).expect("bump outside font mtime");
+        }
+        let changed = SystemFontSignature::capture(&[], std::slice::from_ref(&outside.path));
+        assert_ne!(
+            changed, discovered,
+            "discovered font metadata outside watched roots must be tracked"
+        );
+    }
+
+    #[test]
+    fn unchanged_signature_skips_rebuild_and_failure_keeps_retrying() {
+        let dir = TempFontDir::new("refresh-gate");
+        let font = dir.path().join("font.ttf");
+        std::fs::write(&font, test_fonts::latin()).expect("write font");
+        let roots = vec![dir.path().to_path_buf()];
+        let files = vec![font.clone()];
+        let initial = SystemFontSignature::capture(&roots, &files);
+        let mut applied = None;
+        let mut rebuilds = 0usize;
+
+        let built: Result<Option<u32>, &str> =
+            refresh_if_signature_changed(&mut applied, initial.clone(), || {
+                rebuilds += 1;
+                Ok(1)
+            });
+        assert_eq!(built, Ok(Some(1)));
+        assert_eq!(rebuilds, 1);
+        assert_eq!(applied.as_ref(), Some(&initial));
+
+        let skipped: Result<Option<u32>, &str> =
+            refresh_if_signature_changed(&mut applied, initial.clone(), || {
+                rebuilds += 1;
+                Ok(2)
+            });
+        assert_eq!(skipped, Ok(None), "unchanged signature must skip rebuild");
+        assert_eq!(rebuilds, 1);
+
+        std::fs::write(&font, test_fonts::cjk()).expect("replace font");
+        let bumped = SystemTime::now() + Duration::from_secs(30);
+        {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&font)
+                .expect("open replaced font");
+            file.set_modified(bumped).expect("bump replaced font mtime");
+        }
+        let changed = SystemFontSignature::capture(&roots, &files);
+        assert_ne!(changed, initial);
+
+        let failed: Result<Option<u32>, &str> =
+            refresh_if_signature_changed(&mut applied, changed.clone(), || {
+                rebuilds += 1;
+                Err("scan failed")
+            });
+        assert_eq!(failed, Err("scan failed"));
+        assert_eq!(rebuilds, 2);
+        assert_eq!(
+            applied.as_ref(),
+            Some(&initial),
+            "failed rebuild must not advance the applied signature"
+        );
+
+        let retried: Result<Option<u32>, &str> =
+            refresh_if_signature_changed(&mut applied, changed.clone(), || {
+                rebuilds += 1;
+                Ok(3)
+            });
+        assert_eq!(retried, Ok(Some(3)));
+        assert_eq!(rebuilds, 3);
+        assert_eq!(applied.as_ref(), Some(&changed));
+
+        let stable: Result<Option<u32>, &str> =
+            refresh_if_signature_changed(&mut applied, changed, || {
+                rebuilds += 1;
+                Ok(4)
+            });
+        assert_eq!(stable, Ok(None));
+        assert_eq!(rebuilds, 3);
+    }
+
+    #[test]
+    fn rescan_rebuild_updates_catalog_revision_and_face_chain() {
+        let latin = TempFontFile::new("rebuild-latin", &test_fonts::latin());
+        let cjk = TempFontFile::new("rebuild-cjk", &test_fonts::cjk());
+        let initial_faces = vec![face(
+            latin.path(),
+            0,
+            "DejaVu Sans",
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+        )];
+        let installed_faces = vec![
+            face(
+                latin.path(),
+                0,
+                "DejaVu Sans",
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+            ),
+            face(
+                cjk.path(),
+                0,
+                "Noto Sans SC",
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+            ),
+        ];
+        let policy =
+            y901_ui::FontPolicy::with_fallback(y901_ui::FontFallback::new([FontFamily::new(
+                "Noto Sans SC",
+            )]));
+        let selected = [
+            FontFamily::new("DejaVu Sans"),
+            FontFamily::new("Noto Sans SC"),
+        ];
+        let mut locator = LinuxFontLocator::new();
+
+        let old_context = FontContext::with_policy(policy.clone()).expect("old context");
+        locator
+            .refresh_selected_from_faces(&initial_faces, &selected, &old_context)
+            .expect("initial catalog");
+        let old_revision = old_context.revision();
+        let old_primary = old_context
+            .catalog()
+            .resolve(
+                &FontFamily::new("DejaVu Sans"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+            )
+            .expect("old primary");
+        let old_primary_resource = old_primary.id().resource();
+        let (cw, ch) = y901_render::cell_metrics_for(16.0);
+        let cell = y901_ui::Size::new(cw, ch);
+        let old_engine = MyFontEngine::from_font_context(
+            &old_context,
+            &FontFamily::new("DejaVu Sans"),
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+            16.0,
+            cell,
+        )
+        .expect("old engine");
+        assert_eq!(old_engine.fallback_count(), 0);
+        assert_eq!(old_engine.face_for('中'), None);
+
+        let updated_revision = locator
+            .refresh_selected_from_faces(&installed_faces, &selected, &old_context)
+            .expect("updated catalog");
+        assert_ne!(
+            updated_revision, old_revision,
+            "publishing a changed catalog into the same context must bump revision"
+        );
+        assert_eq!(old_context.catalog().len(), 2);
+
+        let new_context = FontContext::with_policy(policy).expect("new context");
+        locator
+            .refresh_selected_from_faces(&installed_faces, &selected, &new_context)
+            .expect("rebuilt catalog");
+        assert_ne!(new_context.identity(), old_context.identity());
+        assert_ne!(new_context.generation(), old_context.generation());
+        assert!(new_context.revision() > FontContextRevision::INITIAL);
+
+        let new_catalog = new_context.catalog();
+        assert_eq!(new_catalog.len(), 2);
+        let new_primary = new_catalog
+            .resolve(
+                &FontFamily::new("DejaVu Sans"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+            )
+            .expect("new primary");
+        let new_fallback = new_catalog
+            .resolve(
+                &FontFamily::new("Noto Sans SC"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+            )
+            .expect("new fallback");
+        assert_eq!(new_primary.id().context(), new_context.identity());
+        assert_eq!(
+            new_primary.id().resource(),
+            old_primary_resource,
+            "unchanged font files must keep their resource identity across rebuilds"
+        );
+        assert_eq!(new_fallback.face_index(), 0);
+        assert_eq!(new_fallback.data().as_ref(), test_fonts::CJK);
+
+        let new_engine = MyFontEngine::from_font_context(
+            &new_context,
+            &FontFamily::new("DejaVu Sans"),
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+            16.0,
+            cell,
+        )
+        .expect("new engine");
+        assert_eq!(new_engine.font_context_identity(), new_context.identity());
+        assert_eq!(new_engine.fallback_count(), 1);
+        assert_eq!(
+            new_engine
+                .face_slot(0)
+                .expect("primary slot")
+                .id()
+                .context(),
+            new_context.identity()
+        );
+        assert_eq!(
+            new_engine
+                .face_slot(1)
+                .expect("fallback slot")
+                .data()
+                .as_ref(),
+            test_fonts::CJK
+        );
+        assert_eq!(new_engine.face_for('中'), Some(1));
     }
 }

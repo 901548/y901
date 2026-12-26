@@ -1,0 +1,5 @@
+# Per-target libFuzzer output. Never checked in.
+target/
+corpus/
+artifacts/
+coverage/

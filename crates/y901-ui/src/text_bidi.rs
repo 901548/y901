@@ -14,6 +14,49 @@ use crate::widget::{
     ShapedLineLayout, TextCaret, TextDirection, TextGlyph, TextMetrics, TextRun, VisualCaretStop,
 };
 
+/// shaping 在必须成功的后端上返回了结构性失败。
+///
+/// 这是一个不携带猜测性替代结果的 fail-closed 哨兵；调用方应停止当前
+/// 行的测量/绘制，而不是退回逐字符 cell 路径或重新切分文本。
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShapingFailure;
+
+/// 整行 runs shaping 的三态结果。
+///
+/// - `Ok(Some(..))`：成功得到完整布局与视觉停靠点。
+/// - `Ok(None)`：该后端/输入不支持 runs shaping，调用方可走 legacy 路径。
+/// - `Err(ShapingFailure)`：真实 Typography 后端已启用 fail-closed，必须停止。
+#[doc(hidden)]
+pub fn shape_line_runs_outcome<M: TextMetrics + ?Sized>(
+    metrics: &M,
+    text: &str,
+    style: &TextStyle,
+    runs: &[TextRun],
+) -> Result<Option<(ShapedLineLayout, Vec<VisualCaretStop>)>, ShapingFailure> {
+    if text.is_empty() || runs.is_empty() {
+        return Ok(None);
+    }
+    let strict = metrics.shaping_fail_closed();
+    let Some((layout, mut visual_carets)) = metrics.shaped_line_full_with_runs(text, style, runs)
+    else {
+        return if strict {
+            Err(ShapingFailure)
+        } else {
+            Ok(None)
+        };
+    };
+    if layout.carets.is_empty() {
+        return if strict {
+            Err(ShapingFailure)
+        } else {
+            Ok(None)
+        };
+    }
+    visual_carets.sort_by_key(|stop| stop.caret.offset);
+    Ok(Some((layout, visual_carets)))
+}
+
 /// 一个段落的 Bidi 解析上下文。
 ///
 /// 该对象借用原始段落文本；同一段落的每个候选软换行都应复用它，禁止对每行
@@ -127,7 +170,10 @@ pub fn shape_line_runs<M: TextMetrics + ?Sized>(
     style: &TextStyle,
     runs: &[TextRun],
 ) -> Option<ShapedLineLayout> {
-    shape_line_runs_inner(metrics, text, style, runs, false).map(|(layout, _)| layout)
+    shape_line_runs_outcome(metrics, text, style, runs)
+        .ok()
+        .flatten()
+        .map(|(layout, _)| layout)
 }
 
 /// 与 [`shape_line_runs`] 相同，但额外返回**未按逻辑偏移去重**的全部视觉 caret。
@@ -141,7 +187,9 @@ pub fn shape_line_runs_with_caret_stops<M: TextMetrics + ?Sized>(
     style: &TextStyle,
     runs: &[TextRun],
 ) -> Option<(ShapedLineLayout, Vec<TextCaret>)> {
-    shape_line_runs_inner(metrics, text, style, runs, true)
+    shape_line_runs_outcome(metrics, text, style, runs)
+        .ok()
+        .flatten()
         .map(|(layout, stops)| (layout, stops.into_iter().map(|stop| stop.caret).collect()))
 }
 
@@ -152,29 +200,9 @@ pub fn shape_line_runs_with_visual_stops<M: TextMetrics + ?Sized>(
     style: &TextStyle,
     runs: &[TextRun],
 ) -> Option<(ShapedLineLayout, Vec<VisualCaretStop>)> {
-    shape_line_runs_inner(metrics, text, style, runs, true)
-}
-
-fn shape_line_runs_inner<M: TextMetrics + ?Sized>(
-    metrics: &M,
-    text: &str,
-    style: &TextStyle,
-    runs: &[TextRun],
-    collect_stops: bool,
-) -> Option<(ShapedLineLayout, Vec<VisualCaretStop>)> {
-    if text.is_empty() || runs.is_empty() {
-        return None;
-    }
-    let (layout, mut visual_carets) = metrics.shaped_line_full_with_runs(text, style, runs)?;
-    if layout.carets.is_empty() {
-        return None;
-    }
-    if collect_stops {
-        visual_carets.sort_by_key(|stop| stop.caret.offset);
-    } else {
-        visual_carets.clear();
-    }
-    Some((layout, visual_carets))
+    shape_line_runs_outcome(metrics, text, style, runs)
+        .ok()
+        .flatten()
 }
 
 /// 旧式逐 run shaping：没有整行 mapping 能力的后端/测试替身使用。
@@ -622,6 +650,132 @@ mod tests {
                 .map(|stop| (stop.caret.offset, stop.run_index))
                 .collect::<Vec<_>>(),
             vec![(0, 0), (4, 0)]
+        );
+    }
+
+    #[test]
+    fn shaping_outcome_distinguishes_unsupported_from_strict_failure() {
+        struct OutcomeMetrics {
+            strict: bool,
+            result: Option<(ShapedLineLayout, Vec<VisualCaretStop>)>,
+        }
+
+        impl TextMetrics for OutcomeMetrics {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> crate::geometry::Size {
+                crate::geometry::Size::new(text.chars().count() as f32 * 8.0, 16.0)
+            }
+
+            fn shaped_line_full_with_runs(
+                &self,
+                _text: &str,
+                _style: &TextStyle,
+                _runs: &[TextRun],
+            ) -> Option<(ShapedLineLayout, Vec<VisualCaretStop>)> {
+                self.result.clone()
+            }
+
+            fn shaping_fail_closed(&self) -> bool {
+                self.strict
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        let text = "e\u{301}";
+        let style = TextStyle::default();
+        let runs = [TextRun {
+            range: 0..text.len(),
+            direction: TextDirection::Ltr,
+        }];
+        let result = |width: f32, carets: Vec<TextCaret>, stops: Vec<VisualCaretStop>| {
+            Some((
+                ShapedLineLayout {
+                    width,
+                    carets,
+                    glyphs: Vec::new(),
+                },
+                stops,
+            ))
+        };
+
+        let unsupported = OutcomeMetrics {
+            strict: false,
+            result: None,
+        };
+        assert_eq!(
+            shape_line_runs_outcome(&unsupported, text, &style, &runs),
+            Ok(None),
+            "非严格测试替身必须保留 legacy 兼容三态"
+        );
+
+        let failed = OutcomeMetrics {
+            strict: true,
+            result: None,
+        };
+        assert_eq!(
+            shape_line_runs_outcome(&failed, text, &style, &runs),
+            Err(ShapingFailure),
+            "严格后端返回 None 必须是结构失败"
+        );
+
+        let empty_carets = OutcomeMetrics {
+            strict: true,
+            result: result(16.0, Vec::new(), Vec::new()),
+        };
+        assert_eq!(
+            shape_line_runs_outcome(&empty_carets, text, &style, &runs),
+            Err(ShapingFailure),
+            "严格后端返回空 caret 表也不能被伪装成成功布局"
+        );
+
+        let success = OutcomeMetrics {
+            strict: true,
+            result: result(
+                16.0,
+                vec![
+                    TextCaret { offset: 0, x: 0.0 },
+                    TextCaret {
+                        offset: text.len(),
+                        x: 16.0,
+                    },
+                ],
+                vec![
+                    VisualCaretStop {
+                        caret: TextCaret {
+                            offset: text.len(),
+                            x: 16.0,
+                        },
+                        run_index: 0,
+                    },
+                    VisualCaretStop {
+                        caret: TextCaret { offset: 0, x: 0.0 },
+                        run_index: 0,
+                    },
+                ],
+            ),
+        };
+        let (layout, stops) = shape_line_runs_outcome(&success, text, &style, &runs)
+            .expect("严格后端成功结果")
+            .expect("完整 shaped 行");
+        assert_eq!(layout.width, 16.0);
+        assert_eq!(
+            stops
+                .iter()
+                .map(|stop| stop.caret.offset)
+                .collect::<Vec<_>>(),
+            vec![0, text.len()],
+            "视觉停靠点必须按逻辑偏移规范化排序"
+        );
+        assert_eq!(
+            shape_line_runs_outcome(&failed, "", &style, &runs),
+            Ok(None),
+            "空文本不触发 shaping 失败"
         );
     }
 }

@@ -89,8 +89,14 @@ cluster”。二者不能合并为笼统的“缺字”。
   selected face 共同决定；不依赖易碰撞的短 hash。
 - 同一身份再次出现时合并 `notdef_count`、并集 `glyph_evidence_ids` 与
   `candidate_faces`，保持确定性顺序。
-- 达到上限后不再保存新诊断，只增加 `diagnostics_dropped`；已保存的诊断仍会
-  去重聚合。该计数统计未保留的诊断事件，不额外分配无界去重表。
+- 单条诊断的估算 payload（结构本身、codepoints、glyph evidence、字体身份与
+  变体轴）上限为 16 KiB；超预算的新诊断直接计为 dropped，超预算的合并保持
+  原诊断不变并计为 dropped。
+- 达到 64 条上限后不再保存新身份，只增加 `diagnostics_dropped`；已保存且
+  未超过 payload 预算的身份仍会去重聚合。
+- `diagnostics_dropped` 明确统计**未被保留的诊断事件数**，不是跨布局去重后的
+  全局唯一身份数；因为达到上限后不额外分配无界去重表，同一未保留事件再次
+  出现仍会按事件计数。
 - 正常布局不会因诊断生成、去重或截断而失败；只有真实结构契约破坏才 fail
   closed。
 

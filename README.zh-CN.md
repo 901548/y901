@@ -3,12 +3,12 @@
 [English README](https://github.com/901548/y901/blob/main/README.md) ·
 [快速开始](https://github.com/901548/y901/blob/main/docs/QUICKSTART.md) ·
 [平台支持](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) ·
-[v0.15.0 候选发布说明](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.15.0.md)
+[v0.15.0 发布说明](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.15.0.md)
 
 纯 Rust、零 C 依赖的跨平台**通用 GUI 框架**，自带 Win32/D3D11、X11/EGL-GLES3
 和 Web/WebGL2 后端。框架采用 retained-mode 控件、统一渲染管线和后端无关的文本模型：
 
-- 当前版本为 `0.15.0`，已发布到 crates.io；上一版为 `0.14.0`。
+- crates.io 最新已发布版本为 `0.15.0`（上一版为 `0.14.0`）；当前 `main` 是未发布的 `0.16.0` 发布候选。
 - `CellGridEngine` 保留 `0.5em × 1em` 单元格兼容路径。
 - 可选 `shaping` feature 启用比例排版、rustybuzz shaping、Unicode bidi 和字素簇光标。
 - 实验性声明式应用层 `y901::app` 已随 `0.15.0` 提供，但尚未承诺 1.0
@@ -31,8 +31,9 @@ y901 = { version = "0.15.0", features = ["terminal"] } # 终端扩展
 ```
 
 `y901` 是唯一入口。默认依赖图不包含终端控件、VT 解析器、PTY 或进程启动 crate。
-在 `0.15.0` 真正发布前，请使用 path/git 依赖验证当前工作树；Web 实验 feature
-`webgl` / `web-editable-mirror` 也已通过 `y901` 显式转发。
+`0.15.0` 已发布到 crates.io；当前工作树在它之后仍有尚未发布的开发变更，
+请使用 path/git 依赖验证这些变更。Web 实验 feature `webgl` /
+`web-editable-mirror` 也已通过 `y901` 显式转发。
 
 ## 运行
 
@@ -68,8 +69,10 @@ pwsh -NoProfile -File scripts/uia-smoke.ps1 -TargetDir <独立 target 目录>
 
 未启用 `wayland` feature 时，Wayland 环境通过 XWayland 运行。原生 Wayland 是
 Linux 专用、默认关闭的实验性后端；剪贴板仅支持 UTF-8 文本，指针光标通过客户端侧
-`wl_pointer.set_cursor` 提供 Xcursor 主题搜索与六种内置形状，但真实桌面主题视觉、
-高 DPI/fractional 渲染与 `wp_cursor_shape_v1` 未验证；键盘输入以私有纯 Rust 模块解析
+机会式 `wp_cursor_shape_v1` 以及客户端侧 `wl_pointer.set_cursor` 回退（Xcursor 主题
+搜索与六种内置形状）提供；Weston 9 不实现 `wp_cursor_shape_v1`，因此当前只验证了
+客户端回退冒烟，支持该协议的真实 compositor 路径、真实桌面主题视觉与高 DPI/fractional
+渲染未验证；键盘输入以私有纯 Rust 模块解析
 compositor 下发的 XKB keymap，支持 Shift/AltGr/CapsLock 与 dead-key/Compose 序列，
 并有 Weston German QWERTZ 冒烟；完整 IME、非 Latin 布局、真实桌面多 group/多布局
 切换、分数缩放、多输出迁移、AT-SPI、原生弹层与 GPU/dmabuf 仍未实现或未验证，详见
@@ -125,7 +128,8 @@ node scripts/web-smoke.mjs --page a11y-form
 ## 已知限制
 
 - shaping 仍为显式开启；默认路径继续使用等宽 cell 兼容模型。
-- 彩色字形、连字符断词、两端对齐和逐语言穷尽的排版验证尚未完成。
+- 彩色字形、自动连字符断词和逐语言穷尽的排版验证尚未完成；`TextAlign::Justify`
+  已支持 LTR/RTL/CJK/mixed-bidi，软连字符断行遵循 UAX #14。
 - Web 后端为 Tier 3。无头 Chrome 冒烟覆盖 CPU Canvas 2D 与 WebGL2/SwiftShader
   dev bundle，另可用 `--page a11y-form` 检查隐藏 ARIA 镜像的序列化 DOM 与
   Chrome AXTree（CDP）；真实 GPU/驱动、上下文丢失恢复、IME、真实输入、
@@ -134,7 +138,9 @@ node scripts/web-smoke.mjs --page a11y-form
 - Windows 已有真实 HWND 的 UIA 自动化冒烟（`scripts/uia-smoke.ps1`），但 Narrator
   朗读/焦点顺序、Linux AT-SPI/Orca 与 Web 真人读屏器验收未在本次候选版本上重跑；
   旧证据只代表历史版本。原生 AccessKit 已映射文本 selection/caret，Web 只读 ARIA
-  镜像不复制选区。
+  镜像不复制选区。应用级 live announcement 队列（`UiTree::announce`）可经
+  AccessKit 与 ARIA live 节点导出，但平台播报调度及真实
+  Narrator/Orca/浏览器读屏器验收仍未验证。
 - `system_theme()` 为快照；`Options::theme_mode(ThemeMode::System)` 支持
   Win32/X11/Web 的 opt-in 实时跟随（仅内置主题，真实桌面切换仍未手工验收）；
   Win32 文件对话框与 WinRT Toast 通知已实现（自动化测试
@@ -143,11 +149,14 @@ node scripts/web-smoke.mjs --page a11y-form
   与完整彩色字形尚未完成；生产字体定位尚未完整接入所有后端。
 - macOS 没有后端；原生 Wayland 是 opt-in 实验性后端（`y901/wayland`，仅 Linux），
   默认 Linux 路径仍是 X11/XWayland。剪贴板仅支持 UTF-8 文本；指针光标通过客户端侧
-  `wl_pointer.set_cursor` 提供 Xcursor 主题与六种内置形状，但真实桌面主题视觉、
-  高 DPI/fractional 渲染与 `wp_cursor_shape_v1` 未验证；键盘输入支持私有纯 Rust
+  机会式 `wp_cursor_shape_v1` 以及 `wl_pointer.set_cursor` 回退（Xcursor 主题与六种
+  内置形状）提供；Weston 9 不实现 `wp_cursor_shape_v1`，当前只验证了客户端回退冒烟，
+  支持该协议的真实 compositor 路径、真实桌面主题视觉与高 DPI/fractional 渲染未验证；
+  键盘输入支持私有纯 Rust
   XKB keymap 解析、Shift/AltGr/CapsLock 与 dead-key/Compose，Weston German 冒烟通过；
-  完整 IME、非 Latin 布局、真实桌面多布局切换、分数缩放、多输出迁移、AT-SPI、
-  原生弹层与 GPU/dmabuf 未实现或未验证。
+  实验性主 surface AT-SPI 已在 `wayland,a11y` 下接入，但完整 IME、非 Latin 布局、
+  真实桌面多布局切换、分数缩放、多输出迁移、原生弹层、GPU/dmabuf 与真实
+  GNOME/KDE/Orca 验收仍未实现或未验证。
 - API 仍是 0.x；破坏性变更升 minor 版本，并提供迁移说明。
 
 ## 文档
@@ -179,7 +188,7 @@ node scripts/web-smoke.mjs --page a11y-form
 - [docs/CRATES_IO.md](https://github.com/901548/y901/blob/main/docs/CRATES_IO.md)：发布流程
 - [docs/STATUS.md](https://github.com/901548/y901/blob/main/docs/STATUS.md)：当前状态
 - [docs/TROUBLESHOOTING.md](https://github.com/901548/y901/blob/main/docs/TROUBLESHOOTING.md)：故障排查
-- [docs/RELEASE_NOTES_v0.15.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.15.0.md)：0.15.0 候选说明
+- [docs/RELEASE_NOTES_v0.15.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.15.0.md)：0.15.0 发布说明
 - [docs/MIGRATION_0.15.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.15.md)：0.14 → 0.15 迁移
 - [CHANGELOG.md](https://github.com/901548/y901/blob/main/CHANGELOG.md)：变更历史
 - [docs/RELEASE_NOTES_v0.14.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.14.0.md)

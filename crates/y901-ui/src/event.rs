@@ -518,11 +518,16 @@ pub enum UiEvent {
         /// 选区活动端/光标（UTF-8 字节偏移）。
         focus: usize,
     },
-    /// IME 组合串变化（预编辑文字）。空串表示组合结束。
+    /// IME 组合串变化（仅文本）。空串表示组合结束。
     ///
     /// 组合串**不是**已提交的输入：组件应把它画成临时覆盖层，
-    /// 绝不能写进正文。
+    /// 绝不能写进正文。该旧文本形式继续用于只提供 preedit 字符串的来源。
     Compose(String),
+    /// IME 组合快照，包含预编辑文本及可选的光标/选区元数据。
+    ///
+    /// `Composition::text` 是 UTF-8 文本，光标和选区是相对它的 UTF-8
+    /// 字节偏移。后端不能提供元数据时仍应使用 [`UiEvent::Compose`]。
+    ComposeSnapshot(crate::text::Composition),
     /// 拖拽开始：源控件接受了指针拖拽手势。
     ///
     /// 由树在源控件调用 [`EventCtx::begin_drag`](crate::widget::EventCtx::begin_drag)

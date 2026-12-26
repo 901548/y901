@@ -1,6 +1,6 @@
 # 后端开发与集成指南
 
-> 事实基线：workspace 版本为 `0.15.0`（**已发布**，crates.io `0.15.0`）；`y901::app` 是实验性声明式应用层 v1。平台状态以
+> 事实基线：crates.io 最新已发布版本为 `0.15.0`；当前工作树是未发布的 `0.16.0` 候选；`y901::app` 是实验性声明式应用层 v1。平台状态以
 > [PLATFORMS.md](PLATFORMS.md) 与 [STATUS.md](STATUS.md) 为准。本文描述当前源码
 > 的后端契约与平台差异，不代表已做过真机、GPU、输入法或读屏器验收。
 
@@ -131,15 +131,25 @@ PlatformRuntime
 - 键盘按 keymap → keysym → `Key`/`char` 映射，支持 Shift / AltGr / CapsLock、
   Unicode 与 legacy keysym、数字键盘及 F1–F24；死键与 `Multi_key` 通过系统
   Compose 表（`XCOMPOSEFILE`、locale `compose.dir`/`locale.alias` 与有界 include）
-  及内置西欧后备解析，IME 优先于 Compose。完整 XKB group/布局切换仍有限。IBus 通过自研
+  及内置西欧后备解析，IME 优先于 Compose。XKB 多 group 布局通过私有协议子集
+  （`XkbUseExtension`/`XkbSelectEvents`/`XkbGetMap` KeyTypes+KeySyms）读取，按
+  key type map、`groupInfo` 与 core `state` 的 group 位选择 keysym，并把
+  `XkbMapNotify`/`XkbNewKeyboardNotify` 归一化为 `MappingNotify`；Xvfb `us,de`
+  切换测试通过，真实桌面/硬件布局切换未验证（**NOT VERIFIED**）。IBus 通过自研
   raw D-Bus 连接，连接失败降级为 `NoIme` 且不吞普通按键；弹层使用独立 IME 上下文。
-- 剪贴板走 X11 selection；文件拖放仅实现 XDND 接收端 copy。
+- 剪贴板走 X11 selection；文件拖放仅实现 XDND v5 接收端 copy（修正 Enter
+  版本/类型列表位、Position 打包坐标/action、Status 矩形与 action 字段、
+  Finished 版本字段，并校验活动源窗口与 copy action；真实 GTK/Qt/Chromium
+  拖放源兼容性仍为 **NOT VERIFIED**）。
 - 无障碍走 AT-SPI；主窗口与原生弹层的 root bounds/focus 已接入，弹层 adapter
   未激活或提交失败时 fail-open，保留在窗内/主树，不阻断弹层托管。
-- 字体在启动时固定，运行期 `WindowBackend::set_font` 返回不支持；生产软后端启动时
-  通过 `LinuxFontLocator`（`fontdb`）发布仅含请求字族与策略回退字族的 catalog，
-  弹层与 DPI 缩放重建复用缓存，目录失败回退旧字体路径。`shaping` 路径使用项目
-  文本引擎与平台 fallback 资源。
+- 运行期 `WindowBackend::set_font` 已实现：校验非空字族与有限正字号，使用共享
+  当前字体状态重建并校验软后端，成功后原子替换、清布局缓存并更新 GPU 字体状态；
+  失败保留旧后端。生产软后端启动时通过 `LinuxFontLocator`（`fontdb`）发布仅含
+  请求字族与策略回退字族的 catalog，弹层与 DPI 缩放重建复用缓存，目录失败回退
+  旧字体路径；系统字体变化通过节流轮询与结构化签名触发热刷新。真实 Linux/X11
+  运行时验收仍为 **NOT VERIFIED**。`shaping` 路径使用项目文本引擎与平台 fallback
+  资源。
 - 原生弹层：当前源码在 `native_popups(true)` 时也设置 `PopupHosting::NativeWhenClipped`，
   并存在独立表面与 AT-SPI 根路径；但 `Options::native_popups` 的注释仍写“当前只有
   Win32 实现”。这是当前文档与实现的表述差异，不能据此宣称 X11 原生弹层已经通过真实
@@ -183,19 +193,21 @@ SoftBackend 是确定性几何/绘制参考实现；GPU 后端必须保持同一
 - 启动期字体通过 `Options::font(Some(FontConfig::new(family, size)))` 注入；默认
   `NSimSun` 16 逻辑像素。`FontConfig` 使用全局字号，不是富文本样式。
 - `Host::take_font_request` 是可选请求钩子，但当前统一帧循环没有平台无关的字体消费
-  路径：Win32 在 `after_frame` 消费，X11 的 `set_font` 明确不支持，Web 没有对应
-  运行期消费路径。不要把运行期改字体写成跨平台保证。
+  路径：Win32 与 X11 在 `after_frame` 消费，Web 没有对应运行期消费路径。
+  不要把运行期改字体写成跨平台保证；X11 真机验收仍为 **NOT VERIFIED**。
 - `shaping` feature 从 facade 转发到 `y901-render` 与 shell，再转发到三个平台后端；
   未开启时使用兼容文本路径。
 - Win32 与 Linux/X11 的自研引擎生产构造路径已接入各自私有字体 locator；生产
   catalog 只加载请求字族与 `FontPolicy` 回退字族，失败回退旧路径。两端运行期
-  字体切换仍不对称（Win32 支持 `set_font`，X11 不支持）。完整文本管线与限制见
+  字体切换均已实现 `set_font` 并在 `after_frame` 消费字体请求，失败保持旧后端；
+  Web 尚无对应运行期消费路径，X11 真机尚未运行验收。完整文本管线与限制见
   [TEXT_PIPELINE.md](TEXT_PIPELINE.md)。
 
 ## 6. IME、DPI、剪贴板、DnD 与无障碍接线
 
 | 能力 | Win32 | X11 | Web |
 |---|---|---|---|
+| 指针 | 传统鼠标 + `WM_POINTER*` 触控/手写笔（多点、捕获丢失取消、次键与笔悬停） | 传统鼠标/滚轮 + XInput2 2.2+ 触控（多点、失焦/销毁取消）；笔未接入 | Pointer Events（mouse/touch/pen）+ `pointercancel` |
 | IME | per-window 状态、`WM_IME_*`、epoch 过滤 | IBus raw D-Bus；失败降级 `NoIme`；弹层独立上下文 | 隐藏原生 input/textarea；实验可编辑镜像 |
 | DPI | `WM_DPICHANGED`、DIP→物理、pending 重试 | 启动多源探测 + 约 1 秒轮询缩放 | `devicePixelRatio` 调整 backing store |
 | 剪贴板 | 桌面剪贴板接口 | X11 selection | 浏览器剪贴板权限模型 |
@@ -205,8 +217,11 @@ SoftBackend 是确定性几何/绘制参考实现；GPU 后端必须保持同一
 | 无障碍 | UIA（`ShowWindow` 前挂载、弹层独立根） | AT-SPI（主窗/弹层 root bounds 与 focus） | 隐藏 ARIA 镜像；可选实验可编辑镜像 |
 | 系统主题 | 注册表/高对比度快照；`theme_mode(System)` 窗口消息跟随 | 环境变量 + XSettings 快照；`theme_mode(System)` 轮询跟随 | 媒体查询快照；`theme_mode(System)` 监听 change |
 
-手势/指针统一经 `RawEvent` 与 `UiTree`；窗口失活或挂起时通过
-`pointer_capture_lost` 清理控件捕获状态。平台不得维护第二份焦点/语义事实源。
+手势/指针统一经 `RawEvent` 与 `UiTree`；Win32 触控/笔不再依赖合成为传统鼠标
+消息，X11 通过 XInput2 2.2+ 将主窗口触控映射为 `PointerKind::Touch`（无 XI2
+时降级核心指针，真实触摸硬件/笔设备未验收）；窗口失活/弹层销毁会为受影响
+contact 生成 `PointerCancel`，同时仍通过 `pointer_capture_lost` 清理传统控件
+捕获状态。平台不得维护第二份焦点/语义事实源。
 
 原生 Wayland（实验性，`wayland` feature）：键盘输入由 crate 私有模块解析
 compositor 下发的展开后 XKB keymap（keycodes/types/symbols、别名、最多 8 group、
@@ -216,11 +231,21 @@ German QWERTZ/AltGr/CapsLock/dead_acute 已有真实 Weston 冒烟，但不覆�
 非 Latin 布局或真实桌面多布局切换。剪贴板通过 `wl_data_device` 读写 UTF-8
 文本，由当前获得键盘焦点的窗口提交 `set_selection` 并应答 `data_source.send`；
 没有焦点窗口时 fail closed；图像、富文本与 `PRIMARY` 尚未实现。指针光标通过
-客户端侧 `wl_pointer.set_cursor` 提供 Xcursor 主题搜索与六种内置形状；真实桌面
-主题视觉、高 DPI/fractional 渲染与 `wp_cursor_shape_v1` 未验收。文件对话框、通知
+机会式 `wp_cursor_shape_manager_v1` 为每个 pointer 提交 v1 枚举形状，协议缺失时
+回退客户端侧 `wl_pointer.set_cursor` 的 Xcursor 主题搜索与六种内置形状；支持该
+协议的真实 compositor 路径、真实桌面主题视觉与高 DPI/fractional 渲染未验收。
+文件对话框、通知
 与系统主题仍没有原生 Wayland 路径。`wp_presentation` v1..=2 已用于记录
 `clock_id`、presented/discarded 计数、刷新周期与提交到呈现延迟，但这些只属于
-crate-private 诊断，不改变 frame callback 节流，也不构成自适应帧调度。
+crate-private 诊断，不改变 frame callback 节流，也不构成自适应帧调度。同时启用
+`wayland,a11y` 时，主窗口接入共享的 AccessKit Unix AT-SPI adapter；根 bounds
+使用 surface-local 物理像素，焦点来自 `wl_keyboard`，动作经最近一次 `NodeIdMap`
+回派，失败时 fail-open；AT-SPI 没有 `xdg_popup` 独立根，真实 GNOME/KDE/Orca
+未验收。原生 `xdg_popup` 已提供基础链路：连续原生后缀的 `xdg_positioner` 锚定、
+configure 尺寸校验与 ack、双缓冲 `wl_shm` 上屏、`popup_done`、多弹层按栈顺序
+复用/逆序销毁与失败闭合回退 `InWindow`，输入原点固定为树内自然摆放矩形；但
+`xdg_popup.grab`、真实桌面多弹层交互、外部点击/键盘焦点转移自动 dismiss 与
+每弹层独立分数缩放/IME 尚未验收。
 
 ## 7. 扩展新后端的步骤
 
@@ -260,10 +285,14 @@ pwsh -NoProfile -File scripts/check-packaging.ps1
 - Linux 真实 X11/Orca/AT-SPI、多屏 DPI 真机验收与真实输入法未验证（**NOT VERIFIED**）；
   默认 Linux 路径仍是 X11/XWayland。
 - 原生 Wayland 仅有 opt-in 实验性后端：基础窗口/首帧/seat/双窗口剪贴板与六形状
-  指针光标与 German keymap/dead-key 已冒烟，剪贴板仅支持 UTF-8 文本；真实桌面
-  Xcursor 主题视觉、高 DPI/fractional 光标渲染、`wp_cursor_shape_v1`、完整 IME、
-  非 Latin 布局与真实桌面多布局切换、分数缩放、无障碍、原生弹层与 GPU 未实现或
-  未验证（**NOT VERIFIED**）；`wp_presentation` 反馈只做诊断，自适应帧调度与
+  指针光标回退与 German keymap/dead-key 已冒烟，剪贴板仅支持 UTF-8 文本；
+  `wp_cursor_shape_v1` 已接入并有 v1 枚举单测但真实 compositor 路径未验收；
+  真实桌面 Xcursor 主题视觉、高 DPI/fractional 光标渲染、完整 IME、
+  非 Latin 布局与真实桌面多布局切换、分数缩放、`xdg_popup.grab` 与真实桌面
+  多弹层交互未实现或未验证（基础 `xdg_popup` 已接入并有 Weston 单/双弹层栈与
+  失败回退冒烟）；GPU/dmabuf 未实现；
+  实验性主窗口 AT-SPI 已接入但真实 GNOME/KDE/Orca 未验收（**NOT VERIFIED**）；
+  `wp_presentation` 反馈只做诊断，自适应帧调度与
   presentation queue 未实现。见
   [design/wayland-backend.md](design/wayland-backend.md)。
 - Web 当前浏览器、WebGL2 上下文丢失、IME 与读屏器未验收（**NOT VERIFIED**）。

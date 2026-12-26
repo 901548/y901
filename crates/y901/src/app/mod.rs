@@ -59,6 +59,10 @@
 //! - 否则按树路径生成 `app`、`app/0`、`app/0/1` 这类稳定 ID。
 //!
 //! 同一棵树内的有效 ID 必须唯一。按钮与可编辑控件的命令名使用有效 ID。
+//! 重复有效 ID、重复命令名或多个自定义命令回退在 [`AppHost::try_new`] /
+//! [`AppHost::try_new_in_session`] 中通过 [`AppError`] 返回；兼容入口
+//! [`AppHost::new`] / [`AppHost::new_in_session`] 会 panic。运行期重建失败时
+//! 宿主保留旧树，并通过 [`AppHost::take_error`] 暴露错误。
 //! key 会在重建时按有效 ID 迁移控件状态；未设置 key 的列表项只按位置路径识别，
 //! 重排后会串状态，v1 不保证这种场景。key 只在同一父路径下有效：把同一 key
 //! 移到另一个父容器下会得到不同的有效 ID，不会继承旧状态。
@@ -73,11 +77,13 @@ use y901_runtime::session::{SessionHandle, WindowId};
 use y901_runtime::task::{JoinHandle, TaskRuntime, TaskSpawner};
 use y901_ui::{
     Align, Axis, Command, Edges, EventResult, Flex, FlexItem, Json, Justify, Rect, RenderCtx,
-    UiEvent, UiTree, Widget,
+    TextAlign, TextDirection, TypographyStyle, UiEvent, UiTree, Widget, WrapMode,
 };
+use y901_widgets::text_input::TextInputBase;
 use y901_widgets::{
-    Button, Checkbox, ComboBox, ListView, NumberInput, ProgressBar, RadioGroup, ScrollView, Slider,
-    Spinner, Switch, Table, Tabs, TextArea, TextInput, TextLabel, TreeView,
+    Alert, AlertKind, Badge, BadgeKind, Button, Checkbox, ComboBox, EmptyState, ErrorState,
+    FormField, ListView, NumberInput, ProgressBar, RadioGroup, ScrollView, Slider, Spinner,
+    StatusBar, StatusBarItem, Switch, Table, Tabs, TextArea, TextLabel, TreeView,
 };
 
 pub use y901_runtime::task::{JoinError, TaskId};
@@ -187,6 +193,58 @@ pub enum ShutdownReason {
     /// 运行时强制关闭、会话 Abort、panic 收尾或宿主被直接丢弃。
     ForcedOrAbort,
 }
+
+/// 应用宿主初始化或重建时的结构化契约错误。
+///
+/// [`AppHost::try_new`] / [`AppHost::try_new_in_session`] 会在首棵树构建前返回
+/// 这些错误。[`AppHost::new`] / [`AppHost::new_in_session`] 保留兼容的 panic
+/// 外壳。运行期 [`Host::idle`](y901_runtime::Host::idle) 无法返回 `Result`，
+/// 因此重建失败时会保留旧树，并把最新错误留给
+/// [`AppHost::take_error`] 取用。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppError {
+    /// 同一棵控件树中存在重复的有效 ID。
+    DuplicateElementIds {
+        /// 检测到的重复有效 ID，按首次发现顺序排列。
+        ids: Vec<String>,
+    },
+    /// 多个控件注册了同一个应用命令名。
+    DuplicateCommand {
+        /// 冲突的命令名。
+        name: String,
+    },
+    /// 同一棵树中注册了多个 `custom_with_commands` 回退处理器。
+    DuplicateCustomCommandFallback,
+    /// `App::init` 阶段的自触发消息超过了固定轮数上限。
+    InitMessageLimitExceeded {
+        /// 允许处理的最大消息轮数。
+        max_rounds: usize,
+    },
+}
+
+impl std::fmt::Display for AppError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DuplicateElementIds { ids } => write!(
+                f,
+                "y901::app 要求树内唯一 id；发现重复 id：{}",
+                ids.join(", ")
+            ),
+            Self::DuplicateCommand { name } => {
+                write!(f, "y901::app 命令名重复：{name}")
+            }
+            Self::DuplicateCustomCommandFallback => {
+                write!(f, "y901::app 只允许一个 custom 命令回退处理器")
+            }
+            Self::InitMessageLimitExceeded { max_rounds } => write!(
+                f,
+                "y901::app::AppHost 初始化的 init 消息超过 {max_rounds} 轮仍未清空"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AppError {}
 
 /// 应用层可用的窗口句柄。
 ///
@@ -551,8 +609,10 @@ impl<M: 'static> Element<M> {
     ///
     /// 该属性应用于 `TextLabel`、`Button`、`TextInput`、`text_area`、
     /// `checkbox`、`radio_group`、`switch`、`number_input`、`progress`、`spinner`、
-    /// `slider`、`select`、`tabs`、`tree`、`table`、`list_view`、`scroll` 与
-    /// `row` / `column`。`custom` 控件忽略该属性，factory 应在自己的控件上设置。
+    /// `slider`、`select`、`tabs`、`tree`、`table`、`list_view`、`scroll`、
+    /// `badge`、`badge_dot`、`alert`、`empty_state`、`error_state`、`form_field`、
+    /// `status_bar` 与 `row` / `column`。`custom` 控件忽略该属性，factory 应在
+    /// 自己的控件上设置。
     pub fn flex(mut self, item: FlexItem) -> Self {
         self.flex = Some(item);
         self
@@ -583,6 +643,121 @@ impl<M: 'static> Element<M> {
         if size.is_finite() && size > 0.0 {
             self.attrs.font_size = Some(size);
         }
+        self
+    }
+
+    /// 设置完整的 opt-in Typography 样式。
+    ///
+    /// 应用于 `text`、`button`、`text_input`、`search_field`、`text_area`、
+    /// `checkbox`、`radio_group`、`progress`、`number_input`、`select`、`tabs`、
+    /// `tree`、`table`、`list_view`、`badge`、`badge_dot`、`alert`、`empty_state`、
+    /// `error_state`、`form_field` 与 `status_bar`；其他元素忽略。控件原有的颜色、背景与装饰
+    /// 设置保持不变，字体族、字重、斜体、字号、fallback、语言与行高由该样式决定。
+    ///
+    /// 对 `text`，本方法还会与 [`Element::wrap`]、[`Element::wrap_mode`]、
+    /// [`Element::max_lines`]、[`Element::ellipsis`]、[`Element::text_align`] 和
+    /// [`Element::text_direction`] 共同作用于 styled 排版与绘制。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.attrs.typography = Some(style);
+        self
+    }
+
+    /// 设置 `badge` / `badge_dot` 的语义类型。
+    ///
+    /// 仅应用于 `badge` 与 `badge_dot`；其他元素忽略。未设置时为
+    /// [`BadgeKind::Default`]。
+    pub fn badge_kind(mut self, kind: BadgeKind) -> Self {
+        self.attrs.badge_kind = Some(kind);
+        self
+    }
+
+    /// 设置输入控件的空值占位提示。
+    ///
+    /// 应用于 `text_input`、`search_field`、`text_area` 与 `select`；其他元素忽略。
+    /// 文本输入控件只在内容与 IME 预编辑均为空时绘制占位提示，且不会进入文本缓冲区
+    /// 或无障碍值；`select` 在未选中项目时用该文本替代默认的“请选择”显示文字。
+    pub fn placeholder(mut self, text: impl Into<String>) -> Self {
+        self.attrs.placeholder = Some(text.into());
+        self
+    }
+
+    /// 设置文本是否按可用宽度自动折行。
+    ///
+    /// 应用于 `text` 与 `text_area`；其他元素忽略。`text` 默认不折行，
+    /// `text_area` 默认折行。关闭后超出可用宽度的内容由父级裁剪或输入控件滚动。
+    pub fn wrap(mut self, on: bool) -> Self {
+        self.attrs.wrap = Some(on);
+        self
+    }
+
+    /// 设置自动折行策略。
+    ///
+    /// 应用于 `text` 与 `text_area`；其他元素忽略。默认为 [`WrapMode::Word`]，
+    /// [`WrapMode::Character`] 适合代码、URL 与窄列，[`WrapMode::NoWrap`] 等价于
+    /// 关闭自动折行并保留显式换行。
+    pub fn wrap_mode(mut self, mode: WrapMode) -> Self {
+        self.attrs.wrap_mode = Some(mode);
+        self
+    }
+
+    /// 限制 `text` 最多显示的视觉行数。
+    ///
+    /// 仅应用于 `text`；其他元素忽略。`0` 由控件解释为不限制，避免调用方用
+    /// 零值意外隐藏全部文字。
+    pub fn max_lines(mut self, lines: usize) -> Self {
+        self.attrs.max_lines = Some(lines);
+        self
+    }
+
+    /// 设置 `text` 超出 `max_lines` 时是否在末行追加省略号。
+    ///
+    /// 仅应用于 `text`；其他元素忽略。该设置只在折行且命中行数上限时生效。
+    pub fn ellipsis(mut self, on: bool) -> Self {
+        self.attrs.ellipsis = Some(on);
+        self
+    }
+
+    /// 设置 `text` 的行内水平对齐方式。
+    ///
+    /// 仅应用于 `text`；其他元素忽略。与 [`Element::align`] 不同，本方法只控制
+    /// 文本行在标签可用宽度内的对齐，不改变父容器的交叉轴布局。
+    pub fn text_align(mut self, align: TextAlign) -> Self {
+        self.attrs.text_align = Some(align);
+        self
+    }
+
+    /// 设置 `text` 段落的基础书写方向。
+    ///
+    /// 仅应用于 `text`；其他元素忽略。默认 [`TextDirection::Auto`] 由 TextLayout
+    /// 按段落执行 Bidi；显式方向用于把中性标点放进指定上下文。
+    pub fn text_direction(mut self, direction: TextDirection) -> Self {
+        self.attrs.text_direction = Some(direction);
+        self
+    }
+
+    /// 设置 `text_area` 在无高度约束时的默认可视行数。
+    ///
+    /// 仅应用于 `text_area`；其他元素忽略。使用 [`Element::flex`] 声明填充或百分比
+    /// 高度时，父容器分配的高度仍优先。`0` 由控件收敛到最少一行。
+    pub fn rows(mut self, rows: usize) -> Self {
+        self.attrs.rows = Some(rows);
+        self
+    }
+
+    /// 启用或关闭 `scroll` 的水平滚动。
+    ///
+    /// 仅应用于 `scroll`；其他元素忽略。启用后内容按自然宽度测量，超宽部分可
+    /// 通过水平滚动查看；关闭时保持原有按视口宽度约束内容的行为。
+    pub fn horizontal_scroll(mut self, enabled: bool) -> Self {
+        self.attrs.horizontal_scroll = Some(enabled);
+        self
+    }
+
+    /// 设置 `status_bar` 是否绘制项目分隔符。
+    ///
+    /// 仅应用于 `status_bar`；其他元素忽略。默认开启。
+    pub fn separators(mut self, enabled: bool) -> Self {
+        self.attrs.separators = Some(enabled);
         self
     }
 
@@ -622,6 +797,15 @@ impl<M: 'static> Element<M> {
         self
     }
 
+    /// 设置数值输入框的小数分隔符。
+    ///
+    /// 仅应用于 `number_input`（转调 [`NumberInput::decimal_separator`]）。
+    /// 只接受 `'.'` 或 `','`；其他字符由控件忽略并保留原有分隔符。默认 `'.'`。
+    pub fn decimal_separator(mut self, separator: char) -> Self {
+        self.attrs.decimal_separator = Some(separator);
+        self
+    }
+
     /// 为数值输入框设置显式提交处理器。
     ///
     /// 仅应用于 `number_input`；其他元素忽略该属性。用户按 `Enter` 确认时，
@@ -631,12 +815,84 @@ impl<M: 'static> Element<M> {
     /// `None`。原有的 `{id}` change 命令与处理器保持独立。
     ///
     /// submit 命令名固定保留 `{id}:submit` 后缀。使用显式 ID 时，调用方必须
-    /// 避免该名字与其他节点的有效 ID 或注册命令名冲突；registry 重名会 panic，
-    /// 这是既有行为。
+    /// 避免该名字与其他节点的有效 ID 或注册命令名冲突；重复注册会以
+    /// [`AppError::DuplicateCommand`] 失败（兼容 `AppHost::new` 外壳会 panic）。
     pub fn on_submit(mut self, handler: impl Fn(f64) -> M + 'static) -> Self {
         if let ElementKind::NumberInput { on_submit, .. } = &mut self.kind {
             *on_submit = Some(Box::new(handler));
         }
+        self
+    }
+
+    /// 为 `alert` 设置关闭处理器。
+    ///
+    /// 仅应用于 `alert`；其他元素忽略。设置后，提示条获得可聚焦的关闭动作，
+    /// 激活时发送以有效 ID 命名的应用命令并调用该处理器。未设置时提示条没有
+    /// 关闭按钮，也不注册命令。
+    pub fn on_dismiss(mut self, handler: impl Fn() -> M + 'static) -> Self {
+        if let ElementKind::Alert { on_dismiss, .. } = &mut self.kind {
+            *on_dismiss = Some(Box::new(handler));
+        }
+        self
+    }
+
+    /// 为 `empty_state` 或 `error_state` 设置操作按钮。
+    ///
+    /// 仅应用于 `empty_state` 与 `error_state`；其他元素忽略。`label` 是按钮
+    /// 文本，激活后发送以有效 ID 命名的应用命令并调用 `handler`。重复调用覆盖
+    /// 先前动作；未调用时控件没有操作按钮，也不注册命令。
+    pub fn action(mut self, label: impl Into<String>, handler: impl Fn() -> M + 'static) -> Self {
+        let action = Some((label.into(), Box::new(handler) as Box<dyn Fn() -> M>));
+        if let ElementKind::EmptyState { action: slot, .. }
+        | ElementKind::ErrorState { action: slot, .. } = &mut self.kind
+        {
+            *slot = action;
+        }
+        self
+    }
+
+    /// 设置 `alert`、`empty_state` 或 `error_state` 的说明文字。
+    ///
+    /// 仅应用于这三个状态型元素；其他元素忽略。说明是辅助文本，不替代标题或
+    /// 无障碍名称。
+    pub fn description(mut self, text: impl Into<String>) -> Self {
+        self.attrs.description = Some(text.into());
+        self
+    }
+
+    /// 设置 `form_field` 的帮助文字。
+    ///
+    /// 仅应用于 `form_field`；其他元素忽略。帮助文字显示在输入控件下方，并投影
+    /// 到字段及首个可聚焦后代的语义描述中。
+    pub fn help_text(mut self, text: impl Into<String>) -> Self {
+        self.attrs.help_text = Some(text.into());
+        self
+    }
+
+    /// 设置 `form_field` 的错误文字。
+    ///
+    /// 仅应用于 `form_field`；其他元素忽略。设置非空错误文字会进入无效态；随后
+    /// 可用 [`Element::invalid`] 单独隐藏错误显示而保留文案。
+    pub fn error(mut self, text: impl Into<String>) -> Self {
+        self.attrs.error = Some(text.into());
+        self
+    }
+
+    /// 设置 `form_field` 是否必填。
+    ///
+    /// 仅应用于 `form_field`；其他元素忽略。必填会在标签后绘制标记并映射到
+    /// 字段及首个可聚焦后代的语义 `required`。
+    pub fn required(mut self, required: bool) -> Self {
+        self.attrs.required = required;
+        self
+    }
+
+    /// 设置 `form_field` 的无效态。
+    ///
+    /// 仅应用于 `form_field`；其他元素忽略。显式 `false` 可隐藏已设置的错误
+    /// 文案而不清除它，语义 `invalid` 与标签颜色随之更新。
+    pub fn invalid(mut self, invalid: bool) -> Self {
+        self.attrs.invalid = Some(invalid);
         self
     }
 
@@ -709,8 +965,9 @@ impl<M: 'static> Element<M> {
     /// 的控件。`handler` 收到命令名与参数，返回 `Some(Msg)` 表示接受该命令；
     /// 精确注册的内置命令名仍然优先，只有未命中时才调用本 fallback。
     ///
-    /// 同一棵树内最多只能有一个 `custom_with_commands` fallback；重复注册会 panic，
-    /// 避免多个自定义控件静默争抢命令。
+    /// 同一棵树内最多只能有一个 `custom_with_commands` fallback；重复注册在
+    /// [`AppHost::try_new`] 中返回 [`AppError::DuplicateCustomCommandFallback`]，
+    /// 在 [`AppHost::new`] 兼容入口中 panic，避免多个自定义控件静默争抢命令。
     pub fn custom_with_commands<F, H>(factory: F, handler: H) -> Self
     where
         F: Fn(&str) -> Box<dyn Widget> + 'static,
@@ -739,7 +996,9 @@ impl<M: 'static> Element<M> {
     ///
     /// 应用于 `Button`、`TextInput`、`text_area`、`Checkbox`、
     /// `radio_group`、`switch`、`number_input`、`slider`、`select` 与 `tabs`；
-    /// 其他元素忽略。
+    /// 也应用于 `tree`、`table`、`list_view`、`scroll`、`alert`、`empty_state`、
+    /// `error_state` 与 `status_bar`；`form_field` 的禁用应由其子控件控制；其他
+    /// 元素忽略。
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.attrs.disabled = disabled;
         self
@@ -749,7 +1008,9 @@ impl<M: 'static> Element<M> {
     ///
     /// 应用于 `text_input`、`text_area`、`progress`、`slider`、`select`、`tabs`、
     /// `radio_group`、`switch`、`number_input`、`spinner`、`tree`、`table`、
-    /// `list_view` 与 `scroll`；其他元素忽略。
+    /// `list_view`、`scroll`、`badge`、`badge_dot` 与 `status_bar`；对
+    /// `badge_dot` 这是纯圆点徽标的无障碍名称。对 `form_field`，本方法覆盖工厂
+    /// 传入的可见字段标签。其他元素忽略。
     pub fn label(mut self, label: &str) -> Self {
         self.attrs.label = Some(label.to_string());
         self
@@ -771,10 +1032,11 @@ impl<M: 'static> Element<M> {
         self
     }
 
-    /// 设置滚动容器是否粘底。
+    /// 设置滚动容器或虚拟列表是否粘底。
     ///
-    /// 仅应用于 `scroll`（转调 [`ScrollView::stick_to_bottom`]）；其他元素忽略。
-    /// 开启后内容变高时视图自动跟随到最底部，适合日志与聊天列表。
+    /// 应用于 `scroll`（转调 [`ScrollView::stick_to_bottom`]）与 `list_view`
+    /// （转调 [`ListView::stick_to_bottom`]）；其他元素忽略。开启后内容变高时
+    /// 视图自动跟随到最底部，适合日志与聊天列表。
     pub fn stick_to_bottom(mut self, stick: bool) -> Self {
         self.attrs.stick_to_bottom = Some(stick);
         self
@@ -836,6 +1098,27 @@ impl<M: 'static> Element<M> {
                 if let Some(size) = attrs.font_size {
                     widget = widget.size(size);
                 }
+                if let Some(typography) = attrs.typography {
+                    widget = widget.typography(typography);
+                }
+                if let Some(wrap) = attrs.wrap {
+                    widget = widget.wrap(wrap);
+                }
+                if let Some(mode) = attrs.wrap_mode {
+                    widget = widget.wrap_mode(mode);
+                }
+                if let Some(lines) = attrs.max_lines {
+                    widget = widget.max_lines(lines);
+                }
+                if let Some(ellipsis) = attrs.ellipsis {
+                    widget = widget.ellipsis(ellipsis);
+                }
+                if let Some(align) = attrs.text_align {
+                    widget = widget.align(align);
+                }
+                if let Some(direction) = attrs.text_direction {
+                    widget = widget.direction(direction);
+                }
                 if let Some(item) = flex {
                     widget = widget.flex_item(item);
                 }
@@ -847,34 +1130,24 @@ impl<M: 'static> Element<M> {
                 if attrs.disabled {
                     widget = widget.disabled(true);
                 }
+                if let Some(typography) = attrs.typography {
+                    widget = widget.typography(typography);
+                }
                 if let Some(item) = flex {
                     widget = widget.flex_item(item);
                 }
                 Box::new(widget)
             }
-            ElementKind::TextInput { value, on_change } => {
-                registry.register(id.clone(), move |args| {
-                    args.get("text").and_then(Json::as_str).map(&on_change)
-                });
-                let mut widget = TextInput::new(&id)
-                    .with_text(value)
-                    .change_command(Command::app(id.clone(), Json::obj()));
-                if attrs.disabled {
-                    widget = widget.disabled(true);
+            ElementKind::TextInput {
+                value,
+                on_change,
+                search,
+            } => {
+                if search {
+                    build_text_input::<true, M>(&id, value, on_change, attrs, flex, registry)
+                } else {
+                    build_text_input::<false, M>(&id, value, on_change, attrs, flex, registry)
                 }
-                if let Some(label) = attrs.label {
-                    widget = widget.label(label);
-                }
-                if attrs.password {
-                    widget = widget.password(true);
-                }
-                if let Some(padding) = attrs.padding {
-                    widget = widget.padding(padding);
-                }
-                if let Some(item) = flex {
-                    widget = widget.flex_item(item);
-                }
-                Box::new(widget)
             }
             ElementKind::TextArea { value, on_change } => {
                 registry.register(id.clone(), move |args| {
@@ -895,6 +1168,21 @@ impl<M: 'static> Element<M> {
                 if let Some(padding) = attrs.padding {
                     widget = widget.padding(padding);
                 }
+                if let Some(placeholder) = attrs.placeholder {
+                    widget = widget.placeholder(placeholder);
+                }
+                if let Some(typography) = attrs.typography {
+                    widget = widget.typography(typography);
+                }
+                if let Some(wrap) = attrs.wrap {
+                    widget = widget.wrap(wrap);
+                }
+                if let Some(mode) = attrs.wrap_mode {
+                    widget = widget.wrap_mode(mode);
+                }
+                if let Some(rows) = attrs.rows {
+                    widget = widget.rows(rows);
+                }
                 if let Some(item) = flex {
                     widget = widget.flex_item(item);
                 }
@@ -910,6 +1198,9 @@ impl<M: 'static> Element<M> {
                     .change_command(Command::app(id.clone(), Json::obj()));
                 if attrs.disabled {
                     widget = widget.disabled(true);
+                }
+                if let Some(typography) = attrs.typography {
+                    widget = widget.typography(typography);
                 }
                 if let Some(item) = flex {
                     widget = widget.flex_item(item);
@@ -933,6 +1224,9 @@ impl<M: 'static> Element<M> {
                 }
                 if let Some(label) = attrs.label {
                     widget = widget.label(label);
+                }
+                if let Some(typography) = attrs.typography {
+                    widget = widget.typography(typography);
                 }
                 if let Some(item) = flex {
                     widget = widget.flex_item(item);
@@ -959,6 +1253,9 @@ impl<M: 'static> Element<M> {
                 if let Some(label) = attrs.label {
                     widget = widget.label(label);
                 }
+                if let Some(typography) = attrs.typography {
+                    widget = widget.typography(typography);
+                }
                 if let Some(item) = flex {
                     widget = widget.flex_item(item);
                 }
@@ -971,6 +1268,135 @@ impl<M: 'static> Element<M> {
                 }
                 if let Some(label) = attrs.label {
                     widget = widget.label(label);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
+            ElementKind::Badge { text, dot } => {
+                let mut widget = if dot {
+                    Badge::dot(&id)
+                } else {
+                    Badge::new(&id, text)
+                };
+                if let Some(kind) = attrs.badge_kind {
+                    widget = widget.kind(kind);
+                }
+                if let Some(label) = attrs.label {
+                    widget = widget.label(label);
+                }
+                if let Some(typography) = attrs.typography {
+                    widget = widget.typography(typography);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
+            ElementKind::Alert {
+                kind,
+                title,
+                on_dismiss,
+            } => {
+                let mut widget = Alert::new(&id, kind, title);
+                if let Some(description) = attrs.description {
+                    widget = widget.description(description);
+                }
+                if let Some(handler) = on_dismiss {
+                    registry.register(id.clone(), move |_| Some(handler()));
+                    widget = widget.on_dismiss(Command::app(id.clone(), Json::obj()));
+                }
+                if attrs.disabled {
+                    widget = widget.disabled(true);
+                }
+                if let Some(typography) = attrs.typography {
+                    widget = widget.typography(typography);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
+            ElementKind::EmptyState { title, action } => {
+                let mut widget = EmptyState::new(&id, title);
+                if let Some(description) = attrs.description {
+                    widget = widget.description(description);
+                }
+                if let Some((action_label, handler)) = action {
+                    registry.register(id.clone(), move |_| Some(handler()));
+                    widget = widget.action(action_label, Command::app(id.clone(), Json::obj()));
+                }
+                if attrs.disabled {
+                    widget = widget.disabled(true);
+                }
+                if let Some(typography) = attrs.typography {
+                    widget = widget.typography(typography);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
+            ElementKind::ErrorState { title, action } => {
+                let mut widget = ErrorState::new(&id, title);
+                if let Some(description) = attrs.description {
+                    widget = widget.description(description);
+                }
+                if let Some((action_label, handler)) = action {
+                    registry.register(id.clone(), move |_| Some(handler()));
+                    widget = widget.action(action_label, Command::app(id.clone(), Json::obj()));
+                }
+                if attrs.disabled {
+                    widget = widget.disabled(true);
+                }
+                if let Some(typography) = attrs.typography {
+                    widget = widget.typography(typography);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
+            ElementKind::FormField { label, child } => {
+                let label = attrs.label.unwrap_or(label);
+                let child = (*child).into_widget(&id, Some(0), registry);
+                let mut widget = FormField::new(&id).label(label).child_boxed(child);
+                if let Some(help_text) = attrs.help_text {
+                    widget = widget.help_text(help_text);
+                }
+                if let Some(error) = attrs.error {
+                    widget = widget.error(error);
+                }
+                if attrs.required {
+                    widget = widget.required(true);
+                }
+                if let Some(invalid) = attrs.invalid {
+                    widget = widget.invalid(invalid);
+                }
+                if let Some(typography) = attrs.typography {
+                    widget = widget.typography(typography);
+                }
+                if let Some(item) = flex {
+                    widget = widget.flex_item(item);
+                }
+                Box::new(widget)
+            }
+            ElementKind::StatusBar { left, right } => {
+                let mut widget = StatusBar::new(&id)
+                    .with_left_items(left)
+                    .with_right_items(right);
+                if let Some(label) = attrs.label {
+                    widget = widget.label(label);
+                }
+                if attrs.disabled {
+                    widget = widget.disabled(true);
+                }
+                if let Some(separators) = attrs.separators {
+                    widget = widget.separators(separators);
+                }
+                if let Some(typography) = attrs.typography {
+                    widget = widget.typography(typography);
                 }
                 if let Some(item) = flex {
                     widget = widget.flex_item(item);
@@ -1023,6 +1449,9 @@ impl<M: 'static> Element<M> {
                 if let Some(decimals) = attrs.decimals {
                     widget = widget.decimals(decimals);
                 }
+                if let Some(separator) = attrs.decimal_separator {
+                    widget = widget.decimal_separator(separator);
+                }
                 if let Some((min, max)) = attrs.number_range {
                     widget = widget.range(min, max);
                 }
@@ -1031,6 +1460,9 @@ impl<M: 'static> Element<M> {
                 }
                 if let Some(label) = attrs.label {
                     widget = widget.label(label);
+                }
+                if let Some(typography) = attrs.typography {
+                    widget = widget.typography(typography);
                 }
                 if let Some(item) = flex {
                     widget = widget.flex_item(item);
@@ -1054,6 +1486,12 @@ impl<M: 'static> Element<M> {
                 }
                 if let Some(label) = attrs.label {
                     widget = widget.label(label);
+                }
+                if let Some(placeholder) = attrs.placeholder {
+                    widget = widget.placeholder(placeholder);
+                }
+                if let Some(typography) = attrs.typography {
+                    widget = widget.typography(typography);
                 }
                 if let Some(item) = flex {
                     widget = widget.flex_item(item);
@@ -1080,6 +1518,9 @@ impl<M: 'static> Element<M> {
                 }
                 if let Some(label) = attrs.label {
                     widget = widget.label(label);
+                }
+                if let Some(typography) = attrs.typography {
+                    widget = widget.typography(typography);
                 }
                 if let Some(item) = flex {
                     widget = widget.flex_item(item);
@@ -1116,8 +1557,14 @@ impl<M: 'static> Element<M> {
                     let _ = widget.select_many(selected_rows);
                 }
                 widget = widget.command(Command::app(id.clone(), Json::obj()));
+                if attrs.disabled {
+                    widget = widget.disabled(true);
+                }
                 if let Some(label) = attrs.label {
                     widget = widget.label(label);
+                }
+                if let Some(typography) = attrs.typography {
+                    widget = widget.typography(typography);
                 }
                 if let Some(item) = flex {
                     widget = widget.flex_item(item);
@@ -1134,8 +1581,14 @@ impl<M: 'static> Element<M> {
                 if let Some(path) = attrs.selected_path {
                     let _ = widget.select_path(&path);
                 }
+                if attrs.disabled {
+                    widget = widget.disabled(true);
+                }
                 if let Some(label) = attrs.label {
                     widget = widget.label(label);
+                }
+                if let Some(typography) = attrs.typography {
+                    widget = widget.typography(typography);
                 }
                 if let Some(item) = flex {
                     widget = widget.flex_item(item);
@@ -1163,6 +1616,15 @@ impl<M: 'static> Element<M> {
                     .multi_select(attrs.multi_select);
                 if let Some(selected_rows) = attrs.selected_rows {
                     let _ = widget.select_many(selected_rows);
+                }
+                if attrs.disabled {
+                    widget = widget.disabled(true);
+                }
+                if let Some(stick) = attrs.stick_to_bottom {
+                    widget = widget.stick_to_bottom(stick);
+                }
+                if let Some(typography) = attrs.typography {
+                    widget = widget.typography(typography);
                 }
                 widget = widget.select_command(Command::app(id.clone(), Json::obj()));
                 if let Some(label) = attrs.label {
@@ -1204,11 +1666,17 @@ impl<M: 'static> Element<M> {
             ElementKind::Scroll { child } => {
                 let child = (*child).into_widget(&id, Some(0), registry);
                 let mut widget = ScrollView::new(&id, child);
+                if attrs.disabled {
+                    widget = widget.disabled(true);
+                }
                 if let Some(label) = attrs.label {
                     widget = widget.label(label);
                 }
                 if let Some(stick) = attrs.stick_to_bottom {
                     widget = widget.stick_to_bottom(stick);
+                }
+                if let Some(horizontal) = attrs.horizontal_scroll {
+                    widget = widget.horizontal_scroll(horizontal);
                 }
                 if let Some(item) = flex {
                     widget = widget.flex_item(item);
@@ -1226,6 +1694,44 @@ impl<M: 'static> Element<M> {
             }
         }
     }
+}
+
+fn build_text_input<const SEARCH: bool, M: 'static>(
+    id: &str,
+    value: String,
+    on_change: Box<dyn Fn(&str) -> M>,
+    attrs: Attributes,
+    flex: Option<FlexItem>,
+    registry: &mut CommandRegistry<M>,
+) -> Box<dyn Widget> {
+    registry.register(id.to_string(), move |args| {
+        args.get("text").and_then(Json::as_str).map(&on_change)
+    });
+    let mut widget = TextInputBase::<SEARCH>::new(id)
+        .with_text(value)
+        .change_command(Command::app(id.to_string(), Json::obj()));
+    if attrs.disabled {
+        widget = widget.disabled(true);
+    }
+    if let Some(label) = attrs.label {
+        widget = widget.label(label);
+    }
+    if attrs.password {
+        widget = widget.password(true);
+    }
+    if let Some(padding) = attrs.padding {
+        widget = widget.padding(padding);
+    }
+    if let Some(placeholder) = attrs.placeholder {
+        widget = widget.placeholder(placeholder);
+    }
+    if let Some(typography) = attrs.typography {
+        widget = widget.typography(typography);
+    }
+    if let Some(item) = flex {
+        widget = widget.flex_item(item);
+    }
+    Box::new(widget)
 }
 
 /// 普通文本标签。
@@ -1272,6 +1778,29 @@ pub fn text_input<M>(
         kind: ElementKind::TextInput {
             value: value.into(),
             on_change: Box::new(on_change),
+            search: false,
+        },
+    }
+}
+
+/// 搜索输入框。
+///
+/// 与 [`text_input`] 复用单行编辑、IME、剪贴板、光标/选区、命令载荷与全部
+/// [`Element`] 文本属性；唯一区别是控件角色为 `Role::SEARCH_INPUT`。搜索建议、
+/// 防抖与提交策略仍由应用层通过 `on_change` 消息实现。
+pub fn search_field<M>(
+    value: impl Into<String>,
+    on_change: impl Fn(&str) -> M + 'static,
+) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::TextInput {
+            value: value.into(),
+            on_change: Box::new(on_change),
+            search: true,
         },
     }
 }
@@ -1390,6 +1919,142 @@ pub fn spinner<M>() -> Element<M> {
     }
 }
 
+/// 带文字的徽标。
+///
+/// 等价于 [`Badge::new`]，支持 [`Element::badge_kind`]、[`Element::label`]、
+/// [`Element::typography`] 与 [`Element::flex`]。徽标是无交互的短标记，不注册
+/// 应用命令。
+pub fn badge<M>(text: impl Into<String>) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::Badge {
+            text: text.into(),
+            dot: false,
+        },
+    }
+}
+
+/// 只有圆点、没有可见文字的徽标。
+///
+/// 等价于 [`Badge::dot`]。纯圆点没有可见文本，应通过 [`Element::label`] 提供
+/// 无障碍名称，否则语义节点保持未暴露。支持 [`Element::badge_kind`]、
+/// [`Element::label`]、[`Element::typography`] 与 [`Element::flex`]。
+pub fn badge_dot<M>() -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::Badge {
+            text: String::new(),
+            dot: true,
+        },
+    }
+}
+
+/// 状态为 `atomic` 的瞬时提示条。
+///
+/// 等价于 [`Alert::new`]。支持 [`Element::description`]、[`Element::on_dismiss`]、
+/// [`Element::disabled`]、[`Element::typography`] 与 [`Element::flex`]。`alert`
+/// 只渲染一条提示，不提供队列、自动消失或多条合并。
+pub fn alert<M>(kind: AlertKind, title: impl Into<String>) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::Alert {
+            kind,
+            title: title.into(),
+            on_dismiss: None,
+        },
+    }
+}
+
+/// 空列表或无结果状态。
+///
+/// 等价于 [`EmptyState::new`]。支持 [`Element::description`]、[`Element::action`]、
+/// [`Element::disabled`]、[`Element::typography`] 与 [`Element::flex`]。
+pub fn empty_state<M>(title: impl Into<String>) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::EmptyState {
+            title: title.into(),
+            action: None,
+        },
+    }
+}
+
+/// 错误与重试状态。
+///
+/// 等价于 [`ErrorState::new`]。支持 [`Element::description`]、[`Element::action`]、
+/// [`Element::disabled`]、[`Element::typography`] 与 [`Element::flex`]。
+pub fn error_state<M>(title: impl Into<String>) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::ErrorState {
+            title: title.into(),
+            action: None,
+        },
+    }
+}
+
+/// 表单字段包装：标签 + 输入子元素 + 可选帮助/错误文字。
+///
+/// 等价于 [`FormField::new`] + [`FormField::child_boxed`]。`child` 默认获得
+/// `{字段有效ID}/0` 的有效 ID（显式 ID 或 key 仍然优先），其命令按正常规则注册。
+/// 支持 [`Element::label`]（覆盖 `label` 参数）、[`Element::help_text`]、
+/// [`Element::error`]、[`Element::required`]、[`Element::invalid`]、
+/// [`Element::typography`] 与 [`Element::flex`]。`FormField` 自身没有禁用态；
+/// 需要禁用输入时请设置子控件的 `.disabled(...)`。
+pub fn form_field<M>(label: impl Into<String>, child: Element<M>) -> Element<M> {
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::FormField {
+            label: label.into(),
+            child: Box::new(child),
+        },
+    }
+}
+
+/// 只读状态栏，接收左右两侧项目列表。
+///
+/// 等价于 [`StatusBar::new`] + [`StatusBar::with_left_items`] +
+/// [`StatusBar::with_right_items`]。每个项目可以是 [`StatusBarItem`] 或可转换
+/// 为其的字符串。支持 [`Element::label`]、[`Element::disabled`]、
+/// [`Element::separators`]、[`Element::typography`] 与 [`Element::flex`]；
+/// 状态栏不注册应用命令。
+pub fn status_bar<M, L, R>(left: L, right: R) -> Element<M>
+where
+    L: IntoIterator,
+    L::Item: Into<StatusBarItem>,
+    R: IntoIterator,
+    R::Item: Into<StatusBarItem>,
+{
+    Element {
+        id: None,
+        key: None,
+        flex: None,
+        attrs: Attributes::default(),
+        kind: ElementKind::StatusBar {
+            left: left.into_iter().map(Into::into).collect(),
+            right: right.into_iter().map(Into::into).collect(),
+        },
+    }
+}
+
 /// 水平滑块。
 ///
 /// `value` 是 `0..=1` 的比例；控件会 clamp 并忽略 NaN/Infinity。用户输入后发送
@@ -1418,10 +2083,11 @@ pub fn slider<M>(value: f32, on_change: impl Fn(f32) -> M + 'static) -> Element<
 /// 注册额外的 `{id}:submit` 命令，载荷同样为 `{"value": f64}`，并通过
 /// [`NumberInput::submit_command`] 发出。
 ///
-/// 适用于表单中的连续数值输入；整数约束、小数位与范围应通过
-/// [`Element::decimals`]、[`Element::range`] 声明，由控件负责展示与提交规范化。
-/// 支持 [`Element::step`]、[`Element::on_submit`]、[`Element::label`]、
-/// [`Element::disabled`] 与 [`Element::flex`]。
+/// 适用于表单中的连续数值输入；整数约束、小数位、小数分隔符与范围应通过
+/// [`Element::decimals`]、[`Element::decimal_separator`]、[`Element::range`]
+/// 声明，由控件负责展示与提交规范化。支持 [`Element::step`]、
+/// [`Element::on_submit`]、[`Element::label`]、[`Element::disabled`] 与
+/// [`Element::flex`]。
 pub fn number_input<M>(value: f64, on_change: impl Fn(f64) -> M + 'static) -> Element<M> {
     Element {
         id: None,
@@ -1439,8 +2105,8 @@ pub fn number_input<M>(value: f64, on_change: impl Fn(f64) -> M + 'static) -> El
 /// 下拉选择框。
 ///
 /// 用户选择后，控件发送 `Command::App { args: {"index": usize} }`；注册表严格校验
-/// 下标后调用 `on_change`。支持 [`Element::label`]、[`Element::disabled`] 与
-/// [`Element::flex`]。
+/// 下标后调用 `on_change`。支持 [`Element::label`]、[`Element::placeholder`]、
+/// [`Element::typography`]、[`Element::disabled`] 与 [`Element::flex`]。
 pub fn select<M>(
     items: Vec<String>,
     selected: Option<usize>,
@@ -1501,7 +2167,8 @@ pub struct TableSelection {
 /// `Table::selected` 需要先有行才能过滤越界下标。选择命令参数包含
 /// `{"row": usize, "rows": [usize, ...]}`；`rows` 缺失或非法时回退为 `vec![row]`。
 /// 支持 [`Element::selected`]、[`Element::multi_select`]、
-/// [`Element::selected_rows`]、[`Element::label`] 与 [`Element::flex`]。
+/// [`Element::selected_rows`]、[`Element::label`]、[`Element::typography`]
+/// 与 [`Element::flex`]。
 pub fn table<M>(
     columns: Vec<y901_widgets::TableColumn>,
     rows: Vec<Vec<String>>,
@@ -1573,7 +2240,9 @@ pub struct ListSelection {
 /// 用户交互改变选择后，控件发送 `{"row": usize, "rows": [usize, ...], "selected_count": usize}`；
 /// 注册表解析 `row` 与 `rows`，忽略 `selected_count`，`rows` 缺失或非法时回退为
 /// `vec![row]`。支持 [`Element::selected`]、[`Element::multi_select`]、
-/// [`Element::selected_rows`]、[`Element::label`] 与 [`Element::flex`]。
+/// [`Element::selected_rows`]、[`Element::label`]、[`Element::typography`] 与
+/// [`Element::flex`]。设置 typography 后行高至少容纳 styled 行高加 4px 余量，
+/// painter 仍负责用 styled hooks 绘制行内容。
 pub fn list_view<M>(
     len: usize,
     row_height: f32,
@@ -1661,6 +2330,7 @@ pub struct AppHost<A: App> {
     suspended: bool,
     shutdown_notified: bool,
     shutdown_reason: ShutdownReason,
+    last_error: Option<AppError>,
     /// 已安装到 `UiTree` 失效队列上的 Signal/State 唤醒钩子。
     ///
     /// 缓存 `(Waker, Rc<dyn Fn()>)`：waker 未变时每帧只做一次 `Rc::clone` 赋值，
@@ -1670,15 +2340,26 @@ pub struct AppHost<A: App> {
 
 const INIT_MESSAGE_MAX_ROUNDS: usize = 64;
 const TASK_POLL_BUDGET: usize = 256;
+type BuiltRoot<M> = (Box<dyn Widget>, CommandRegistry<M>);
 
 impl<A: App> AppHost<A> {
     /// 构造应用宿主与首棵控件树。
     ///
     /// 先调用 `App::init`，反复处理初始化阶段投递的消息直到队列为空，再调用
-    /// `App::view` 构建首帧。初始化消息超过 64 轮未清空会 panic，避免自触发
-    /// 消息循环在首帧前无限运行。返回的树可直接交给运行时。
+    /// `App::view` 构建首帧。初始化消息超过 64 轮未清空、重复 ID、重复命令名或
+    /// 重复自定义命令回退会 panic，避免自触发消息循环或无效界面进入首帧。
+    /// 需要以结构化错误处理这些失败时使用 [`AppHost::try_new`]。
     pub fn new(app: A) -> (Self, UiTree) {
-        Self::new_with_context(app, None)
+        Self::try_new(app).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// 构造应用宿主与首棵控件树，并以结构化错误报告契约违反。
+    ///
+    /// 与 [`AppHost::new`] 执行相同的 `App::init`、初始化消息排空、`App::view`
+    /// 构建与焦点请求应用流程，但不会因重复 ID、重复命令名、重复自定义命令
+    /// 回退或初始化消息循环超限而 panic。失败时不会返回半初始化的宿主或树。
+    pub fn try_new(app: A) -> Result<(Self, UiTree), AppError> {
+        Self::try_new_with_context(app, None)
     }
 
     /// 在应用会话的指定窗口内构造宿主与首棵控件树。
@@ -1686,9 +2367,22 @@ impl<A: App> AppHost<A> {
     /// 行为与 [`AppHost::new`] 相同，但 `Cx::window_id()` 返回 `window_id`，
     /// `Cx::session()` 返回传入的会话句柄。通常由 [`run_app_session`] 的窗口
     /// 工厂调用；需要自行组合 [`y901_runtime::PlatformRuntime::run_session`] 时
-    /// 也可以直接使用。
+    /// 也可以直接使用。需要结构化初始化错误时使用
+    /// [`AppHost::try_new_in_session`]。
     pub fn new_in_session(window_id: WindowId, session: SessionHandle, app: A) -> (Self, UiTree) {
-        Self::new_with_context(
+        Self::try_new_in_session(window_id, session, app).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// 在应用会话的指定窗口内构造宿主与首棵控件树，并返回结构化错误。
+    ///
+    /// 失败语义与 [`AppHost::try_new`] 相同；成功时 `Cx::window_id()` 与
+    /// `Cx::session()` 分别返回传入的窗口身份和共享会话句柄。
+    pub fn try_new_in_session(
+        window_id: WindowId,
+        session: SessionHandle,
+        app: A,
+    ) -> Result<(Self, UiTree), AppError> {
+        Self::try_new_with_context(
             app,
             Some(WindowContext {
                 id: window_id,
@@ -1697,7 +2391,10 @@ impl<A: App> AppHost<A> {
         )
     }
 
-    fn new_with_context(mut app: A, window: Option<WindowContext>) -> (Self, UiTree) {
+    fn try_new_with_context(
+        mut app: A,
+        window: Option<WindowContext>,
+    ) -> Result<(Self, UiTree), AppError> {
         let tasks = TaskRuntime::new();
         let mut cx = match window {
             Some(window) => Cx::new_in_session(tasks.spawner(), window.id, window.session),
@@ -1713,48 +2410,56 @@ impl<A: App> AppHost<A> {
             suspended: false,
             shutdown_notified: false,
             shutdown_reason: ShutdownReason::ForcedOrAbort,
+            last_error: None,
             signal_wake_hook: None,
         };
-        host.drain_init_messages();
+        host.drain_init_messages()?;
         let _ = host.cx.take_dirty();
-        let mut tree = host.build_tree();
+        let mut tree = host.build_tree()?;
         host.apply_pending_focus(&mut tree);
-        (host, tree)
+        Ok((host, tree))
     }
 
-    fn drain_init_messages(&mut self) {
+    fn drain_init_messages(&mut self) -> Result<(), AppError> {
         for _ in 0..INIT_MESSAGE_MAX_ROUNDS {
             let messages = self.cx.take_messages();
             if messages.is_empty() {
-                return;
+                return Ok(());
             }
             for msg in messages {
                 self.app.update(msg, &mut self.cx);
             }
         }
         if !self.cx.messages.is_empty() {
-            panic!("y901::app::AppHost::new 的 init 消息超过 {INIT_MESSAGE_MAX_ROUNDS} 轮仍未清空");
+            return Err(AppError::InitMessageLimitExceeded {
+                max_rounds: INIT_MESSAGE_MAX_ROUNDS,
+            });
         }
+        Ok(())
     }
 
-    fn build_tree(&mut self) -> UiTree {
-        let (root, registry) = self.build_root();
+    fn build_tree(&mut self) -> Result<UiTree, AppError> {
+        let (root, registry) = self.build_root()?;
         self.registry = registry;
-        let tree = UiTree::new(root);
-        Self::assert_unique_ids(&tree);
-        tree
+        Ok(UiTree::new(root))
     }
 
     /// 构建新树及其命令表，但**不提交**到宿主。
     ///
-    /// 调用方必须先完成重复 id 等结构预检，再把命令表写回 `self.registry`；
-    /// 这样预检失败（panic）时旧树与旧命令表仍然配对，不会出现“旧树 +
-    /// 新 registry”的半提交状态。
-    fn build_root(&mut self) -> (Box<dyn Widget>, CommandRegistry<A::Msg>) {
+    /// 这里完成重复命令名、重复回退处理器和重复 id 等结构预检；出现错误时
+    /// 不修改 `self.registry`，旧树与旧命令表仍然配对。
+    fn build_root(&mut self) -> Result<BuiltRoot<A::Msg>, AppError> {
         let element = self.app.view();
         let mut registry = CommandRegistry::default();
         let root = element.into_widget("app", None, &mut registry);
-        (root, registry)
+        if let Some(error) = registry.take_error() {
+            return Err(error);
+        }
+        let duplicates = UiTree::duplicate_ids_in(root.as_ref());
+        if !duplicates.is_empty() {
+            return Err(AppError::DuplicateElementIds { ids: duplicates });
+        }
+        Ok((root, registry))
     }
 
     fn pump(&mut self, tree: &mut UiTree) {
@@ -1781,20 +2486,19 @@ impl<A: App> AppHost<A> {
 
         if self.cx.take_dirty() {
             let states = tree.save_widget_states();
-            let (root, registry) = self.build_root();
-            // **先预检再替换**：重复 id 必须在改动旧树之前失败，否则 panic
-            // 会把正在显示的树破坏成半成品。状态在挂载后、恢复焦点前迁移，
-            // 这样控件收到 `Focus(true)` 时看到的是恢复后的内部状态。
-            let duplicates = UiTree::duplicate_ids_in(root.as_ref());
-            assert!(
-                duplicates.is_empty(),
-                "y901::app 要求树内唯一 id；发现重复 id：{}",
-                duplicates.join(", ")
-            );
-            // 预检通过才提交命令表：重复 id 触发 panic 时旧树仍与旧命令表匹配。
-            self.registry = registry;
-            let _ = tree.replace_root_with_widget_states(root, states);
-            tree.invalidate_all();
+            match self.build_root() {
+                Ok((root, registry)) => {
+                    // 预检通过才提交命令表与控件树；状态在挂载后、恢复焦点前迁移，
+                    // 这样控件收到 `Focus(true)` 时看到的是恢复后的内部状态。
+                    self.registry = registry;
+                    let _ = tree.replace_root_with_widget_states(root, states);
+                    tree.invalidate_all();
+                }
+                Err(error) => {
+                    eprintln!("[y901::app] 重建界面失败，保留旧控件树：{error}");
+                    self.last_error = Some(error);
+                }
+            }
         }
 
         if batch.backlog {
@@ -1838,13 +2542,14 @@ impl<A: App> AppHost<A> {
         }
     }
 
-    fn assert_unique_ids(tree: &UiTree) {
-        let duplicates = tree.duplicate_ids();
-        assert!(
-            duplicates.is_empty(),
-            "y901::app 要求树内唯一 id；发现重复 id：{}",
-            duplicates.join(", ")
-        );
+    /// 取走运行期最近一次未读取的结构化重建错误。
+    ///
+    /// [`Host::idle`](y901_runtime::Host::idle) 的签名不能返回 `Result`，因此
+    /// 当 `App::view` 生成的树存在重复 ID、重复命令名或多个自定义命令回退时，
+    /// 宿主保留旧树、写出一条 stderr 诊断，并保存最新错误。调用方可在
+    /// `idle` 后检查本方法；成功重建不会产生新错误值。
+    pub fn take_error(&mut self) -> Option<AppError> {
+        self.last_error.take()
     }
 
     fn begin_shutdown(&mut self, reason: ShutdownReason) {
@@ -1970,9 +2675,12 @@ impl<A: App> Drop for AppHost<A> {
 /// 原生平台上，`PlatformRuntime::run` 会运行主循环并阻塞到窗口关闭或返回错误。
 /// `wasm32` 上浏览器不能阻塞页面线程：`WasmRuntime::run` 安装控件树并启动
 /// `requestAnimationFrame` 循环后立即返回 `Ok(())`；此后应用由浏览器帧回调驱动。
+///
+/// 首帧构建前的 [`AppError`]（重复有效 ID、重复命令名、多个自定义命令回退或
+/// `App::init` 消息超过 64 轮）会转换为 `Err(String)` 返回，不会 panic。
 pub fn run_app<A: App>(app: A, options: y901_runtime::Options) -> Result<(), String> {
     let mut runtime = crate::create_runtime();
-    let (host, tree) = AppHost::new(app);
+    let (host, tree) = AppHost::try_new(app).map_err(|error| error.to_string())?;
     runtime.run(Box::new(host), Box::new(move || tree), options)
 }
 
@@ -2133,6 +2841,7 @@ struct Attributes {
     step: Option<f64>,
     number_range: Option<(f64, f64)>,
     decimals: Option<usize>,
+    decimal_separator: Option<char>,
     spinner_size: Option<f32>,
     selected: Option<usize>,
     selected_rows: Option<Vec<usize>>,
@@ -2142,6 +2851,23 @@ struct Attributes {
     background: Option<y901_ui::Color>,
     text_color: Option<y901_ui::Color>,
     font_size: Option<f32>,
+    typography: Option<TypographyStyle>,
+    placeholder: Option<String>,
+    wrap: Option<bool>,
+    wrap_mode: Option<WrapMode>,
+    max_lines: Option<usize>,
+    ellipsis: Option<bool>,
+    text_align: Option<TextAlign>,
+    text_direction: Option<TextDirection>,
+    rows: Option<usize>,
+    horizontal_scroll: Option<bool>,
+    separators: Option<bool>,
+    badge_kind: Option<BadgeKind>,
+    description: Option<String>,
+    help_text: Option<String>,
+    error: Option<String>,
+    required: bool,
+    invalid: Option<bool>,
     stick_to_bottom: Option<bool>,
     gap: Option<f32>,
     align: Option<Align>,
@@ -2157,6 +2883,7 @@ enum ElementKind<M> {
     TextInput {
         value: String,
         on_change: Box<dyn Fn(&str) -> M>,
+        search: bool,
     },
     TextArea {
         value: String,
@@ -2180,6 +2907,31 @@ enum ElementKind<M> {
         value: f32,
     },
     Spinner,
+    Badge {
+        text: String,
+        dot: bool,
+    },
+    Alert {
+        kind: AlertKind,
+        title: String,
+        on_dismiss: Option<Box<dyn Fn() -> M>>,
+    },
+    EmptyState {
+        title: String,
+        action: Option<(String, Box<dyn Fn() -> M>)>,
+    },
+    ErrorState {
+        title: String,
+        action: Option<(String, Box<dyn Fn() -> M>)>,
+    },
+    FormField {
+        label: String,
+        child: Box<Element<M>>,
+    },
+    StatusBar {
+        left: Vec<StatusBarItem>,
+        right: Vec<StatusBarItem>,
+    },
     Slider {
         value: f32,
         on_change: Box<dyn Fn(f32) -> M>,
@@ -2263,6 +3015,7 @@ fn parse_json_unit_interval(value: &Json) -> Option<f32> {
 struct CommandRegistry<M> {
     handlers: HashMap<String, CommandHandler<M>>,
     fallback: Option<CustomCommandHandler<M>>,
+    error: Option<AppError>,
 }
 
 impl<M> Default for CommandRegistry<M> {
@@ -2270,23 +3023,36 @@ impl<M> Default for CommandRegistry<M> {
         Self {
             handlers: HashMap::new(),
             fallback: None,
+            error: None,
         }
     }
 }
 
 impl<M> CommandRegistry<M> {
     fn register(&mut self, name: String, handler: impl Fn(&Json) -> Option<M> + 'static) {
+        if self.error.is_some() {
+            return;
+        }
         if self.handlers.contains_key(&name) {
-            panic!("y901::app 命令名重复：{name}");
+            self.error = Some(AppError::DuplicateCommand { name });
+            return;
         }
         self.handlers.insert(name, Box::new(handler));
     }
 
     fn register_fallback(&mut self, handler: CustomCommandHandler<M>) {
+        if self.error.is_some() {
+            return;
+        }
         if self.fallback.is_some() {
-            panic!("y901::app 只允许一个 custom 命令回退处理器");
+            self.error = Some(AppError::DuplicateCustomCommandFallback);
+            return;
         }
         self.fallback = Some(handler);
+    }
+
+    fn take_error(&mut self) -> Option<AppError> {
+        self.error.take()
     }
 
     fn dispatch(&self, cmd: &Command) -> Option<M> {

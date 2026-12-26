@@ -86,14 +86,17 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use web_time::{Duration, Instant};
+use y901_ui::theme::ThemeTokens;
 use y901_ui::widget::{Dimension, FlexItem};
 use y901_ui::{
-    Align, BidiParagraph, Constraints, Cursor, EventCtx, EventPhase, EventResult, InputKind,
-    Modifiers, Pos, Rect, RenderCtx, Role, Semantics, ShapedLineLayout, Size, State, TextDirection,
-    TextMetrics, TextRun, TextStyle, UiEvent, Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
+    Align, BidiParagraph, Constraints, Cursor, DocumentSelection, EventCtx, EventPhase,
+    EventResult, FontGeneration, InputKind, Modifiers, Pos, Rect, RenderCtx, Role, Semantics,
+    ShapedLineLayout, Size, State, TextDirection, TextMetrics, TextRun, TextStoreCapabilities,
+    TextStoreRevision, TextStoreSnapshot, TextStyle, TypographyStyle, UiEvent, Widget,
+    DEFAULT_DOUBLE_CLICK_WINDOW,
 };
 
-use crate::single_line_text;
+use crate::{single_line_text, text_input::ime_surrounding_window};
 
 /// 一列的定义。
 ///
@@ -279,12 +282,22 @@ const CELL_PAD: f32 = 12.0;
 const FLEX_MIN_W: f32 = 80.0;
 /// 滚动条宽度。
 const BAR_W: f32 = 6.0;
+/// 滚动条滑块最小高度（逻辑像素；令牌非法时回退）。
+const BAR_MIN_THUMB_H: f32 = 24.0;
 /// 列宽拖拽的默认最小宽度（逻辑像素）。
-const DEFAULT_COL_MIN_W: f32 = 24.0;
+const DEFAULT_COL_MIN_W: f32 = ThemeTokens::DEFAULT.spacing.xl;
 /// 表头边界命中半径（逻辑像素，随 DPI 缩放）。
 const RESIZE_HIT_SLOP: f32 = 4.0;
 /// 键盘调整列宽时每次的步长（逻辑像素）。
 const RESIZE_KEY_STEP: f32 = 8.0;
+
+fn token_metric_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() && value >= 0.0 {
+        value
+    } else {
+        fallback.max(0.0)
+    }
+}
 /// 正在拖拽的列宽边界。
 #[derive(Clone, Copy, Debug)]
 struct ColumnResize {
@@ -332,6 +345,12 @@ pub struct Table {
     id: String,
     /// 无障碍名称（读屏器念它）。空 = 不提供名称（**不再拿 id 顶替**）。
     label: String,
+    /// 禁用后拒绝全部交互并从 Tab 顺序与可执行无障碍动作中退出。
+    disabled: bool,
+    /// 是否持有键盘焦点（由 `UiEvent::Focus` 镜像）。
+    focused: bool,
+    /// 焦点环是否可见：键盘/程序化聚焦为 true，指针聚焦为 false。
+    focus_visible: bool,
     /// **当前活动列**（键盘 `←/→` 移动；读屏器用它播报"第几列"）。
     ///
     /// 为什么单独存：行选中（`selected`）与"当前单元格"是两件事 ——
@@ -391,6 +410,10 @@ pub struct Table {
     /// 可能不发送 `WM_IME_COMPOSITION`，平台后端需要从焦点控件持续取锚点。
     /// 缓存在这里避免在 `Widget::ime_anchor(&self)` 里重复做文本 shaping。
     last_ime_anchor: Option<Pos>,
+    /// 与上述锚点同帧缓存的完整插入符矩形。
+    last_ime_caret_rect: Option<Rect>,
+    /// 编辑缓冲、光标或组合生命周期变化时推进的 IME 快照修订号。
+    text_store_revision: TextStoreRevision,
     /// 整个控件的矩形（含表头）。
     viewport: Rect,
     /// 行区域矩形（表头之下、滚动条之左）。
@@ -398,8 +421,18 @@ pub struct Table {
     item: FlexItem,
     /// 可选样式覆盖（仅容器型表面）。
     style: Option<crate::style::WidgetStyle>,
+    /// 可选的完整 Typography 样式；`None` 保持旧的 `TextStyle` 路径。
+    typography: Option<TypographyStyle>,
     /// **DPI 缩放**（`measure` 里唯一写入点；未 measure 时 1.0 = 兜底）。
     scale: f32,
+    /// 最近一次布局使用的字体 generation；render-only 变化时用于判断几何失效。
+    layout_generation: Option<FontGeneration>,
+    /// 当前实际行高（物理像素，包含 opt-in Typography 行高）。
+    row_height_px: f32,
+    /// 当前实际表头高度（物理像素，包含 opt-in Typography 行高）。
+    header_height_px: f32,
+    /// 最近一次布局使用的设计令牌，供 `&self` 几何查询读取。
+    tokens: ThemeTokens,
     /// 悬停行（数据下标）。
     hovered_row: Option<usize>,
     /// 悬停列（表头）。
@@ -499,6 +532,9 @@ impl Table {
         let key = y901_ui::layout::id_key(&id);
         Self {
             label: String::new(),
+            disabled: false,
+            focused: false,
+            focus_visible: false,
             active_col: 0,
             id,
             key,
@@ -524,11 +560,18 @@ impl Table {
             pending_commands: Vec::new(),
             edit: None,
             last_ime_anchor: None,
+            last_ime_caret_rect: None,
+            text_store_revision: TextStoreRevision::new(0),
             viewport: Rect::ZERO,
             inner: Rect::ZERO,
             item: FlexItem::default(),
             style: None,
+            typography: None,
             scale: 1.0,
+            layout_generation: None,
+            row_height_px: ROW_H,
+            header_height_px: HEADER_H,
+            tokens: ThemeTokens::DEFAULT,
             hovered_row: None,
             hovered_header: None,
             last_cell_click: None,
@@ -546,6 +589,55 @@ impl Table {
             pressed: None,
             page_rows: 1,
         }
+    }
+
+    /// 禁用表格（构建器版）。
+    ///
+    /// 禁用后保留数据、排序、选择与滚动位置用于展示，但拒绝键盘、指针、
+    /// 滚轮和无障碍动作，不再进入 Tab 顺序，并以主题 `disabled_opacity`
+    /// 统一弱化整张表的绘制。
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.apply_disabled(disabled);
+        self
+    }
+
+    /// 运行时切换禁用状态；返回状态是否真的变化。
+    ///
+    /// 变为禁用时立即清除悬停、焦点环、编辑预编辑与活动指针手势；数据和
+    /// 已提交的排序/选择/滚动位置保持不变。
+    pub fn set_disabled(&mut self, disabled: bool) -> bool {
+        if self.disabled == disabled {
+            return false;
+        }
+        self.apply_disabled(disabled);
+        true
+    }
+
+    /// 当前是否被禁用。
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    fn apply_disabled(&mut self, disabled: bool) {
+        self.disabled = disabled;
+        if disabled {
+            self.focused = false;
+            self.focus_visible = false;
+            self.hovered_row = None;
+            self.hovered_header = None;
+            self.bar_dragging = false;
+            self.resize_drag = None;
+            self.pressed = None;
+            self.last_cell_click = None;
+            let had_preedit = self
+                .edit
+                .as_mut()
+                .is_some_and(|edit| !std::mem::take(&mut edit.preedit).is_empty());
+            if had_preedit {
+                self.bump_text_store_revision();
+            }
+        }
+        self.invalidate_ime_anchor();
     }
 
     /// 追加一列。
@@ -576,6 +668,7 @@ impl Table {
         }
         self.rows = rows;
         // 整体换数据会改变单元格身份；继续提交旧缓冲会覆盖一条无关业务行。
+        let had_edit = self.edit.is_some();
         self.edit = None;
         self.last_cell_click = None;
         // 数据身份已经变化，旧的可见行下标不能继续沿用。
@@ -590,6 +683,9 @@ impl Table {
         self.selection.retain(|row| *row < self.rows.len());
         self.anchor = self.anchor.filter(|row| *row < self.rows.len());
         self.normalize_selection();
+        if had_edit {
+            self.bump_text_store_revision();
+        }
         self.invalidate_ime_anchor();
         true
     }
@@ -910,7 +1006,7 @@ impl Table {
         let _ = self.select(Some(row));
         self.last_cell_click = None;
         // 编辑目标已变化；旧单元格的渲染缓存不能先于下一帧新锚点被读取。
-        self.last_ime_anchor = None;
+        self.touch_ime_text_state();
         self.edit = Some(TableCellEdit {
             row,
             column,
@@ -953,8 +1049,11 @@ impl Table {
 
     /// 取消当前编辑并丢弃缓冲；没有编辑时无副作用。
     pub fn cancel_cell_edit(&mut self) {
-        self.edit = None;
+        if self.edit.take().is_some() {
+            self.bump_text_store_revision();
+        }
         self.last_cell_click = None;
+        self.invalidate_ime_anchor();
     }
 
     /// 当前是否处于单元格编辑态。
@@ -989,7 +1088,7 @@ impl Table {
         edit.cursor = edit.text.len();
         edit.preedit.clear();
         edit.error = None;
-        self.invalidate_ime_anchor();
+        self.touch_ime_text_state();
         true
     }
 
@@ -1105,6 +1204,16 @@ impl Table {
         self
     }
 
+    /// 设置完整 Typography 样式（family / weight / style / fallback / language / 行高）。
+    ///
+    /// 表头、单元格、编辑缓冲、预编辑与验证错误文字都会走 styled 度量/绘制 hook。
+    /// 行高与表头高度至少容纳 styled 行高，文字颜色仍由表格的主题状态决定；
+    /// 未设置时保持旧的 `TextStyle` 路径与几何不变。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
+        self
+    }
+
     /// 注入滚动条样式。
     pub fn bar_style(mut self, style: crate::style::WidgetStyle) -> Self {
         self.bar_style = Some(style);
@@ -1179,14 +1288,30 @@ impl Table {
         }
     }
 
+    fn header_height(&self) -> f32 {
+        self.header_height_px
+    }
+
+    fn resize_hit_slop(&self) -> f32 {
+        token_metric_or(self.tokens.spacing.xs, RESIZE_HIT_SLOP) * self.scale.max(0.5)
+    }
+
+    fn resize_key_step(&self) -> f32 {
+        token_metric_or(self.tokens.spacing.sm, RESIZE_KEY_STEP)
+    }
+
+    fn bar_min_thumb_height(&self) -> f32 {
+        token_metric_or(self.tokens.spacing.xl, BAR_MIN_THUMB_H)
+    }
+
     /// 行区域总高度（不含表头）。
     fn rows_height(&self) -> f32 {
-        self.visible_count as f32 * ROW_H * self.scale
+        self.visible_count as f32 * self.row_h()
     }
 
     /// 控件需要的高度（表头 + 全部行）。
     fn wanted_height(&self) -> f32 {
-        HEADER_H * self.scale + self.rows_height()
+        self.header_height() + self.rows_height()
     }
 
     /// 行区域最大滚动偏移。
@@ -1195,7 +1320,67 @@ impl Table {
     }
 
     fn row_h(&self) -> f32 {
-        ROW_H * self.scale
+        self.row_height_px
+    }
+
+    fn apply_layout_metrics(&mut self, m: &dyn TextMetrics) {
+        if self.scale != m.scale() {
+            self.invalidate_ime_anchor();
+        }
+        self.scale = m.scale();
+        self.layout_generation = Some(m.font_generation());
+        self.tokens = m.theme_tokens();
+        let header_h = token_metric_or(self.tokens.control.height, HEADER_H) * self.scale;
+        let row_h = ROW_H * self.scale;
+        if let Some(typography) = &self.typography {
+            let line_h = m.line_height_styled(typography);
+            if line_h.is_finite() && line_h > 0.0 {
+                self.header_height_px = header_h.max(line_h);
+                self.row_height_px = row_h.max(line_h);
+                return;
+            }
+        }
+        self.header_height_px = header_h;
+        self.row_height_px = row_h;
+    }
+
+    /// 按给定视口与度量重算全部派生几何（行区域、滚动条、可见行数）。
+    fn relayout_geometry(&mut self, rect: Rect, m: &dyn TextMetrics) {
+        self.apply_layout_metrics(m);
+        self.viewport = rect;
+        let header_h = self.header_height();
+        let rows_h = (rect.h - header_h).max(0.0);
+        // 先按"无滚动条"算一次，再判断是否需要滚动条（避免滚动条自身引起反复抖动）。
+        self.show_bar = self.rows_height() > rows_h + 0.5;
+        let bar_w = if self.show_bar {
+            BAR_W * self.scale.max(0.0)
+        } else {
+            0.0
+        };
+        self.inner = Rect::new(rect.x, rect.y + header_h, (rect.w - bar_w).max(0.0), rows_h);
+        self.offset = self.offset.clamp(0.0, self.max_offset());
+        self.page_rows = ((rows_h / self.row_h()).floor() as usize).max(1);
+
+        let content = self.rows_height();
+        self.bar_visible = self.show_bar;
+        let scaled_bar_w = BAR_W * self.scale.max(0.0);
+        self.bar_rect = Rect::new(
+            rect.right() - scaled_bar_w,
+            rect.y + header_h,
+            scaled_bar_w,
+            rows_h,
+        );
+        self.bar_thumb_ratio = if content > 0.0 {
+            (rows_h / content).clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
+        let start = if self.max_offset() > 0.0 {
+            self.offset / self.max_offset()
+        } else {
+            0.0
+        };
+        self.bar_start_ratio = start.clamp(0.0, 1.0 - self.bar_thumb_ratio);
     }
 
     /// 按最终宽度算每列的实际 `(x, w)`（宽度基准是**行区域**宽度）。
@@ -1305,7 +1490,7 @@ impl Table {
             self.inner.x,
             self.viewport.y,
             self.inner.w,
-            HEADER_H * self.scale,
+            self.header_height(),
         )
     }
 
@@ -1382,12 +1567,20 @@ impl Table {
 
     /// 滑块矩形（与 `Scrollbar` 的几何保持一致：最小 24px 高、左右留 2px）。
     fn bar_thumb(&self) -> Rect {
-        let h = (self.bar_rect.h * self.bar_thumb_ratio).max(24.0);
-        let y = self.bar_rect.y + (self.bar_rect.h - h) * self.bar_start_ratio;
+        let scale = self.scale.max(0.0);
+        let track_h = self.bar_rect.h.max(0.0);
+        let min_h = (self.bar_min_thumb_height() * scale).min(track_h);
+        let h = (track_h * self.bar_thumb_ratio).clamp(min_h, track_h);
+        let y = if track_h > h {
+            self.bar_rect.y + (track_h - h) * self.bar_start_ratio
+        } else {
+            self.bar_rect.y
+        };
+        let inset = (2.0 * scale).min(self.bar_rect.w.max(0.0) * 0.5);
         Rect::new(
-            self.bar_rect.x + 2.0,
+            self.bar_rect.x + inset,
             y,
-            (self.bar_rect.w - 4.0).max(2.0),
+            (self.bar_rect.w - inset * 2.0).max(0.0),
             h,
         )
     }
@@ -1399,7 +1592,9 @@ impl Table {
         }
         let (track, thumb) = {
             let theme = ctx.theme();
-            let state = if self.bar_dragging {
+            let state = if self.disabled {
+                State::Disabled
+            } else if self.bar_dragging {
                 State::Pressed
             } else {
                 State::Normal
@@ -1452,7 +1647,7 @@ impl Table {
         if !header.contains(pos) {
             return None;
         }
-        let slop = (RESIZE_HIT_SLOP * self.scale.max(0.5)).max(2.0);
+        let slop = self.resize_hit_slop().max(2.0);
         let cols = self.column_layout();
         let mut best: Option<(usize, f32)> = None;
         for (i, &(x, w)) in cols.iter().enumerate().take(cols.len().saturating_sub(1)) {
@@ -1666,13 +1861,24 @@ impl Table {
         true
     }
 
-    /// 使上一帧缓存的 IME 锚点失效。
+    /// 使上一帧缓存的 IME 锚点与完整插入符矩形失效。
     ///
     /// `Widget::ime_anchor(&self)` 不能重新 shaping，只能返回最后一次 render 的
     /// 结果。任何会影响单元格坐标的状态变化都必须先清掉它，否则候选窗会在下一帧
     /// 前继续钉在旧光标处。
     fn invalidate_ime_anchor(&mut self) {
         self.last_ime_anchor = None;
+        self.last_ime_caret_rect = None;
+    }
+
+    fn bump_text_store_revision(&mut self) {
+        self.text_store_revision = self.text_store_revision.next();
+    }
+
+    /// 编辑缓冲、光标或组合串发生变化：同时推进快照修订号并清掉上一帧坐标。
+    fn touch_ime_text_state(&mut self) {
+        self.bump_text_store_revision();
+        self.invalidate_ime_anchor();
     }
 
     /// 全部可见的掩码归一化为 `None`，避免“名义上过滤、实际全显示”的状态
@@ -1967,6 +2173,7 @@ impl Table {
             edit.preedit.clear();
             edit.error = None;
         }
+        self.touch_ime_text_state();
         true
     }
 
@@ -1982,7 +2189,7 @@ impl Table {
         edit.cursor += text.len();
         edit.preedit.clear();
         edit.error = None;
-        self.invalidate_ime_anchor();
+        self.touch_ime_text_state();
         true
     }
 
@@ -2002,7 +2209,7 @@ impl Table {
         edit.cursor = prev;
         edit.preedit.clear();
         edit.error = None;
-        self.invalidate_ime_anchor();
+        self.touch_ime_text_state();
         true
     }
 
@@ -2021,7 +2228,7 @@ impl Table {
         edit.text.replace_range(edit.cursor..next, "");
         edit.preedit.clear();
         edit.error = None;
-        self.invalidate_ime_anchor();
+        self.touch_ime_text_state();
         true
     }
 
@@ -2049,7 +2256,7 @@ impl Table {
             return false;
         }
         edit.cursor = next;
-        self.invalidate_ime_anchor();
+        self.touch_ime_text_state();
         true
     }
 
@@ -2062,7 +2269,7 @@ impl Table {
             return false;
         }
         edit.preedit = text;
-        self.invalidate_ime_anchor();
+        self.touch_ime_text_state();
         true
     }
 
@@ -2073,6 +2280,8 @@ impl Table {
         };
         if row >= self.rows.len() || column >= self.columns.len() || !self.row_visible(row) {
             self.edit = None;
+            self.bump_text_store_revision();
+            self.invalidate_ime_anchor();
             return None;
         }
         if let Some(validator) = self.cell_validator.as_ref() {
@@ -2080,6 +2289,7 @@ impl Table {
                 if let Some(edit) = self.edit.as_mut() {
                     edit.error = Some(message);
                 }
+                self.invalidate_ime_anchor();
                 return None;
             }
         }
@@ -2089,6 +2299,8 @@ impl Table {
         }
         self.rows[row][column] = new.clone();
         self.edit = None;
+        self.bump_text_store_revision();
+        self.invalidate_ime_anchor();
         self.order_dirty = true;
         self.ensure_order();
         if self.selected == Some(row) {
@@ -2218,12 +2430,16 @@ impl Table {
 
 /// Table 跨整树重建时保留的用户驱动状态。
 ///
-/// 选择、配置与编辑/悬停/拖拽等瞬态状态由应用层或新树负责，刻意不在快照里。
+/// 选择、配置与编辑/悬停态由应用层或新树负责，刻意不在快照里；仍在进行的
+/// 滚动条、列宽与按压手势则随活动指针捕获一起迁移并继续消费后续事件。
 struct TableSnapshot {
     sort_keys: Vec<(usize, SortOrder)>,
     column_widths: Vec<Option<f32>>,
     offset: f32,
     active_col: usize,
+    bar_dragging: bool,
+    resize_drag: Option<ColumnResize>,
+    pressed: Option<TablePressTarget>,
 }
 
 impl Widget for Table {
@@ -2231,31 +2447,39 @@ impl Widget for Table {
     /// 非 `focusable` 节点。不声明这一条，`event` 里整套 ↓/↑/Home/End/PageUp/PageDown
     /// 与 `scroll_selected_into_view` 永远不会被调用（模块文档承诺的键盘导航是死的）。
     fn focusable(&self) -> bool {
-        true
+        !self.disabled && !self.columns.is_empty() && self.visible_count > 0
+    }
+
+    fn is_disabled(&self) -> bool {
+        self.disabled
     }
     /// 编辑态下由表格自己处理 Tab/Shift+Tab：提交当前格并移动到下一格。
     ///
     /// 非编辑态仍交给框架做焦点遍历，避免形成键盘陷阱。
     fn wants_tab(&self) -> bool {
-        self.edit.is_some()
+        self.edit.is_some() && !self.disabled
     }
     fn cache_key(&self) -> Option<u64> {
         Some(self.key)
     }
 
-    /// 保存用户驱动的排序、列宽、滚动与活动列；不保存选择或瞬态交互状态。
+    /// 保存用户驱动的排序、列宽、滚动、活动列与活动指针手势；不保存选择或悬停态。
     fn save_state(&self) -> Option<Box<dyn std::any::Any>> {
         Some(Box::new(TableSnapshot {
             sort_keys: self.sort_keys.clone(),
             column_widths: self.column_widths.clone(),
             offset: self.offset,
             active_col: self.active_col,
+            bar_dragging: self.bar_dragging,
+            resize_drag: self.resize_drag,
+            pressed: self.pressed,
         }))
     }
 
     /// 恢复与当前列结构兼容的部分，并夹取所有可能越界的字段。
     ///
-    /// 选择集合、配置项、编辑态和交互瞬态均保持新表当前值。
+    /// 选择集合、配置项、编辑态和悬停态均保持新表当前值；活动指针手势在
+    /// 列/行结构仍兼容时迁移，否则清理。
     fn restore_state(&mut self, state: Box<dyn std::any::Any>) {
         let Ok(state) = state.downcast::<TableSnapshot>() else {
             return;
@@ -2265,6 +2489,9 @@ impl Widget for Table {
             mut column_widths,
             offset,
             active_col,
+            bar_dragging,
+            resize_drag,
+            pressed,
         } = *state;
 
         self.sort_keys = sort_keys
@@ -2282,6 +2509,36 @@ impl Widget for Table {
         } else {
             0.0
         };
+        self.bar_dragging = bar_dragging;
+        self.resize_drag = resize_drag.filter(|drag| {
+            drag.boundary
+                .checked_add(1)
+                .is_some_and(|right| right < self.columns.len())
+                && drag.start_x.is_finite()
+                && drag.left_width.is_finite()
+                && drag.right_width.is_finite()
+                && drag.left_width > 0.0
+                && drag.right_width > 0.0
+        });
+        if self.resize_drag.is_some() {
+            self.bar_dragging = false;
+        }
+        self.pressed = pressed.filter(|press| match press {
+            TablePressTarget::Header { column } => *column < self.columns.len(),
+            TablePressTarget::Row { row, column } => {
+                *row < self.rows.len() && column.is_none_or(|column| column < self.columns.len())
+            }
+        });
+        if self.bar_dragging || self.resize_drag.is_some() {
+            self.pressed = None;
+        }
+        if self.disabled {
+            self.focused = false;
+            self.focus_visible = false;
+            self.bar_dragging = false;
+            self.resize_drag = None;
+            self.pressed = None;
+        }
 
         self.invalidate_ime_anchor();
     }
@@ -2305,10 +2562,7 @@ impl Widget for Table {
         c: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        if self.scale != m.scale() {
-            self.invalidate_ime_anchor();
-        }
-        self.scale = m.scale();
+        self.apply_layout_metrics(m);
         self.ensure_order();
         // **小表按内容高度、大表按可用高度**：这样 v0.2.x 的"表格自然撑开"
         // 行为对小数据不变，只有超出可用高度的表才进入虚拟滚动。
@@ -2320,35 +2574,12 @@ impl Widget for Table {
     fn arrange(
         &mut self,
         rect: Rect,
-        _m: &dyn TextMetrics,
+        m: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.ensure_order();
         self.invalidate_ime_anchor();
-        self.viewport = rect;
-        let header_h = HEADER_H * self.scale;
-        let rows_h = (rect.h - header_h).max(0.0);
-        // 先按"无滚动条"算一次，再判断是否需要滚动条（避免滚动条自身引起反复抖动）。
-        self.show_bar = self.rows_height() > rows_h + 0.5;
-        let bar_w = if self.show_bar { BAR_W } else { 0.0 };
-        self.inner = Rect::new(rect.x, rect.y + header_h, (rect.w - bar_w).max(0.0), rows_h);
-        self.offset = self.offset.clamp(0.0, self.max_offset());
-        self.page_rows = ((rows_h / self.row_h()).floor() as usize).max(1);
-
-        let content = self.rows_height();
-        self.bar_visible = self.show_bar;
-        self.bar_rect = Rect::new(rect.right() - BAR_W, rect.y + header_h, BAR_W, rows_h);
-        self.bar_thumb_ratio = if content > 0.0 {
-            (rows_h / content).clamp(0.05, 1.0)
-        } else {
-            1.0
-        };
-        let start = if self.max_offset() > 0.0 {
-            self.offset / self.max_offset()
-        } else {
-            0.0
-        };
-        self.bar_start_ratio = start.clamp(0.0, 1.0 - self.bar_thumb_ratio);
+        self.relayout_geometry(rect, m);
     }
 
     fn flex(&self) -> FlexItem {
@@ -2359,8 +2590,15 @@ impl Widget for Table {
         self.viewport
     }
 
+    /// opt-in Typography 下的墨迹溢出（脏区外扩用）；未设置时保持默认 `None`。
+    fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        let typography = self.typography.as_ref()?;
+        Some(crate::style::typography_ink_overflow(metrics, typography))
+    }
+
     fn cursor_at(&self, pos: Pos) -> Cursor {
-        if self.resize_drag.is_some() || self.resize_boundary_at(pos).is_some() {
+        if !self.disabled && (self.resize_drag.is_some() || self.resize_boundary_at(pos).is_some())
+        {
             Cursor::ResizeHorizontal
         } else {
             Cursor::Default
@@ -2378,6 +2616,48 @@ impl Widget for Table {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        if let UiEvent::Focus(focused) = event {
+            if self.disabled {
+                if self.focused || self.focus_visible {
+                    self.focused = false;
+                    self.focus_visible = false;
+                    return EventResult::Redraw;
+                }
+                return EventResult::Ignored;
+            }
+            let had_edit = self.edit.is_some();
+            let had_preedit = if !*focused {
+                self.edit
+                    .as_ref()
+                    .is_some_and(|edit| !edit.preedit.is_empty())
+            } else {
+                false
+            };
+            if !*focused && had_edit {
+                if let Some(edit) = self.edit.as_mut() {
+                    edit.preedit.clear();
+                }
+                if had_preedit {
+                    self.bump_text_store_revision();
+                }
+                self.invalidate_ime_anchor();
+                ctx.clear_ime_candidate();
+            }
+            let visible = *focused && ctx.is_focus_visible();
+            let state_changed = self.focused != *focused || self.focus_visible != visible;
+            self.focused = *focused;
+            self.focus_visible = visible;
+            return if state_changed || had_preedit {
+                EventResult::Redraw
+            } else if had_edit {
+                EventResult::Handled
+            } else {
+                EventResult::Ignored
+            };
+        }
+        if self.disabled {
+            return EventResult::Ignored;
+        }
         if ctx.phase == EventPhase::Capture {
             return EventResult::Ignored;
         }
@@ -2452,7 +2732,10 @@ impl Widget for Table {
                     EventResult::Handled
                 }
             }
-            UiEvent::MouseUp { .. } if self.resize_drag.is_some() => {
+            UiEvent::MouseUp {
+                button: y901_ui::MouseButton::Left,
+                ..
+            } if self.resize_drag.is_some() => {
                 let Some(drag) = self.resize_drag.take() else {
                     return EventResult::Handled;
                 };
@@ -2471,10 +2754,20 @@ impl Widget for Table {
                     EventResult::Handled
                 }
             }
-            UiEvent::MouseUp { .. } if self.bar_dragging => {
+            UiEvent::MouseUp {
+                button: y901_ui::MouseButton::Left,
+                ..
+            } if self.bar_dragging => {
                 self.bar_dragging = false;
                 ctx.release_pointer_capture();
                 EventResult::Redraw
+            }
+            UiEvent::MouseLeave if self.resize_drag.is_none() && !self.bar_dragging => {
+                if self.hovered_header.take().is_some() || self.hovered_row.take().is_some() {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
             }
             UiEvent::MouseMove { pos } => {
                 let header = self.header_at(*pos);
@@ -2490,14 +2783,11 @@ impl Widget for Table {
             }
             UiEvent::MouseUp {
                 pos,
-                button,
+                button: y901_ui::MouseButton::Left,
                 modifiers,
             } if self.pressed.is_some() => {
                 let press = self.pressed.take().expect("pressed 已在守卫中检查");
                 ctx.release_pointer_capture();
-                if *button != y901_ui::MouseButton::Left {
-                    return EventResult::Handled;
-                }
                 match press {
                     TablePressTarget::Header { column } => {
                         if self.header_at(*pos) == Some(column) {
@@ -2571,21 +2861,18 @@ impl Widget for Table {
                 }
                 EventResult::Redraw
             }
-            UiEvent::Focus(false) if self.edit.is_some() => {
-                let had_preedit = self
-                    .edit
-                    .as_ref()
-                    .is_some_and(|edit| !edit.preedit.is_empty());
-                if let Some(edit) = self.edit.as_mut() {
-                    edit.preedit.clear();
+            UiEvent::ComposeSnapshot(preedit) => {
+                if self.edit.is_none() {
+                    return EventResult::Ignored;
                 }
-                self.invalidate_ime_anchor();
-                ctx.clear_ime_candidate();
-                if had_preedit {
-                    EventResult::Redraw
-                } else {
-                    EventResult::Handled
+                let anchor = self.last_ime_anchor;
+                if !self.set_edit_preedit(preedit.text().to_owned()) {
+                    return EventResult::Handled;
                 }
+                if let Some(anchor) = anchor {
+                    ctx.set_ime_candidate(anchor);
+                }
+                EventResult::Redraw
             }
             UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
                 use y901_ui::Key;
@@ -2635,10 +2922,11 @@ impl Widget for Table {
                         moved: false,
                     };
                     let (lower, upper) = self.resize_delta_limits(drag);
+                    let step_amount = self.resize_key_step();
                     let step = if *key == Key::Right {
-                        RESIZE_KEY_STEP
+                        step_amount
                     } else {
-                        -RESIZE_KEY_STEP
+                        -step_amount
                     };
                     if self.apply_column_resize(drag, step.clamp(lower, upper)) {
                         self.emit_column_resize(ctx, boundary);
@@ -2862,7 +3150,7 @@ impl Widget for Table {
         // **列标题**：读屏器读单元格时要能说"数量，3" —— 没有表头节点就只剩"3"。
         // 结构上按 ARIA 惯例给一行 `row`，里面每列一个 `column_header`。
         if self.inner.h > 0.0 {
-            let hh = HEADER_H * self.scale;
+            let hh = self.header_height();
             let hy = self.viewport.y;
             let mut heads = Vec::with_capacity(cols.len());
             for (ci, (cx, cw)) in cols.iter().enumerate() {
@@ -2883,8 +3171,12 @@ impl Widget for Table {
                 let mut sem = Semantics::default()
                     .exposed(true)
                     .label(title)
-                    .state("sort", sort_state);
-                if self.columns.get(ci).is_some_and(|column| column.sortable) {
+                    .state("sort", sort_state)
+                    .disabled(self.disabled);
+                if !self.disabled
+                    && self.visible_count > 0
+                    && self.columns.get(ci).is_some_and(|column| column.sortable)
+                {
                     // 读屏器的默认激活始终是 DOM click；可排序表头必须显式声明
                     // `click`，再由 `a11y_virtual_event` 翻译成带 column 参数的
                     // `sort_column`。只有 `sort_column` 时 Web 默认激活层无法命中。
@@ -2905,7 +3197,10 @@ impl Widget for Table {
                 role: Role::ROW,
                 rect: y901_ui::Rect::new(self.inner.x, hy, self.inner.w, hh),
                 focused: false,
-                semantics: Semantics::default().exposed(true).prop("header", "true"),
+                semantics: Semantics::default()
+                    .exposed(true)
+                    .prop("header", "true")
+                    .disabled(self.disabled),
                 active_descendant: None,
                 children: heads,
             });
@@ -2931,16 +3226,20 @@ impl Widget for Table {
                 let mut csem = Semantics::default()
                     .exposed(true)
                     .label(text)
-                    .action("select_cell");
+                    .disabled(self.disabled);
+                if !self.disabled {
+                    csem = csem.action("select_cell");
+                }
                 if let Some(edit) = edit {
                     csem = csem
                         .label(edit.text.clone())
                         .value(edit.text.clone())
+                        .invalid(edit.error.is_some())
                         .state("editing", true)
                         .state("invalid", edit.error.is_some())
                         .prop("preedit", edit.preedit.clone());
                     if let Some(error) = edit.error.as_ref() {
-                        csem = csem.prop("error", error.clone());
+                        csem = csem.description(error.clone()).prop("error", error.clone());
                     }
                 }
                 // **当前单元格**：行选中 + 活动列同时命中的那一格。
@@ -2965,10 +3264,15 @@ impl Widget for Table {
             let selected = self.selection.contains(&data);
             let sem = Semantics::default()
                 .exposed(true)
-                .action("select_row")
                 .prop("index", data.to_string())
                 .prop("row", display.to_string())
-                .selected(selected);
+                .selected(selected)
+                .disabled(self.disabled);
+            let sem = if self.disabled {
+                sem
+            } else {
+                sem.action("select_row")
+            };
             out.push(y901_ui::NodeInfo {
                 id: format!("{}#r{}", self.id, display),
                 role: Role::ROW,
@@ -2991,6 +3295,9 @@ impl Widget for Table {
     }
 
     fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
+        if self.disabled {
+            return None;
+        }
         if !matches!(event, UiEvent::Action { name, .. } if name == "click") {
             return None;
         }
@@ -3021,37 +3328,111 @@ impl Widget for Table {
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
         if self.viewport.w <= 0.0 || self.viewport.h <= 0.0 {
-            self.last_ime_anchor = None;
+            self.invalidate_ime_anchor();
             return;
         }
+        let viewport = self.viewport;
+        let ctx_tokens = *ctx.theme().tokens();
+        // arrange 之后窗口可能只缩放 / 换字体而不重新分配 rect；此时必须先用
+        // 当前度量重建派生几何，否则表头、行、滚动条与正文会混用两套尺度。
+        if self.scale != ctx.scale()
+            || self.layout_generation != Some(ctx.font_generation())
+            || self.tokens != ctx_tokens
+        {
+            {
+                let metrics: &dyn TextMetrics = &*ctx;
+                self.relayout_geometry(viewport, metrics);
+            }
+            self.invalidate_ime_anchor();
+        }
         self.ensure_order();
+        if self.disabled {
+            ctx.push_opacity(ctx.theme().tokens().disabled_alpha());
+        }
+        let tokens = ctx_tokens;
+        let typography = self.typography.clone();
+        let cell_pad = token_metric_or(tokens.spacing.md, CELL_PAD) * self.scale;
+        let border_width = token_metric_or(tokens.border.width, 1.0) * self.scale;
         // **先把用到的颜色全部取成值**：`ctx.theme()` 是借用，取完才能再可变借用
         // `ctx` 去绘制（否则每个 `fill_rect` 都会被借用检查判冲突）。
-        let (header_bg, row_bg, alt_bg, hover_bg, sel_bg, text_fg, muted, sep) = {
+        let (header_bg, row_bg, alt_bg, hover_bg, sel_bg, text_fg, muted, sep, header_hover_bg) = {
             let theme = ctx.theme();
+            let table_state = if self.disabled {
+                State::Disabled
+            } else {
+                State::Normal
+            };
+            let header_state = if self.disabled {
+                State::Disabled
+            } else {
+                State::Normal
+            };
+            let hover_state = if self.disabled {
+                State::Disabled
+            } else {
+                State::Hovered
+            };
             (
                 self.style
                     .and_then(|s| s.bg)
-                    .unwrap_or(theme.style(Role::LIST_ITEM, State::Hovered).bg),
+                    .unwrap_or(theme.style(Role::COLUMN_HEADER, header_state).bg),
                 self.style
                     .and_then(|s| s.bg)
-                    .unwrap_or(theme.style(Role::PANEL, State::Normal).bg),
+                    .unwrap_or(theme.style(Role::TABLE, table_state).bg),
                 theme.style(Role::PANEL, State::Hovered).bg,
-                theme.style(Role::LIST_ITEM, State::Hovered).bg,
-                theme.style(Role::LIST_ITEM, State::Pressed).bg,
-                theme.style(Role::TEXT, State::Normal).fg,
+                theme.style(Role::ROW, hover_state).bg,
+                theme.style(Role::ROW, State::Pressed).bg,
+                theme.style(Role::TEXT, table_state).fg,
                 theme.muted_text_color(),
                 theme.style(Role::PANEL, State::Disabled).bg,
+                theme.style(Role::COLUMN_HEADER, State::Hovered).bg,
             )
         };
+        let cell_style = match typography.as_ref() {
+            Some(style) => crate::style::typography_text_style(style, text_fg),
+            None => TextStyle::fg(text_fg),
+        };
+        let header_style = match typography.as_ref() {
+            Some(style) => crate::style::typography_text_style(style, muted),
+            None => TextStyle::fg(muted),
+        };
+        let active_header_style = match typography.as_ref() {
+            Some(style) => crate::style::typography_text_style(style, text_fg),
+            None => TextStyle::fg(text_fg),
+        };
+        let surface_radius = self
+            .style
+            .map(|style| {
+                if style.radius.is_finite() {
+                    style.radius.max(0.0)
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(0.0);
+
+        // 自定义容器样式先铺满整个视口；行/表头只在语义状态或默认主题路径
+        // 需要时覆盖，避免不透明底色把渐变与圆角完全盖住。
+        if let Some(style) = self.style {
+            if style.has_bg() {
+                style.paint_bg(ctx, self.viewport);
+            } else if surface_radius > 0.0 {
+                ctx.fill_round_rect(self.viewport, row_bg, surface_radius);
+            } else {
+                ctx.fill_rect(self.viewport, row_bg);
+            }
+        }
 
         ctx.push_clip(self.viewport);
 
         // ---- 行（先画，表头覆盖在上面，保证滚动时表头是"粘"的）
-        ctx.fill_rect(self.inner, row_bg);
+        if self.style.is_none() {
+            ctx.fill_rect(self.inner, row_bg);
+        }
         let cols = self.column_layout();
         let range = self.visible_range();
         let mut rendered_ime_anchor = None;
+        let mut rendered_ime_caret_rect = None;
         for display in range {
             let Some(&data) = self.order.get(display) else {
                 continue;
@@ -3060,17 +3441,20 @@ impl Widget for Table {
             if row_rect.bottom() < self.inner.y || row_rect.y > self.inner.bottom() {
                 continue;
             }
-            let bg = if self.selection.contains(&data) {
-                sel_bg
+            let semantic = if self.selection.contains(&data) {
+                Some(sel_bg)
             } else if self.hovered_row == Some(data) {
-                hover_bg
+                Some(hover_bg)
             } else if display % 2 == 1 {
-                alt_bg
+                Some(alt_bg)
             } else {
-                row_bg
+                None
             };
-            ctx.fill_rect(row_rect, bg);
-            let style = TextStyle::fg(text_fg);
+            if let Some(bg) = semantic {
+                ctx.fill_rect(row_rect, bg);
+            } else if self.style.is_none() {
+                ctx.fill_rect(row_rect, row_bg);
+            }
             if let Some(cells) = self.rows.get(data) {
                 for (i, col) in self.columns.iter().enumerate() {
                     let Some((x, w)) = cols.get(i).copied() else {
@@ -3081,25 +3465,45 @@ impl Widget for Table {
                         .as_ref()
                         .filter(|edit| edit.row == data && edit.column == i)
                     {
-                        rendered_ime_anchor = Some(draw_editing_cell(
-                            ctx, col, edit, x, row_rect.y, w, row_rect.h, self.scale,
-                        ));
+                        let caret = draw_editing_cell(
+                            ctx,
+                            col,
+                            edit,
+                            x,
+                            row_rect.y,
+                            w,
+                            row_rect.h,
+                            typography.as_ref(),
+                            self.scale,
+                        );
+                        rendered_ime_anchor = Some(caret.anchor);
+                        rendered_ime_caret_rect = caret.rect;
                     } else {
                         let text = cells.get(i).map(String::as_str).unwrap_or("");
                         draw_cell(
-                            ctx, col, text, x, row_rect.y, w, row_rect.h, &style, self.scale,
+                            ctx,
+                            col,
+                            text,
+                            x,
+                            row_rect.y,
+                            w,
+                            row_rect.h,
+                            &cell_style,
+                            typography.as_ref(),
+                            self.scale,
                         );
                     }
                 }
             }
         }
         self.last_ime_anchor = rendered_ime_anchor;
+        self.last_ime_caret_rect = rendered_ime_caret_rect;
 
         // ---- 表头（固定）
         let header = self.header_rect();
-        ctx.fill_rect(header, header_bg);
-        let header_style = TextStyle::fg(muted);
-        let active_style = TextStyle::fg(text_fg);
+        if self.style.is_none() {
+            ctx.fill_rect(header, header_bg);
+        }
         for (i, col) in self.columns.iter().enumerate() {
             let Some((x, w)) = cols.get(i).copied() else {
                 break;
@@ -3109,48 +3513,136 @@ impl Widget for Table {
             }
             let sort_rank = self.sort_keys.iter().position(|(column, _)| *column == i);
             let style = if sort_rank.is_some() {
-                &active_style
+                &active_header_style
             } else {
                 &header_style
             };
             let cell = Rect::new(x, header.y, w, header.h);
+            if self.style.and_then(|style| style.bg).is_none()
+                && !self.disabled
+                && self.hovered_header == Some(i)
+            {
+                ctx.fill_rect(cell, header_hover_bg);
+            }
             ctx.push_clip(cell);
-            // 标题只画文字；**排序指示用几何三角**画在文字右侧。
-            // （以前是把 `▲/▼` 拼进标题字符串 —— 字体缺字时标记静默消失，排序状态就看不出来了。）
+            // 标题 + 排序指示（三角 + 多键序号）作为整体按列对齐，
+            // 避免 Center/End 列把指示器画到标题上或单元格之外。
             let label = col.title.clone();
-            draw_cell(
-                ctx, col, &label, x, header.y, w, header.h, style, self.scale,
-            );
+            let tw = if label.is_empty() {
+                0.0
+            } else {
+                shaped_text_width(ctx, &label, style, typography.as_ref())
+            };
+            let tri = 6.0 * self.scale;
+            let gap = 6.0 * self.scale;
+            let rank_gap = 3.0 * self.scale;
+            let rank_label = if self.sort_keys.len() > 1 {
+                sort_rank.map(|rank| (rank + 1).to_string())
+            } else {
+                None
+            };
+            let rank_w = rank_label
+                .as_deref()
+                .map(|text| shaped_text_width(ctx, text, style, typography.as_ref()))
+                .unwrap_or(0.0);
+            let marker_w = if sort_rank.is_some() {
+                gap + tri
+                    + if rank_label.is_some() {
+                        rank_gap + rank_w
+                    } else {
+                        0.0
+                    }
+            } else {
+                0.0
+            };
+            let content_w = tw + marker_w;
+            let group_x = match col.align {
+                Align::Center => x + (w - content_w) * 0.5,
+                Align::End => x + w - cell_pad - content_w,
+                _ => x + cell_pad,
+            };
+            let line_h = text_line_height(ctx, style, typography.as_ref());
+            let text_y = header.y + (header.h - line_h) * 0.5;
+            if !label.is_empty() {
+                let direction = y901_ui::bidi_paragraph_direction(&label);
+                match typography.as_ref() {
+                    Some(typography) => {
+                        ctx.draw_text_directional_styled(
+                            Pos::new(group_x, text_y),
+                            &label,
+                            style,
+                            typography,
+                            direction,
+                        );
+                    }
+                    None => {
+                        ctx.draw_text_directional(
+                            Pos::new(group_x, text_y),
+                            &label,
+                            style,
+                            direction,
+                        );
+                    }
+                }
+            }
             if let Some(rank) = sort_rank {
                 let (_, order) = self.sort_keys[rank];
-                let tw = shaped_text_width(ctx, &label, style);
-                let tri = 6.0 * self.scale;
-                let tx = x + CELL_PAD * self.scale + tw + 6.0 * self.scale + tri * 0.5;
-                let ty = header.y + (header.h - tri) * 0.5;
+                let tx = group_x + tw + gap + tri * 0.5;
+                let ty_tri = header.y + (header.h - tri) * 0.5;
                 crate::triangle::draw_triangle(
                     ctx,
                     tx,
-                    ty,
+                    ty_tri,
                     tri,
                     matches!(order, SortOrder::Descending),
                     style.fg,
                 );
                 // 多键排序时把优先级画在三角右侧；否则用户只看到“几列都在排”，
                 // 不知道哪一列先比较。
-                if self.sort_keys.len() > 1 {
-                    let rank_label = (rank + 1).to_string();
-                    let rank_x = tx + tri * 0.5 + 3.0 * self.scale;
-                    let rank_y = header.y + (header.h - ctx.line_height(style)) * 0.5;
-                    ctx.draw_text(Pos::new(rank_x, rank_y), &rank_label, style);
+                if let Some(rank_label) = rank_label.as_deref() {
+                    let rank_x = group_x + tw + gap + tri + rank_gap;
+                    let rank_y = text_y;
+                    match typography.as_ref() {
+                        Some(typography) => {
+                            ctx.draw_text_styled(
+                                Pos::new(rank_x, rank_y),
+                                rank_label,
+                                style,
+                                typography,
+                            );
+                        }
+                        None => {
+                            ctx.draw_text(Pos::new(rank_x, rank_y), rank_label, style);
+                        }
+                    }
                 }
             }
-            // 表头底部分隔线（1px，固定 DPI 缩放后仍为 1 物理像素附近）
-            ctx.fill_rect(Rect::new(x, header.bottom() - 1.0, w, 1.0), sep);
+            // 表头底部分隔线：宽度来自边框令牌。
+            if border_width > 0.0 {
+                ctx.fill_rect(
+                    Rect::new(x, header.bottom() - border_width, w, border_width),
+                    sep,
+                );
+            }
             ctx.pop_clip();
         }
 
         ctx.pop_clip();
         self.render_bar(ctx);
+        if let Some(style) = self.style {
+            style.paint_border(ctx, self.viewport);
+        }
+        if self.focused && self.focus_visible && !self.disabled {
+            match self.style {
+                Some(style) if style.focus_border.is_some() => {
+                    style.paint_focus(ctx, self.viewport, true);
+                }
+                _ => crate::style::paint_focus_ring(ctx, self.viewport, surface_radius),
+            }
+        }
+        if self.disabled {
+            ctx.pop_opacity();
+        }
     }
 
     fn semantics(&self) -> Semantics {
@@ -3172,10 +3664,16 @@ impl Widget for Table {
             .state("active_col", semantic_active_col as u32)
             .state("editing", self.is_editing())
             .prop("columns", self.columns.len().to_string())
-            .action_spec_named("select_row", InputKind::Number, "row")
-            .action_spec_named("sort", InputKind::Number, "column")
             .state("offset", self.offset)
-            .state("first_visible", self.visible_range().start as u32);
+            .state("first_visible", self.visible_range().start as u32)
+            .disabled(self.disabled);
+        let can_select = !self.disabled && !self.columns.is_empty() && self.visible_count > 0;
+        if can_select {
+            s = s.action_spec_named("select_row", InputKind::Number, "row");
+        }
+        if can_select && self.columns.iter().any(|column| column.sortable) {
+            s = s.action_spec_named("sort", InputKind::Number, "column");
+        }
         if let Some(edit) = self.edit.as_ref() {
             s = s
                 .state("edit_row", edit.row as u32)
@@ -3240,8 +3738,40 @@ impl Widget for Table {
     }
 
     fn ime_anchor(&self) -> Option<Pos> {
+        if self.disabled {
+            return None;
+        }
         self.edit.as_ref()?;
         self.last_ime_anchor
+    }
+
+    fn ime_caret_rect(&self) -> Option<Rect> {
+        if self.disabled {
+            return None;
+        }
+        self.edit.as_ref()?;
+        self.last_ime_caret_rect
+    }
+
+    fn ime_text_store_snapshot(
+        &self,
+        capabilities: TextStoreCapabilities,
+    ) -> Option<TextStoreSnapshot> {
+        if self.disabled {
+            return None;
+        }
+        let edit = self.edit.as_ref()?;
+        let selection = DocumentSelection::new(edit.cursor, edit.cursor);
+        let window = ime_surrounding_window(&edit.text, selection)?;
+        TextStoreSnapshot::capture(
+            self.text_store_revision,
+            &edit.text,
+            window,
+            selection,
+            true,
+            !edit.preedit.is_empty(),
+            capabilities,
+        )
     }
 }
 
@@ -3253,14 +3783,53 @@ fn compare_cells(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-/// 一段单行文本的 shaped 宽度；后端不支持完整方向化结果时退回 `measure_text`。
-fn shaped_text_width(metrics: &dyn TextMetrics, text: &str, style: &TextStyle) -> f32 {
+fn measure_text_for(
+    metrics: &dyn TextMetrics,
+    text: &str,
+    style: &TextStyle,
+    typography: Option<&TypographyStyle>,
+) -> Size {
+    match typography {
+        Some(typography) => metrics.measure_text_styled(text, typography),
+        None => metrics.measure_text(text, style),
+    }
+}
+
+fn text_line_height(
+    metrics: &dyn TextMetrics,
+    style: &TextStyle,
+    typography: Option<&TypographyStyle>,
+) -> f32 {
+    match typography {
+        Some(typography) => metrics.line_height_styled(typography),
+        None => metrics.line_height(style),
+    }
+}
+
+/// 一段单行文本的 shaped 宽度；后端不支持完整方向化结果时退回对应度量。
+fn shaped_text_width(
+    metrics: &dyn TextMetrics,
+    text: &str,
+    style: &TextStyle,
+    typography: Option<&TypographyStyle>,
+) -> f32 {
     let direction = y901_ui::bidi_paragraph_direction(text);
-    metrics
-        .shaped_line_full_directional(text, style, direction)
-        .map(|shape| shape.width)
-        .filter(|width| width.is_finite())
-        .unwrap_or_else(|| metrics.measure_text(text, style).w)
+    let shape = match typography {
+        Some(typography) => {
+            metrics.shaped_line_full_directional_styled(text, typography, direction)
+        }
+        None => metrics.shaped_line_full_directional(text, style, direction),
+    };
+    if let Some(shape) = shape {
+        if shape.width.is_finite() {
+            return shape.width.max(0.0);
+        }
+    }
+    if metrics.shaping_fail_closed() {
+        return 0.0;
+    }
+    measure_text_for(metrics, text, style, typography)
+        .w
         .max(0.0)
 }
 
@@ -3341,6 +3910,7 @@ fn draw_cell(
     w: f32,
     h: f32,
     style: &TextStyle,
+    typography: Option<&TypographyStyle>,
     scale: f32,
 ) {
     if text.is_empty() || w <= 0.0 || h <= 0.0 {
@@ -3349,15 +3919,45 @@ fn draw_cell(
     let cell = Rect::new(x, y, w, h);
     ctx.push_clip(cell);
     let direction = y901_ui::bidi_paragraph_direction(text);
-    let tw = shaped_text_width(ctx, text, style);
+    let tw = shaped_text_width(ctx, text, style, typography);
+    let cell_pad = token_metric_or(ctx.theme().tokens().spacing.md, CELL_PAD) * scale;
     let tx = match col.align {
         Align::Center => x + (w - tw) * 0.5,
-        Align::End => x + w - CELL_PAD * scale - tw,
-        _ => x + CELL_PAD * scale,
+        Align::End => x + w - cell_pad - tw,
+        _ => x + cell_pad,
     };
-    let ty = y + (h - ctx.line_height(style)) * 0.5;
-    ctx.draw_text_directional(Pos::new(tx, ty), text, style, direction);
+    let line_h = text_line_height(ctx, style, typography);
+    let ty = y + (h - line_h) * 0.5;
+    match typography {
+        Some(typography) => {
+            ctx.draw_text_directional_styled(Pos::new(tx, ty), text, style, typography, direction);
+        }
+        None => {
+            ctx.draw_text_directional(Pos::new(tx, ty), text, style, direction);
+        }
+    }
     ctx.pop_clip();
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EditingCaret {
+    anchor: Pos,
+    rect: Option<Rect>,
+}
+
+fn editing_caret_rect(caret_x: f32, y: f32, h: f32, scale: f32) -> Option<Rect> {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    if !caret_x.is_finite() || !y.is_finite() || !h.is_finite() || h <= 0.0 {
+        return None;
+    }
+    let top_inset = (4.0 * scale).clamp(0.0, (h - 1.0).max(0.0));
+    let width = (1.5 * scale).max(1.0);
+    let height = (h - top_inset).clamp(1.0, h);
+    Some(Rect::new(caret_x, y + top_inset, width, height))
 }
 
 /// 画编辑单元格：缓冲、IME 预编辑、光标、焦点/错误描边与错误文字。
@@ -3370,10 +3970,12 @@ fn draw_editing_cell(
     y: f32,
     w: f32,
     h: f32,
+    typography: Option<&TypographyStyle>,
     scale: f32,
-) -> Pos {
-    let (background, border, caret, error_color, text_color, muted) = {
+) -> EditingCaret {
+    let (background, border, caret, error_color, text_color, muted, cell_pad, border_width) = {
         let theme = ctx.theme();
+        let tokens = theme.tokens();
         (
             theme.style(Role::TEXT_INPUT, State::Focused).bg,
             theme.style(Role::TEXT_INPUT, State::Focused).border,
@@ -3381,6 +3983,8 @@ fn draw_editing_cell(
             theme.error_color(),
             theme.style(Role::TEXT, State::Normal).fg,
             theme.muted_text_color(),
+            token_metric_or(tokens.spacing.md, CELL_PAD) * scale,
+            token_metric_or(tokens.border.width, 1.0) * scale,
         )
     };
     let cell = Rect::new(x, y, w, h);
@@ -3389,16 +3993,25 @@ fn draw_editing_cell(
 
     let before = &edit.text[..edit.cursor];
     let display = format!("{before}{}{}", edit.preedit, &edit.text[edit.cursor..]);
-    let text_style = TextStyle::fg(text_color);
-    let preedit_style = TextStyle::fg(muted);
-    let error_style = TextStyle::fg(error_color);
-    let error_line_height = ctx.line_height(&error_style);
+    let text_style = match typography {
+        Some(style) => crate::style::typography_text_style(style, text_color),
+        None => TextStyle::fg(text_color),
+    };
+    let preedit_style = match typography {
+        Some(style) => crate::style::typography_text_style(style, muted),
+        None => TextStyle::fg(muted),
+    };
+    let error_style = match typography {
+        Some(style) => crate::style::typography_text_style(style, error_color),
+        None => TextStyle::fg(error_color),
+    };
+    let error_line_height = text_line_height(ctx, &error_style, typography);
     let error_view = edit.error.as_deref().and_then(|error| {
         if error.is_empty() {
             return None;
         }
-        let error_width = ctx.measure_text(error, &error_style).w;
-        let available = (w - CELL_PAD * scale * 2.0).max(0.0);
+        let error_width = measure_text_for(ctx, error, &error_style, typography).w;
+        let available = (w - cell_pad * 2.0).max(0.0);
         // 宽列也要给编辑缓冲留出独立的一行；行高不够时统一退化为 `!`，
         // 完整说明仍由 `edit_error()` / 语义描述提供。
         let show_full = error_width <= available && h >= error_line_height * 2.0;
@@ -3406,14 +4019,14 @@ fn draw_editing_cell(
         let label_width = if show_full {
             error_width
         } else {
-            ctx.measure_text(label, &error_style).w
+            measure_text_for(ctx, label, &error_style, typography).w
         };
         Some((label, label_width, show_full))
     });
     let badge_reserve = error_view
         .as_ref()
         .filter(|(_, _, show_full)| !show_full)
-        .map(|(_, width, _)| width + CELL_PAD * scale)
+        .map(|(_, width, _)| width + cell_pad)
         .unwrap_or(0.0);
     let text_area = Rect::new(x, y, (w - badge_reserve).max(0.0), h);
     if badge_reserve > 0.0 {
@@ -3422,19 +4035,32 @@ fn draw_editing_cell(
     let preedit_start = before.len();
     let preedit_end = preedit_start + edit.preedit.len();
     let (direction, visual_runs) = display_visual_runs(&display, preedit_start..preedit_end);
-    let display_shape = ctx.shaped_line_full_directional(&display, &text_style, direction);
-    let display_width = display_shape
+    let display_shape = match typography {
+        Some(typography) => {
+            ctx.shaped_line_full_directional_styled(&display, typography, direction)
+        }
+        None => ctx.shaped_line_full_directional(&display, &text_style, direction),
+    };
+    let shaped_valid = display_shape
         .as_ref()
-        .map(|shape| shape.width)
-        .filter(|width| width.is_finite())
-        .unwrap_or_else(|| ctx.measure_text(&display, &text_style).w)
-        .max(0.0);
+        .is_some_and(|shape| shape.width.is_finite());
+    let strict_failure = ctx.shaping_fail_closed() && !shaped_valid;
+    let display_width = if strict_failure {
+        0.0
+    } else {
+        display_shape
+            .as_ref()
+            .map(|shape| shape.width)
+            .filter(|width| width.is_finite())
+            .unwrap_or_else(|| measure_text_for(ctx, &display, &text_style, typography).w)
+            .max(0.0)
+    };
     let text_x = match col.align {
         Align::Center => x + (text_area.w - display_width) * 0.5,
-        Align::End => text_area.right() - CELL_PAD * scale - display_width,
-        _ => x + CELL_PAD * scale,
+        Align::End => text_area.right() - cell_pad - display_width,
+        _ => x + cell_pad,
     };
-    let text_line_height = ctx.line_height(&text_style);
+    let text_line_height = text_line_height(ctx, &text_style, typography);
     let text_y = if error_view
         .as_ref()
         .is_some_and(|(_, _, show_full)| *show_full)
@@ -3444,11 +4070,15 @@ fn draw_editing_cell(
     } else {
         y + (h - text_line_height) * 0.5
     };
-    let before_width = display_shape
-        .as_ref()
-        .and_then(|shape| shaped_caret_x(shape, before.len()))
-        .unwrap_or_else(|| ctx.measure_text(before, &text_style).w)
-        .max(0.0);
+    let before_width = if strict_failure {
+        0.0
+    } else {
+        display_shape
+            .as_ref()
+            .and_then(|shape| shaped_caret_x(shape, before.len()))
+            .unwrap_or_else(|| measure_text_for(ctx, before, &text_style, typography).w)
+            .max(0.0)
+    };
     let mut pen_x = text_x;
     for (range, run_direction, is_preedit) in visual_runs {
         let style = if is_preedit {
@@ -3456,38 +4086,53 @@ fn draw_editing_cell(
         } else {
             &text_style
         };
-        pen_x += ctx.draw_text_directional(
-            Pos::new(pen_x, text_y),
-            &display[range],
-            style,
-            run_direction,
-        );
+        let advance = match typography {
+            Some(typography) => ctx.draw_text_directional_styled(
+                Pos::new(pen_x, text_y),
+                &display[range],
+                style,
+                typography,
+                run_direction,
+            ),
+            None => ctx.draw_text_directional(
+                Pos::new(pen_x, text_y),
+                &display[range],
+                style,
+                run_direction,
+            ),
+        };
+        pen_x += advance;
     }
 
     let caret_x = text_x + before_width;
     let caret_bottom = y + h;
-    ctx.fill_rect(
-        Rect::new(
-            caret_x,
-            y + 4.0 * scale,
-            (1.5 * scale).max(1.0),
-            (h - 8.0 * scale).max(1.0),
-        ),
-        caret,
-    );
+    let caret_rect = editing_caret_rect(caret_x, y, h, scale);
+    if let Some(rect) = caret_rect {
+        ctx.fill_rect(rect, caret);
+    }
     if badge_reserve > 0.0 {
         ctx.pop_clip();
     }
     if let Some((label, label_width, _)) = error_view {
-        ctx.stroke_rect(cell, error_color, 1.0);
-        let error_x = (cell.right() - CELL_PAD * scale - label_width).max(cell.x);
+        ctx.stroke_rect(cell, error_color, border_width);
+        let error_x = (cell.right() - cell_pad - label_width).max(cell.x);
         let error_y = cell.bottom() - error_line_height;
-        ctx.draw_text(Pos::new(error_x, error_y), label, &error_style);
+        match typography {
+            Some(typography) => {
+                ctx.draw_text_styled(Pos::new(error_x, error_y), label, &error_style, typography);
+            }
+            None => {
+                ctx.draw_text(Pos::new(error_x, error_y), label, &error_style);
+            }
+        }
     } else {
-        ctx.stroke_rect(cell, border, 1.0);
+        ctx.stroke_rect(cell, border, border_width);
     }
     ctx.pop_clip();
-    Pos::new(caret_x, caret_bottom)
+    EditingCaret {
+        anchor: Pos::new(caret_x, caret_bottom),
+        rect: caret_rect,
+    }
 }
 
 #[cfg(test)]
@@ -3495,7 +4140,8 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use y901_ui::layout::LayoutCache;
-    use y901_ui::{Color, TextDirection, UiTree};
+    use y901_ui::theme::{FocusRing, Style, ThemeTokens};
+    use y901_ui::{Color, TextDirection, Theme, UiTree};
 
     struct Metrics;
     impl TextMetrics for Metrics {
@@ -3507,6 +4153,28 @@ mod tests {
         }
         fn scale(&self) -> f32 {
             1.0
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct ScaledMetrics {
+        scale: f32,
+    }
+
+    impl TextMetrics for ScaledMetrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(
+                text.chars().count() as f32 * 7.0 * self.scale,
+                14.0 * self.scale,
+            )
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            14.0 * self.scale
+        }
+
+        fn scale(&self) -> f32 {
+            self.scale
         }
     }
 
@@ -3553,6 +4221,273 @@ mod tests {
         }
         fn pop_clip(&mut self) {
             self.clip_stack.pop();
+        }
+    }
+
+    struct PaintFill {
+        rect: Rect,
+        color: Color,
+        radius: f32,
+        opacity: f32,
+    }
+
+    struct PaintStroke {
+        rect: Rect,
+        color: Color,
+        width: f32,
+        radius: f32,
+        opacity: f32,
+    }
+
+    struct PaintText {
+        text: String,
+        origin: Pos,
+        opacity: f32,
+    }
+
+    type RecordedGradient = (Rect, Color, Color, (f32, f32), f32, f32);
+
+    struct PaintRecorder {
+        theme: Theme,
+        fills: Vec<PaintFill>,
+        strokes: Vec<PaintStroke>,
+        texts: Vec<PaintText>,
+        gradients: Vec<RecordedGradient>,
+        opacity_stack: Vec<f32>,
+        opacity_pushes: Vec<f32>,
+        opacity_mismatch: bool,
+        clip_depth: i32,
+        clip_mismatch: bool,
+    }
+
+    impl PaintRecorder {
+        fn new(theme: Theme) -> Self {
+            Self {
+                theme,
+                fills: Vec::new(),
+                strokes: Vec::new(),
+                texts: Vec::new(),
+                gradients: Vec::new(),
+                opacity_stack: Vec::new(),
+                opacity_pushes: Vec::new(),
+                opacity_mismatch: false,
+                clip_depth: 0,
+                clip_mismatch: false,
+            }
+        }
+
+        fn current_opacity(&self) -> f32 {
+            self.opacity_stack.iter().copied().product()
+        }
+    }
+
+    impl TextMetrics for PaintRecorder {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            20.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+
+        fn theme_tokens(&self) -> ThemeTokens {
+            *self.theme.tokens()
+        }
+    }
+
+    impl RenderCtx for PaintRecorder {
+        fn size(&self) -> Size {
+            Size::new(400.0, 400.0)
+        }
+
+        fn fill_rect(&mut self, rect: Rect, color: Color) {
+            self.fills.push(PaintFill {
+                rect,
+                color,
+                radius: 0.0,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn fill_round_rect(&mut self, rect: Rect, color: Color, radius: f32) {
+            self.fills.push(PaintFill {
+                rect,
+                color,
+                radius,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn fill_gradient_round_rect(
+            &mut self,
+            rect: Rect,
+            from: Color,
+            to: Color,
+            dir: (f32, f32),
+            radius: f32,
+        ) {
+            self.gradients
+                .push((rect, from, to, dir, radius, self.current_opacity()));
+        }
+
+        fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
+            self.strokes.push(PaintStroke {
+                rect,
+                color,
+                width,
+                radius: 0.0,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn stroke_round_rect(&mut self, rect: Rect, color: Color, width: f32, radius: f32) {
+            self.strokes.push(PaintStroke {
+                rect,
+                color,
+                width,
+                radius,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn draw_text(&mut self, origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+            self.texts.push(PaintText {
+                text: text.to_string(),
+                origin,
+                opacity: self.current_opacity(),
+            });
+            text.chars().count() as f32 * 8.0
+        }
+
+        fn draw_text_directional(
+            &mut self,
+            origin: Pos,
+            text: &str,
+            _style: &TextStyle,
+            _direction: TextDirection,
+        ) -> f32 {
+            self.texts.push(PaintText {
+                text: text.to_string(),
+                origin,
+                opacity: self.current_opacity(),
+            });
+            text.chars().count() as f32 * 8.0
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {
+            self.clip_depth += 1;
+        }
+
+        fn pop_clip(&mut self) {
+            self.clip_depth -= 1;
+            if self.clip_depth < 0 {
+                self.clip_mismatch = true;
+            }
+        }
+
+        fn push_opacity(&mut self, opacity: f32) {
+            self.opacity_stack.push(opacity);
+            self.opacity_pushes.push(opacity);
+        }
+
+        fn pop_opacity(&mut self) {
+            if self.opacity_stack.pop().is_none() {
+                self.opacity_mismatch = true;
+            }
+        }
+
+        fn theme(&self) -> &Theme {
+            &self.theme
+        }
+    }
+
+    struct ReflowRecorder {
+        theme: Theme,
+        scale: f32,
+        generation: FontGeneration,
+        line_h: f32,
+        char_w: f32,
+        fills: Vec<(Rect, Color)>,
+        texts: Vec<(Pos, String)>,
+    }
+
+    impl ReflowRecorder {
+        fn new(scale: f32, generation: FontGeneration, line_h: f32) -> Self {
+            Self {
+                theme: Theme::DARK,
+                scale,
+                generation,
+                line_h,
+                char_w: 8.0 * scale,
+                fills: Vec::new(),
+                texts: Vec::new(),
+            }
+        }
+    }
+
+    impl TextMetrics for ReflowRecorder {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * self.char_w, self.line_h)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            self.line_h
+        }
+
+        fn scale(&self) -> f32 {
+            self.scale
+        }
+
+        fn font_generation(&self) -> FontGeneration {
+            self.generation
+        }
+
+        fn theme_tokens(&self) -> ThemeTokens {
+            *self.theme.tokens()
+        }
+    }
+
+    impl RenderCtx for ReflowRecorder {
+        fn size(&self) -> Size {
+            Size::new(400.0, 400.0)
+        }
+
+        fn fill_rect(&mut self, rect: Rect, color: Color) {
+            self.fills.push((rect, color));
+        }
+
+        fn fill_round_rect(&mut self, rect: Rect, color: Color, _radius: f32) {
+            self.fills.push((rect, color));
+        }
+
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+        fn draw_text(&mut self, origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+            self.texts.push((origin, text.to_string()));
+            text.chars().count() as f32 * self.char_w
+        }
+
+        fn draw_text_directional(
+            &mut self,
+            origin: Pos,
+            text: &str,
+            _style: &TextStyle,
+            _direction: TextDirection,
+        ) -> f32 {
+            self.texts.push((origin, text.to_string()));
+            text.chars().count() as f32 * self.char_w
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+
+        fn theme(&self) -> &Theme {
+            &self.theme
         }
     }
 
@@ -3627,6 +4562,125 @@ mod tests {
         fn pop_clip(&mut self) {}
     }
 
+    #[derive(Default)]
+    struct StrictFailureRecorder {
+        measure_calls: std::cell::Cell<usize>,
+        draws: Vec<(Pos, String, TextDirection)>,
+    }
+
+    impl TextMetrics for StrictFailureRecorder {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            self.measure_calls.set(self.measure_calls.get() + 1);
+            Size::new(text.chars().count() as f32 * 77.0, 14.0)
+        }
+
+        fn shaped_line_full_directional(
+            &self,
+            _text: &str,
+            _style: &TextStyle,
+            _direction: TextDirection,
+        ) -> Option<ShapedLineLayout> {
+            None
+        }
+
+        fn shaping_fail_closed(&self) -> bool {
+            true
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            14.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    impl RenderCtx for StrictFailureRecorder {
+        fn size(&self) -> Size {
+            Size::new(400.0, 300.0)
+        }
+
+        fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+        fn draw_text(&mut self, _origin: Pos, _text: &str, _style: &TextStyle) -> f32 {
+            0.0
+        }
+
+        fn draw_text_directional(
+            &mut self,
+            origin: Pos,
+            text: &str,
+            _style: &TextStyle,
+            direction: TextDirection,
+        ) -> f32 {
+            self.draws.push((origin, text.to_owned(), direction));
+            0.0
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+    }
+
+    #[test]
+    fn strict_shaping_failure_does_not_fall_back_to_cell_measure() {
+        let mut recorder = StrictFailureRecorder::default();
+        let column = TableColumn::fixed("c", 100.0).align(Align::Center);
+        draw_cell(
+            &mut recorder,
+            &column,
+            "abc",
+            0.0,
+            0.0,
+            100.0,
+            28.0,
+            &TextStyle::default(),
+            None,
+            1.0,
+        );
+        assert_eq!(
+            recorder.measure_calls.get(),
+            0,
+            "严格 shaped 失败不得回退 measure_text 计算列对齐"
+        );
+        assert_eq!(recorder.draws.len(), 1);
+        assert_eq!(
+            recorder.draws[0].0.x, 50.0,
+            "零 shaped 宽度必须直接按 0 宽居中，不能使用 legacy 宽度"
+        );
+
+        let mut editing = StrictFailureRecorder::default();
+        let column = TableColumn::fixed("c", 200.0);
+        let edit = TableCellEdit {
+            row: 0,
+            column: 0,
+            text: "abc".into(),
+            preedit: String::new(),
+            cursor: 3,
+            error: None,
+        };
+        let caret = draw_editing_cell(
+            &mut editing,
+            &column,
+            &edit,
+            0.0,
+            0.0,
+            200.0,
+            28.0,
+            None,
+            1.0,
+        );
+        assert_eq!(
+            editing.measure_calls.get(),
+            0,
+            "编辑单元格严格失败不得用 legacy measure_text 定位光标"
+        );
+        assert_eq!(caret.anchor.x, CELL_PAD);
+    }
+
     #[test]
     fn cell_alignment_uses_shaped_advance_and_directional_draw() {
         let mut recorder = DirectionalRecorder::default();
@@ -3640,6 +4694,7 @@ mod tests {
             100.0,
             28.0,
             &TextStyle::default(),
+            None,
             1.0,
         );
 
@@ -3665,7 +4720,17 @@ mod tests {
             cursor: 2,
             error: None,
         };
-        let caret = draw_editing_cell(&mut recorder, &column, &edit, 0.0, 0.0, 200.0, 28.0, 1.0);
+        let caret = draw_editing_cell(
+            &mut recorder,
+            &column,
+            &edit,
+            0.0,
+            0.0,
+            200.0,
+            28.0,
+            None,
+            1.0,
+        );
 
         assert_eq!(
             *recorder.shaped.borrow(),
@@ -3688,7 +4753,7 @@ mod tests {
             "preedit 只允许作为 run 内样式差异"
         );
         assert_eq!(
-            caret.x, 22.0,
+            caret.anchor.x, 22.0,
             "caret 必须使用完整 display shaped 结果中的 offset=2，而不是子串测量"
         );
     }
@@ -3697,6 +4762,14 @@ mod tests {
         let mut cache = LayoutCache::new();
         t.measure(&Metrics, Constraints::loose(Size::new(w, h)), &mut cache);
         t.arrange(Rect::new(0.0, 0.0, w, h), &Metrics, &mut cache);
+        t
+    }
+
+    fn arrange_scaled(t: &mut Table, w: f32, h: f32, scale: f32) -> &mut Table {
+        let metrics = ScaledMetrics { scale };
+        let mut cache = LayoutCache::new();
+        t.measure(&metrics, Constraints::loose(Size::new(w, h)), &mut cache);
+        t.arrange(Rect::new(0.0, 0.0, w, h), &metrics, &mut cache);
         t
     }
 
@@ -3732,6 +4805,83 @@ mod tests {
         );
         assert_eq!(s.h, HEADER_H + 2.0 * ROW_H, "小表按内容高度");
         assert!(s.w <= 400.0);
+    }
+
+    #[test]
+    fn table_geometry_render_and_resize_consume_theme_tokens() {
+        let mut tokens = ThemeTokens::DEFAULT;
+        tokens.control.height = 40.0;
+        tokens.spacing.md = 10.0;
+        tokens.spacing.xs = 6.0;
+        tokens.spacing.sm = 5.0;
+        tokens.spacing.xl = 40.0;
+        tokens.border.width = 3.0;
+        let theme = Theme::DARK.with_tokens(tokens);
+        let metrics = PaintRecorder::new(theme);
+        let mut t = Table::new("t")
+            .column(TableColumn::fixed("a", 80.0))
+            .column(TableColumn::fixed("b", 80.0))
+            .editable(true);
+        t.set_rows(
+            (0..10)
+                .map(|index| vec![index.to_string(), "b".to_string()])
+                .collect(),
+        );
+        let mut cache = LayoutCache::new();
+        let measured = t.measure(
+            &metrics,
+            Constraints::loose(Size::new(200.0, 90.0)),
+            &mut cache,
+        );
+        assert_eq!(measured, Size::new(200.0, 90.0));
+        t.arrange(Rect::new(0.0, 0.0, 200.0, 90.0), &metrics, &mut cache);
+
+        assert_eq!(t.header_rect(), Rect::new(0.0, 0.0, 194.0, 40.0));
+        assert!(t.bar_visible);
+        assert_eq!(t.bar_thumb().h, 40.0);
+        assert_eq!(
+            t.resize_boundary_at(Pos::new(85.0, 20.0)),
+            Some(0),
+            "边界命中半径必须消费 spacing.xs"
+        );
+
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 90.0));
+        assert_eq!(
+            t.event(
+                &mut ctx,
+                &UiEvent::Key {
+                    key: y901_ui::Key::Right,
+                    modifiers: Modifiers {
+                        alt: true,
+                        ..Modifiers::default()
+                    },
+                }
+            ),
+            EventResult::Relayout
+        );
+        let widths = t.column_widths();
+        assert!(
+            (widths[0] - 85.0).abs() < 0.01 && (widths[1] - 75.0).abs() < 0.01,
+            "键盘调宽步长必须消费 spacing.sm：{widths:?}"
+        );
+
+        let mut recorder = PaintRecorder::new(theme);
+        t.render(&mut recorder);
+        assert!(recorder
+            .fills
+            .iter()
+            .any(|fill| { fill.rect == Rect::new(0.0, 37.0, 85.0, 3.0) }));
+        assert!(recorder
+            .texts
+            .iter()
+            .any(|text| { text.text == "0" && text.origin == Pos::new(10.0, 44.0) }));
+
+        assert!(t.begin_cell_edit(0, 0));
+        let mut editing = PaintRecorder::new(theme);
+        t.render(&mut editing);
+        assert!(editing.strokes.iter().any(|stroke| {
+            stroke.rect == Rect::new(0.0, 40.0, 85.0, 28.0) && (stroke.width - 3.0).abs() < 0.001
+        }));
     }
 
     #[test]
@@ -4373,6 +5523,179 @@ mod tests {
     }
 
     #[test]
+    fn non_left_release_does_not_cancel_press_resize_or_scrollbar_drag() {
+        let columns = || {
+            Table::new("t")
+                .column(TableColumn::fixed("a", 100.0))
+                .column(TableColumn::fixed("b", 100.0))
+        };
+
+        // 列宽拖拽：非左键抬起不得结束拖拽，也不得释放捕获。
+        let mut t = columns();
+        arrange(&mut t, 240.0, 120.0);
+        let edge = Pos::new(100.0, 10.0);
+        let mut down_ctx = EventCtx::new(None, Size::new(240.0, 120.0));
+        assert_eq!(
+            t.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: edge,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert!(t.resize_drag.is_some());
+        assert_eq!(
+            down_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Capture("t".to_string()))
+        );
+        let mut right_ctx = EventCtx::new(None, Size::new(240.0, 120.0));
+        assert_eq!(
+            t.event(
+                &mut right_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(130.0, 10.0),
+                    button: y901_ui::MouseButton::Right,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(t.resize_drag.is_some(), "非左键抬起不得结束列宽拖拽");
+        assert!(right_ctx.pointer_capture.is_none());
+        let mut up_ctx = EventCtx::new(None, Size::new(240.0, 120.0));
+        assert_eq!(
+            t.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(100.0, 10.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert!(t.resize_drag.is_none());
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+
+        // 滚动条拖拽：非左键抬起不得结束拖拽。
+        let mut t = Table::new("t").column(TableColumn::fixed("c", 100.0));
+        for row in 0..20 {
+            t = t.row(vec![format!("row-{row}")]);
+        }
+        arrange(&mut t, 200.0, 80.0);
+        assert!(t.bar_visible, "测试前置条件：必须出现滚动条");
+        let bar_start = Pos::new(
+            t.bar_rect.x + t.bar_rect.w * 0.5,
+            t.bar_rect.y + t.bar_rect.h * 0.5,
+        );
+        let mut down_ctx = EventCtx::new(None, Size::new(200.0, 80.0));
+        assert_eq!(
+            t.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: bar_start,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Relayout
+        );
+        assert!(t.bar_dragging);
+        let mut right_ctx = EventCtx::new(None, Size::new(200.0, 80.0));
+        assert_eq!(
+            t.event(
+                &mut right_ctx,
+                &UiEvent::MouseUp {
+                    pos: bar_start,
+                    button: y901_ui::MouseButton::Right,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(t.bar_dragging, "非左键抬起不得结束滚动条拖拽");
+        assert!(right_ctx.pointer_capture.is_none());
+        let mut up_ctx = EventCtx::new(None, Size::new(200.0, 80.0));
+        assert_eq!(
+            t.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: bar_start,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(!t.bar_dragging);
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+
+        // 表头按压：非左键抬起不得吞掉左键按压状态。
+        let mut t = columns();
+        arrange(&mut t, 240.0, 120.0);
+        let header = Pos::new(50.0, 10.0);
+        let mut down_ctx = EventCtx::new(None, Size::new(240.0, 120.0));
+        assert_eq!(
+            t.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: header,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert_eq!(t.pressed, Some(TablePressTarget::Header { column: 0 }));
+        let mut right_ctx = EventCtx::new(None, Size::new(240.0, 120.0));
+        assert_eq!(
+            t.event(
+                &mut right_ctx,
+                &UiEvent::MouseUp {
+                    pos: header,
+                    button: y901_ui::MouseButton::Right,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            t.pressed,
+            Some(TablePressTarget::Header { column: 0 }),
+            "非左键抬起不得取消表头左键按压"
+        );
+        assert!(t.sort_state().is_none(), "非左键抬起不得触发表头排序");
+        assert!(right_ctx.pointer_capture.is_none());
+        let mut up_ctx = EventCtx::new(None, Size::new(240.0, 120.0));
+        assert_eq!(
+            t.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: header,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Relayout
+        );
+        assert_eq!(t.pressed, None);
+        assert!(t.sort_state().is_some(), "随后的左键抬起仍必须提交排序");
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+    }
+
+    #[test]
     fn resize_respects_min_and_max_widths() {
         let mut t = Table::new("t")
             .column(
@@ -4580,6 +5903,95 @@ mod tests {
         let st = crate::style::WidgetStyle::default().bg(Color::rgba(0.2, 0.2, 0.2, 1.0));
         let t = Table::new("t").column(TableColumn::flex("a")).style(st);
         assert_eq!(t.style, Some(st));
+    }
+
+    #[test]
+    fn widget_style_gradient_border_radius_and_focus_render_directly() {
+        let from = Color::rgba(0.1, 0.3, 0.7, 1.0);
+        let to = Color::rgba(0.7, 0.2, 0.4, 1.0);
+        let focus = Color::rgba(1.0, 0.9, 0.2, 1.0);
+        let mut table = Table::new("styled")
+            .column(TableColumn::flex("a"))
+            .row(vec!["one".into()])
+            .row(vec!["two".into()])
+            .style(
+                crate::style::WidgetStyle::default()
+                    .gradient(from, to, (1.0, 0.0))
+                    .radius(7.0)
+                    .border(Color::WHITE, 2.0)
+                    .focus_border(focus, 3.0),
+            );
+        arrange(&mut table, 200.0, 120.0);
+        let mut event_ctx = EventCtx::new(None, Size::new(200.0, 120.0));
+        event_ctx.focus_visible = true;
+        assert_eq!(
+            table.event(&mut event_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+
+        let mut rec = PaintRecorder::new(Theme::DARK);
+        table.render(&mut rec);
+        assert_eq!(
+            rec.gradients,
+            vec![(table.viewport, from, to, (1.0, 0.0), 7.0, 1.0)]
+        );
+        assert!(rec.strokes.iter().any(|stroke| {
+            stroke.rect == table.viewport
+                && stroke.color == Color::WHITE
+                && stroke.width == 2.0
+                && stroke.radius == 7.0
+        }));
+        assert!(rec.strokes.iter().any(|stroke| {
+            stroke.rect == table.viewport
+                && stroke.color == focus
+                && stroke.width == 3.0
+                && stroke.radius == 7.0
+        }));
+        let ring = Theme::DARK.tokens().focus_ring;
+        assert!(rec.strokes.iter().all(|stroke| stroke.color != ring.color));
+    }
+
+    #[test]
+    fn widget_style_without_background_keeps_theme_surface_and_focus_ring() {
+        let mut table = Table::new("styled.radius")
+            .column(TableColumn::flex("a"))
+            .row(vec!["one".into()])
+            .style(
+                crate::style::WidgetStyle::default()
+                    .radius(5.0)
+                    .border(Color::WHITE, 1.5),
+            );
+        arrange(&mut table, 200.0, 100.0);
+        let mut event_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        event_ctx.focus_visible = true;
+        table.event(&mut event_ctx, &UiEvent::Focus(true));
+
+        let theme = Theme::DARK;
+        let mut rec = PaintRecorder::new(theme);
+        table.render(&mut rec);
+        let base = theme.style(Role::TABLE, State::Normal).bg;
+        assert!(rec.fills.iter().any(|fill| {
+            fill.rect == table.viewport && fill.color == base && fill.radius == 5.0
+        }));
+        assert!(rec.strokes.iter().any(|stroke| {
+            stroke.rect == table.viewport
+                && stroke.color == Color::WHITE
+                && stroke.width == 1.5
+                && stroke.radius == 5.0
+        }));
+        let ring = theme.tokens().focus_ring;
+        let ring_rect = Rect::new(
+            table.viewport.x + ring.offset,
+            table.viewport.y + ring.offset,
+            table.viewport.w - ring.offset * 2.0,
+            table.viewport.h - ring.offset * 2.0,
+        );
+        assert!(rec.strokes.iter().any(|stroke| {
+            stroke.rect == ring_rect
+                && stroke.color == ring.color
+                && stroke.width == ring.width
+                && (stroke.radius - (5.0 - ring.offset)).abs() < 0.001
+        }));
     }
 
     #[test]
@@ -5108,6 +6520,250 @@ mod tests {
     }
 
     #[test]
+    fn table_state_roundtrip_continues_scrollbar_drag() {
+        let rows = (0..20)
+            .map(|index| vec![format!("row-{index}")])
+            .collect::<Vec<_>>();
+        let mut source = Table::new("t").column(TableColumn::fixed("c", 100.0));
+        source.set_rows(rows.clone());
+        arrange(&mut source, 200.0, 80.0);
+        assert!(source.bar_visible);
+        let start = Pos::new(
+            source.bar_rect.x + source.bar_rect.w * 0.5,
+            source.bar_rect.y + source.bar_rect.h * 0.35,
+        );
+        let mut down_ctx = EventCtx::new(None, Size::new(200.0, 80.0));
+        assert_eq!(
+            source.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: start,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Relayout
+        );
+        assert!(source.bar_dragging);
+        let state = source.save_state().expect("table state");
+
+        let mut restored = Table::new("t").column(TableColumn::fixed("c", 100.0));
+        restored.set_rows(rows);
+        arrange(&mut restored, 200.0, 80.0);
+        restored.restore_state(state);
+        assert!(restored.bar_dragging, "活动滚动条拖拽必须随快照迁移");
+        let before = restored.offset;
+        let mut move_ctx = EventCtx::new(None, Size::new(200.0, 80.0));
+        assert_eq!(
+            restored.event(
+                &mut move_ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(
+                        restored.bar_rect.x + restored.bar_rect.w * 0.5,
+                        restored.bar_rect.y + restored.bar_rect.h * 0.9,
+                    ),
+                }
+            ),
+            EventResult::Relayout
+        );
+        assert!(restored.offset > before, "恢复后的新表必须继续消费拖拽移动");
+
+        let mut up_ctx = EventCtx::new(None, Size::new(200.0, 80.0));
+        assert_eq!(
+            restored.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(100.0, 70.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(!restored.bar_dragging);
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+    }
+
+    #[test]
+    fn table_state_roundtrip_continues_column_resize() {
+        let mut source = Table::new("t")
+            .column(TableColumn::flex("a"))
+            .column(TableColumn::flex("b"))
+            .row(vec!["a".into(), "b".into()]);
+        arrange(&mut source, 200.0, 120.0);
+        let mut down_ctx = EventCtx::new(None, Size::new(200.0, 120.0));
+        assert_eq!(
+            source.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(100.0, 10.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert!(source.resize_drag.is_some());
+        let state = source.save_state().expect("table state");
+
+        let mut restored = Table::new("t")
+            .column(TableColumn::flex("a"))
+            .column(TableColumn::flex("b"))
+            .row(vec!["a".into(), "b".into()]);
+        arrange(&mut restored, 200.0, 120.0);
+        restored.restore_state(state);
+        assert_eq!(
+            restored.resize_drag.map(|drag| drag.boundary),
+            Some(0),
+            "列宽拖拽必须随快照迁移"
+        );
+        assert!(!restored.bar_dragging);
+        assert!(restored.pressed.is_none());
+
+        let mut move_ctx = EventCtx::new(None, Size::new(200.0, 120.0));
+        assert_eq!(
+            restored.event(
+                &mut move_ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(130.0, 10.0),
+                }
+            ),
+            EventResult::Relayout
+        );
+        let columns = restored.column_layout();
+        assert!((columns[0].1 - 130.0).abs() < 0.01);
+        assert!((columns[1].1 - 70.0).abs() < 0.01);
+
+        let mut up_ctx = EventCtx::new(None, Size::new(200.0, 120.0));
+        assert_eq!(
+            restored.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(130.0, 10.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(restored.resize_drag.is_none());
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+    }
+
+    #[test]
+    fn table_state_roundtrip_preserves_header_press_for_click_commit() {
+        let mut source = Table::new("t")
+            .column(TableColumn::fixed("a", 100.0))
+            .column(TableColumn::fixed("b", 100.0))
+            .row(vec!["b".into(), "2".into()])
+            .row(vec!["a".into(), "1".into()]);
+        arrange(&mut source, 240.0, 120.0);
+        let mut down_ctx = EventCtx::new(None, Size::new(240.0, 120.0));
+        assert_eq!(
+            source.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(50.0, 10.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert_eq!(source.pressed, Some(TablePressTarget::Header { column: 0 }));
+        let state = source.save_state().expect("table state");
+
+        let mut restored = Table::new("t")
+            .column(TableColumn::fixed("a", 100.0))
+            .column(TableColumn::fixed("b", 100.0))
+            .row(vec!["b".into(), "2".into()])
+            .row(vec!["a".into(), "1".into()]);
+        arrange(&mut restored, 240.0, 120.0);
+        restored.restore_state(state);
+        assert_eq!(
+            restored.pressed,
+            Some(TablePressTarget::Header { column: 0 })
+        );
+
+        let mut up_ctx = EventCtx::new(None, Size::new(240.0, 120.0));
+        assert_eq!(
+            restored.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(50.0, 10.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Relayout
+        );
+        assert_eq!(restored.sort_state(), Some((0, SortOrder::Ascending)));
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+    }
+
+    #[test]
+    fn table_state_restore_sanitizes_interaction_targets() {
+        let mut table = Table::new("t")
+            .column(TableColumn::fixed("a", 100.0))
+            .column(TableColumn::fixed("b", 100.0))
+            .row(vec!["a".into(), "b".into()]);
+        arrange(&mut table, 200.0, 120.0);
+
+        table.restore_state(Box::new(TableSnapshot {
+            sort_keys: Vec::new(),
+            column_widths: Vec::new(),
+            offset: 0.0,
+            active_col: 0,
+            bar_dragging: true,
+            resize_drag: Some(ColumnResize {
+                boundary: 1,
+                start_x: 0.0,
+                left_width: 50.0,
+                right_width: 50.0,
+                moved: false,
+            }),
+            pressed: Some(TablePressTarget::Row {
+                row: 9,
+                column: Some(4),
+            }),
+        }));
+        assert!(table.resize_drag.is_none(), "越界列边界的拖拽记录必须丢弃");
+        assert!(table.bar_dragging);
+        assert!(
+            table.pressed.is_none(),
+            "活动滚动条拖拽期间不得保留按压目标"
+        );
+
+        table.restore_state(Box::new(TableSnapshot {
+            sort_keys: Vec::new(),
+            column_widths: Vec::new(),
+            offset: 0.0,
+            active_col: 0,
+            bar_dragging: true,
+            resize_drag: Some(ColumnResize {
+                boundary: 0,
+                start_x: 0.0,
+                left_width: 50.0,
+                right_width: 50.0,
+                moved: false,
+            }),
+            pressed: Some(TablePressTarget::Header { column: 0 }),
+        }));
+        assert!(table.resize_drag.is_some());
+        assert!(!table.bar_dragging, "列宽拖拽与滚动条拖拽必须互斥");
+        assert!(table.pressed.is_none());
+    }
+
+    #[test]
     fn table_state_restore_ignores_wrong_type() {
         let mut t = Table::new("t")
             .column(TableColumn::fixed("a", 100.0))
@@ -5573,6 +7229,184 @@ mod tests {
     }
 
     #[test]
+    fn ime_caret_rect_matches_anchor_and_fails_closed_across_edit_states() {
+        let mut t = editable_table(vec![vec!["name".into(), "one".into()]]);
+        arrange(&mut t, 300.0, 100.0);
+        select_cell(&mut t, 0, 1);
+        assert!(t.begin_cell_edit(0, 1));
+        assert!(
+            Widget::ime_caret_rect(&t).is_none(),
+            "首次渲染前不得发明 caret 矩形"
+        );
+
+        let mut recorder = RectRecorder::default();
+        t.render(&mut recorder);
+        let anchor = Widget::ime_anchor(&t).expect("编辑单元格渲染后必须发布锚点");
+        let initial = Widget::ime_caret_rect(&t).expect("编辑单元格渲染后必须发布矩形");
+        assert!(initial.x.is_finite() && initial.y.is_finite());
+        assert_eq!(initial.x, anchor.x);
+        assert_eq!(initial.bottom(), anchor.y);
+        assert_eq!((initial.w, initial.h), (1.5, 24.0));
+
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        edit_key(&mut t, &mut ctx, y901_ui::Key::Home, Modifiers::default());
+        assert!(Widget::ime_anchor(&t).is_none());
+        assert!(
+            Widget::ime_caret_rect(&t).is_none(),
+            "移动插入符后、重渲染前不得复用旧矩形"
+        );
+        let mut recorder = RectRecorder::default();
+        t.render(&mut recorder);
+        let home = Widget::ime_caret_rect(&t).expect("Home 后应重建 caret 矩形");
+        let home_anchor = Widget::ime_anchor(&t).expect("Home 后应重建锚点");
+        assert!(home.x < initial.x);
+        assert_eq!(home.x, home_anchor.x);
+        assert_eq!(home.bottom(), home_anchor.y);
+
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::Compose("ni".into())),
+            EventResult::Redraw
+        );
+        assert!(Widget::ime_caret_rect(&t).is_none());
+        let mut recorder = RectRecorder::default();
+        t.render(&mut recorder);
+        let composing = Widget::ime_caret_rect(&t).expect("活动组合态仍应发布几何矩形");
+        let composing_anchor = Widget::ime_anchor(&t).expect("活动组合态仍应发布锚点");
+        assert_eq!(composing.x, composing_anchor.x);
+        assert_eq!(composing.bottom(), composing_anchor.y);
+
+        assert!(t.set_disabled(true));
+        assert!(Widget::ime_anchor(&t).is_none());
+        assert!(Widget::ime_caret_rect(&t).is_none());
+        assert!(t.set_disabled(false));
+        assert!(
+            Widget::ime_caret_rect(&t).is_none() && Widget::ime_anchor(&t).is_none(),
+            "重新启用后、重渲染前不得复活禁用前的旧坐标"
+        );
+        let mut recorder = RectRecorder::default();
+        t.render(&mut recorder);
+        assert!(Widget::ime_caret_rect(&t).is_some());
+        assert!(Widget::ime_anchor(&t).is_some());
+    }
+
+    #[test]
+    fn ime_surrounding_snapshot_is_revisioned_bounded_and_fail_closed() {
+        let mut t = editable_table(vec![vec!["e\u{0301}x".into(), "two".into()]]);
+        arrange(&mut t, 300.0, 100.0);
+        select_cell(&mut t, 0, 0);
+        assert!(t.begin_cell_edit(0, 0));
+        let capabilities = TextStoreCapabilities::READ_ONLY_SURROUNDING
+            .with_caret_rect(true)
+            .with_delete_surrounding_text(true);
+
+        let initial = Widget::ime_text_store_snapshot(&t, capabilities)
+            .expect("编辑单元格应导出完整 surrounding 快照");
+        assert_eq!(initial.revision(), t.text_store_revision);
+        assert_eq!(initial.text(), "e\u{0301}x");
+        assert_eq!(initial.window_start(), 0);
+        assert_eq!(initial.window_end(), 4);
+        assert_eq!(initial.document_len(), 4);
+        assert_eq!(initial.selection(), DocumentSelection::new(4, 4));
+        assert!(initial.is_editable());
+        assert!(initial.is_full_document());
+        assert_eq!(initial.capabilities(), capabilities);
+
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        edit_key(&mut t, &mut ctx, y901_ui::Key::Home, Modifiers::default());
+        let moved =
+            Widget::ime_text_store_snapshot(&t, capabilities).expect("光标移动后仍应导出快照");
+        assert!(moved.revision() > initial.revision());
+        assert_eq!(moved.text(), "e\u{0301}x");
+        assert_eq!(moved.selection(), DocumentSelection::new(0, 0));
+
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::Compose("ni".into())),
+            EventResult::Redraw
+        );
+        assert!(
+            Widget::ime_text_store_snapshot(&t, capabilities).is_none(),
+            "活动组合态不得伪装成已提交正文快照"
+        );
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::Compose(String::new())),
+            EventResult::Redraw
+        );
+        let after_compose =
+            Widget::ime_text_store_snapshot(&t, capabilities).expect("取消组合后必须恢复只读快照");
+        assert!(after_compose.revision() > moved.revision());
+        assert!(after_compose.is_full_document());
+
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::Text("你".into())),
+            EventResult::Redraw
+        );
+        let inserted =
+            Widget::ime_text_store_snapshot(&t, capabilities).expect("提交文本后应导出新快照");
+        assert!(inserted.revision() > after_compose.revision());
+        assert_eq!(inserted.text(), "你e\u{0301}x");
+        assert_eq!(inserted.selection(), DocumentSelection::new(3, 3));
+
+        let text = format!("{}e\u{0301}x{}", "a".repeat(600), "b".repeat(600));
+        assert!(t.set_editing_text(&text));
+        let bounded = Widget::ime_text_store_snapshot(&t, capabilities)
+            .expect("长文本应返回包含插入符的有界窗口");
+        assert!(!bounded.is_full_document());
+        assert!(bounded.text().len() <= crate::text_input::IME_SURROUNDING_MAX_BYTES);
+        assert_eq!(bounded.document_len(), text.len());
+        assert_eq!(bounded.window_end(), text.len());
+        assert_eq!(
+            bounded.selection(),
+            DocumentSelection::new(text.len(), text.len())
+        );
+        assert_eq!(
+            y901_ui::snap(&text, bounded.window_start()),
+            bounded.window_start()
+        );
+
+        t.event(&mut ctx, &UiEvent::Compose("组字".into()));
+        let before_disable = t.text_store_revision;
+        assert!(t.set_disabled(true));
+        assert!(Widget::ime_text_store_snapshot(&t, capabilities).is_none());
+        assert!(t.text_store_revision > before_disable);
+        assert!(t.set_disabled(false));
+        let after_disable = Widget::ime_text_store_snapshot(&t, capabilities)
+            .expect("重新启用后必须导出不含旧组合态的正文");
+        assert_eq!(after_disable.revision(), t.text_store_revision);
+
+        t.cancel_cell_edit();
+        assert!(Widget::ime_text_store_snapshot(&t, capabilities).is_none());
+    }
+
+    #[test]
+    fn real_tree_exposes_table_ime_rect_and_surrounding_snapshot() {
+        let mut tree = ui_tree_with_table(editable_table(vec![vec![
+            "e\u{0301}x".into(),
+            "two".into(),
+        ]]));
+        let table = table_mut(&mut tree);
+        assert!(table.begin_cell_edit(0, 0));
+        let revision = table.text_store_revision;
+        let mut recorder = RectRecorder::default();
+        tree.render(&mut recorder);
+
+        let anchor = tree
+            .focused_ime_anchor()
+            .expect("焦点表格渲染后必须发布锚点");
+        let rect = tree
+            .focused_ime_caret_rect()
+            .expect("焦点表格渲染后必须发布完整 caret 矩形");
+        assert_eq!(rect.x, anchor.x);
+        assert_eq!(rect.bottom(), anchor.y);
+
+        let snapshot = tree
+            .focused_ime_text_store_snapshot(TextStoreCapabilities::READ_ONLY_SURROUNDING)
+            .expect("焦点表格必须导出只读快照");
+        assert_eq!(snapshot.text(), "e\u{0301}x");
+        assert_eq!(snapshot.selection(), DocumentSelection::new(4, 4));
+        assert_eq!(snapshot.revision(), revision);
+    }
+
+    #[test]
     fn ime_text_commit_and_blur_clear_tree_pending_candidate() {
         let mut tree = ui_tree_with_table(editable_table(vec![vec!["name".into(), "one".into()]]));
         {
@@ -5927,6 +7761,15 @@ mod tests {
             .find(|node| node.id == "t#r0c1")
             .expect("活动编辑格应导出");
         assert_eq!(cell.semantics.value, "bad");
+        assert_eq!(
+            cell.semantics.invalid,
+            Some(true),
+            "编辑格必须通过顶层 invalid 字段暴露校验失败"
+        );
+        assert_eq!(
+            cell.semantics.description, "必须填写",
+            "编辑格必须把校验错误暴露为可访问描述"
+        );
         assert_eq!(
             cell.semantics
                 .state
@@ -7001,5 +8844,1004 @@ mod tests {
             "紧凑错误标记仍必须裁剪到单元格内"
         );
         assert!(recorder.clip_stack.is_empty(), "渲染结束必须平衡 push/pop");
+    }
+
+    #[test]
+    fn mouse_leave_clears_row_and_header_hover() {
+        let mut t = Table::new("t")
+            .column(TableColumn::fixed("a", 100.0))
+            .column(TableColumn::fixed("b", 100.0))
+            .row(vec!["a0".into(), "b0".into()])
+            .row(vec!["a1".into(), "b1".into()]);
+        arrange(&mut t, 200.0, 120.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 120.0));
+
+        assert_eq!(
+            t.event(
+                &mut ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(10.0, HEADER_H * 0.5),
+                },
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(t.hovered_header, Some(0));
+        assert_eq!(t.hovered_row, None);
+
+        let row = t.display_row_rect(0);
+        assert_eq!(
+            t.event(
+                &mut ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(row.x + 110.0, row.y + row.h * 0.5),
+                },
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(t.hovered_header, None);
+        assert_eq!(t.hovered_row, Some(0));
+
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::MouseLeave),
+            EventResult::Redraw,
+            "指针离开表格必须清除行与表头悬停"
+        );
+        assert_eq!(t.hovered_header, None);
+        assert_eq!(t.hovered_row, None);
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::MouseLeave),
+            EventResult::Ignored,
+            "无悬停状态时重复离焦不得重复标脏"
+        );
+    }
+
+    #[test]
+    fn scrollbar_geometry_scales_with_dpi_and_clamps_short_track() {
+        let mut t = Table::new("t").column(TableColumn::fixed("c", 120.0));
+        for i in 0..100 {
+            t = t.row(vec![format!("r{i}")]);
+        }
+        arrange_scaled(&mut t, 220.0, 90.0, 2.0);
+
+        assert_eq!(t.scale, 2.0);
+        assert!(t.show_bar);
+        assert_eq!(t.bar_rect.w, BAR_W * 2.0, "滚动条宽度必须随 DPI 缩放");
+        assert_eq!(
+            t.inner.w,
+            220.0 - BAR_W * 2.0,
+            "行区域必须预留同一缩放后的滚动条宽度"
+        );
+        assert_eq!(
+            t.bar_rect,
+            Rect::new(
+                220.0 - BAR_W * 2.0,
+                HEADER_H * 2.0,
+                BAR_W * 2.0,
+                90.0 - HEADER_H * 2.0,
+            )
+        );
+
+        let short_thumb = t.bar_thumb();
+        assert_eq!(short_thumb.x, t.bar_rect.x + 4.0);
+        assert_eq!(short_thumb.w, t.bar_rect.w - 8.0);
+        assert_eq!(
+            short_thumb.h, t.bar_rect.h,
+            "短轨道上的滑块不得超过轨道高度"
+        );
+        assert_eq!(short_thumb.y, t.bar_rect.y);
+        assert!(short_thumb.bottom() <= t.bar_rect.bottom() + 0.001);
+
+        arrange_scaled(&mut t, 220.0, 300.0, 2.0);
+        let tall_thumb = t.bar_thumb();
+        assert_eq!(
+            tall_thumb.h,
+            24.0 * 2.0,
+            "足够高的轨道仍使用随 DPI 缩放的最小滑块高度"
+        );
+        assert!(tall_thumb.bottom() <= t.bar_rect.bottom() + 0.001);
+    }
+
+    #[test]
+    fn render_uses_table_and_column_header_theme_roles() {
+        let table_bg = Color::rgba(0.11, 0.22, 0.33, 1.0);
+        let header_hover_bg = Color::rgba(0.55, 0.44, 0.33, 1.0);
+        let theme = Theme::DARK
+            .with_role_style(
+                Role::TABLE,
+                State::Normal,
+                Style::new(Color::WHITE, table_bg),
+            )
+            .with_role_style(
+                Role::COLUMN_HEADER,
+                State::Hovered,
+                Style::new(Color::WHITE, header_hover_bg),
+            );
+        let mut t = Table::new("t")
+            .column(TableColumn::fixed("a", 100.0))
+            .column(TableColumn::fixed("b", 100.0))
+            .row(vec!["value".into(), "x".into()]);
+        arrange(&mut t, 200.0, 120.0);
+        let mut recorder = PaintRecorder::new(theme);
+        t.render(&mut recorder);
+
+        assert!(
+            recorder
+                .fills
+                .iter()
+                .any(|fill| fill.rect == t.inner && fill.color == table_bg),
+            "行区域背景必须消费 Role::TABLE"
+        );
+        assert!(
+            recorder
+                .fills
+                .iter()
+                .any(|fill| fill.rect == t.header_rect() && fill.color == table_bg),
+            "静止表头必须消费 Role::COLUMN_HEADER 的 Normal 槽位"
+        );
+        assert!(
+            !recorder
+                .fills
+                .iter()
+                .any(|fill| fill.color == header_hover_bg),
+            "未悬停表头不得使用 Hovered 背景"
+        );
+
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 120.0));
+        assert_eq!(
+            t.event(
+                &mut ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(10.0, HEADER_H * 0.5),
+                },
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(t.hovered_header, Some(0));
+        let mut hover0 = PaintRecorder::new(theme);
+        t.render(&mut hover0);
+        assert!(
+            hover0.fills.iter().any(|fill| {
+                fill.rect == Rect::new(0.0, 0.0, 100.0, HEADER_H) && fill.color == header_hover_bg
+            }),
+            "悬停第 0 列必须只给该列表头铺 Hovered 背景"
+        );
+        assert_eq!(
+            hover0
+                .fills
+                .iter()
+                .filter(|fill| fill.color == header_hover_bg)
+                .count(),
+            1,
+            "悬停背景不得扩散到未悬停的列"
+        );
+        assert!(hover0
+            .fills
+            .iter()
+            .any(|fill| fill.rect == t.header_rect() && fill.color == table_bg));
+
+        assert_eq!(
+            t.event(
+                &mut ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(110.0, HEADER_H * 0.5),
+                },
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(t.hovered_header, Some(1));
+        let mut hover1 = PaintRecorder::new(theme);
+        t.render(&mut hover1);
+        assert!(
+            hover1.fills.iter().any(|fill| {
+                fill.rect == Rect::new(100.0, 0.0, 100.0, HEADER_H) && fill.color == header_hover_bg
+            }),
+            "悬停列切换后必须更新高亮列"
+        );
+        assert_eq!(
+            hover1
+                .fills
+                .iter()
+                .filter(|fill| fill.color == header_hover_bg)
+                .count(),
+            1
+        );
+        assert!(recorder.opacity_stack.is_empty());
+        assert_eq!(recorder.clip_depth, 0);
+    }
+
+    #[test]
+    fn header_sort_marker_follows_center_and_end_alignment() {
+        let mut t = Table::new("t")
+            .column(TableColumn::fixed("ab", 120.0).align(Align::Center))
+            .column(TableColumn::fixed("cd", 120.0).align(Align::End))
+            .row(vec!["r0".into(), "r1".into()])
+            .multi_sort(true);
+        assert!(t.set_sort_keys([(0, SortOrder::Ascending), (1, SortOrder::Descending)]));
+        arrange(&mut t, 240.0, 120.0);
+        assert_eq!(
+            t.column_layout(),
+            vec![(0.0, 120.0), (120.0, 120.0)],
+            "两列必须等宽且首尾相接"
+        );
+        let mut rec = PaintRecorder::new(Theme::DARK);
+        t.render(&mut rec);
+
+        let header_h = HEADER_H;
+        let text_y = (header_h - 20.0) * 0.5;
+        let tw = 16.0;
+        let marker_w = 6.0 + 6.0 + 3.0 + 8.0;
+        let content_w = tw + marker_w;
+        let cases = [
+            (
+                0.0f32,
+                120.0f32,
+                "ab",
+                "1",
+                (120.0 - content_w) * 0.5,
+                (120.0 - content_w) * 0.5 + tw + 9.0,
+            ),
+            (
+                120.0,
+                120.0,
+                "cd",
+                "2",
+                120.0 + 120.0 - 12.0 - content_w,
+                120.0 + 120.0 - 12.0 - content_w + tw + 9.0,
+            ),
+        ];
+        for (cell_x, cell_w, label, rank, group_x, tri_cx) in cases {
+            let label_draw = rec
+                .texts
+                .iter()
+                .find(|text| text.text == label)
+                .expect("表头标题必须绘制");
+            assert_eq!(
+                label_draw.origin,
+                Pos::new(group_x, text_y),
+                "{label} 标题必须随列对齐移动"
+            );
+            let rank_x = group_x + tw + 6.0 + 6.0 + 3.0;
+            let rank_draw = rec
+                .texts
+                .iter()
+                .find(|text| text.text == rank)
+                .expect("多键排序序号必须绘制");
+            assert_eq!(rank_draw.origin, Pos::new(rank_x, text_y));
+
+            let cell = Rect::new(cell_x, 0.0, cell_w, header_h);
+            let tri_fills: Vec<Rect> = rec
+                .fills
+                .iter()
+                .map(|fill| fill.rect)
+                .filter(|rect| {
+                    rect.h == 1.0
+                        && rect.y >= cell.y
+                        && rect.y < cell.bottom() - 1.0
+                        && rect.x >= cell.x
+                        && rect.x + rect.w <= cell.right()
+                        && rect.w <= 6.0
+                })
+                .collect();
+            assert!(!tri_fills.is_empty(), "排序三角必须画出横条");
+            for rect in tri_fills {
+                assert!(
+                    (rect.x + rect.w * 0.5 - tri_cx).abs() < 0.01,
+                    "三角必须围绕标题右侧的固定中心绘制：{rect:?}"
+                );
+                assert!(
+                    rect.x >= cell.x && rect.x + rect.w <= cell.right(),
+                    "三角不得越出单元格：{rect:?}"
+                );
+                assert!(rect.x >= group_x + tw, "三角不得覆盖标题：{rect:?}");
+                assert!(rect.x + rect.w <= rank_x, "三角不得覆盖多键序号：{rect:?}");
+            }
+            assert!(
+                rank_x + 8.0 <= cell.right() - 12.0 + 0.01,
+                "多键序号必须留在单元格内"
+            );
+        }
+    }
+
+    #[test]
+    fn render_only_scale_and_generation_changes_rebuild_table_geometry() {
+        let mut t = Table::new("t")
+            .column(TableColumn::flex("a"))
+            .editable(true)
+            .row(vec!["x".into()]);
+        arrange(&mut t, 200.0, 120.0);
+        assert!(t.begin_cell_edit(0, 0));
+
+        let mut base = ReflowRecorder::new(1.0, FontGeneration::legacy(0), 20.0);
+        t.render(&mut base);
+        assert_eq!(t.last_ime_anchor, Some(Pos::new(20.0, 60.0)));
+        let old_anchor = t.last_ime_anchor;
+        assert_eq!(t.header_rect(), Rect::new(0.0, 0.0, 200.0, 32.0));
+
+        let generation = FontGeneration::legacy(3);
+        let mut scaled = ReflowRecorder::new(2.0, generation, 40.0);
+        t.render(&mut scaled);
+
+        assert_eq!(t.scale, 2.0);
+        assert_eq!(t.layout_generation, Some(generation));
+        assert_eq!(t.header_rect(), Rect::new(0.0, 0.0, 200.0, 64.0));
+        assert_eq!(t.inner, Rect::new(0.0, 64.0, 200.0, 56.0));
+        assert_eq!(t.bar_rect, Rect::new(188.0, 64.0, 12.0, 56.0));
+        assert_eq!(t.display_row_rect(0), Rect::new(0.0, 64.0, 200.0, 56.0));
+        assert!(
+            scaled
+                .fills
+                .iter()
+                .any(|(rect, _)| *rect == Rect::new(0.0, 0.0, 200.0, 64.0)),
+            "表头背景必须按新尺度重建：{:?}",
+            scaled.fills
+        );
+        assert!(
+            scaled
+                .fills
+                .iter()
+                .any(|(rect, _)| *rect == Rect::new(0.0, 64.0, 200.0, 56.0)),
+            "行区域背景必须按新尺度重建"
+        );
+        assert!(
+            scaled
+                .texts
+                .iter()
+                .any(|(origin, text)| text == "a" && *origin == Pos::new(24.0, 12.0)),
+            "表头标题必须按新尺度排版：{:?}",
+            scaled.texts
+        );
+        assert_eq!(t.last_ime_anchor, Some(Pos::new(40.0, 120.0)));
+        assert_ne!(t.last_ime_anchor, old_anchor, "旧 IME 锚点缓存必须失效");
+        assert_eq!(
+            t.last_ime_caret_rect,
+            Some(Rect::new(40.0, 72.0, 3.0, 48.0))
+        );
+        assert!(
+            scaled
+                .fills
+                .iter()
+                .any(|(rect, _)| *rect == Rect::new(40.0, 72.0, 3.0, 48.0)),
+            "编辑 caret 必须使用重建后的行几何"
+        );
+    }
+
+    #[test]
+    fn render_only_font_generation_change_rebuilds_typography_row_geometry() {
+        let mut t = Table::new("t")
+            .column(TableColumn::fixed("a", 120.0))
+            .typography(TypographyStyle::new("DejaVu Sans"))
+            .row(vec!["x".into()]);
+        arrange(&mut t, 120.0, 140.0);
+        assert_eq!(t.header_height_px, 32.0);
+        assert_eq!(t.row_height_px, 28.0);
+
+        let mut first = ReflowRecorder::new(1.0, FontGeneration::legacy(1), 20.0);
+        t.render(&mut first);
+        assert!(first
+            .texts
+            .iter()
+            .any(|(origin, text)| text == "a" && *origin == Pos::new(12.0, 6.0)));
+        assert!(first
+            .texts
+            .iter()
+            .any(|(origin, text)| text == "x" && *origin == Pos::new(12.0, 36.0)));
+
+        let generation = FontGeneration::legacy(2);
+        let mut second = ReflowRecorder::new(1.0, generation, 40.0);
+        t.render(&mut second);
+        assert_eq!(t.layout_generation, Some(generation));
+        assert_eq!(t.header_height_px, 40.0);
+        assert_eq!(t.row_height_px, 40.0);
+        assert_eq!(t.header_rect(), Rect::new(0.0, 0.0, 120.0, 40.0));
+        assert_eq!(t.inner, Rect::new(0.0, 40.0, 120.0, 100.0));
+        assert_eq!(t.display_row_rect(0), Rect::new(0.0, 40.0, 120.0, 40.0));
+        assert!(
+            second
+                .texts
+                .iter()
+                .any(|(origin, text)| text == "a" && *origin == Pos::new(12.0, 0.0)),
+            "表头标题必须按新 generation 的行高重新居中：{:?}",
+            second.texts
+        );
+        assert!(
+            second
+                .texts
+                .iter()
+                .any(|(origin, text)| text == "x" && *origin == Pos::new(12.0, 40.0)),
+            "单元格正文必须按新 generation 的行高重新居中：{:?}",
+            second.texts
+        );
+    }
+
+    #[test]
+    fn focus_ring_tracks_keyboard_pointer_source_and_draws_inside_viewport() {
+        let mut tokens = ThemeTokens::DEFAULT;
+        let ring_color = Color::rgba(1.0, 0.25, 0.1, 1.0);
+        tokens.focus_ring = FocusRing {
+            width: 4.0,
+            offset: 3.0,
+            color: ring_color,
+        };
+        let theme = Theme::DARK.with_tokens(tokens);
+        let mut t = Table::new("t")
+            .column(TableColumn::fixed("a", 150.0))
+            .row(vec!["value".into()]);
+        arrange(&mut t, 200.0, 120.0);
+
+        let mut pointer_ctx = EventCtx::new(Some("t".into()), Size::new(200.0, 120.0));
+        pointer_ctx.focus_visible = false;
+        assert_eq!(
+            t.event(&mut pointer_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert!(t.focused && !t.focus_visible);
+        let mut pointer_recorder = PaintRecorder::new(theme);
+        t.render(&mut pointer_recorder);
+        assert!(
+            pointer_recorder
+                .strokes
+                .iter()
+                .all(|stroke| stroke.color != ring_color),
+            "指针聚焦不得绘制键盘焦点环"
+        );
+
+        let mut keyboard_ctx = EventCtx::new(Some("t".into()), Size::new(200.0, 120.0));
+        keyboard_ctx.focus_visible = true;
+        assert_eq!(
+            t.event(&mut keyboard_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw,
+            "焦点来源从指针切到键盘时必须刷新焦点环"
+        );
+        assert!(t.focused && t.focus_visible);
+        let mut keyboard_recorder = PaintRecorder::new(theme);
+        t.render(&mut keyboard_recorder);
+        let ring = keyboard_recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.color == ring_color)
+            .expect("键盘聚焦必须绘制主题焦点环");
+        assert_eq!(ring.width, 4.0);
+        assert_eq!(
+            ring.rect,
+            Rect::new(
+                t.viewport.x + 3.0,
+                t.viewport.y + 3.0,
+                t.viewport.w - 6.0,
+                t.viewport.h - 6.0,
+            ),
+            "焦点环应使用主题 offset 内缩，避免被父级裁剪"
+        );
+
+        assert_eq!(
+            t.event(&mut keyboard_ctx, &UiEvent::Focus(false)),
+            EventResult::Redraw
+        );
+        assert!(!t.focused && !t.focus_visible);
+        let mut blur_recorder = PaintRecorder::new(theme);
+        t.render(&mut blur_recorder);
+        assert!(blur_recorder
+            .strokes
+            .iter()
+            .all(|stroke| stroke.color != ring_color));
+    }
+
+    #[test]
+    fn table_focusability_and_semantic_actions_follow_supported_interaction() {
+        let empty = Table::new("empty");
+        assert!(!empty.focusable(), "无列表不能进入 Tab 顺序");
+        assert!(
+            empty.semantics().actions.is_empty(),
+            "无列表不得声明选择或排序动作"
+        );
+
+        let mut column_only = Table::new("column_only").column(TableColumn::flex("a"));
+        arrange(&mut column_only, 200.0, 100.0);
+        assert!(!column_only.focusable(), "零行表不能进入 Tab 顺序");
+        assert!(column_only.semantics().actions.is_empty());
+
+        let mut non_sortable = Table::new("non_sortable")
+            .column(TableColumn::flex("a").not_sortable())
+            .row(vec!["x".into()]);
+        arrange(&mut non_sortable, 200.0, 100.0);
+        assert!(non_sortable.focusable());
+        let mut names: Vec<_> = non_sortable
+            .semantics()
+            .actions
+            .iter()
+            .map(|action| action.name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["select_row"], "不可排序列不得声明 sort 动作");
+
+        let mut sortable = Table::new("sortable")
+            .column(TableColumn::flex("a"))
+            .row(vec!["x".into()]);
+        arrange(&mut sortable, 200.0, 100.0);
+        let mut names: Vec<_> = sortable
+            .semantics()
+            .actions
+            .iter()
+            .map(|action| action.name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["select_row", "sort"]);
+
+        let mut filtered = Table::new("filtered")
+            .column(TableColumn::flex("a"))
+            .row(vec!["x".into()])
+            .row(vec!["y".into()]);
+        arrange(&mut filtered, 200.0, 100.0);
+        assert!(filtered.set_visible_rows(std::iter::empty::<usize>()));
+        assert!(!filtered.focusable(), "过滤后零可见行时不得保留焦点入口");
+        assert!(filtered.semantics().actions.is_empty());
+        let children = filtered.a11y_virtual_children();
+        let header = children
+            .iter()
+            .find(|node| node.id == "filtered#hdr")
+            .expect("零可见行表仍可暴露列标题");
+        assert!(header
+            .children
+            .iter()
+            .all(|column| column.semantics.actions.is_empty()));
+    }
+
+    #[test]
+    fn disabled_table_rejects_input_and_preserves_state_with_opacity() {
+        let mut t = Table::new("t")
+            .column(TableColumn::fixed("a", 100.0))
+            .column(TableColumn::fixed("b", 100.0))
+            .multi_select(true);
+        t.set_rows(
+            (0..30)
+                .map(|i| vec![i.to_string(), format!("v{i}")])
+                .collect(),
+        );
+        arrange(&mut t, 200.0, 100.0);
+        assert!(t.sort_by(0, SortOrder::Descending));
+        assert!(t.select_many([1, 3, 5]));
+        let _ = t.set_offset(24.0);
+
+        let selected = t.selected_indices();
+        let active = t.selected_index();
+        let offset = t.offset;
+        let sort_keys = t.sort_keys().to_vec();
+        let rows = t.rows.clone();
+
+        let mut focus_ctx = EventCtx::new(Some("t".into()), Size::new(200.0, 100.0));
+        focus_ctx.focus_visible = true;
+        assert_eq!(
+            t.event(&mut focus_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert!(t.focused && t.focus_visible);
+        let row = t.display_row_rect(1);
+        let mut hover_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            t.event(
+                &mut hover_ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(row.x + 4.0, row.y + row.h * 0.5),
+                },
+            ),
+            EventResult::Redraw
+        );
+        assert!(t.hovered_row.is_some());
+        t.bar_dragging = true;
+        t.resize_drag = Some(ColumnResize {
+            boundary: 0,
+            start_x: 10.0,
+            left_width: 100.0,
+            right_width: 100.0,
+            moved: false,
+        });
+        t.pressed = Some(TablePressTarget::Header { column: 0 });
+        t.last_cell_click = Some((Instant::now(), 0, 0));
+
+        assert!(t.set_disabled(true));
+        assert!(!t.set_disabled(true), "重复禁用不报告状态变化");
+        assert!(t.is_disabled());
+        assert!(!t.focusable());
+        assert!(!t.focused && !t.focus_visible);
+        assert_eq!(t.hovered_row, None);
+        assert_eq!(t.hovered_header, None);
+        assert!(!t.bar_dragging);
+        assert!(t.resize_drag.is_none());
+        assert!(t.pressed.is_none());
+        assert!(t.last_cell_click.is_none());
+        assert_eq!(t.selected_indices(), selected);
+        assert_eq!(t.selected_index(), active);
+        assert_eq!(t.offset, offset);
+        assert_eq!(t.sort_keys(), sort_keys.as_slice());
+        assert_eq!(t.rows, rows);
+
+        let semantics = t.semantics();
+        assert!(semantics.disabled);
+        assert!(
+            semantics.actions.is_empty(),
+            "禁用表不得声明可执行的无障碍动作"
+        );
+        let children = t.a11y_virtual_children();
+        assert!(!children.is_empty());
+        assert!(children.iter().all(|node| node.semantics.disabled));
+        assert!(t
+            .a11y_virtual_event(
+                "t#r0c0",
+                &UiEvent::Action {
+                    name: "click".into(),
+                    args: y901_ui::json::Json::obj(),
+                },
+            )
+            .is_none());
+
+        let mut input_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        let row = t.display_row_rect(0);
+        let row_pos = Pos::new(row.x + 4.0, row.y + row.h * 0.5);
+        assert_eq!(
+            t.event(
+                &mut input_ctx,
+                &UiEvent::MouseDown {
+                    pos: row_pos,
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            t.event(
+                &mut input_ctx,
+                &UiEvent::Key {
+                    key: y901_ui::Key::Down,
+                    modifiers: Modifiers::default(),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            t.event(
+                &mut input_ctx,
+                &UiEvent::Wheel {
+                    pos: row_pos,
+                    delta: -120.0,
+                    mods: Modifiers::default(),
+                },
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            t.event(
+                &mut input_ctx,
+                &UiEvent::Action {
+                    name: "select_row".into(),
+                    args: y901_ui::json::Json::obj().set("row", 7_i32),
+                },
+            ),
+            EventResult::Ignored
+        );
+        let (boundary_x, boundary_w) = t.column_layout()[0];
+        assert_eq!(
+            t.cursor_at(Pos::new(boundary_x + boundary_w, HEADER_H * 0.5)),
+            Cursor::Default
+        );
+
+        let mut tokens = ThemeTokens::DEFAULT;
+        tokens.disabled_opacity = 0.6;
+        let mut recorder = PaintRecorder::new(Theme::DARK.with_tokens(tokens));
+        t.render(&mut recorder);
+        assert_eq!(recorder.opacity_pushes, vec![0.6]);
+        assert!(recorder.opacity_stack.is_empty());
+        assert!(!recorder.opacity_mismatch);
+        assert!(recorder
+            .fills
+            .iter()
+            .all(|fill| (fill.opacity - 0.6).abs() < 1e-6));
+        assert!(recorder
+            .strokes
+            .iter()
+            .all(|stroke| (stroke.opacity - 0.6).abs() < 1e-6));
+        assert!(recorder
+            .texts
+            .iter()
+            .all(|text| (text.opacity - 0.6).abs() < 1e-6));
+        assert!(recorder.texts.iter().any(|text| text.text == "a"));
+        assert_eq!(recorder.clip_depth, 0);
+        assert!(!recorder.clip_mismatch);
+
+        assert!(t.set_disabled(false));
+        assert!(!t.is_disabled());
+        assert!(t.focusable());
+        assert_eq!(
+            t.cursor_at(Pos::new(boundary_x + boundary_w, HEADER_H * 0.5)),
+            Cursor::ResizeHorizontal
+        );
+        let mut action_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            t.event(
+                &mut action_ctx,
+                &UiEvent::Action {
+                    name: "select_row".into(),
+                    args: y901_ui::json::Json::obj().set("row", 7_i32),
+                },
+            ),
+            EventResult::Relayout
+        );
+        assert_eq!(t.selected_index(), Some(7));
+    }
+
+    #[test]
+    fn typography_table_uses_styled_measure_and_render_hooks() {
+        use crate::typography_test_support::{probe_typography, StyledProbe, STYLED_HEIGHT};
+
+        let typography = probe_typography();
+        let mut table = Table::new("styled.table")
+            .label("Styled table")
+            .typography(typography.clone())
+            .column(TableColumn::fixed("Name", 120.0))
+            .column(TableColumn::fixed("Size", 80.0))
+            .row(vec!["Alpha".into(), "1".into()])
+            .row(vec!["Beta".into(), "2".into()]);
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = table.measure(
+            &probe,
+            Constraints::loose(Size::new(200.0, 200.0)),
+            &mut cache,
+        );
+
+        assert_eq!(
+            table.row_h(),
+            ROW_H,
+            "20px styled line fits the 28px baseline row"
+        );
+        assert_eq!(
+            table.header_height(),
+            HEADER_H,
+            "20px styled line fits the 32px baseline header"
+        );
+        assert_eq!(size.h, HEADER_H + 2.0 * ROW_H);
+        assert_eq!(table.ink_overflow(&probe), Some(6.0));
+        assert!(probe.line_height_styled_calls.get() >= 2);
+
+        table.arrange(Rect::new(0.0, 0.0, 200.0, size.h), &probe, &mut cache);
+        let mut render_probe = StyledProbe::default();
+        table.render(&mut render_probe);
+
+        assert_eq!(render_probe.legacy_draws.get(), 0);
+        let calls = render_probe.styled_calls.borrow();
+        let texts = calls
+            .iter()
+            .map(|call| call.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(texts, vec!["Alpha", "1", "Beta", "2", "Name", "Size"]);
+        let pad = ThemeTokens::DEFAULT.spacing.md;
+        let first_row_y = HEADER_H + (ROW_H - STYLED_HEIGHT) * 0.5;
+        let second_row_y = HEADER_H + ROW_H + (ROW_H - STYLED_HEIGHT) * 0.5;
+        let header_y = (HEADER_H - STYLED_HEIGHT) * 0.5;
+        let expected_y = [
+            first_row_y,
+            first_row_y,
+            second_row_y,
+            second_row_y,
+            header_y,
+            header_y,
+        ];
+        let expected_x = [pad, 120.0 + pad, pad, 120.0 + pad, pad, 120.0 + pad];
+        for (index, call) in calls.iter().enumerate() {
+            assert_eq!(call.typography, typography);
+            assert_eq!(call.style.size, Some(18.0));
+            assert!(call.style.italic);
+            assert!(!call.style.bold);
+            assert!((call.origin.x - expected_x[index]).abs() < 1e-4);
+            assert!((call.origin.y - expected_y[index]).abs() < 1e-4);
+        }
+    }
+
+    struct TallStyledProbe {
+        draws: RefCell<Vec<(Pos, String)>>,
+        legacy_draws: std::cell::Cell<usize>,
+    }
+
+    impl Default for TallStyledProbe {
+        fn default() -> Self {
+            Self {
+                draws: RefCell::new(Vec::new()),
+                legacy_draws: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl TextMetrics for TallStyledProbe {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 10.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+
+        fn styled_metrics_supported(&self) -> bool {
+            true
+        }
+
+        fn measure_text_styled(&self, text: &str, _style: &TypographyStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 6.0, 48.0)
+        }
+
+        fn line_height_styled(&self, _style: &TypographyStyle) -> f32 {
+            48.0
+        }
+
+        fn ink_bounds_styled(&self, _style: &TypographyStyle) -> (f32, f32) {
+            (0.0, 48.0)
+        }
+    }
+
+    impl RenderCtx for TallStyledProbe {
+        fn size(&self) -> Size {
+            Size::new(200.0, 200.0)
+        }
+
+        fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+        fn draw_text(&mut self, _origin: Pos, _text: &str, _style: &TextStyle) -> f32 {
+            self.legacy_draws.set(self.legacy_draws.get() + 1);
+            0.0
+        }
+
+        fn draw_text_directional_styled(
+            &mut self,
+            origin: Pos,
+            text: &str,
+            _style: &TextStyle,
+            _typography: &TypographyStyle,
+            _direction: TextDirection,
+        ) -> f32 {
+            self.draws.borrow_mut().push((origin, text.to_owned()));
+            text.chars().count() as f32 * 6.0
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+    }
+
+    #[test]
+    fn typography_table_grows_rows_and_header_to_fit_styled_line_height() {
+        use crate::typography_test_support::probe_typography;
+
+        let mut table = Table::new("styled.tall")
+            .typography(probe_typography())
+            .column(TableColumn::fixed("Name", 120.0))
+            .column(TableColumn::fixed("Size", 80.0))
+            .row(vec!["Alpha".into(), "1".into()])
+            .row(vec!["Beta".into(), "2".into()]);
+        let metrics = TallStyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = table.measure(
+            &metrics,
+            Constraints::loose(Size::new(200.0, 300.0)),
+            &mut cache,
+        );
+
+        assert_eq!(table.header_height(), 48.0);
+        assert_eq!(table.row_h(), 48.0);
+        assert_eq!(size.h, 48.0 + 2.0 * 48.0);
+
+        table.arrange(Rect::new(0.0, 0.0, 200.0, size.h), &metrics, &mut cache);
+        assert_eq!(table.display_row_rect(0).y, 48.0);
+        assert_eq!(table.display_row_rect(0).h, 48.0);
+        assert_eq!(table.display_row_rect(1).y, 96.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 300.0));
+        assert_eq!(
+            table.event(
+                &mut ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(10.0, table.display_row_rect(1).y + 1.0),
+                },
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            table.hovered_row,
+            Some(1),
+            "hit testing must use the grown row geometry"
+        );
+
+        let mut render_probe = TallStyledProbe::default();
+        table.render(&mut render_probe);
+        assert_eq!(render_probe.legacy_draws.get(), 0);
+        let draws = render_probe.draws.borrow();
+        let texts = draws
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(texts, vec!["Alpha", "1", "Beta", "2", "Name", "Size"]);
+        assert!((draws[0].0.y - table.display_row_rect(0).y).abs() < 1e-4);
+        assert!((draws[2].0.y - table.display_row_rect(1).y).abs() < 1e-4);
+        assert!(draws[4].0.y.abs() < 1e-4);
+        assert!(draws[5].0.y.abs() < 1e-4);
+    }
+
+    #[test]
+    fn typography_table_editing_cell_uses_styled_hooks_for_buffer_and_error() {
+        use crate::typography_test_support::{probe_typography, StyledProbe};
+
+        let typography = probe_typography();
+        let mut table = Table::new("styled.edit")
+            .typography(typography.clone())
+            .column(TableColumn::fixed("Name", 200.0))
+            .row(vec!["Alpha".into()])
+            .editable(true)
+            .cell_validator(|_| Err("invalid value".to_string()));
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = table.measure(
+            &probe,
+            Constraints::loose(Size::new(200.0, 200.0)),
+            &mut cache,
+        );
+        table.arrange(Rect::new(0.0, 0.0, 200.0, size.h), &probe, &mut cache);
+        assert!(table.begin_cell_edit(0, 0));
+        assert!(table.set_editing_text("Beta"));
+        assert!(
+            !table.commit_cell_edit(),
+            "validator must keep the edit active"
+        );
+        assert_eq!(table.edit_error(), Some("invalid value"));
+
+        let mut render_probe = StyledProbe::default();
+        table.render(&mut render_probe);
+        assert_eq!(render_probe.legacy_draws.get(), 0);
+        let calls = render_probe.styled_calls.borrow();
+        let texts = calls
+            .iter()
+            .map(|call| call.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(texts, vec!["Beta", "!", "Name"]);
+        assert!(calls.iter().all(|call| call.typography == typography));
+        assert!(calls.iter().all(|call| call.style.size == Some(18.0)));
+        assert!(
+            calls[1].origin.x > calls[0].origin.x,
+            "error badge stays at the right edge"
+        );
+        assert!(
+            table.last_ime_caret_rect.is_some(),
+            "styled editing must still publish the caret rectangle"
+        );
+    }
+
+    #[test]
+    fn legacy_table_without_typography_never_uses_styled_hooks() {
+        use crate::typography_test_support::StyledProbe;
+
+        let mut table = Table::new("legacy.table")
+            .column(TableColumn::fixed("Name", 120.0))
+            .column(TableColumn::fixed("Size", 80.0))
+            .row(vec!["Alpha".into(), "1".into()])
+            .row(vec!["Beta".into(), "2".into()]);
+        let probe = StyledProbe::default();
+        let mut cache = LayoutCache::new();
+        let size = table.measure(
+            &probe,
+            Constraints::loose(Size::new(200.0, 200.0)),
+            &mut cache,
+        );
+        assert_eq!(table.row_h(), ROW_H);
+        assert_eq!(table.header_height(), HEADER_H);
+        assert_eq!(table.ink_overflow(&probe), None);
+        assert_eq!(probe.measure_styled_calls.get(), 0);
+        assert_eq!(probe.line_height_styled_calls.get(), 0);
+        table.arrange(Rect::new(0.0, 0.0, 200.0, size.h), &probe, &mut cache);
+
+        let mut render_probe = StyledProbe::default();
+        table.render(&mut render_probe);
+        assert!(render_probe.styled_calls.borrow().is_empty());
+        assert_eq!(render_probe.legacy_draws.get(), 6);
     }
 }

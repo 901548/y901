@@ -12,11 +12,16 @@ use std::time::Duration;
 use web_time::Instant;
 
 use y901_ui::text::TextBuffer;
+use y901_ui::text_bidi::{shape_line_runs_outcome, ShapingFailure};
+use y901_ui::theme::ThemeTokens;
+use y901_ui::typography::TypographyMetrics;
 use y901_ui::{
-    cluster_boundaries, shape_line_runs_with_visual_stops, BidiParagraph, Color, Command,
-    Constraints, Dimension, Edges, EventCtx, EventResult, FlexItem, FontGeneration, Json, Key,
-    Modifiers, Pos, ProportionalEngine, Rect, RenderCtx, Role, Semantics, Size, State, TextCaret,
-    TextDirection, TextGlyph, TextMetrics, TextRun, TextStyle, UiEvent, VisualCaretStop, Widget,
+    cluster_boundaries, BidiParagraph, Color, Command, Composition, CompositionAttribute,
+    CompositionAttributeRange, CompositionClauseRange, Constraints, Dimension, DocumentSelection,
+    Edges, EventCtx, EventResult, FlexItem, FontGeneration, Json, Key, Modifiers, Pos,
+    ProportionalEngine, Rect, RenderCtx, Role, Semantics, Size, State, TextCaret, TextDirection,
+    TextEdit, TextGlyph, TextMetrics, TextRun, TextStoreCapabilities, TextStoreRevision,
+    TextStoreSnapshot, TextStyle, TypographyStyle, UiEvent, VisualCaretStop, Widget,
     DEFAULT_DOUBLE_CLICK_WINDOW,
 };
 
@@ -31,6 +36,10 @@ mod acceptance;
 const BLINK: Duration = Duration::from_millis(530);
 /// 光标线宽。
 const CARET_W: f32 = 1.5;
+/// 平台 IME surrounding-text 最多携带的 UTF-8 字节数（Wayland 协议上限 4000）。
+pub(crate) const IME_SURROUNDING_MAX_BYTES: usize = 4000;
+/// 光标/选区前后优先保留的上下文预算。
+const IME_SURROUNDING_CONTEXT_BYTES: usize = 128;
 
 /// 文本变化 / 提交回调的统一签名。
 type TextCallback = Box<dyn FnMut(&str)>;
@@ -60,6 +69,42 @@ fn sort_visual_stops(stops: &mut Vec<VisualStop>) {
     });
 }
 
+/// 为平台 IME 截取包含完整选区的有界 UTF-8 窗口。
+///
+/// 两端吸附到扩展字素簇边界；选区本身超过平台消息上限或无法构成合法窗口时
+/// 返回 `None`，由调用方 fail closed，不得裁剪选区或猜测文本。
+pub(crate) fn ime_surrounding_window(
+    text: &str,
+    selection: DocumentSelection,
+) -> Option<Range<usize>> {
+    let (selection_start, selection_end) = selection.range();
+    if selection_end > text.len()
+        || !text.is_char_boundary(selection_start)
+        || !text.is_char_boundary(selection_end)
+    {
+        return None;
+    }
+    let selection_len = selection_end - selection_start;
+    if selection_len > IME_SURROUNDING_MAX_BYTES {
+        return None;
+    }
+    let remaining = IME_SURROUNDING_MAX_BYTES - selection_len;
+    let before_budget = remaining.min(IME_SURROUNDING_CONTEXT_BYTES);
+    let after_budget = remaining
+        .saturating_sub(before_budget)
+        .min(IME_SURROUNDING_CONTEXT_BYTES);
+    let mut start = y901_ui::snap(text, selection_start.saturating_sub(before_budget));
+    let end = y901_ui::snap(
+        text,
+        selection_end.saturating_add(after_budget).min(text.len()),
+    )
+    .max(selection_end);
+    if end.saturating_sub(start) > IME_SURROUNDING_MAX_BYTES {
+        start = selection_start;
+    }
+    (end.saturating_sub(start) <= IME_SURROUNDING_MAX_BYTES).then_some(start..end)
+}
+
 /// 事件阶段可复用的方向化行近似。
 ///
 /// 它不冒充真实 shaping：字形宽度仍来自缓存的单字度量，但 run、基础方向与
@@ -83,11 +128,33 @@ fn finite_non_negative(value: f32) -> f32 {
     }
 }
 
+/// 文本行 / caret 行盒在缩放后内框里的垂直居中顶部。
+///
+/// 绘制正文、绘制 caret、IME 锚点、候选窗与 IME caret 矩形都必须取
+/// 这一份几何，避免容器高度与行高不同时彼此错位。
+fn centered_line_top(inner: Rect, line_h: f32) -> f32 {
+    inner.y + (inner.h - finite_non_negative(line_h)) * 0.5
+}
+
 /// 用缓存字符宽度近似一条方向化行盒。
 ///
 /// `line` 是 `paragraph` 内的一条可视行范围；返回值中的 caret offset 相对
 /// `line.start`，与 `LineShape` / `draw_text_runs` 的既有约定一致。
 pub(crate) fn visual_line_approx(
+    paragraph: &str,
+    line: Range<usize>,
+    width_of: impl FnMut(char) -> f32,
+) -> VisualLineShape {
+    let bidi = BidiParagraph::new(paragraph, TextDirection::Auto);
+    visual_line_approx_in_bidi(&bidi, paragraph, line, width_of)
+}
+
+/// 复用已解析段落 Bidi 的近似行盒。
+///
+/// TextArea 的制表符行按 tab 拆成多个视觉分段；所有分段必须共享同一份
+/// 段落级 Bidi 解析，不能在每段上重新做 P2/P3 方向判定。
+pub(crate) fn visual_line_approx_in_bidi(
+    bidi: &BidiParagraph<'_>,
     paragraph: &str,
     line: Range<usize>,
     mut width_of: impl FnMut(char) -> f32,
@@ -114,7 +181,6 @@ pub(crate) fn visual_line_approx(
         };
     }
 
-    let bidi = BidiParagraph::new(paragraph, TextDirection::Auto);
     let direction = bidi.direction();
     let runs = bidi.runs_for_line(line_start..line_end);
     let mut pen = 0.0f32;
@@ -198,16 +264,26 @@ pub(crate) fn shape_visual_text<M: TextMetrics + ?Sized>(
     let bidi = BidiParagraph::new(text, base_direction);
     let direction = bidi.direction();
     let runs = bidi.runs_for_line(0..text.len());
-    if let Some((shape, visual_carets)) =
-        shape_line_runs_with_visual_stops(metrics, text, style, &runs)
-    {
-        return VisualLineShape {
-            width: finite_non_negative(shape.width),
-            carets: shape.carets,
-            visual_carets,
-            direction,
-            runs,
-        };
+    match shape_line_runs_outcome(metrics, text, style, &runs) {
+        Ok(Some((shape, visual_carets))) => {
+            return VisualLineShape {
+                width: finite_non_negative(shape.width),
+                carets: shape.carets,
+                visual_carets,
+                direction,
+                runs,
+            };
+        }
+        Err(ShapingFailure) => {
+            return VisualLineShape {
+                width: 0.0,
+                carets: Vec::new(),
+                visual_carets: Vec::new(),
+                direction,
+                runs,
+            };
+        }
+        Ok(None) => {}
     }
     let width = if runs.is_empty() {
         metrics.measure_text(text, style).w
@@ -226,7 +302,7 @@ pub(crate) fn shape_visual_text<M: TextMetrics + ?Sized>(
     }
 }
 
-fn merge_visual_spans(mut spans: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
+pub(crate) fn merge_visual_spans(mut spans: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
     spans.retain(|(x0, x1)| x1 - x0 > 0.01);
     spans.sort_by(|left, right| left.0.total_cmp(&right.0));
     let mut merged: Vec<(f32, f32)> = Vec::with_capacity(spans.len());
@@ -400,8 +476,36 @@ pub(crate) fn selection_spans_with_metrics<M: TextMetrics + ?Sized>(
         return None;
     }
 
-    let (layout, visual_carets) = shape_line_runs_with_visual_stops(metrics, text, style, runs)?;
-    let run_bounds = visual_run_bounds(text.len(), runs, &visual_carets, layout.width);
+    let (layout, visual_carets) = match shape_line_runs_outcome(metrics, text, style, runs) {
+        Ok(Some(shape)) => shape,
+        Ok(None) => return None,
+        Err(ShapingFailure) => return Some(Vec::new()),
+    };
+    selection_spans_from_shaped_layout(text.len(), runs, &layout, &visual_carets, start, end)
+}
+
+/// 从已经缓存的 shaped 行数据切分选区，不再次调用 shaping。
+///
+/// TextArea 的制表符行把行拆成多个 tab-free 视觉分段；每段都必须复用
+/// 排版阶段保存的 glyph/caret 数据，避免选区高亮与最终绘制消费不同的
+/// shaping 结果。返回值中的 X 相对所属分段。
+pub(crate) fn selection_spans_from_shaped_layout(
+    text_len: usize,
+    runs: &[TextRun],
+    layout: &y901_ui::ShapedLineLayout,
+    visual_carets: &[VisualCaretStop],
+    start: usize,
+    end: usize,
+) -> Option<Vec<(f32, f32)>> {
+    let start = start.min(text_len);
+    let end = end.min(text_len);
+    if start >= end {
+        return Some(Vec::new());
+    }
+    if runs.is_empty() {
+        return None;
+    }
+    let run_bounds = visual_run_bounds(text_len, runs, visual_carets, layout.width);
     let mut stops_by_run = vec![Vec::<TextCaret>::new(); runs.len()];
     for stop in visual_carets {
         if let Some(stops) = stops_by_run.get_mut(stop.run_index) {
@@ -417,7 +521,7 @@ pub(crate) fn selection_spans_with_metrics<M: TextMetrics + ?Sized>(
             let (selected_start, selected_end) = expand_selection_to_shaping_clusters(
                 run,
                 &layout.glyphs,
-                text.len(),
+                text_len,
                 selected_start,
                 selected_end,
             );
@@ -545,6 +649,615 @@ pub(crate) fn preedit_after_x(caret_x: f32, direction: TextDirection, width: f32
     }
 }
 
+fn preedit_display_cursor(preedit: &Composition, display: &str, masked: bool) -> Option<usize> {
+    let cursor = preedit.cursor()?;
+    if !masked {
+        return (cursor <= display.len() && display.is_char_boundary(cursor)).then_some(cursor);
+    }
+    let mapped = preedit.text().get(..cursor)?.chars().count();
+    (mapped <= display.len()).then_some(mapped)
+}
+
+fn composition_cursor_x(shape: &VisualLineShape, cursor: Option<usize>) -> Option<f32> {
+    let cursor = cursor?;
+    shape
+        .carets
+        .iter()
+        .find(|caret| caret.offset == cursor)
+        .map(|caret| caret.x)
+}
+
+/// 把组合态光标映射到显示串坐标，并叠加 preedit 的方向化起点。
+///
+/// 密码模式的显示串由 `*` 组成，必须先把源文本 UTF-8 字节偏移换算为字符数，
+/// 再在 shaped 显示串中查 caret；RTL preedit 的起点则必须从基础光标向左减去
+/// 整段宽度。
+pub(crate) fn preedit_cursor_x_in_shape(
+    shape: &VisualLineShape,
+    preedit: &Composition,
+    display: &str,
+    masked: bool,
+    origin_x: f32,
+) -> Option<f32> {
+    let cursor = preedit_display_cursor(preedit, display, masked)?;
+    composition_cursor_x(shape, Some(cursor)).map(|cursor_x| origin_x + cursor_x)
+}
+
+/// 最近一次 render 使用真实 `TextMetrics` 得到的 preedit 几何。
+///
+/// 事件阶段拿不到 `TextMetrics`，但同一份 preedit（仅光标移动/选区变化）的
+/// IME 候选锚点仍应与绘制保持同源。缓存把真实宽度、方向与 caret X 表与显示串、
+/// 文本样式、缩放和字体代次绑定；任一身份变化都立即退回近似路径。
+#[derive(Clone, Debug)]
+pub(crate) struct PreeditMetricsCache {
+    display: String,
+    style: TextStyle,
+    typography: Option<TypographyStyle>,
+    scale: f32,
+    generation: FontGeneration,
+    masked: bool,
+    direction: TextDirection,
+    width: f32,
+    carets: Vec<TextCaret>,
+}
+
+impl PreeditMetricsCache {
+    pub(crate) fn capture(
+        display: &str,
+        style: &TextStyle,
+        typography: Option<&TypographyStyle>,
+        scale: f32,
+        generation: FontGeneration,
+        masked: bool,
+        shape: &VisualLineShape,
+    ) -> Self {
+        Self {
+            display: display.to_owned(),
+            style: *style,
+            typography: typography.cloned(),
+            scale,
+            generation,
+            masked,
+            direction: shape.direction,
+            width: shape.width,
+            carets: shape.carets.clone(),
+        }
+    }
+
+    pub(crate) fn matches(
+        &self,
+        display: &str,
+        style: &TextStyle,
+        typography: Option<&TypographyStyle>,
+        scale: f32,
+        generation: Option<FontGeneration>,
+        masked: bool,
+    ) -> bool {
+        self.display == display
+            && self.style == *style
+            && self.typography.as_ref() == typography
+            && (self.scale - scale).abs() <= 0.0001
+            && generation == Some(self.generation)
+            && self.masked == masked
+    }
+
+    pub(crate) fn after_x(
+        &self,
+        preedit: &Composition,
+        display: &str,
+        base_x: f32,
+        approximate: &VisualLineShape,
+    ) -> f32 {
+        let cursor = preedit_display_cursor(preedit, display, self.masked);
+        let origin = preedit_origin_x(base_x, self.direction, self.width);
+        cursor
+            .and_then(|cursor| {
+                self.carets
+                    .iter()
+                    .find(|caret| caret.offset == cursor)
+                    .map(|caret| origin + caret.x)
+            })
+            .or_else(|| {
+                cursor.and_then(|cursor| {
+                    approximate
+                        .carets
+                        .iter()
+                        .find(|caret| caret.offset == cursor)
+                        .map(|caret| origin + caret.x)
+                })
+            })
+            .unwrap_or_else(|| preedit_after_x(base_x, self.direction, self.width))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PreeditPaintStyle {
+    underline: Color,
+    underline_width: f32,
+    foreground: Option<Color>,
+    background: Option<Color>,
+}
+
+fn composition_color(value: u32) -> Color {
+    Color::from_rgb8(
+        ((value >> 16) & 0xFF) as u8,
+        ((value >> 8) & 0xFF) as u8,
+        (value & 0xFF) as u8,
+    )
+}
+
+fn preedit_display_attributes(
+    preedit: &Composition,
+    display: &str,
+    masked: bool,
+) -> Vec<CompositionAttributeRange> {
+    if preedit.attributes().is_empty() {
+        return Vec::new();
+    }
+    if !masked || display == preedit.text() {
+        return preedit.attributes().to_vec();
+    }
+
+    let mut offsets = Vec::with_capacity(preedit.text().chars().count() + 1);
+    let mut masked_offset = 0usize;
+    for (source_offset, _) in preedit.text().char_indices() {
+        offsets.push((source_offset, masked_offset));
+        masked_offset += 1;
+    }
+    offsets.push((preedit.text().len(), masked_offset));
+
+    let map = |source: usize| {
+        offsets.iter().find_map(|(source_offset, masked_offset)| {
+            (*source_offset == source).then_some(*masked_offset)
+        })
+    };
+    let mut remapped = Vec::with_capacity(preedit.attributes().len());
+    for range in preedit.attributes() {
+        let (Some(start), Some(end)) = (map(range.start), map(range.end)) else {
+            continue;
+        };
+        if start < end && end <= display.len() {
+            remapped.push(CompositionAttributeRange {
+                start,
+                end,
+                attribute: range.attribute,
+            });
+        }
+    }
+    remapped.sort_unstable();
+    remapped.dedup();
+    remapped
+}
+
+fn preedit_paint_style(
+    attributes: &[CompositionAttributeRange],
+    start: usize,
+    end: usize,
+    underline_color: Color,
+    error_color: Color,
+) -> PreeditPaintStyle {
+    let mut error = false;
+    let mut emphasis = false;
+    let mut thin = false;
+    let mut foreground = None;
+    let mut background = None;
+    for range in attributes {
+        if range.end <= start || range.start >= end {
+            continue;
+        }
+        match range.attribute {
+            CompositionAttribute::Input | CompositionAttribute::Underline => {}
+            CompositionAttribute::TargetConverted | CompositionAttribute::TargetNotConverted => {
+                emphasis = true
+            }
+            CompositionAttribute::Converted | CompositionAttribute::FixedConverted => thin = true,
+            CompositionAttribute::InputError | CompositionAttribute::UnderlineError => {
+                error = true;
+            }
+            CompositionAttribute::Foreground(value) => foreground = Some(composition_color(value)),
+            CompositionAttribute::Background(value) => background = Some(composition_color(value)),
+        }
+    }
+    let (underline, underline_width) = if error {
+        (error_color, 2.0)
+    } else if emphasis {
+        (underline_color, 2.0)
+    } else if thin {
+        (underline_color, 1.0)
+    } else {
+        (underline_color, 1.5)
+    };
+    PreeditPaintStyle {
+        underline,
+        underline_width,
+        foreground,
+        background,
+    }
+}
+
+fn preedit_cluster_spans(
+    metrics: &dyn TextMetrics,
+    text: &str,
+    style: &TextStyle,
+    typography: Option<&TypographyStyle>,
+    shape: &VisualLineShape,
+) -> Vec<(Range<usize>, f32, f32)> {
+    if text.is_empty() || shape.width <= 0.0 {
+        return Vec::new();
+    }
+    let styled;
+    let metrics: &dyn TextMetrics = match typography {
+        Some(typography) => {
+            styled = TypographyMetrics::new(metrics, typography);
+            &styled
+        }
+        None => metrics,
+    };
+    let runs = if shape.runs.is_empty() {
+        vec![TextRun {
+            range: 0..text.len(),
+            direction: shape.direction,
+        }]
+    } else {
+        shape.runs.clone()
+    };
+    let semantic_bounds = visual_run_bounds(text.len(), &runs, &shape.visual_carets, shape.width);
+    let mut fallback_bounds = Vec::with_capacity(runs.len());
+    let mut pen = 0.0f32;
+    for run in &runs {
+        let start = run.range.start.min(text.len());
+        let end = run.range.end.min(text.len()).max(start);
+        let width = if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
+            finite_non_negative(metrics.measure_text(&text[start..end], style).w)
+        } else {
+            0.0
+        };
+        fallback_bounds.push((pen, pen + width));
+        pen += width;
+    }
+
+    let boundaries = cluster_boundaries(text);
+    let mut pieces = Vec::new();
+    for (run_index, run) in runs.iter().enumerate() {
+        let run_start = run.range.start.min(text.len());
+        let run_end = run.range.end.min(text.len()).max(run_start);
+        if run_end <= run_start
+            || !text.is_char_boundary(run_start)
+            || !text.is_char_boundary(run_end)
+        {
+            continue;
+        }
+        let (left, right) = semantic_bounds
+            .as_ref()
+            .and_then(|bounds| bounds.get(run_index).copied().flatten())
+            .or_else(|| fallback_bounds.get(run_index).copied())
+            .unwrap_or((0.0, 0.0));
+        if right <= left {
+            continue;
+        }
+
+        let mut stops: Vec<(usize, f32)> = Vec::new();
+        for stop in &shape.visual_carets {
+            if stop.run_index == run_index
+                && stop.caret.offset >= run_start
+                && stop.caret.offset <= run_end
+            {
+                stops.push((stop.caret.offset, stop.caret.x));
+            }
+        }
+        for caret in &shape.carets {
+            if caret.offset > run_start && caret.offset < run_end {
+                stops.push((caret.offset, caret.x));
+            }
+        }
+        stops.sort_by_key(|(offset, _)| *offset);
+        stops.dedup_by_key(|(offset, _)| *offset);
+
+        let mut run_pieces: Vec<(Range<usize>, f32)> = Vec::new();
+        for pair in boundaries.windows(2) {
+            let start = pair[0].max(run_start);
+            let end = pair[1].min(run_end);
+            if start >= end {
+                continue;
+            }
+            let width = finite_non_negative(metrics.measure_text(&text[start..end], style).w);
+            run_pieces.push((start..end, width));
+        }
+        if run_pieces.is_empty() {
+            continue;
+        }
+
+        let all_stops = run_pieces.iter().all(|(range, _)| {
+            let has_start = stops.iter().any(|(offset, _)| *offset == range.start);
+            let has_end = stops.iter().any(|(offset, _)| *offset == range.end);
+            has_start && has_end
+        });
+        if all_stops {
+            for (range, _) in run_pieces {
+                let start_x = stops
+                    .iter()
+                    .find(|(offset, _)| *offset == range.start)
+                    .map(|(_, x)| *x)
+                    .unwrap_or(left);
+                let end_x = stops
+                    .iter()
+                    .find(|(offset, _)| *offset == range.end)
+                    .map(|(_, x)| *x)
+                    .unwrap_or(right);
+                let x0 = start_x.min(end_x).clamp(left.min(right), left.max(right));
+                let x1 = start_x.max(end_x).clamp(left.min(right), left.max(right));
+                pieces.push((range, x0, x1));
+            }
+        } else {
+            let total_measured: f32 = run_pieces.iter().map(|(_, width)| *width).sum();
+            let span_width = finite_non_negative(right - left);
+            let scale = if total_measured > 0.0 {
+                span_width / total_measured
+            } else {
+                0.0
+            };
+            let rtl = matches!(run.direction, TextDirection::Rtl)
+                || (run.direction == TextDirection::Auto && shape.direction == TextDirection::Rtl);
+            let mut advance = 0.0f32;
+            for (range, width) in run_pieces {
+                let start = finite_non_negative(advance * scale);
+                advance += width;
+                let end = finite_non_negative(advance * scale);
+                let (x0, x1) = if rtl {
+                    (right - end, right - start)
+                } else {
+                    (left + start, left + end)
+                };
+                pieces.push((range, x0.min(x1), x0.max(x1)));
+            }
+        }
+    }
+    pieces.sort_by(|left, right| {
+        left.1
+            .total_cmp(&right.1)
+            .then_with(|| left.2.total_cmp(&right.2))
+    });
+    pieces
+}
+
+fn draw_preedit_text(
+    ctx: &mut dyn RenderCtx,
+    display: &str,
+    style: &TextStyle,
+    typography: Option<&TypographyStyle>,
+    shape: &VisualLineShape,
+    origin: Pos,
+) {
+    if let Some(typography) = typography {
+        if shape.runs.is_empty() {
+            ctx.draw_text_directional_styled(origin, display, style, typography, shape.direction);
+        } else {
+            let baseline_offset = ctx.baseline_offset_styled(typography);
+            ctx.draw_text_line_styled(
+                origin,
+                baseline_offset,
+                display,
+                style,
+                typography,
+                &shape.runs,
+                shape.direction,
+            );
+        }
+        return;
+    }
+    if shape.runs.is_empty() {
+        ctx.draw_text_directional(origin, display, style, shape.direction);
+    } else {
+        ctx.draw_text_runs(origin, display, style, &shape.runs);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_preedit_text_clipped(
+    ctx: &mut dyn RenderCtx,
+    display: &str,
+    style: &TextStyle,
+    typography: Option<&TypographyStyle>,
+    shape: &VisualLineShape,
+    origin: Pos,
+    x0: f32,
+    x1: f32,
+    line_h: f32,
+) {
+    if x1 - x0 <= 0.01 {
+        return;
+    }
+    ctx.push_clip(Rect::new(
+        origin.x + x0,
+        origin.y - 4.0,
+        x1 - x0,
+        line_h + 8.0,
+    ));
+    draw_preedit_text(ctx, display, style, typography, shape, origin);
+    ctx.pop_clip();
+}
+
+fn merge_colored_spans(mut spans: Vec<(f32, f32, Color)>) -> Vec<(f32, f32, Color)> {
+    spans.retain(|(x0, x1, _)| x1 - x0 > 0.01);
+    spans.sort_by(|left, right| {
+        left.0
+            .total_cmp(&right.0)
+            .then_with(|| left.1.total_cmp(&right.1))
+    });
+    let mut merged: Vec<(f32, f32, Color)> = Vec::with_capacity(spans.len());
+    for (x0, x1, color) in spans {
+        if let Some(last) = merged.last_mut() {
+            if last.2 == color && x0 <= last.1 + 0.01 {
+                last.1 = last.1.max(x1);
+                continue;
+            }
+        }
+        merged.push((x0, x1, color));
+    }
+    merged
+}
+
+/// 按 IME 属性分段绘制活动预编辑串。
+///
+/// 无属性时保持原有的整段绘制与统一下划线；有属性时按字素/视觉 run 分段
+/// 绘制背景、前景色与下划线。前景色通过同一 shaping 结果的分区裁剪重绘实现，
+/// 不重新 shaping 或重排字形；语义属性只影响装饰，不修改提交文本。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_preedit_composition(
+    ctx: &mut dyn RenderCtx,
+    preedit: &Composition,
+    display: &str,
+    masked: bool,
+    style: &TextStyle,
+    typography: Option<&TypographyStyle>,
+    shape: &VisualLineShape,
+    origin: Pos,
+    line_h: f32,
+) {
+    if display.is_empty() || shape.width <= 0.0 {
+        return;
+    }
+    let (underline_color, error_color) = {
+        let theme = ctx.theme();
+        (
+            theme.style(Role::TEXT_INPUT, State::Focused).caret,
+            theme.error_color(),
+        )
+    };
+    let attributes = preedit_display_attributes(preedit, display, masked);
+    if attributes.is_empty() {
+        draw_preedit_text(ctx, display, style, typography, shape, origin);
+        ctx.fill_rect(
+            Rect::new(origin.x, origin.y + line_h - 2.0, shape.width, 1.5),
+            underline_color,
+        );
+        return;
+    }
+
+    let ctx_metrics: &dyn TextMetrics = &*ctx;
+    let pieces = preedit_cluster_spans(ctx_metrics, display, style, typography, shape);
+    if pieces.is_empty() {
+        draw_preedit_text(ctx, display, style, typography, shape, origin);
+        ctx.fill_rect(
+            Rect::new(origin.x, origin.y + line_h - 2.0, shape.width, 1.5),
+            underline_color,
+        );
+        return;
+    }
+    let styled: Vec<_> = pieces
+        .into_iter()
+        .map(|(range, x0, x1)| {
+            let paint = preedit_paint_style(
+                &attributes,
+                range.start,
+                range.end,
+                underline_color,
+                error_color,
+            );
+            (range, x0, x1, paint)
+        })
+        .collect();
+
+    let backgrounds = merge_colored_spans(
+        styled
+            .iter()
+            .filter_map(|(_, x0, x1, paint)| paint.background.map(|color| (*x0, *x1, color)))
+            .collect(),
+    );
+    for (x0, x1, color) in backgrounds {
+        ctx.fill_rect(Rect::new(origin.x + x0, origin.y, x1 - x0, line_h), color);
+    }
+
+    let foregrounds = merge_colored_spans(
+        styled
+            .iter()
+            .filter_map(|(_, x0, x1, paint)| paint.foreground.map(|color| (*x0, *x1, color)))
+            .collect(),
+    );
+    if foregrounds.is_empty() {
+        draw_preedit_text(ctx, display, style, typography, shape, origin);
+    } else {
+        let covered =
+            merge_visual_spans(foregrounds.iter().map(|(x0, x1, _)| (*x0, *x1)).collect());
+        let mut cursor = 0.0f32;
+        for (x0, x1) in covered {
+            let x0 = x0.clamp(0.0, shape.width);
+            let x1 = x1.clamp(0.0, shape.width);
+            if x0 > cursor + 0.01 {
+                draw_preedit_text_clipped(
+                    ctx, display, style, typography, shape, origin, cursor, x0, line_h,
+                );
+            }
+            cursor = cursor.max(x1);
+        }
+        if cursor + 0.01 < shape.width {
+            draw_preedit_text_clipped(
+                ctx,
+                display,
+                style,
+                typography,
+                shape,
+                origin,
+                cursor,
+                shape.width,
+                line_h,
+            );
+        }
+
+        let mut groups: Vec<(Color, Vec<(f32, f32)>)> = Vec::new();
+        for (x0, x1, color) in foregrounds {
+            if let Some((_, spans)) = groups.iter_mut().find(|(existing, _)| *existing == color) {
+                spans.push((x0, x1));
+            } else {
+                groups.push((color, vec![(x0, x1)]));
+            }
+        }
+        for (color, spans) in groups {
+            let mut colored_style = *style;
+            colored_style.fg = color;
+            for (x0, x1) in spans {
+                draw_preedit_text_clipped(
+                    ctx,
+                    display,
+                    &colored_style,
+                    typography,
+                    shape,
+                    origin,
+                    x0.clamp(0.0, shape.width),
+                    x1.clamp(0.0, shape.width),
+                    line_h,
+                );
+            }
+        }
+    }
+
+    let mut underlines: Vec<(f32, f32, Color, f32)> = styled
+        .iter()
+        .filter_map(|(_, x0, x1, paint)| {
+            (x1 - x0 > 0.01).then_some((*x0, *x1, paint.underline, paint.underline_width))
+        })
+        .collect();
+    underlines.sort_by(|left, right| {
+        left.0
+            .total_cmp(&right.0)
+            .then_with(|| left.1.total_cmp(&right.1))
+    });
+    let mut merged: Vec<(f32, f32, Color, f32)> = Vec::with_capacity(underlines.len());
+    for (x0, x1, color, width) in underlines {
+        if let Some(last) = merged.last_mut() {
+            if last.2 == color && (last.3 - width).abs() <= 0.01 && x0 <= last.1 + 0.01 {
+                last.1 = last.1.max(x1);
+                continue;
+            }
+        }
+        merged.push((x0, x1, color, width));
+    }
+    let underline_y = origin.y + line_h - 2.0;
+    for (x0, x1, color, width) in merged {
+        ctx.fill_rect(Rect::new(origin.x + x0, underline_y, x1 - x0, width), color);
+    }
+}
+
 /// 把原串字节偏移映射到单行归一化后的字节偏移。
 ///
 /// - 普通字符保持字节偏移；
@@ -591,8 +1304,12 @@ fn single_line_snapshot(text: impl Into<String>, offsets: [usize; 2]) -> (String
     (single_line_text(text), offsets)
 }
 
-/// 单行文本输入框：光标、选区、滚动、剪贴板、IME。
-pub struct TextInput {
+/// 单行输入的角色参数化实现；对外请使用 [`TextInput`] 或 [`SearchField`]。
+///
+/// `SEARCH` 只选择无障碍语义：`false` 报 [`Role::TEXT_INPUT`]，`true`
+/// 报 [`Role::SEARCH_INPUT`]。布局、事件、IME、剪贴板与全部编辑 API
+/// 完全共用同一实现。
+pub struct TextInputBase<const SEARCH: bool> {
     id: String,
     /// **无障碍名称**（读屏器念的名字；空 = 未提供）。
     ///
@@ -603,9 +1320,21 @@ pub struct TextInput {
     key: u64,
     buffer: TextBuffer,
     style: TextStyle,
-    selection_color: Color,
-    caret_color: Color,
+    /// `true` = 应用显式调用过 `.style(..)`；正文前景/背景与装饰不再从主题派生。
+    style_explicit: bool,
+    /// 最近一次 `render` 读取的主题正文色；事件/IME 近似路径复用它保持缓存一致。
+    theme_fg: Option<Color>,
+    /// 可选的完整 Typography 样式（font family / weight / style / fallback /
+    /// language / 行高）。未设置时继续走旧 `TextStyle` 路径。
+    typography: Option<TypographyStyle>,
     padding: Edges,
+    /// `true` = 应用显式调用过 `.padding(..)`，令牌默认内距不得覆盖。
+    padding_explicit: bool,
+    /// 最近一次 measure/arrange/render 使用的主题令牌。
+    ///
+    /// 事件与 IME 路径拿不到主题，但点击命中、光标与绘制内框必须和布局同源，
+    /// 因此在布局/绘制时缓存一份。
+    theme_tokens: ThemeTokens,
     /// **最近一次布局用到的 DPI 缩放**：`render`/`event` 路径拿不到 `metrics`，
     /// 但内边距要按同一口径缩放，所以在 measure/arrange 时缓存下来。
     ui_scale: f32,
@@ -623,6 +1352,9 @@ pub struct TextInput {
     layout_width: f32,
     /// 当前单行文本的基础方向；绘制必须与排版使用同一 shaping 上下文。
     layout_direction: TextDirection,
+    /// 最近一次真实排版的首行基线偏移（`line.baseline - line.top`），
+    /// 供 styled 单行绘制与排版几何保持一致。
+    layout_baseline: f32,
     /// 权威排版表需要按 `TextMetrics` 重建。
     ///
     /// 事件阶段的近似表不能清这个标记：它只够命中测试兜底，
@@ -673,12 +1405,16 @@ pub struct TextInput {
     /// `true` = 应用显式设置过间隔，平台注入值不得覆盖。
     double_click_window_explicit: bool,
 
-    /// IME 预编辑串：画成覆盖层，不进 buffer。
-    preedit: String,
+    /// IME 组合态：画成覆盖层，不进 buffer。
+    preedit: Composition,
+    /// 最近一次真实渲染的 preedit 度量；不回写正文布局表。
+    preedit_metrics: Option<PreeditMetricsCache>,
 
     clipboard: Box<dyn Clipboard>,
     /// 内容版本：文本变化时 +1，供布局缓存判断。
     version: u64,
+    /// IME surrounding-text 快照修订号；正文、选区或组合生命周期变化时递增。
+    text_store_revision: TextStoreRevision,
     /// 禁用：不参与 Tab，也不接收事件。
     disabled: bool,
     /// 密码模式：渲染与语义全部打码（原文仍可从 `text()` 读到）。
@@ -700,13 +1436,19 @@ pub struct TextInput {
     text_epoch: u64,
 }
 
-/// 搜索输入框的语义别名。
+/// 单行文本输入框：光标、选区、滚动、剪贴板、IME。
 ///
-/// 与 [`TextInput`] 完全等价：复用单行编辑、IME、剪贴板、光标/选区与
-/// 无障碍语义；搜索建议与提交逻辑由应用层通过同一事件/命令契约接入。
-pub type SearchField = TextInput;
+/// 无障碍角色为 [`Role::TEXT_INPUT`]；搜索语义请用 [`SearchField`]。
+pub type TextInput = TextInputBase<false>;
 
-impl TextInput {
+/// 搜索输入框。
+///
+/// 与 [`TextInput`] 复用单行编辑、IME、剪贴板、光标/选区与全部编辑 API；
+/// 唯一区别是 [`Widget::role`] 报 [`Role::SEARCH_INPUT`]。搜索建议与提交
+/// 逻辑由应用层通过同一事件/命令契约接入。
+pub type SearchField = TextInputBase<true>;
+
+impl<const SEARCH: bool> TextInputBase<SEARCH> {
     /// 新建一个空输入框，默认样式（深色底 + 白字），未聚焦。
     ///
     /// 输入：`id`（树内唯一）。返回：未挂载的组件。
@@ -720,9 +1462,12 @@ impl TextInput {
             key,
             buffer: TextBuffer::new(),
             style: TextStyle::fg(Color::WHITE).with_bg(Color::rgba(0.10, 0.11, 0.14, 1.0)),
-            selection_color: Color::rgba(0.24, 0.45, 0.75, 0.55),
-            caret_color: Color::rgba(0.85, 0.90, 1.0, 1.0),
-            padding: Edges::symmetric(8.0, 4.0),
+            style_explicit: false,
+            theme_fg: None,
+            typography: None,
+            padding: Edges::ZERO,
+            padding_explicit: false,
+            theme_tokens: ThemeTokens::DEFAULT,
             ui_scale: 1.0,
             item: FlexItem::default(),
             rect: Rect::ZERO,
@@ -732,6 +1477,7 @@ impl TextInput {
             layout_runs: Vec::new(),
             layout_width: 0.0,
             layout_direction: TextDirection::Ltr,
+            layout_baseline: 0.0,
             layout_dirty: true,
             layout_approx_dirty: true,
             cell_w: 8.0,
@@ -751,9 +1497,11 @@ impl TextInput {
             last_click: None,
             double_click_window: DEFAULT_DOUBLE_CLICK_WINDOW,
             double_click_window_explicit: false,
-            preedit: String::new(),
+            preedit: Composition::empty(),
+            preedit_metrics: None,
             clipboard: Box::new(NullClipboard),
             version: 0,
+            text_store_revision: TextStoreRevision::new(0),
             disabled: false,
             password: false,
             placeholder: None,
@@ -815,10 +1563,11 @@ impl TextInput {
         // **布局表必须重建**：密码模式画的是 `*`，字宽与明文不同（CJK 尤其明显）。
         // 只让调用方 `invalidate(id)` 只能刷新像素，命中测试/光标位置仍按明文宽度算。
         self.mark_layout_dirty();
+        self.bump_text_store_revision();
     }
 
     /// 占位提示（构建器）：**不进 `TextBuffer`**，只在
-    /// `buffer.text().is_empty() && preedit.is_empty()` 时以暗灰绘制。
+    /// `buffer.text().is_empty() && !preedit.is_active()` 时以暗灰绘制。
     ///
     /// 不参与布局、不参与语义；文本一变就自动消失。
     pub fn placeholder(mut self, text: impl Into<String>) -> Self {
@@ -879,31 +1628,61 @@ impl TextInput {
     /// 返回：自身。副作用：标记布局失效（字体变化会影响测量宽度）。
     pub fn style(mut self, style: TextStyle) -> Self {
         self.style = style;
+        self.style_explicit = true;
         self.mark_layout_dirty();
         self
     }
 
-    /// 设置内边距（文字与边框的距离）。
+    /// 设置完整 Typography 样式（font family / weight / style / fallback /
+    /// language / 行高）。
+    ///
+    /// 未设置时保持旧的 [`TextStyle`] 路径。设置后，度量、shaping、光标/选区、
+    /// IME 预编辑与绘制都绑定到该样式的字体轴；前景色、背景色与装饰仍来自
+    /// [`TextInputBase::style`]。与 [`TextLabel::typography`](crate::TextLabel::typography)
+    /// 采用同一 opt-in 契约。
+    ///
+    /// 返回：自身。副作用：标记布局失效。
+    pub fn typography(mut self, style: TypographyStyle) -> Self {
+        self.typography = Some(style);
+        self.mark_layout_dirty();
+        self
+    }
+
+    /// 显式设置内边距（文字与边框的距离），优先于主题控件令牌。
     ///
     /// **量的单位是 DIP**：实际值 = `padding × metrics.scale()`（与 `Flex` 同口径）。
     ///
     /// 返回：自身。副作用：影响 `measure` 结果，挂载后改需自行触发重排。
     pub fn padding(mut self, padding: Edges) -> Self {
         self.padding = padding;
+        self.padding_explicit = true;
         self
     }
 
-    /// **实际内边距**：`padding()` 收的是 **DIP**，这里乘 `metrics.scale()`（DPI 策略同 `Flex`）。
+    /// 当前内边距（DIP）：显式配置优先，否则读取 `ControlMetrics` 令牌。
+    fn padding_dip(&self) -> Edges {
+        if self.padding_explicit {
+            self.padding
+        } else {
+            Edges::symmetric(
+                self.theme_tokens.control.padding_x,
+                self.theme_tokens.control.padding_y,
+            )
+        }
+    }
+
+    /// **实际内边距**：DIP 值乘 `scale`（DPI 策略同 `Flex`）。
     ///
     /// 为什么必须缩放：容器 `Flex::padding` 自 v0.2.0 起按 DPI 缩放，而输入框内部
     /// padding 若还是固定像素，125% 下输入框内边距会比周围留白更紧 ——
     /// "一半缩放一半不缩放"的问题会从容器搬进控件（审查 P1-6）。
     fn padding_scaled(&self, scale: f32) -> Edges {
+        let padding = self.padding_dip();
         Edges {
-            left: self.padding.left * scale,
-            top: self.padding.top * scale,
-            right: self.padding.right * scale,
-            bottom: self.padding.bottom * scale,
+            left: padding.left * scale,
+            top: padding.top * scale,
+            right: padding.right * scale,
+            bottom: padding.bottom * scale,
         }
     }
 
@@ -958,7 +1737,7 @@ impl TextInput {
     /// **读取用**：预编辑串与 `buffer` 是两份独立状态，提交（`UiEvent::Text`）
     /// 时必须清空，否则会与提交后的正文重叠渲染。
     pub fn preedit(&self) -> &str {
-        &self.preedit
+        self.preedit.text()
     }
 
     /// 当前正文（不含预编辑串）。
@@ -993,6 +1772,38 @@ impl TextInput {
     /// 返回：`None` = 无选区（光标与锚点重合）。副作用：无。
     pub fn selection(&self) -> Option<(usize, usize)> {
         self.buffer.selection()
+    }
+
+    /// 当前只读文本存储修订号。
+    ///
+    /// 正文、正文选区或 IME 组合生命周期变化时递增；纯滚动、DPI 与光标闪烁
+    /// 不推进。异步平台回调必须携带并核对该值，过期结果不得写回。
+    pub fn text_store_revision(&self) -> TextStoreRevision {
+        self.text_store_revision
+    }
+
+    /// 截取一个经校验的只读 IME surrounding-text 快照。
+    ///
+    /// `window` 是完整正文中的 UTF-8 字节半开区间，两端必须落在字素簇边界；
+    /// 正文选区必须完整落在窗口内。密码模式、活动 IME 组合态、禁用状态及
+    /// 非法窗口一律 fail closed 返回 `None`，不会返回明文、裁剪或猜测结果。
+    pub fn text_store_snapshot(
+        &self,
+        window: Range<usize>,
+        capabilities: TextStoreCapabilities,
+    ) -> Option<TextStoreSnapshot> {
+        if self.password || self.disabled {
+            return None;
+        }
+        TextStoreSnapshot::capture(
+            self.text_store_revision,
+            self.buffer.text(),
+            window,
+            DocumentSelection::new(self.buffer.anchor(), self.buffer.cursor()),
+            true,
+            self.preedit.is_active(),
+            capabilities,
+        )
     }
 
     /// 组件自己记录的聚焦状态（框架 `Focus` 事件的镜像）。
@@ -1044,10 +1855,28 @@ impl TextInput {
 
     fn touch(&mut self) {
         self.version += 1;
+        self.bump_text_store_revision();
         self.mark_layout_dirty();
         self.caret_visible = true;
         self.last_blink = Instant::now();
         self.visual_caret_hint = None;
+    }
+
+    fn bump_text_store_revision(&mut self) {
+        self.text_store_revision = self.text_store_revision.next();
+    }
+
+    /// 事件处理期间会被正文、选区或组合生命周期改变的最小状态。
+    ///
+    /// 用前后签名补齐导航/鼠标/平台选区等不经过 `touch()` 的路径，避免平台
+    /// 异步 surrounding-text 回调拿旧修订号覆盖新状态。
+    fn text_store_signature(&self) -> (u64, usize, usize, bool) {
+        (
+            self.text_epoch,
+            self.buffer.anchor(),
+            self.buffer.cursor(),
+            self.preedit.is_active(),
+        )
     }
 
     fn mark_layout_dirty(&mut self) {
@@ -1055,10 +1884,59 @@ impl TextInput {
         self.layout_approx_dirty = true;
     }
 
+    /// 解析正文文字样式：未显式调用 `.style(..)` 时前景色跟随当前主题状态；
+    /// 显式样式（含颜色/背景/装饰）始终优先。
+    fn resolved_text_style(&self) -> TextStyle {
+        let mut style = self.style;
+        if !self.style_explicit {
+            if let Some(fg) = self.theme_fg {
+                style.fg = fg;
+            }
+        }
+        style
+    }
+
+    /// 把旧 [`TextStyle`] 的字体轴投影到完整 [`TypographyStyle`]。
+    ///
+    /// 未显式覆盖时颜色来自主题，显式 `.style(..)` 时颜色、背景与装饰
+    /// 保持调用方设置；字号、字重与斜体由 typography 决定。
+    fn styled_text_style(&self, typography: &TypographyStyle) -> TextStyle {
+        let mut style = self.resolved_text_style();
+        style.size = typography.size();
+        style.bold = typography.weight().get() >= 600;
+        style.italic = matches!(
+            typography.style(),
+            y901_ui::FontStyle::Italic | y901_ui::FontStyle::Oblique
+        );
+        style
+    }
+
+    /// 当前文本样式的行高（物理像素）：未设置 typography 时走旧路径，
+    /// 设置后按 `TypographyStyle` 的 line-height 策略应用于 styled 行高。
+    fn line_height_with(&self, metrics: &dyn TextMetrics) -> f32 {
+        match &self.typography {
+            Some(typography) => typography
+                .line_height()
+                .resolve(metrics.line_height_styled(typography)),
+            None => metrics.line_height(&self.style),
+        }
+    }
+
     /// 文本真的被编辑时调用：常规脏标记 + 变更计数。
     fn touch_text(&mut self) {
         self.touch();
         self.text_epoch = self.text_epoch.wrapping_add(1);
+    }
+
+    fn apply_text_edit(&mut self, edit: impl FnOnce(&mut TextEdit<'_>) -> bool) -> bool {
+        let changed = {
+            let mut session = TextEdit::new(&mut self.buffer, &mut self.preedit);
+            edit(&mut session)
+        };
+        if changed {
+            self.touch_text();
+        }
+        changed
     }
 
     /// 本次事件涉及的全文、光标与锚点参数。
@@ -1217,7 +2095,7 @@ impl TextInput {
         self.ui_scale = metrics.scale();
         // 行高属于度量身份的一部分：只发生 DPI/字体变化时，render 不会重新
         // arrange，必须在这里同步，否则光标、IME 锚点与选区仍用旧行高。
-        self.line_h = metrics.line_height(&self.style);
+        self.line_h = self.line_height_with(metrics);
         let metrics_changed = (metrics.scale() - self.layout_scale).abs() > 0.0001
             || self.layout_generation != Some(metrics.font_generation());
         if !self.layout_dirty && !metrics_changed {
@@ -1225,10 +2103,23 @@ impl TextInput {
         }
         self.layout_scale = metrics.scale();
         self.layout_generation = Some(metrics.font_generation());
-        let style = self.style;
+        let typography = self.typography.clone();
+        let styled;
+        let metrics: &dyn TextMetrics = match &typography {
+            Some(typography) => {
+                styled = TypographyMetrics::new(metrics, typography);
+                &styled
+            }
+            None => metrics,
+        };
+        let style = match &typography {
+            Some(typography) => self.styled_text_style(typography),
+            None => self.resolved_text_style(),
+        };
         if self.password {
             self.layout_with(|ch| TextBuffer::char_width(ch, metrics, &style));
             self.layout_direction = TextDirection::Ltr;
+            self.layout_baseline = metrics.baseline_offset(&style);
             self.layout_dirty = false;
             self.layout_approx_dirty = false;
             return;
@@ -1241,13 +2132,24 @@ impl TextInput {
         // 单行输入只需要一行行盒；`max_width = 0` 明确关闭自动折行。
         // 比例引擎优先使用完整方向化 shaping，其次兼容旧 `shaped_line`，
         // 最后按字素簇线性增量度量——三条路径都不会逐个前缀重测。
-        let engine = ProportionalEngine::new(metrics);
+        let engine = match &typography {
+            Some(typography) => ProportionalEngine::new(metrics)
+                .with_line_height(typography.line_height())
+                .with_typography_geometry(),
+            None => ProportionalEngine::new(metrics),
+        };
         let laid = engine.layout_shared(text, &style, 0.0);
+        self.layout_baseline = laid
+            .lines
+            .first()
+            .map(|line| line.baseline - line.top)
+            .unwrap_or(0.0);
         let mut layout = Vec::new();
         let mut visual_stops = Vec::new();
         let mut layout_width = laid.size.w.max(0.0);
         let mut direction = TextDirection::Ltr;
         let mut runs = Vec::new();
+        let mut shaping_failed = false;
         for (index, line) in laid.lines.iter().enumerate() {
             if index == 0 {
                 direction = line.direction;
@@ -1273,21 +2175,36 @@ impl TextInput {
             let line_text = text
                 .get(line.start..line.end)
                 .filter(|slice| visual_line && !slice.is_empty());
-            if let Some((_, stops)) = line_text.and_then(|slice| {
-                shape_line_runs_with_visual_stops(metrics, slice, &style, &line.runs)
-            }) {
-                visual_stops.extend(stops.into_iter().map(|stop| VisualStop {
-                    byte: (line.start + stop.caret.offset).min(text.len()),
-                    x: finite_non_negative(stop.caret.x),
-                    run_index: stop.run_index,
-                }));
-            } else {
-                visual_stops.extend(line.carets.iter().map(|caret| VisualStop {
-                    byte: (line.start + caret.offset).min(text.len()),
-                    x: caret.x.max(0.0),
-                    run_index: 0,
-                }));
+            let shaped_stops =
+                line_text.map(|slice| shape_line_runs_outcome(metrics, slice, &style, &line.runs));
+            match shaped_stops {
+                Some(Ok(Some((_, stops)))) => {
+                    visual_stops.extend(stops.into_iter().map(|stop| VisualStop {
+                        byte: (line.start + stop.caret.offset).min(text.len()),
+                        x: finite_non_negative(stop.caret.x),
+                        run_index: stop.run_index,
+                    }));
+                }
+                Some(Err(ShapingFailure)) => {
+                    shaping_failed = true;
+                    break;
+                }
+                Some(Ok(None)) | None => {
+                    visual_stops.extend(line.carets.iter().map(|caret| VisualStop {
+                        byte: (line.start + caret.offset).min(text.len()),
+                        x: caret.x.max(0.0),
+                        run_index: 0,
+                    }));
+                }
             }
+        }
+        if shaping_failed {
+            layout.clear();
+            visual_stops.clear();
+            layout_width = 0.0;
+            self.layout_baseline = 0.0;
+            direction = TextDirection::Ltr;
+            runs.clear();
         }
         if layout.is_empty() {
             layout.push(GlyphX { byte: 0, x: 0.0 });
@@ -1564,17 +2481,37 @@ impl TextInput {
         if self.inner_w <= 0.0 {
             return;
         }
-        let caret = self.cursor_x();
+        let base_x = self.cursor_x();
+        let mut left = base_x;
+        let mut right = base_x;
+        let mut content_right = self.layout_width;
+        if self.preedit.is_active() {
+            let display = self.preedit_display_text();
+            let shape = self.approximate_preedit_shape();
+            let origin = preedit_origin_x(base_x, shape.direction, shape.width);
+            let end = origin + shape.width;
+            let cursor_x =
+                preedit_cursor_x_in_shape(&shape, &self.preedit, &display, self.password, origin)
+                    .unwrap_or_else(|| preedit_after_x(base_x, shape.direction, shape.width));
+            if shape.direction == TextDirection::Rtl {
+                left = cursor_x.min(origin);
+                right = cursor_x;
+            } else {
+                left = cursor_x;
+                right = cursor_x.max(end);
+            }
+            content_right = content_right.max(end).max(right);
+        }
         // 末尾要留出 caret 自身的宽度：`max_scroll` 只按文本右边缘算时，
         // 光标停在文末会被夹在右边界外 1.5px（竖线只画出一半）。
-        let max_scroll = (self.layout_width + CARET_W - self.inner_w).max(0.0);
+        let max_scroll = (content_right + CARET_W - self.inner_w).max(0.0);
 
         // 右侧要把 caret 自身的宽度算进去：只按 caret 左边缘判断时，
         // 光标停在最右端会被裁掉半个竖线（1.5px 的 caret 在 1x 下可见）。
-        if caret + CARET_W - self.scroll_x > self.inner_w {
-            self.scroll_x = caret + CARET_W - self.inner_w;
-        } else if caret < self.scroll_x {
-            self.scroll_x = caret;
+        if right + CARET_W - self.scroll_x > self.inner_w {
+            self.scroll_x = right + CARET_W - self.inner_w;
+        } else if left < self.scroll_x {
+            self.scroll_x = left;
         }
         self.scroll_x = self.scroll_x.clamp(0.0, max_scroll);
     }
@@ -1612,9 +2549,59 @@ impl TextInput {
 
     fn preedit_display_text(&self) -> String {
         if self.password {
-            "*".repeat(self.preedit.chars().count())
+            "*".repeat(self.preedit.text().chars().count())
         } else {
-            self.preedit.clone()
+            self.preedit.text().to_owned()
+        }
+    }
+
+    fn preedit_paint_style(&self) -> TextStyle {
+        let mut style = match &self.typography {
+            Some(typography) => self.styled_text_style(typography),
+            None => self.resolved_text_style(),
+        };
+        style.bg = Color::TRANSPARENT;
+        style.underline = false;
+        style
+    }
+
+    /// 用当前排版 runs 切分选区；styled 模式下把度量绑定到完整
+    /// `TypographyStyle`，避免选区几何与字体轴脱节。
+    fn selection_spans_current(
+        &self,
+        metrics: &dyn TextMetrics,
+        text: &str,
+        start: usize,
+        end: usize,
+    ) -> Option<Vec<(f32, f32)>> {
+        match &self.typography {
+            Some(typography) => {
+                let styled = TypographyMetrics::new(metrics, typography);
+                selection_spans_with_metrics(
+                    &styled,
+                    text,
+                    &self.styled_text_style(typography),
+                    &self.layout_runs,
+                    start,
+                    end,
+                )
+            }
+            None => selection_spans_with_metrics(
+                metrics,
+                text,
+                &self.style,
+                &self.layout_runs,
+                start,
+                end,
+            ),
+        }
+    }
+
+    fn preedit_base_direction(&self) -> TextDirection {
+        if self.password {
+            TextDirection::Ltr
+        } else {
+            TextDirection::Auto
         }
     }
 
@@ -1638,8 +2625,34 @@ impl TextInput {
     fn ime_anchor_x(&self) -> f32 {
         let pad = self.padding_scaled(self.ui_scale);
         let base_x = self.rect.x + pad.left + self.cursor_x() - self.scroll_x;
+        if !self.preedit.is_active() {
+            return base_x;
+        }
+        let display = self.preedit_display_text();
         let preedit = self.approximate_preedit_shape();
-        preedit_after_x(base_x, preedit.direction, preedit.width)
+        let preedit_style = self.preedit_paint_style();
+        if let Some(cache) = self.preedit_metrics.as_ref().filter(|cache| {
+            cache.matches(
+                &display,
+                &preedit_style,
+                self.typography.as_ref(),
+                self.layout_scale,
+                self.layout_generation,
+                self.password,
+            )
+        }) {
+            return cache.after_x(&self.preedit, &display, base_x, &preedit);
+        }
+        let origin = preedit_origin_x(base_x, preedit.direction, preedit.width);
+        preedit_cursor_x_in_shape(&preedit, &self.preedit, &display, self.password, origin)
+            .unwrap_or_else(|| preedit_after_x(base_x, preedit.direction, preedit.width))
+    }
+
+    /// 当前 IME caret 的行盒：与 `render` 的正文行、绘制 caret 同源。
+    fn ime_line_rect(&self, caret_x: f32) -> Rect {
+        let inner = self.rect.inset(self.padding_scaled(self.ui_scale));
+        let line_h = finite_non_negative(self.line_h);
+        Rect::new(caret_x, centered_line_top(inner, line_h), CARET_W, line_h)
     }
 
     fn handle_key(
@@ -1656,7 +2669,7 @@ impl TextInput {
         }
         // **组字中不碰正文或选区**：预编辑串非空时，导航、删字、剪贴板、
         // 撤销与提交都归输入法管；只有 Escape 显式取消组字。
-        if !self.preedit.is_empty() {
+        if self.preedit.is_active() {
             if key == Key::Escape {
                 self.preedit.clear();
                 ctx.clear_ime_candidate();
@@ -1673,17 +2686,16 @@ impl TextInput {
                     return EventResult::Redraw;
                 }
                 Key::Char('c') | Key::Char('C') => {
-                    if let Some(text) = self.buffer.selected_text() {
-                        let owned = text.to_string();
-                        self.clipboard.set(&owned);
-                    }
+                    let session = TextEdit::new(&mut self.buffer, &mut self.preedit);
+                    let _ = session.copy(&mut *self.clipboard);
                     return EventResult::Handled;
                 }
                 Key::Char('x') | Key::Char('X') => {
-                    if let Some(text) = self.buffer.selected_text() {
-                        let owned = text.to_string();
-                        self.clipboard.set(&owned);
-                        self.buffer.delete_selection();
+                    let changed = {
+                        let mut session = TextEdit::new(&mut self.buffer, &mut self.preedit);
+                        session.cut(&mut *self.clipboard).text_changed()
+                    };
+                    if changed {
                         self.touch_text();
                         return EventResult::Redraw;
                     }
@@ -1692,32 +2704,36 @@ impl TextInput {
                 Key::Char('v') | Key::Char('V') => {
                     if let Some(text) = self.clipboard.get() {
                         let text = single_line_text(text);
-                        // 粘贴是独立撤销步骤：事务会把整段粘贴合成一步，
-                        // 并打断与紧邻连续打字的合并。
-                        self.buffer.begin_transaction();
-                        self.buffer.insert_str(&text);
-                        self.buffer.commit_transaction();
-                        self.touch_text();
-                        return EventResult::Redraw;
+                        let changed = self.apply_text_edit(|session| {
+                            session.begin_transaction();
+                            let changed = session.insert(&text).text_changed();
+                            let _ = session.commit_transaction();
+                            changed
+                        });
+                        return if changed {
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Handled
+                        };
                     }
                     return EventResult::Handled;
                 }
                 // Ctrl+Z 撤销；Ctrl+Shift+Z 重做（与 Ctrl+Y 等价，两种习惯都支持）。
                 Key::Char('z') | Key::Char('Z') => {
-                    let changed = if mods.shift {
-                        self.buffer.redo()
-                    } else {
-                        self.buffer.undo()
-                    };
+                    let changed = self.apply_text_edit(|session| {
+                        if mods.shift {
+                            session.redo().text_changed()
+                        } else {
+                            session.undo().text_changed()
+                        }
+                    });
                     if changed {
-                        self.touch_text();
                         return EventResult::Redraw;
                     }
                     return EventResult::Handled;
                 }
                 Key::Char('y') | Key::Char('Y') => {
-                    if self.buffer.redo() {
-                        self.touch_text();
+                    if self.apply_text_edit(|session| session.redo().text_changed()) {
                         return EventResult::Redraw;
                     }
                     return EventResult::Handled;
@@ -1725,15 +2741,13 @@ impl TextInput {
                 // Ctrl+Backspace/Delete：按词删除，和 Ctrl+←/→ 使用同一套
                 // 字素簇安全的词边界。
                 Key::Backspace => {
-                    if self.buffer.delete_word_left() {
-                        self.touch_text();
+                    if self.apply_text_edit(|session| session.delete_word_left().text_changed()) {
                         return EventResult::Redraw;
                     }
                     return EventResult::Handled;
                 }
                 Key::Delete => {
-                    if self.buffer.delete_word_right() {
-                        self.touch_text();
+                    if self.apply_text_edit(|session| session.delete_word_right().text_changed()) {
                         return EventResult::Redraw;
                     }
                     return EventResult::Handled;
@@ -1780,16 +2794,14 @@ impl TextInput {
 
         match key {
             Key::Backspace => {
-                if self.buffer.backspace() {
-                    self.touch_text();
+                if self.apply_text_edit(|session| session.backspace().text_changed()) {
                     EventResult::Redraw
                 } else {
                     EventResult::Handled
                 }
             }
             Key::Delete => {
-                if self.buffer.delete_forward() {
-                    self.touch_text();
+                if self.apply_text_edit(|session| session.delete_forward().text_changed()) {
                     EventResult::Redraw
                 } else {
                     EventResult::Handled
@@ -1849,10 +2861,14 @@ impl TextInput {
                 EventResult::Handled
             }
             Key::Char(c) if !c.is_control() => {
-                self.buffer
-                    .insert_char(if is_single_line_separator(c) { ' ' } else { c });
-                self.touch_text();
-                EventResult::Redraw
+                let inserted = if is_single_line_separator(c) { ' ' } else { c };
+                let mut encoded = [0u8; 4];
+                let text = inserted.encode_utf8(&mut encoded);
+                if self.apply_text_edit(|session| session.insert(text).text_changed()) {
+                    EventResult::Redraw
+                } else {
+                    EventResult::Handled
+                }
             }
             _ => EventResult::Ignored,
         }
@@ -1872,20 +2888,27 @@ impl TextInput {
 ///
 /// `buffer` 是完整克隆：文本、光标/选区与撤销历史一起迁移，而不是只保存文本。
 /// `password` 用于拒绝跨密码模式的迁移，避免明文状态泄漏到普通输入框。
-/// 进行中的 IME `preedit` 刻意不在快照里：整树重建会取消组合态，这是 v1 限制。
+/// `preedit` 也随快照迁移；候选窗位置由新控件在下一帧按自己的几何重新计算。
 struct TextInputState {
     buffer: TextBuffer,
     scroll_x: f32,
     password: bool,
+    preedit: Composition,
+    dragging: bool,
+    capture_owned: bool,
 }
 
-impl Widget for TextInput {
+impl<const SEARCH: bool> Widget for TextInputBase<SEARCH> {
     fn id(&self) -> &str {
         &self.id
     }
 
     fn role(&self) -> Role {
-        Role::TEXT_INPUT
+        if SEARCH {
+            Role::SEARCH_INPUT
+        } else {
+            Role::TEXT_INPUT
+        }
     }
 
     /// 按输入框**自己的**文本样式算墨迹溢出（脏区外扩用）。
@@ -1893,6 +2916,21 @@ impl Widget for TextInput {
     /// 树级默认按 16px 算；输入框可以通过 `.style(TextStyle::fg(..).size(28.0))`
     /// 放大字号，那时真实溢出更大，用默认值会在局部重绘时留下下伸笔画残影。
     fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        if let Some(typography) = &self.typography {
+            let (_, ink_depth) = metrics.ink_bounds_styled(typography);
+            let line_h = metrics.line_height_styled(typography);
+            let ink_depth = if ink_depth.is_finite() {
+                ink_depth.max(0.0)
+            } else {
+                0.0
+            };
+            let line_h = if line_h.is_finite() {
+                line_h.max(0.0)
+            } else {
+                0.0
+            };
+            return Some((ink_depth - line_h).max(2.0).min(line_h));
+        }
         Some(y901_ui::ink_margin_for(metrics, &self.style))
     }
 
@@ -1931,15 +2969,15 @@ impl Widget for TextInput {
         self.version
     }
 
-    /// 保存完整文本缓冲（含选区与撤销历史）、水平滚动和密码模式。
-    ///
-    /// 不保存 IME 组合串：应用层整树重建会取消 `preedit`，本方法不伪造
-    /// 无法恢复的平台输入法状态。
+    /// 保存完整文本缓冲（含选区与撤销历史）、水平滚动、密码模式和 IME 组合串。
     fn save_state(&self) -> Option<Box<dyn std::any::Any>> {
         Some(Box::new(TextInputState {
             buffer: self.buffer.clone(),
             scroll_x: self.scroll_x,
             password: self.password,
+            preedit: self.preedit.clone(),
+            dragging: self.dragging,
+            capture_owned: self.capture_owned,
         }))
     }
 
@@ -1950,8 +2988,8 @@ impl Widget for TextInput {
     /// 文本相同时才恢复完整 [`TextBuffer`]（含选区与撤销历史）和滚动，并使
     /// 真实排版、事件近似、visual stops 与 caret hint 缓存失效。
     ///
-    /// 进行中的 IME `preedit` 不会恢复：应用层整树重建会取消 IME 组合态，
-    /// 这是 v1 的已知限制；重建后的输入需要重新开始组合。
+    /// IME `preedit` 随同一份快照恢复；候选窗锚点仍由恢复后的控件按当前
+    /// 度量重新计算，不依赖旧控件的几何。
     fn restore_state(&mut self, state: Box<dyn std::any::Any>) {
         let Ok(state) = state.downcast::<TextInputState>() else {
             return;
@@ -1960,16 +2998,21 @@ impl Widget for TextInput {
             buffer,
             scroll_x,
             password,
+            preedit,
+            dragging,
+            capture_owned,
         } = *state;
         if password != self.password || self.buffer.text() != buffer.text() {
             return;
         }
         self.buffer = buffer;
-        self.preedit.clear();
-        self.dragging = false;
+        self.preedit = preedit;
+        self.dragging = dragging;
+        self.capture_owned = capture_owned;
         self.last_click = None;
         self.scroll_x = finite_non_negative(scroll_x);
         self.version = self.version.wrapping_add(1);
+        self.bump_text_store_revision();
         self.mark_layout_dirty();
         self.layout.clear();
         self.layout_runs.clear();
@@ -1988,10 +3031,11 @@ impl Widget for TextInput {
         constraints: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
+        self.theme_tokens = metrics.theme_tokens();
         self.layout_from_metrics(metrics);
 
         self.ui_scale = metrics.scale();
-        let line_h = metrics.line_height(&self.style);
+        let line_h = self.line_height_with(metrics);
         self.line_h = line_h;
         let pad = self.padding_scaled(metrics.scale());
         let padding_h = pad.horizontal();
@@ -2027,8 +3071,9 @@ impl Widget for TextInput {
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
+        self.theme_tokens = metrics.theme_tokens();
         self.ui_scale = metrics.scale();
-        self.line_h = metrics.line_height(&self.style);
+        self.line_h = self.line_height_with(metrics);
         self.inner_w = (rect.w - self.padding_scaled(metrics.scale()).horizontal()).max(0.0);
         self.layout_from_metrics(metrics);
         self.ensure_caret_visible();
@@ -2051,6 +3096,8 @@ impl Widget for TextInput {
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         self.sync_double_click_window(ctx);
         let epoch = self.text_epoch;
+        let store_revision = self.text_store_revision;
+        let store_signature = self.text_store_signature();
         // 事件主体放在一次性闭包里：这样 `return` 仍只结束本次处理，
         // 而文本真的变化后可以在外层统一回调 / 发命令。
         let result: EventResult = (|| {
@@ -2060,12 +3107,11 @@ impl Widget for TextInput {
             if matches!(event, UiEvent::Focus(false)) {
                 let was_focused = self.focused;
                 let was_visible = self.focus_visible;
-                let had_preedit = !self.preedit.is_empty();
+                let had_preedit = self.preedit.clear();
                 self.focused = false;
                 self.focus_visible = false;
                 self.caret_visible = false;
                 self.last_blink = Instant::now();
-                self.preedit.clear();
                 ctx.clear_ime_candidate();
                 self.last_click = None;
                 return if was_focused || was_visible || had_preedit {
@@ -2107,7 +3153,7 @@ impl Widget for TextInput {
                         return EventResult::Ignored;
                     }
                     // 组字中点击正文不得改光标/选区；让输入法先完成或取消组字。
-                    if !self.preedit.is_empty() {
+                    if self.preedit.is_active() {
                         return EventResult::Handled;
                     }
                     // 只**请求**焦点，不在这里假定成功：请求可能被 Modal 作用域拒绝。
@@ -2150,7 +3196,10 @@ impl Widget for TextInput {
                     EventResult::Redraw
                 }
 
-                UiEvent::MouseUp { .. } => {
+                UiEvent::MouseUp {
+                    button: y901_ui::MouseButton::Left,
+                    ..
+                } => {
                     if !ctx.is_target() {
                         return EventResult::Ignored;
                     }
@@ -2173,8 +3222,7 @@ impl Widget for TextInput {
                     }
                     let text = single_line_text(text.clone());
                     if text.is_empty() {
-                        let had_preedit = !self.preedit.is_empty();
-                        self.preedit.clear();
+                        let had_preedit = self.preedit.clear();
                         ctx.clear_ime_candidate();
                         return if had_preedit {
                             EventResult::Redraw
@@ -2185,13 +3233,29 @@ impl Widget for TextInput {
                     // **提交即消费预编辑串**：`Compose` 只写 `preedit`，`Text` 才写 `buffer`。
                     // 若不清，上一次 `compositionupdate` 的字串会继续被画在游标处，
                     // 看上去就像"多出一个字"。
-                    self.preedit.clear();
                     ctx.clear_ime_candidate();
-                    self.buffer.insert_str(&text);
-                    self.touch_text();
+                    let had_preedit = self.preedit.is_active();
+                    let commits_preedit = had_preedit && self.preedit.text() == text;
+                    let changed = self.apply_text_edit(|session| {
+                        if commits_preedit {
+                            session.commit_composition().text_changed()
+                        } else if had_preedit {
+                            session.cancel_composition();
+                            session.begin_transaction();
+                            let changed = session.insert(&text).text_changed();
+                            let _ = session.commit_transaction();
+                            changed
+                        } else {
+                            session.insert(&text).text_changed()
+                        }
+                    });
                     // **布局不变**：宽度已由父级锁死（见 `measure`），
                     // 文字变长只影响内部滚动，那在 `render` 里完成。
-                    EventResult::Redraw
+                    if changed || had_preedit {
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Handled
+                    }
                 }
 
                 UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
@@ -2207,11 +3271,79 @@ impl Widget for TextInput {
                     if !self.focused {
                         return EventResult::Ignored;
                     }
-                    self.preedit = single_line_text(text.clone());
+                    let had_preedit = self.preedit.is_active();
+                    self.preedit.set(single_line_text(text.clone()), None, None);
+                    if !self.preedit.is_active() {
+                        ctx.clear_ime_candidate();
+                        return if had_preedit {
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Ignored
+                        };
+                    }
+                    self.ensure_caret_visible();
+                    let line = self.ime_line_rect(self.ime_anchor_x());
+                    ctx.set_ime_candidate(Pos::new(line.x, line.bottom()));
+                    EventResult::Redraw
+                }
+                UiEvent::ComposeSnapshot(preedit) => {
+                    if !self.focused {
+                        return EventResult::Ignored;
+                    }
+                    let source = preedit.text();
+                    let normalized_text = single_line_text(preedit.text().to_owned());
+                    let selection = preedit.selection().map(|(start, end)| {
+                        (
+                            single_line_offset(source, start),
+                            single_line_offset(source, end),
+                        )
+                    });
+                    let cursor = preedit
+                        .cursor()
+                        .map(|offset| single_line_offset(source, offset));
+                    let attributes = preedit
+                        .attributes()
+                        .iter()
+                        .filter_map(|range| {
+                            let start = single_line_offset(source, range.start);
+                            let end = single_line_offset(source, range.end);
+                            (start < end).then_some(CompositionAttributeRange {
+                                start,
+                                end,
+                                attribute: range.attribute,
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    let clauses = preedit
+                        .clauses()
+                        .iter()
+                        .filter_map(|range| {
+                            let start = single_line_offset(source, range.start);
+                            let end = single_line_offset(source, range.end);
+                            (start < end).then_some(CompositionClauseRange { start, end })
+                        })
+                        .collect::<Vec<_>>();
+                    let had_preedit = self.preedit.is_active();
+                    TextEdit::new(&mut self.buffer, &mut self.preedit)
+                        .set_composition_with_metadata(
+                            normalized_text,
+                            selection,
+                            cursor,
+                            attributes,
+                            clauses,
+                        );
+                    if !self.preedit.is_active() {
+                        ctx.clear_ime_candidate();
+                        return if had_preedit {
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Ignored
+                        };
+                    }
+                    self.ensure_caret_visible();
                     // 让应用层把 IME 候选窗钉在完整 preedit 的视觉后端。
-                    let caret_x = self.ime_anchor_x();
-                    let caret_y = self.rect.y + self.padding_scaled(self.ui_scale).top;
-                    ctx.set_ime_candidate(Pos::new(caret_x, caret_y + self.line_h));
+                    let line = self.ime_line_rect(self.ime_anchor_x());
+                    ctx.set_ime_candidate(Pos::new(line.x, line.bottom()));
                     EventResult::Redraw
                 }
 
@@ -2240,8 +3372,7 @@ impl Widget for TextInput {
                     let anchor = (*anchor).min(len);
                     let focus = (*focus).min(len);
                     let before = (self.buffer.anchor(), self.buffer.cursor());
-                    let had_preedit = !self.preedit.is_empty();
-                    self.preedit.clear();
+                    let had_preedit = self.preedit.clear();
                     if had_preedit {
                         ctx.clear_ime_candidate();
                     }
@@ -2290,11 +3421,17 @@ impl Widget for TextInput {
                                 .to_string(),
                         );
                         // 插入是新的文本提交，旧组合串不能继续叠在游标上。
-                        self.preedit.clear();
                         ctx.clear_ime_candidate();
-                        self.buffer.insert_str(&text);
-                        self.touch_text();
-                        EventResult::Redraw
+                        let mut had_preedit = false;
+                        let changed = self.apply_text_edit(|session| {
+                            had_preedit = session.cancel_composition();
+                            session.insert(&text).text_changed()
+                        });
+                        if changed || had_preedit {
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Handled
+                        }
                     }
                     // 浏览器隐藏输入代理的整体写回：正文与选区必须来自同一次
                     // DOM `input`/`compositionend` 快照，不能拆成两个事件。
@@ -2309,8 +3446,7 @@ impl Widget for TextInput {
                         let cursor = crate::action_arg_usize(args, "cursor", anchor);
                         let (text, [anchor, cursor]) = single_line_snapshot(text, [anchor, cursor]);
                         let selection_before = (self.buffer.anchor(), self.buffer.cursor());
-                        let had_preedit = !self.preedit.is_empty();
-                        self.preedit.clear();
+                        let had_preedit = self.preedit.clear();
                         ctx.clear_ime_candidate();
                         let text_changed = self.buffer.replace_text(text, anchor, cursor);
                         let selection_changed =
@@ -2333,6 +3469,11 @@ impl Widget for TextInput {
                 _ => EventResult::Ignored,
             }
         })();
+        if self.text_store_revision == store_revision
+            && self.text_store_signature() != store_signature
+        {
+            self.bump_text_store_revision();
+        }
         if self.text_epoch != epoch {
             self.notify_text_change(ctx);
         }
@@ -2347,6 +3488,8 @@ impl Widget for TextInput {
         if scale.is_finite() && scale > 0.0 {
             self.ui_scale = scale;
         }
+        let tokens = *ctx.theme().tokens();
+        self.theme_tokens = tokens;
         let inner = rect.inset(self.padding_scaled(self.ui_scale));
         if inner.is_empty() {
             return;
@@ -2386,17 +3529,38 @@ impl Widget for TextInput {
             State::Normal
         };
         let themed = ctx.theme().style(Role::TEXT_INPUT, state);
-        match self.widget_style {
-            Some(style) if style.has_bg() => {
+        self.theme_fg = Some(themed.fg);
+        let radius = tokens.radius.md.max(0.0) * self.ui_scale;
+        let border_width = tokens.border.width.max(0.0) * self.ui_scale;
+        if self.disabled {
+            ctx.push_opacity(tokens.disabled_alpha());
+        }
+        if let Some(style) = self.widget_style {
+            let style_radius = if style.radius.is_finite() {
+                style.radius.max(0.0)
+            } else {
+                radius
+            };
+            if style.has_bg() {
                 style.paint_bg(ctx, rect);
-                style.paint_border(ctx, rect);
-                style.paint_focus(ctx, rect, self.focused && self.focus_visible);
-            }
-            _ => {
+            } else if style_radius > 0.0 {
+                ctx.fill_round_rect(rect, themed.bg, style_radius);
+            } else {
                 ctx.fill_rect(rect, themed.bg);
-                if self.focused && self.focus_visible {
-                    crate::style::paint_focus_ring(ctx, rect, 0.0);
+            }
+            style.paint_border(ctx, rect);
+            if self.focused && self.focus_visible && !self.disabled {
+                if style.focus_border.is_some() {
+                    style.paint_focus(ctx, rect, true);
+                } else {
+                    crate::style::paint_focus_ring(ctx, rect, style_radius);
                 }
+            }
+        } else {
+            ctx.fill_round_rect(rect, themed.bg, radius);
+            ctx.stroke_round_rect(rect, themed.border, border_width, radius);
+            if self.focused && self.focus_visible && !self.disabled {
+                crate::style::paint_focus_ring(ctx, rect, radius);
             }
         }
 
@@ -2404,23 +3568,35 @@ impl Widget for TextInput {
         // 严格按 `inner` 裁会把它切掉（"8080" → "ouou"）。
         ctx.push_clip(Rect::new(inner.x, inner.y - 4.0, inner.w, inner.h + 4.0));
 
-        let line_h = ctx.line_height(&self.style);
+        let typography = self.typography.clone();
+        let line_h = self.line_height_with(&*ctx);
         // **行框在 `inner` 里绝对居中**：不再 `max(0.0)`（它会在容器偏矮时
         // 退化为贴顶），也不再按字形高取小（那会把字往下推到溢出）。
         // 实测：inner=[222,242] (h=20)、line_h=16 → text_y = 224，行框 [224,240]，上下各 2px。
-        let text_y = inner.y + (inner.h - line_h) * 0.5;
+        let text_y = centered_line_top(inner, line_h);
+        let caret_h = finite_non_negative(line_h);
         let origin_x = inner.x - self.scroll_x;
 
         // 占位提示：只在"真的一点内容都没有"时画（含 IME 预编辑也算内容）。
         // 不参与布局，画完就结束——后续选区/正文/光标逻辑完全不感知它。
-        if self.buffer.text().is_empty() && self.preedit.is_empty() {
+        if self.buffer.text().is_empty() && !self.preedit.is_active() {
             if let Some(hint) = self.placeholder.as_deref() {
                 if !hint.is_empty() {
-                    ctx.draw_text(
-                        Pos::new(inner.x, text_y),
-                        hint,
-                        &TextStyle::fg(Color::rgba(0.55, 0.58, 0.64, 1.0)),
-                    );
+                    let placeholder = ctx.theme().muted_text_color();
+                    if let Some(typography) = typography.as_ref() {
+                        let mut hint_style = self.styled_text_style(typography);
+                        hint_style.fg = placeholder;
+                        hint_style.bg = Color::TRANSPARENT;
+                        hint_style.underline = false;
+                        ctx.draw_text_styled(
+                            Pos::new(inner.x, text_y),
+                            hint,
+                            &hint_style,
+                            typography,
+                        );
+                    } else {
+                        ctx.draw_text(Pos::new(inner.x, text_y), hint, &TextStyle::fg(placeholder));
+                    }
                 }
             }
         }
@@ -2435,15 +3611,8 @@ impl Widget for TextInput {
             let spans = if self.password || self.layout_runs.is_empty() {
                 fallback()
             } else {
-                selection_spans_with_metrics(
-                    &*ctx,
-                    self.buffer.text(),
-                    &self.style,
-                    &self.layout_runs,
-                    start,
-                    end,
-                )
-                .unwrap_or_else(fallback)
+                self.selection_spans_current(&*ctx, self.buffer.text(), start, end)
+                    .unwrap_or_else(fallback)
             };
             for (x0, x1) in spans {
                 let sx = origin_x + x0;
@@ -2454,7 +3623,7 @@ impl Widget for TextInput {
                     if clipped_x1 > clipped_x0 {
                         ctx.fill_rect(
                             Rect::new(clipped_x0, inner.y, clipped_x1 - clipped_x0, inner.h),
-                            self.selection_color,
+                            themed.selection,
                         );
                     }
                 }
@@ -2473,7 +3642,10 @@ impl Widget for TextInput {
         // 旧代码用 `TextStyle::fg(fg)` 重建了一个样式，把 `size` 丢了 →
         // 排版按 A 字号、绘制按 B 字号。
         {
-            let mut text = self.style;
+            let mut text = match typography.as_ref() {
+                Some(typography) => self.styled_text_style(typography),
+                None => self.resolved_text_style(),
+            };
             text.bg = Color::TRANSPARENT;
             text.underline = false;
             let display: String;
@@ -2485,7 +3657,34 @@ impl Widget for TextInput {
             };
             if !draw_str.is_empty() {
                 ctx.push_clip(Rect::new(inner.x, inner.y - 4.0, inner.w, inner.h + 4.0));
-                if self.password {
+                if let Some(typography) = typography.as_ref() {
+                    if self.password {
+                        ctx.draw_text_styled(
+                            Pos::new(origin_x, text_y),
+                            draw_str,
+                            &text,
+                            typography,
+                        );
+                    } else if !self.layout_runs.is_empty() {
+                        ctx.draw_text_line_styled(
+                            Pos::new(origin_x, text_y),
+                            self.layout_baseline,
+                            draw_str,
+                            &text,
+                            typography,
+                            &self.layout_runs,
+                            self.layout_direction,
+                        );
+                    } else {
+                        ctx.draw_text_directional_styled(
+                            Pos::new(origin_x, text_y),
+                            draw_str,
+                            &text,
+                            typography,
+                            self.layout_direction,
+                        );
+                    }
+                } else if self.password {
                     ctx.draw_text(Pos::new(origin_x, text_y), draw_str, &text);
                 } else if !self.layout_runs.is_empty() {
                     ctx.draw_text_line(
@@ -2509,41 +3708,63 @@ impl Widget for TextInput {
 
         // 5) IME 预编辑（完整 preedit 方向化 shaping，再画下划线）
         let mut caret_x = origin_x + self.cursor_x();
-        if !self.preedit.is_empty() {
+        if self.preedit.is_active() {
             let display = self.preedit_display_text();
-            let mut preedit_style = self.style;
-            preedit_style.bg = Color::TRANSPARENT;
-            preedit_style.underline = false;
-            let base_direction = if self.password {
-                TextDirection::Ltr
-            } else {
-                TextDirection::Auto
+            let preedit_style = self.preedit_paint_style();
+            let base_direction = self.preedit_base_direction();
+            let shape = match typography.as_ref() {
+                Some(typography) => {
+                    let view = TypographyMetrics::new(&*ctx, typography);
+                    shape_visual_text(&view, &display, &preedit_style, base_direction)
+                }
+                None => shape_visual_text(&*ctx, &display, &preedit_style, base_direction),
             };
-            let shape = shape_visual_text(&*ctx, &display, &preedit_style, base_direction);
+            let scale = ctx.scale();
+            let generation = ctx.font_generation();
+            self.preedit_metrics = Some(PreeditMetricsCache::capture(
+                &display,
+                &preedit_style,
+                typography.as_ref(),
+                scale,
+                generation,
+                self.password,
+                &shape,
+            ));
             let base_x = origin_x + self.cursor_x();
             let preedit_x = preedit_origin_x(base_x, shape.direction, shape.width);
             if shape.width > 0.0 {
-                if shape.runs.is_empty() {
-                    ctx.draw_text_directional(
-                        Pos::new(preedit_x, text_y),
-                        &display,
-                        &preedit_style,
-                        shape.direction,
-                    );
-                } else {
-                    ctx.draw_text_runs(
-                        Pos::new(preedit_x, text_y),
-                        &display,
-                        &preedit_style,
-                        &shape.runs,
-                    );
-                }
-                ctx.fill_rect(
-                    Rect::new(preedit_x, text_y + line_h - 2.0, shape.width, 1.5),
-                    Color::rgba(0.55, 0.72, 1.0, 1.0),
+                paint_preedit_composition(
+                    ctx,
+                    &self.preedit,
+                    &display,
+                    self.password,
+                    &preedit_style,
+                    typography.as_ref(),
+                    &shape,
+                    Pos::new(preedit_x, text_y),
+                    line_h,
                 );
             }
-            caret_x = preedit_after_x(base_x, shape.direction, shape.width);
+            caret_x = preedit_cursor_x_in_shape(
+                &shape,
+                &self.preedit,
+                &display,
+                self.password,
+                preedit_x,
+            )
+            .or_else(|| {
+                let approximate = self.approximate_preedit_shape();
+                let approximate_x =
+                    preedit_origin_x(base_x, approximate.direction, approximate.width);
+                preedit_cursor_x_in_shape(
+                    &approximate,
+                    &self.preedit,
+                    &display,
+                    self.password,
+                    approximate_x,
+                )
+            })
+            .unwrap_or_else(|| preedit_after_x(base_x, shape.direction, shape.width));
         }
 
         // 6) 光标：只有聚焦时才画
@@ -2552,13 +3773,13 @@ impl Widget for TextInput {
             && caret_x >= inner.x - 1.0
             && caret_x <= inner.right()
         {
-            ctx.fill_rect(
-                Rect::new(caret_x, inner.y, CARET_W, inner.h),
-                self.caret_color,
-            );
+            ctx.fill_rect(Rect::new(caret_x, text_y, CARET_W, caret_h), themed.caret);
         }
 
         ctx.pop_clip();
+        if self.disabled {
+            ctx.pop_opacity();
+        }
     }
 
     fn semantics(&self) -> Semantics {
@@ -2613,14 +3834,41 @@ impl Widget for TextInput {
         if !self.focused {
             return None;
         }
+        let line = self.ime_line_rect(self.ime_anchor_x());
+        Some(Pos::new(line.x, line.bottom()))
+    }
+
+    fn ime_caret_rect(&self) -> Option<Rect> {
+        if !self.focused
+            || self.line_h <= 0.0
+            || self.inner_w <= 0.0
+            || !self.rect.x.is_finite()
+            || !self.rect.y.is_finite()
+            || !self.rect.w.is_finite()
+            || !self.rect.h.is_finite()
+            || !self.line_h.is_finite()
+            || !self.inner_w.is_finite()
+        {
+            return None;
+        }
         let caret_x = self.ime_anchor_x();
-        let padding = self.padding_scaled(self.ui_scale);
-        let caret_y = self.rect.y + padding.top;
-        Some(Pos::new(caret_x, caret_y + self.line_h))
+        if !caret_x.is_finite() {
+            return None;
+        }
+        Some(self.ime_line_rect(caret_x))
+    }
+
+    fn ime_text_store_snapshot(
+        &self,
+        capabilities: TextStoreCapabilities,
+    ) -> Option<TextStoreSnapshot> {
+        let selection = DocumentSelection::new(self.buffer.anchor(), self.buffer.cursor());
+        let window = ime_surrounding_window(self.buffer.text(), selection)?;
+        self.text_store_snapshot(window, capabilities)
     }
 
     fn padding(&self) -> Edges {
-        self.padding
+        self.padding_dip()
     }
 }
 
@@ -2635,9 +3883,11 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use y901_ui::layout::LayoutCache;
+    use y901_ui::theme::Theme;
     use y901_ui::{
-        cluster_boundaries, Axis, EventPhase, FontGeneration, MouseButton, ShapedLineLayout,
-        ShapedLineMetrics, TextCaret, UiTree,
+        cluster_boundaries, Axis, CompositionAttribute, CompositionAttributeRange,
+        CompositionClauseRange, EventPhase, FontGeneration, FontLanguage, FontMetrics, FontStyle,
+        FontWeight, MouseButton, ShapedLineLayout, ShapedLineMetrics, TextCaret, UiTree,
     };
 
     /// 等宽度量：ASCII 8px，CJK 16px。
@@ -2726,7 +3976,13 @@ mod tests {
         fn fill_rect(&mut self, r: Rect, _c: Color) {
             self.fills.push(r);
         }
+        fn fill_round_rect(&mut self, r: Rect, _c: Color, _radius: f32) {
+            self.fills.push(r);
+        }
         fn stroke_rect(&mut self, r: Rect, _c: Color, _w: f32) {
+            self.fills.push(r);
+        }
+        fn stroke_round_rect(&mut self, r: Rect, _c: Color, _w: f32, _radius: f32) {
             self.fills.push(r);
         }
         fn draw_text(&mut self, o: Pos, t: &str, _s: &TextStyle) -> f32 {
@@ -2737,25 +3993,273 @@ mod tests {
         fn pop_clip(&mut self) {}
     }
 
-    fn mount(widget: &mut TextInput) {
+    #[derive(Default)]
+    struct PreeditPaintRecorder {
+        clip_stack: Vec<Rect>,
+        fills: Vec<(Rect, Color)>,
+        texts: Vec<(Pos, String, Color, Option<Rect>)>,
+    }
+
+    impl TextMetrics for PreeditPaintRecorder {
+        fn measure_text(&self, text: &str, style: &TextStyle) -> Size {
+            Mono.measure_text(text, style)
+        }
+
+        fn line_height(&self, style: &TextStyle) -> f32 {
+            Mono.line_height(style)
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    impl RenderCtx for PreeditPaintRecorder {
+        fn size(&self) -> Size {
+            Size::new(240.0, 24.0)
+        }
+
+        fn fill_rect(&mut self, rect: Rect, color: Color) {
+            self.fills.push((rect, color));
+        }
+
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+        fn draw_text(&mut self, origin: Pos, text: &str, style: &TextStyle) -> f32 {
+            self.texts.push((
+                origin,
+                text.to_string(),
+                style.fg,
+                self.clip_stack.last().copied(),
+            ));
+            text.chars().count() as f32 * 8.0
+        }
+
+        fn push_clip(&mut self, rect: Rect) {
+            self.clip_stack.push(rect);
+        }
+
+        fn pop_clip(&mut self) {
+            self.clip_stack.pop();
+        }
+
+        fn theme(&self) -> &Theme {
+            &Theme::DARK
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct TokenFill {
+        rect: Rect,
+        color: Color,
+        radius: f32,
+        opacity: f32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct TokenStroke {
+        rect: Rect,
+        color: Color,
+        width: f32,
+        radius: f32,
+        opacity: f32,
+    }
+
+    struct TokenText {
+        origin: Pos,
+        text: String,
+        fg: Color,
+        opacity: f32,
+    }
+
+    type RecordedGradient = (Rect, Color, Color, (f32, f32), f32, f32);
+
+    struct TokenRecorder {
+        theme: Theme,
+        scale: f32,
+        fills: Vec<TokenFill>,
+        strokes: Vec<TokenStroke>,
+        texts: Vec<TokenText>,
+        gradients: Vec<RecordedGradient>,
+        opacity_stack: Vec<f32>,
+        opacity_pushes: Vec<f32>,
+        opacity_mismatch: bool,
+        clip_depth: i32,
+    }
+
+    impl TokenRecorder {
+        fn new(theme: Theme, scale: f32) -> Self {
+            Self {
+                theme,
+                scale,
+                fills: Vec::new(),
+                strokes: Vec::new(),
+                texts: Vec::new(),
+                gradients: Vec::new(),
+                opacity_stack: Vec::new(),
+                opacity_pushes: Vec::new(),
+                opacity_mismatch: false,
+                clip_depth: 0,
+            }
+        }
+
+        fn current_opacity(&self) -> f32 {
+            self.opacity_stack.iter().copied().product()
+        }
+    }
+
+    impl TextMetrics for TokenRecorder {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(
+                text.chars().count() as f32 * 8.0 * self.scale,
+                16.0 * self.scale,
+            )
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0 * self.scale
+        }
+
+        fn scale(&self) -> f32 {
+            self.scale
+        }
+
+        fn theme_tokens(&self) -> ThemeTokens {
+            *self.theme.tokens()
+        }
+    }
+
+    impl RenderCtx for TokenRecorder {
+        fn size(&self) -> Size {
+            Size::new(400.0, 200.0)
+        }
+
+        fn fill_rect(&mut self, rect: Rect, color: Color) {
+            self.fills.push(TokenFill {
+                rect,
+                color,
+                radius: 0.0,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn fill_round_rect(&mut self, rect: Rect, color: Color, radius: f32) {
+            self.fills.push(TokenFill {
+                rect,
+                color,
+                radius,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn fill_gradient_round_rect(
+            &mut self,
+            rect: Rect,
+            from: Color,
+            to: Color,
+            dir: (f32, f32),
+            radius: f32,
+        ) {
+            self.gradients
+                .push((rect, from, to, dir, radius, self.current_opacity()));
+        }
+
+        fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
+            self.strokes.push(TokenStroke {
+                rect,
+                color,
+                width,
+                radius: 0.0,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn stroke_round_rect(&mut self, rect: Rect, color: Color, width: f32, radius: f32) {
+            self.strokes.push(TokenStroke {
+                rect,
+                color,
+                width,
+                radius,
+                opacity: self.current_opacity(),
+            });
+        }
+
+        fn draw_text(&mut self, origin: Pos, text: &str, style: &TextStyle) -> f32 {
+            self.texts.push(TokenText {
+                origin,
+                text: text.to_string(),
+                fg: style.fg,
+                opacity: self.current_opacity(),
+            });
+            text.chars().count() as f32 * 8.0 * self.scale
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {
+            self.clip_depth += 1;
+        }
+
+        fn pop_clip(&mut self) {
+            self.clip_depth -= 1;
+        }
+
+        fn push_opacity(&mut self, opacity: f32) {
+            self.opacity_stack.push(opacity);
+            self.opacity_pushes.push(opacity);
+        }
+
+        fn pop_opacity(&mut self) {
+            if self.opacity_stack.pop().is_none() {
+                self.opacity_mismatch = true;
+            }
+        }
+
+        fn theme(&self) -> &Theme {
+            &self.theme
+        }
+    }
+
+    fn custom_tokens() -> (ThemeTokens, Theme) {
+        let mut tokens = ThemeTokens::DEFAULT;
+        tokens.control.padding_x = 20.0;
+        tokens.control.padding_y = 8.0;
+        tokens.radius.md = 9.0;
+        tokens.border.width = 3.0;
+        tokens.focus_ring.width = 3.0;
+        tokens.focus_ring.offset = 2.0;
+        tokens.focus_ring.color = Color::rgba(0.93, 0.24, 0.37, 1.0);
+        tokens.disabled_opacity = 0.58;
+        (tokens, Theme::DARK.with_tokens(tokens))
+    }
+
+    fn mount_sized<const SEARCH: bool>(widget: &mut TextInputBase<SEARCH>, w: f32, h: f32) {
+        if !widget.padding_explicit {
+            widget.padding = Edges::symmetric(8.0, 4.0);
+            widget.padding_explicit = true;
+        }
         let mut cache = LayoutCache::new();
-        widget.measure(
-            &Mono,
-            Constraints::loose(Size::new(240.0, 24.0)),
-            &mut cache,
-        );
-        widget.arrange(Rect::new(0.0, 0.0, 240.0, 24.0), &Mono, &mut cache);
+        widget.measure(&Mono, Constraints::loose(Size::new(w, h)), &mut cache);
+        widget.arrange(Rect::new(0.0, 0.0, w, h), &Mono, &mut cache);
+    }
+
+    fn mount<const SEARCH: bool>(widget: &mut TextInputBase<SEARCH>) {
+        mount_sized(widget, 240.0, 24.0);
     }
 
     fn ctx() -> EventCtx {
         EventCtx::new(None, Size::new(240.0, 24.0))
     }
 
+    fn mount_focused_sized<const SEARCH: bool>(widget: &mut TextInputBase<SEARCH>, w: f32, h: f32) {
+        mount_sized(widget, w, h);
+        let mut c = EventCtx::new(None, Size::new(w, h));
+        let _ = widget.event(&mut c, &UiEvent::Focus(true));
+    }
+
     /// 挂载并让"框架"授予焦点。
     ///
     /// 生产路径里 `focused` **只**由框架的 `Focus(true)` 事件设置；
     /// 单元测试里没有 UiTree，所以显式模拟一次。
-    fn mount_focused(widget: &mut TextInput) {
+    fn mount_focused<const SEARCH: bool>(widget: &mut TextInputBase<SEARCH>) {
         mount(widget);
         let mut c = ctx();
         let _ = widget.event(&mut c, &UiEvent::Focus(true));
@@ -2794,7 +4298,12 @@ mod tests {
         );
     }
 
-    fn ctrl_key(w: &mut TextInput, ctx: &mut EventCtx, key: Key, shift: bool) -> EventResult {
+    fn ctrl_key<const SEARCH: bool>(
+        w: &mut TextInputBase<SEARCH>,
+        ctx: &mut EventCtx,
+        key: Key,
+        shift: bool,
+    ) -> EventResult {
         w.event(
             ctx,
             &UiEvent::Key {
@@ -2808,7 +4317,11 @@ mod tests {
         )
     }
 
-    fn key(w: &mut TextInput, key: Key, shift: bool) -> EventResult {
+    fn key<const SEARCH: bool>(
+        w: &mut TextInputBase<SEARCH>,
+        key: Key,
+        shift: bool,
+    ) -> EventResult {
         let mut c = ctx();
         w.event(
             &mut c,
@@ -2823,7 +4336,7 @@ mod tests {
     }
 
     #[test]
-    fn ime_anchor_uses_the_scaled_line_height() {
+    fn ime_anchor_and_caret_rect_share_scaled_centered_text_line() {
         struct ScaledMono;
 
         impl TextMetrics for ScaledMono {
@@ -2838,6 +4351,48 @@ mod tests {
             }
         }
 
+        struct ScaledProbe {
+            scale: f32,
+            line_h: f32,
+            fills: Vec<Rect>,
+            texts: Vec<(Pos, String)>,
+        }
+
+        impl TextMetrics for ScaledProbe {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 16.0 * self.scale, self.line_h)
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                self.line_h
+            }
+
+            fn scale(&self) -> f32 {
+                self.scale
+            }
+        }
+
+        impl RenderCtx for ScaledProbe {
+            fn size(&self) -> Size {
+                Size::new(480.0, 48.0)
+            }
+
+            fn fill_rect(&mut self, rect: Rect, _color: Color) {
+                self.fills.push(rect);
+            }
+
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+            fn draw_text(&mut self, origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+                self.texts.push((origin, text.to_string()));
+                text.chars().count() as f32 * 16.0 * self.scale
+            }
+
+            fn push_clip(&mut self, _rect: Rect) {}
+
+            fn pop_clip(&mut self) {}
+        }
+
         let mut input = TextInput::new("scaled.ime");
         let mut cache = LayoutCache::new();
         input.measure(
@@ -2850,10 +4405,59 @@ mod tests {
         let _ = input.event(&mut c, &UiEvent::Focus(true));
 
         let anchor = input.ime_anchor().expect("聚焦后应有 IME 锚点");
-        assert_eq!(anchor.x, 16.0, "padding.left 必须按 DPI 缩放");
+        let caret = input.ime_caret_rect().expect("聚焦后应有完整 caret 矩形");
+        let tokens = ThemeTokens::DEFAULT;
+        let inner = Rect::new(0.0, 0.0, 480.0, 48.0).inset(input.padding_scaled(input.ui_scale));
+        let expected_top = inner.y + (inner.h - 32.0) * 0.5;
         assert_eq!(
-            anchor.y, 40.0,
-            "锚点应在 padding.top(8) + 缩放后行高(32) 处，而不是固定 16px"
+            anchor.x,
+            tokens.control.padding_x * 2.0,
+            "padding.left 必须取令牌并按 DPI 缩放"
+        );
+        assert_eq!(
+            caret,
+            Rect::new(tokens.control.padding_x * 2.0, expected_top, CARET_W, 32.0),
+            "IME caret 必须落在缩放后的内框里、按 32px 行高垂直居中"
+        );
+        assert_eq!(anchor, Pos::new(caret.x, caret.bottom()));
+        assert_eq!(anchor.y, expected_top + 32.0);
+
+        let mut preedit = Composition::empty();
+        preedit.set("a", None, Some(0));
+        let mut compose_ctx = ctx();
+        assert_eq!(
+            input.event(&mut compose_ctx, &UiEvent::ComposeSnapshot(preedit)),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            compose_ctx.ime_candidate,
+            Some(Pos::new(caret.x, caret.bottom())),
+            "候选窗锚点必须与 IME caret / 文本行同源"
+        );
+        let compose_anchor = input.ime_anchor().expect("预编辑后仍有锚点");
+        let compose_caret = input.ime_caret_rect().expect("预编辑后仍有 caret 矩形");
+        assert_eq!(compose_anchor, anchor);
+        assert_eq!(compose_caret, caret);
+
+        let mut probe = ScaledProbe {
+            scale: 2.0,
+            line_h: 32.0,
+            fills: Vec::new(),
+            texts: Vec::new(),
+        };
+        input.render(&mut probe);
+        assert!(
+            probe.fills.contains(&caret),
+            "实际绘制的 caret 必须使用同一行盒：{:?}",
+            probe.fills
+        );
+        assert!(
+            probe
+                .texts
+                .iter()
+                .any(|(origin, text)| text == "a" && (origin.y - expected_top).abs() < 0.01),
+            "正文行顶部必须与 caret 行盒同源：{:?}",
+            probe.texts
         );
     }
 
@@ -3000,15 +4604,16 @@ mod tests {
         );
         let anchor = input.ime_anchor().expect("聚焦后应有 IME 锚点");
         assert!(
-            (anchor.x - 32.0).abs() <= 0.01,
-            "IME 锚点必须使用 8(padding)+24(亲和 X)，而不是去重表的 8"
+            (anchor.x - (ThemeTokens::DEFAULT.control.padding_x + 24.0)).abs() <= 0.01,
+            "IME 锚点必须使用默认令牌水平内距加 24(亲和 X)，而不是去重表的 8"
         );
         let mut rec = Recorder::default();
         input.render(&mut rec);
+        let caret_x = ThemeTokens::DEFAULT.control.padding_x + 24.0;
         assert!(
-            rec.fills
-                .iter()
-                .any(|rect| { (rect.x - 32.0).abs() <= 0.01 && (rect.w - CARET_W).abs() <= 0.01 }),
+            rec.fills.iter().any(|rect| {
+                (rect.x - caret_x).abs() <= 0.01 && (rect.w - CARET_W).abs() <= 0.01
+            }),
             "实际绘制 caret 的 X 必须与 navigator hint 一致：{:?}",
             rec.fills
         );
@@ -3683,6 +5288,122 @@ mod tests {
             vec![(0.0, 24.0)],
             "视觉盒未知时必须回退到全局停靠点，不能因其他 run 已有 span 就漏选区"
         );
+    }
+
+    #[derive(Default)]
+    struct StrictFailureMetrics {
+        measured: RefCell<Vec<String>>,
+        legacy_shaped: RefCell<Vec<String>>,
+    }
+
+    impl StrictFailureMetrics {
+        fn reset(&self) {
+            self.measured.borrow_mut().clear();
+            self.legacy_shaped.borrow_mut().clear();
+        }
+    }
+
+    impl TextMetrics for StrictFailureMetrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            self.measured.borrow_mut().push(text.to_owned());
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn shaped_line(&self, text: &str, _style: &TextStyle) -> Option<ShapedLineMetrics> {
+            self.legacy_shaped.borrow_mut().push(text.to_owned());
+            Some(ShapedLineMetrics {
+                width: 777.0,
+                carets: vec![
+                    TextCaret { offset: 0, x: 0.0 },
+                    TextCaret {
+                        offset: text.len(),
+                        x: 777.0,
+                    },
+                ],
+            })
+        }
+
+        fn shaped_line_full_with_runs(
+            &self,
+            _text: &str,
+            _style: &TextStyle,
+            _runs: &[TextRun],
+        ) -> Option<(ShapedLineLayout, Vec<VisualCaretStop>)> {
+            None
+        }
+
+        fn shaping_fail_closed(&self) -> bool {
+            true
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    #[test]
+    fn strict_shaping_failure_clears_text_input_without_legacy_fallback() {
+        let text = "e\u{301}x";
+        let style = TextStyle::default();
+        let metrics = StrictFailureMetrics::default();
+
+        let mut input = TextInput::new("strict.input").with_text(text);
+        input.layout_from_metrics(&metrics);
+        assert_eq!(input.layout.len(), 1, "严格失败只保留一个零位停靠点");
+        assert_eq!(input.layout[0].byte, 0);
+        assert_eq!(input.layout[0].x, 0.0);
+        assert_eq!(input.layout_width, 0.0);
+        assert_eq!(input.layout_direction, TextDirection::Ltr);
+        assert!(
+            input.layout_runs.is_empty(),
+            "严格失败不得保留可触发逐 run 回退的布局 run"
+        );
+        assert_eq!(input.visual_stops.len(), 1);
+        assert_eq!(input.visual_stops[0].byte, 0);
+        assert_eq!(input.visual_stops[0].x, 0.0);
+        assert_eq!(input.visual_stops[0].run_index, 0);
+        assert_eq!(input.visual_caret_hint, None);
+        assert!(
+            metrics
+                .measured
+                .borrow()
+                .iter()
+                .all(|measured| measured == "M" || measured == "中"),
+            "严格失败只能读取格宽探针，不能回退测量正文：{:?}",
+            metrics.measured.borrow()
+        );
+        assert!(
+            metrics.legacy_shaped.borrow().is_empty(),
+            "严格失败不得转入旧 shaped_line：{:?}",
+            metrics.legacy_shaped.borrow()
+        );
+
+        metrics.reset();
+        let runs = [TextRun {
+            range: 0..text.len(),
+            direction: TextDirection::Ltr,
+        }];
+        assert_eq!(
+            selection_spans_with_metrics(&metrics, text, &style, &runs, 0, text.len()),
+            Some(Vec::new()),
+            "严格失败时选区几何必须为空，不能按 legacy 文本宽度猜测"
+        );
+        assert!(metrics.measured.borrow().is_empty());
+        assert!(metrics.legacy_shaped.borrow().is_empty());
+
+        metrics.reset();
+        let preedit = shape_visual_text(&metrics, text, &style, TextDirection::Auto);
+        assert_eq!(preedit.width, 0.0);
+        assert!(preedit.carets.is_empty());
+        assert!(preedit.visual_carets.is_empty());
+        assert_eq!(preedit.direction, TextDirection::Ltr);
+        assert_eq!(preedit.runs, runs);
+        assert!(metrics.measured.borrow().is_empty());
+        assert!(metrics.legacy_shaped.borrow().is_empty());
     }
 
     #[test]
@@ -4380,13 +6101,25 @@ mod tests {
         assert_eq!(input.ui_scale, 2.0, "render 必须先同步 DPI");
         assert_eq!(input.line_h, 32.0);
         let origin = *scaled.origins.first().expect("应绘制正文");
+        let tokens = ThemeTokens::DEFAULT;
+        let padding = input.padding_scaled(input.ui_scale);
+        assert_eq!(
+            padding,
+            Edges::symmetric(
+                tokens.control.padding_x * 2.0,
+                tokens.control.padding_y * 2.0
+            ),
+            "render 必须按缩放后的令牌内距计算绘制内框"
+        );
+        let inner_h = 48.0 - padding.vertical();
+        let expected_y = padding.top + (inner_h - input.line_h) * 0.5;
         assert!(
-            (origin.x - 16.0).abs() < 0.01,
-            "正文 x 必须使用缩放后的 padding.left：{origin:?}"
+            (origin.x - padding.left).abs() < 0.01,
+            "正文 x 必须使用缩放后的令牌 padding.left：{origin:?}"
         );
         assert!(
-            (origin.y - 8.0).abs() < 0.01,
-            "正文 y 必须使用缩放后的 padding.top：{origin:?}"
+            (origin.y - expected_y).abs() < 0.01,
+            "正文 y 必须在缩放后的令牌内框里垂直居中：{origin:?}"
         );
     }
 
@@ -4447,6 +6180,39 @@ mod tests {
         assert_eq!(w.buffer.undo_depth(), 2, "粘贴必须另起一步撤销");
         assert!(ctrl_key(&mut w, &mut c, Key::Char('z'), false).needs_redraw());
         assert_eq!(w.text(), "abc");
+    }
+
+    #[test]
+    fn paste_with_newline_replaces_reversed_selection_in_one_undo_step() {
+        let mut input = TextInput::new("edit.paste.selection")
+            .with_text("abcdef")
+            .with_clipboard(Box::new(MemoryClipboard::default()));
+        mount_focused(&mut input);
+        input.clipboard.set("XY\r\nZ");
+        input.buffer.set_selection(5, 2);
+        let revision = input.revision();
+        let mut c = ctx();
+
+        assert_eq!(
+            ctrl_key(&mut input, &mut c, Key::Char('v'), false),
+            EventResult::Redraw
+        );
+        assert_eq!(input.text(), "abXY Zf");
+        assert_eq!(input.cursor(), 6);
+        assert_eq!(input.anchor(), 6);
+        assert_eq!(input.revision(), revision + 1);
+        assert_eq!(input.buffer().undo_depth(), 1);
+
+        assert_eq!(
+            ctrl_key(&mut input, &mut c, Key::Char('z'), false),
+            EventResult::Redraw
+        );
+        assert_eq!(input.text(), "abcdef");
+        assert_eq!(input.anchor(), 5);
+        assert_eq!(input.cursor(), 2);
+        assert_eq!(input.selection(), Some((2, 5)));
+        assert_eq!(input.buffer().undo_depth(), 0);
+        assert!(input.buffer().can_redo());
     }
 
     #[test]
@@ -4600,6 +6366,64 @@ mod tests {
     }
 
     #[test]
+    fn non_left_release_does_not_end_drag_selection() {
+        let mut w = TextInput::new("i").with_text("abcdef");
+        mount_focused(&mut w);
+        let mut c = ctx();
+        w.event(
+            &mut c,
+            &UiEvent::MouseDown {
+                pos: Pos::new(16.0, 12.0),
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        w.event(
+            &mut c,
+            &UiEvent::MouseMove {
+                pos: Pos::new(1000.0, 500.0),
+            },
+        );
+        assert_eq!(w.selection(), Some((1, 6)));
+
+        let mut right_ctx = ctx();
+        assert_eq!(
+            w.event(
+                &mut right_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(1000.0, 500.0),
+                    button: MouseButton::Right,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert!(w.dragging, "非左键抬起不得结束左键拖拽选区");
+        assert!(w.capture_owned, "非左键抬起不得放弃指针捕获");
+        assert!(right_ctx.pointer_capture.is_none());
+        assert_eq!(w.selection(), Some((1, 6)));
+
+        let mut up_ctx = ctx();
+        assert_eq!(
+            w.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(1000.0, 500.0),
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert!(!w.dragging);
+        assert!(!w.capture_owned);
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+    }
+
+    #[test]
     fn set_text_during_drag_does_not_leave_pointer_capture_stuck() {
         let mut w = TextInput::new("i").with_text("abcdef");
         mount_focused(&mut w);
@@ -4657,6 +6481,12 @@ mod tests {
         assert_eq!(w.role(), Role::TEXT_INPUT);
         assert_eq!(Axis::Horizontal, Axis::Horizontal);
         let _ = set_text_args("x");
+    }
+
+    #[test]
+    fn search_field_reports_search_role_while_text_input_stays_text_input() {
+        assert_eq!(TextInput::new("input").role(), Role::TEXT_INPUT);
+        assert_eq!(SearchField::new("search").role(), Role::SEARCH_INPUT);
     }
 
     #[test]
@@ -4742,9 +6572,316 @@ mod tests {
         input.event(&mut ctx, &UiEvent::Compose("shezhi".into()));
         assert_eq!(input.preedit(), "shezhi", "组字中应显示拼音");
 
+        let revision = input.revision();
         input.event(&mut ctx, &UiEvent::Text("设置".into()));
         assert_eq!(input.text(), "设置", "提交的正文应进 buffer");
         assert!(input.preedit().is_empty(), "提交后必须清空预编辑串");
+        assert_eq!(input.revision(), revision + 1);
+        assert_eq!(
+            input.buffer().undo_depth(),
+            1,
+            "最终提交串与预编辑串不同时仍必须只形成一个撤销步骤"
+        );
+        assert_eq!(
+            ctrl_key(&mut input, &mut ctx, Key::Char('z'), false),
+            EventResult::Redraw
+        );
+        assert_eq!(input.text(), "");
+        assert_eq!(input.buffer().undo_depth(), 0);
+        assert!(input.buffer().can_redo());
+    }
+
+    #[test]
+    fn compose_snapshot_commit_is_one_undo_step_and_keeps_normalized_metadata() {
+        let calls = Rc::new(Cell::new(0));
+        let calls_for = Rc::clone(&calls);
+        let mut input = TextInput::new("ime.snapshot.commit")
+            .with_text("A")
+            .on_change(move |_| calls_for.set(calls_for.get() + 1));
+        mount_focused(&mut input);
+        input.buffer.set_cursor(1);
+        let revision = input.revision();
+
+        let mut preedit = Composition::empty();
+        assert!(preedit.set_with_metadata(
+            "é\r\nx",
+            Some((2, 4)),
+            Some(4),
+            [
+                CompositionAttributeRange {
+                    start: 0,
+                    end: 4,
+                    attribute: CompositionAttribute::Input,
+                },
+                CompositionAttributeRange {
+                    start: 4,
+                    end: 5,
+                    attribute: CompositionAttribute::Underline,
+                },
+            ],
+            [
+                CompositionClauseRange { start: 0, end: 2 },
+                CompositionClauseRange { start: 2, end: 5 },
+            ],
+        ));
+
+        let mut c = ctx();
+        assert_eq!(
+            input.event(&mut c, &UiEvent::ComposeSnapshot(preedit)),
+            EventResult::Redraw
+        );
+        assert_eq!(input.text(), "A");
+        assert_eq!(input.preedit(), "é x");
+        assert_eq!(input.preedit.cursor(), Some(3));
+        assert_eq!(input.preedit.selection(), Some((2, 3)));
+        assert_eq!(
+            input.preedit.attributes(),
+            &[
+                CompositionAttributeRange {
+                    start: 0,
+                    end: 3,
+                    attribute: CompositionAttribute::Input,
+                },
+                CompositionAttributeRange {
+                    start: 3,
+                    end: 4,
+                    attribute: CompositionAttribute::Underline,
+                },
+            ]
+        );
+        assert_eq!(
+            input.preedit.clauses(),
+            &[
+                CompositionClauseRange { start: 0, end: 2 },
+                CompositionClauseRange { start: 2, end: 4 },
+            ]
+        );
+        assert_eq!(input.revision(), revision);
+        assert_eq!(input.buffer().undo_depth(), 0);
+        assert_eq!(calls.get(), 0);
+
+        assert_eq!(
+            input.event(&mut c, &UiEvent::Text("é x".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(input.text(), "Aé x");
+        assert!(input.preedit().is_empty());
+        assert_eq!(input.revision(), revision + 1);
+        assert_eq!(input.buffer().undo_depth(), 1);
+        assert_eq!(calls.get(), 1);
+
+        assert_eq!(
+            ctrl_key(&mut input, &mut c, Key::Char('z'), false),
+            EventResult::Redraw
+        );
+        assert_eq!(input.text(), "A");
+        assert_eq!(input.buffer().undo_depth(), 0);
+        assert!(input.buffer().can_redo());
+    }
+
+    #[test]
+    fn text_edit_replaces_reversed_selection_and_undo_restores_direction() {
+        let mut input = TextInput::new("edit.selection").with_text("hello");
+        mount_focused(&mut input);
+        input.buffer.set_selection(4, 1);
+        let revision = input.revision();
+        let mut c = ctx();
+
+        assert_eq!(
+            input.event(&mut c, &UiEvent::Text("i".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(input.text(), "hio");
+        assert_eq!(input.cursor(), 2);
+        assert_eq!(input.anchor(), 2);
+        assert_eq!(input.selection(), None);
+        assert_eq!(input.revision(), revision + 1);
+        assert_eq!(input.buffer().undo_depth(), 1);
+
+        assert_eq!(
+            ctrl_key(&mut input, &mut c, Key::Char('z'), false),
+            EventResult::Redraw
+        );
+        assert_eq!(input.text(), "hello");
+        assert_eq!(input.anchor(), 4);
+        assert_eq!(input.cursor(), 1);
+        assert_eq!(input.selection(), Some((1, 4)));
+        assert_eq!(input.buffer().undo_depth(), 0);
+        assert!(input.buffer().can_redo());
+    }
+
+    #[test]
+    fn linear_edit_noops_do_not_advance_revision_or_history() {
+        let mut input = TextInput::new("edit.noop")
+            .with_text("abc")
+            .with_clipboard(Box::new(MemoryClipboard::default()));
+        mount_focused(&mut input);
+        input.buffer.set_cursor(0);
+        let revision = input.revision();
+        let mut c = ctx();
+
+        assert_eq!(key(&mut input, Key::Backspace, false), EventResult::Handled);
+        assert_eq!(
+            ctrl_key(&mut input, &mut c, Key::Char('z'), false),
+            EventResult::Handled
+        );
+        assert_eq!(
+            ctrl_key(&mut input, &mut c, Key::Char('z'), true),
+            EventResult::Handled
+        );
+        assert_eq!(
+            ctrl_key(&mut input, &mut c, Key::Char('v'), false),
+            EventResult::Handled
+        );
+
+        input.buffer.set_cursor(input.buffer.len_bytes());
+        assert_eq!(key(&mut input, Key::Delete, false), EventResult::Handled);
+        assert_eq!(
+            input.event(&mut c, &UiEvent::Text(String::new())),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            input.event(
+                &mut c,
+                &UiEvent::Action {
+                    name: "insert_text".into(),
+                    args: Json::obj().set("text", ""),
+                }
+            ),
+            EventResult::Handled
+        );
+
+        assert_eq!(input.text(), "abc");
+        assert_eq!(input.revision(), revision);
+        assert_eq!(input.buffer().undo_depth(), 0);
+        assert!(!input.buffer().can_redo());
+    }
+
+    #[test]
+    fn compose_snapshot_retains_normalized_cursor_selection_and_candidate_anchor() {
+        let mut input = TextInput::new("ime.snapshot");
+        mount_focused(&mut input);
+
+        let mut preedit = Composition::empty();
+        assert!(preedit.set_with_metadata(
+            "é\r\nx",
+            Some((2, 4)),
+            Some(4),
+            [
+                CompositionAttributeRange {
+                    start: 0,
+                    end: 4,
+                    attribute: CompositionAttribute::Input,
+                },
+                CompositionAttributeRange {
+                    start: 4,
+                    end: 5,
+                    attribute: CompositionAttribute::Underline,
+                },
+            ],
+            [
+                CompositionClauseRange { start: 0, end: 2 },
+                CompositionClauseRange { start: 2, end: 5 },
+            ],
+        ));
+        let mut c = ctx();
+        let result = input.event(&mut c, &UiEvent::ComposeSnapshot(preedit));
+
+        assert_eq!(result, EventResult::Redraw);
+        assert_eq!(input.text(), "", "结构化预编辑不得写入正文");
+        assert_eq!(input.preedit(), "é x", "单行控件必须把 CRLF 归一成一个空格");
+        assert_eq!(
+            input.preedit.cursor(),
+            Some(3),
+            "光标跨过 CRLF 后必须映射到归一化串的字节偏移"
+        );
+        assert_eq!(
+            input.preedit.selection(),
+            Some((2, 3)),
+            "选区端点必须映射到归一化后的空格前后"
+        );
+        assert_eq!(
+            input.preedit.attributes(),
+            &[
+                CompositionAttributeRange {
+                    start: 0,
+                    end: 3,
+                    attribute: CompositionAttribute::Input,
+                },
+                CompositionAttributeRange {
+                    start: 3,
+                    end: 4,
+                    attribute: CompositionAttribute::Underline,
+                },
+            ],
+            "属性区间必须随单行分隔符归一化重映射"
+        );
+        assert_eq!(
+            input.preedit.clauses(),
+            &[
+                CompositionClauseRange { start: 0, end: 2 },
+                CompositionClauseRange { start: 2, end: 4 },
+            ],
+            "子句区间必须随单行分隔符归一化重映射"
+        );
+        let candidate = c.ime_candidate.expect("预编辑必须产生候选窗锚点");
+        assert!(
+            (candidate.x - 24.0).abs() < 0.01,
+            "候选窗必须跟随 preedit 光标（8px padding + 16px 视觉偏移），实际 {}",
+            candidate.x
+        );
+        assert!((candidate.y - 20.0).abs() < 0.01);
+
+        let mut rec = Recorder::default();
+        input.render(&mut rec);
+        assert!(
+            rec.fills
+                .iter()
+                .any(|rect| (rect.x - 24.0).abs() < 0.01 && (rect.w - 1.5).abs() < 0.01),
+            "绘制光标线时必须使用预编辑光标位置：{:?}",
+            rec.fills
+        );
+    }
+
+    #[test]
+    fn compose_snapshot_replaces_previous_metadata_and_empty_snapshot_clears_preedit() {
+        let mut input = TextInput::new("ime.snapshot.replace");
+        mount_focused(&mut input);
+
+        let mut with_metadata = Composition::empty();
+        with_metadata.set("ni", Some((0, 1)), Some(1));
+        let mut c = ctx();
+        input.event(&mut c, &UiEvent::ComposeSnapshot(with_metadata));
+        assert_eq!(input.preedit.cursor(), Some(1));
+        assert_eq!(input.preedit.selection(), Some((0, 1)));
+
+        let mut metadata_free = Composition::empty();
+        metadata_free.set("hao", None, None);
+        let mut c = ctx();
+        assert_eq!(
+            input.event(&mut c, &UiEvent::ComposeSnapshot(metadata_free)),
+            EventResult::Redraw
+        );
+        assert_eq!(input.preedit(), "hao");
+        assert_eq!(
+            input.preedit.cursor(),
+            None,
+            "完整快照缺少光标时必须清掉旧光标，而不是沿用上一帧"
+        );
+        assert_eq!(input.preedit.selection(), None);
+
+        let mut c = ctx();
+        assert_eq!(
+            input.event(&mut c, &UiEvent::ComposeSnapshot(Composition::empty())),
+            EventResult::Redraw
+        );
+        assert!(input.preedit().is_empty());
+        assert!(c.ime_candidate.is_none(), "空快照不得继续请求候选窗位置");
+        assert_eq!(
+            input.event(&mut ctx(), &UiEvent::ComposeSnapshot(Composition::empty())),
+            EventResult::Ignored,
+            "重复空快照必须是无副作用 no-op"
+        );
     }
 
     #[test]
@@ -4792,6 +6929,29 @@ mod tests {
             tree.take_pending_ime(),
             None,
             "提交后不得把提交前的候选窗坐标留给下一帧"
+        );
+    }
+
+    #[test]
+    fn empty_compose_snapshot_clears_tree_pending_ime_candidate() {
+        let mut tree = UiTree::new(Box::new(TextInput::new("ime.tree.snapshot")));
+        tree.layout(Size::new(240.0, 24.0), &Mono);
+        tree.set_focus(Some("ime.tree.snapshot".to_string()))
+            .expect("文本框应可聚焦");
+
+        let mut preedit = Composition::empty();
+        preedit.set("中a", Some((0, 3)), Some(3));
+        tree.dispatch(&UiEvent::ComposeSnapshot(preedit));
+        assert!(
+            tree.take_pending_ime().is_some(),
+            "结构化组字必须产生候选窗请求"
+        );
+
+        tree.dispatch(&UiEvent::ComposeSnapshot(Composition::empty()));
+        assert_eq!(
+            tree.take_pending_ime(),
+            None,
+            "空预编辑快照必须清掉树里悬挂的候选窗请求"
         );
     }
 
@@ -4848,7 +7008,7 @@ mod tests {
 
         let mut disabled = TextInput::new("d").with_text("abc").disabled(true);
         disabled.focused = true;
-        disabled.preedit = "遗留".into();
+        disabled.preedit.set("遗留", None, None);
         disabled.last_click = Some((Instant::now(), Pos::new(8.0, 8.0)));
         let mut c = ctx();
         let result = disabled.event(&mut c, &UiEvent::Focus(false));
@@ -4885,6 +7045,46 @@ mod tests {
         assert!(
             input.preedit().is_empty(),
             "RPC insert_text 是提交，旧组合串必须被消费"
+        );
+    }
+
+    #[test]
+    fn rpc_insert_text_noop_still_redraws_when_clearing_preedit() {
+        let mut input = TextInput::new("t").with_text("a");
+        mount_focused(&mut input);
+        let mut c = ctx();
+        input.event(&mut c, &UiEvent::Compose("zhong".into()));
+        assert_eq!(input.preedit(), "zhong");
+
+        let mut c = ctx();
+        let result = input.event(
+            &mut c,
+            &UiEvent::Action {
+                name: "insert_text".into(),
+                args: Json::obj().set("text", ""),
+            },
+        );
+        assert_eq!(
+            result,
+            EventResult::Redraw,
+            "清掉可见预编辑就必须请求重绘，即使正文没有变化"
+        );
+        assert_eq!(input.text(), "a", "空插入不得改动正文");
+        assert!(input.preedit().is_empty());
+        assert!(c.ime_candidate.is_none());
+
+        let mut c = ctx();
+        let result = input.event(
+            &mut c,
+            &UiEvent::Action {
+                name: "insert_text".into(),
+                args: Json::obj().set("text", ""),
+            },
+        );
+        assert_eq!(
+            result,
+            EventResult::Handled,
+            "既无正文变化也无预编辑清理时保持 no-op"
         );
     }
 
@@ -5027,7 +7227,7 @@ mod tests {
             .with_text("old")
             .on_change(move |text| seen_for.borrow_mut().push(text.to_string()));
         mount_focused(&mut input);
-        input.preedit = "ni".to_string();
+        input.preedit.set("ni", None, None);
 
         let mut c = ctx();
         let result = input.event(
@@ -5319,6 +7519,59 @@ mod tests {
     }
 
     #[test]
+    fn search_field_keeps_text_editing_submit_clear_and_ime_contract() {
+        let submitted = Rc::new(RefCell::new(Vec::<String>::new()));
+        let sink = submitted.clone();
+        let mut search = SearchField::new("search")
+            .label("查找")
+            .with_text("old")
+            .on_submit(move |text| sink.borrow_mut().push(text.to_string()));
+        mount_focused(&mut search);
+
+        let mut c = ctx();
+        assert_eq!(
+            search.event(&mut c, &UiEvent::Text("新".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(search.text(), "old新");
+        assert_eq!(search.role(), Role::SEARCH_INPUT);
+        assert_eq!(search.semantics().label, "查找");
+
+        let mut c = ctx();
+        assert_eq!(
+            search.event(
+                &mut c,
+                &UiEvent::Key {
+                    key: Key::Enter,
+                    modifiers: Modifiers::default(),
+                },
+            ),
+            EventResult::Handled
+        );
+        assert_eq!(search.text(), "old新", "搜索框回车不得插入换行");
+        assert_eq!(*submitted.borrow(), vec!["old新".to_string()]);
+
+        let mut c = ctx();
+        assert_eq!(
+            search.event(&mut c, &UiEvent::Compose("cha".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(search.preedit(), "cha");
+        assert_eq!(
+            search.event(&mut c, &UiEvent::Text("查".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(search.text(), "old新查");
+        assert!(search.preedit().is_empty(), "IME 提交后必须清空预编辑串");
+
+        search.clear();
+        assert_eq!(search.text(), "");
+        assert_eq!(search.cursor(), 0);
+        assert_eq!(search.selection(), None);
+        assert_eq!(search.role(), Role::SEARCH_INPUT);
+    }
+
+    #[test]
     fn state_roundtrip_restores_selection_scroll_and_undo_history() {
         let mut source = TextInput::new("input").with_text("before");
         source.buffer.insert_str(" after");
@@ -5369,6 +7622,99 @@ mod tests {
 
         restored.restore_state(Box::new(7u32));
         assert_eq!(restored.text(), "before", "类型不匹配时必须安全忽略");
+    }
+
+    #[test]
+    fn state_roundtrip_continues_active_drag_and_preserves_capture() {
+        let mut source = TextInput::new("input").with_text("abcdef");
+        mount_focused(&mut source);
+        let mut down_ctx = ctx();
+        assert_eq!(
+            source.event(
+                &mut down_ctx,
+                &UiEvent::MouseDown {
+                    pos: Pos::new(16.0, 12.0),
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(source.dragging);
+        assert!(source.capture_owned);
+        let state = source.save_state().expect("input state");
+
+        let mut restored = TextInput::new("input").with_text("abcdef");
+        restored.restore_state(state);
+        assert!(restored.dragging, "活动拖拽必须随快照迁移");
+        assert!(restored.capture_owned, "捕获归属必须随快照迁移");
+        mount_focused(&mut restored);
+
+        let mut move_ctx = ctx();
+        assert_eq!(
+            restored.event(
+                &mut move_ctx,
+                &UiEvent::MouseMove {
+                    pos: Pos::new(1000.0, 500.0),
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            restored.selection(),
+            Some((1, 6)),
+            "恢复后的输入框必须继续扩展同一拖拽选区"
+        );
+
+        let mut up_ctx = ctx();
+        assert_eq!(
+            restored.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(1000.0, 500.0),
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Handled
+        );
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+        assert!(!restored.dragging);
+        assert!(!restored.capture_owned);
+
+        let state = source.save_state().expect("input state");
+        let mut replaced = TextInput::new("input").with_text("external");
+        replaced.restore_state(state);
+        assert!(
+            !replaced.dragging && !replaced.capture_owned,
+            "外部文本替换拒绝旧快照时也不得继承旧拖拽或捕获归属"
+        );
+    }
+
+    #[test]
+    fn state_restore_recomputes_ime_anchor_from_the_restored_preedit() {
+        let mut source = TextInput::new("ime-state").with_text("abc");
+        source.preedit.set("中a", Some((0, 3)), Some(3));
+        mount_focused(&mut source);
+        let old_anchor = source.ime_anchor().expect("focused source anchor");
+
+        let state = source.save_state().expect("input state");
+        let mut restored = TextInput::new("ime-state").with_text("abc");
+        restored.restore_state(state);
+        mount_focused(&mut restored);
+
+        assert_eq!(restored.preedit(), "中a");
+        assert_eq!(restored.preedit.cursor(), Some(3));
+        assert_eq!(restored.preedit.selection(), Some((0, 3)));
+        let new_anchor = restored.ime_anchor().expect("restored anchor");
+        assert!(new_anchor.x.is_finite() && new_anchor.y.is_finite());
+        assert_eq!(
+            new_anchor, old_anchor,
+            "相同文本/preedit/几何下，恢复后的候选锚点必须重新算出同一位置"
+        );
     }
 
     #[test]
@@ -5511,12 +7857,808 @@ mod tests {
 
     #[test]
     fn focus_ring_visibility_follows_focus_source_and_keeps_caret() {
+        let tokens = ThemeTokens::DEFAULT;
+        let mut input = TextInput::new("focus.ring");
+        mount(&mut input);
+
+        let mut c = ctx();
+        c.focus_visible = false;
+        assert_eq!(
+            input.event(&mut c, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert!(input.is_focused());
+        let mut rec = TokenRecorder::new(Theme::DARK, 1.0);
+        input.render(&mut rec);
+        assert!(
+            rec.strokes
+                .iter()
+                .all(|stroke| stroke.color != tokens.focus_ring.color),
+            "指针聚焦不得画焦点环"
+        );
+        assert!(input.caret_visible, "指针聚焦仍应保留文本插入符");
+
+        let mut c = ctx();
+        c.focus_visible = true;
+        assert_eq!(
+            input.event(&mut c, &UiEvent::Focus(true)),
+            EventResult::Redraw,
+            "同一输入框再次聚焦、仅可见性变化也必须重绘"
+        );
+        let mut rec = TokenRecorder::new(Theme::DARK, 1.0);
+        input.render(&mut rec);
+        let ring = rec
+            .strokes
+            .iter()
+            .find(|stroke| stroke.color == tokens.focus_ring.color)
+            .expect("键盘/程序化聚焦必须画焦点环");
+        assert_eq!(ring.radius, tokens.radius.md - tokens.focus_ring.offset);
+        assert!(
+            rec.fills
+                .iter()
+                .any(|fill| (fill.rect.w - CARET_W).abs() < 0.01),
+            "焦点环不得吞掉文本插入符"
+        );
+
+        let mut c = ctx();
+        assert_eq!(
+            input.event(&mut c, &UiEvent::Focus(false)),
+            EventResult::Redraw
+        );
+        assert!(!input.is_focused());
+        let mut rec = TokenRecorder::new(Theme::DARK, 1.0);
+        input.render(&mut rec);
+        assert!(
+            rec.strokes
+                .iter()
+                .all(|stroke| stroke.color != tokens.focus_ring.color),
+            "失焦后焦点环必须消失"
+        );
+    }
+
+    #[test]
+    fn widget_style_radius_and_border_apply_without_background_override() {
+        let mut input = TextInput::new("style.radius").widget_style(
+            crate::style::WidgetStyle::default()
+                .radius(11.0)
+                .border(Color::WHITE, 2.5),
+        );
+        mount(&mut input);
+        let mut event_ctx = ctx();
+        event_ctx.focus_visible = true;
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+
+        let theme = Theme::DARK;
+        let mut rec = TokenRecorder::new(theme, 1.0);
+        input.render(&mut rec);
+        let themed = theme.style(Role::TEXT_INPUT, State::Focused).bg;
+        assert!(rec.fills.iter().any(|fill| {
+            fill.rect == input.rect && fill.color == themed && fill.radius == 11.0
+        }));
+        assert!(rec.strokes.iter().any(|stroke| {
+            stroke.rect == input.rect
+                && stroke.color == Color::WHITE
+                && stroke.width == 2.5
+                && stroke.radius == 11.0
+        }));
+        let ring = theme.tokens().focus_ring;
+        let ring_rect = Rect::new(
+            input.rect.x + ring.offset,
+            input.rect.y + ring.offset,
+            input.rect.w - ring.offset * 2.0,
+            input.rect.h - ring.offset * 2.0,
+        );
+        assert!(rec.strokes.iter().any(|stroke| {
+            stroke.rect == ring_rect
+                && stroke.color == ring.color
+                && stroke.width == ring.width
+                && (stroke.radius - (11.0 - ring.offset)).abs() < 0.001
+        }));
+    }
+
+    #[test]
+    fn widget_style_gradient_and_custom_focus_border_render_directly() {
+        let from = Color::rgba(0.2, 0.4, 0.8, 1.0);
+        let to = Color::rgba(0.8, 0.3, 0.5, 1.0);
+        let focus = Color::rgba(1.0, 0.9, 0.2, 1.0);
+        let mut input = TextInput::new("style.gradient").widget_style(
+            crate::style::WidgetStyle::default()
+                .gradient(from, to, (0.0, 1.0))
+                .radius(4.0)
+                .focus_border(focus, 3.0),
+        );
+        mount(&mut input);
+        let mut event_ctx = ctx();
+        event_ctx.focus_visible = true;
+        input.event(&mut event_ctx, &UiEvent::Focus(true));
+
+        let theme = Theme::DARK;
+        let mut rec = TokenRecorder::new(theme, 1.0);
+        input.render(&mut rec);
+        assert_eq!(
+            rec.gradients,
+            vec![(input.rect, from, to, (0.0, 1.0), 4.0, 1.0)]
+        );
+        assert!(rec.strokes.iter().any(|stroke| {
+            stroke.rect == input.rect
+                && stroke.color == focus
+                && stroke.width == 3.0
+                && stroke.radius == 4.0
+        }));
+        let ring = theme.tokens().focus_ring;
+        assert!(rec.strokes.iter().all(|stroke| stroke.color != ring.color));
+    }
+
+    #[test]
+    fn custom_tokens_drive_input_measure_click_ime_and_render_geometry() {
+        let (tokens, theme) = custom_tokens();
+        let metrics = TokenRecorder::new(theme, 1.0);
+        let mut input = TextInput::new("tokens.input").with_text("ab");
+        let mut cache = LayoutCache::new();
+        let measured = input.measure(
+            &metrics,
+            Constraints::loose(Size::new(f32::INFINITY, f32::INFINITY)),
+            &mut cache,
+        );
+        assert_eq!(
+            measured,
+            Size::new(
+                16.0 + tokens.control.padding_x * 2.0,
+                16.0 + tokens.control.padding_y * 2.0,
+            ),
+            "measure 必须消费令牌内距"
+        );
+
+        let rect = Rect::new(0.0, 0.0, 200.0, 48.0);
+        input.arrange(rect, &metrics, &mut cache);
+        assert_eq!(
+            input.padding_dip(),
+            Edges::symmetric(tokens.control.padding_x, tokens.control.padding_y)
+        );
+        assert_eq!(input.inner_w, rect.w - tokens.control.padding_x * 2.0);
+
+        let mut event_ctx = EventCtx::new(None, Size::new(240.0, 48.0));
+        input.event(&mut event_ctx, &UiEvent::Focus(true));
+        input.event(
+            &mut event_ctx,
+            &UiEvent::MouseDown {
+                pos: Pos::new(
+                    tokens.control.padding_x + 8.0,
+                    tokens.control.padding_y + 8.0,
+                ),
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+        );
+        assert_eq!(input.cursor(), 1, "点击命中必须使用令牌水平内距");
+        let anchor = input.ime_anchor().expect("聚焦后应有 IME 锚点");
+        assert_eq!(anchor.x, tokens.control.padding_x + 8.0);
+        let inner_h = rect.h - tokens.control.padding_y * 2.0;
+        let expected_text_top = tokens.control.padding_y + (inner_h - 16.0) * 0.5;
+        assert_eq!(
+            anchor.y,
+            expected_text_top + 16.0,
+            "IME 锚点必须落在垂直居中后的文本行底边"
+        );
+
+        let mut recorder = TokenRecorder::new(theme, 1.0);
+        input.render(&mut recorder);
+        let fill = recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect == rect)
+            .expect("输入框背景");
+        assert_eq!(fill.radius, tokens.radius.md);
+        let themed = theme.style(Role::TEXT_INPUT, State::Focused);
+        let border = recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.rect == rect && stroke.width == tokens.border.width)
+            .expect("输入框边框");
+        assert_eq!(border.radius, tokens.radius.md);
+        assert_eq!(border.color, themed.border);
+        let text = recorder
+            .texts
+            .iter()
+            .find(|text| text.text == "ab")
+            .expect("正文");
+        assert_eq!(text.origin.x, tokens.control.padding_x);
+        assert_eq!(text.origin.y, expected_text_top);
+        assert_eq!(recorder.clip_depth, 0);
+        assert!(recorder.opacity_pushes.is_empty());
+
+        let mut explicit = TextInput::new("tokens.explicit")
+            .with_text("ab")
+            .padding(Edges::symmetric(3.0, 2.0));
+        let measured = explicit.measure(
+            &metrics,
+            Constraints::loose(Size::new(f32::INFINITY, f32::INFINITY)),
+            &mut cache,
+        );
+        assert_eq!(
+            measured,
+            Size::new(16.0 + 6.0, 16.0 + 4.0),
+            "显式 padding 必须优先于令牌"
+        );
+        explicit.arrange(rect, &metrics, &mut cache);
+        let mut recorder = TokenRecorder::new(theme, 1.0);
+        explicit.render(&mut recorder);
+        let text = recorder
+            .texts
+            .iter()
+            .find(|text| text.text == "ab")
+            .expect("显式内距正文");
+        assert_eq!(text.origin.x, 3.0);
+    }
+
+    #[test]
+    fn focus_ring_radius_comes_from_tokens_and_pointer_focus_hides_it() {
+        let (tokens, theme) = custom_tokens();
+        let metrics = TokenRecorder::new(theme, 1.0);
+        let mut input = TextInput::new("tokens.focus").with_text("ab");
+        let mut cache = LayoutCache::new();
+        input.measure(
+            &metrics,
+            Constraints::loose(Size::new(240.0, 48.0)),
+            &mut cache,
+        );
+        input.arrange(Rect::new(0.0, 0.0, 240.0, 48.0), &metrics, &mut cache);
+
+        let mut event_ctx = EventCtx::new(None, Size::new(240.0, 48.0));
+        event_ctx.focus_visible = false;
+        input.event(&mut event_ctx, &UiEvent::Focus(true));
+        let mut recorder = TokenRecorder::new(theme, 1.0);
+        input.render(&mut recorder);
+        assert!(
+            recorder
+                .strokes
+                .iter()
+                .all(|stroke| stroke.color != tokens.focus_ring.color),
+            "指针聚焦不得画焦点环"
+        );
+        assert!(input.caret_visible, "指针聚焦仍应保留插入符");
+
+        let mut event_ctx = EventCtx::new(None, Size::new(240.0, 48.0));
+        event_ctx.focus_visible = true;
+        input.event(&mut event_ctx, &UiEvent::Focus(true));
+        let mut recorder = TokenRecorder::new(theme, 1.0);
+        input.render(&mut recorder);
+        let ring = recorder
+            .strokes
+            .iter()
+            .find(|stroke| stroke.color == tokens.focus_ring.color)
+            .expect("键盘聚焦必须画焦点环");
+        assert_eq!(ring.width, tokens.focus_ring.width);
+        assert_eq!(
+            ring.radius,
+            (tokens.radius.md - tokens.focus_ring.offset).max(0.0),
+            "焦点环半径必须来自令牌圆角"
+        );
+        assert_eq!(recorder.clip_depth, 0);
+    }
+
+    #[test]
+    fn disabled_input_applies_opacity_token_to_all_draws() {
+        let (tokens, theme) = custom_tokens();
+        let metrics = TokenRecorder::new(theme, 1.0);
+        let mut input = TextInput::new("tokens.disabled")
+            .with_text("ab")
+            .disabled(true);
+        let mut cache = LayoutCache::new();
+        input.measure(
+            &metrics,
+            Constraints::loose(Size::new(240.0, 48.0)),
+            &mut cache,
+        );
+        input.arrange(Rect::new(0.0, 0.0, 240.0, 48.0), &metrics, &mut cache);
+
+        let mut recorder = TokenRecorder::new(theme, 1.0);
+        input.render(&mut recorder);
+        let alpha = tokens.disabled_alpha();
+        assert_eq!(recorder.opacity_pushes, vec![alpha]);
+        assert!(recorder.opacity_stack.is_empty());
+        assert!(!recorder.opacity_mismatch);
+        assert!(!recorder.fills.is_empty());
+        assert!(recorder
+            .fills
+            .iter()
+            .all(|fill| (fill.opacity - alpha).abs() < 0.0001));
+        assert!(recorder
+            .strokes
+            .iter()
+            .all(|stroke| (stroke.opacity - alpha).abs() < 0.0001));
+        assert!(recorder.texts.iter().any(|text| text.text == "ab"));
+        assert!(recorder
+            .texts
+            .iter()
+            .all(|text| (text.opacity - alpha).abs() < 0.0001));
+        assert!(recorder
+            .strokes
+            .iter()
+            .all(|stroke| stroke.color != tokens.focus_ring.color));
+        assert_eq!(recorder.clip_depth, 0);
+    }
+
+    #[test]
+    fn ime_caret_rect_requires_layout_and_tracks_scroll_and_anchor() {
+        let mut input = TextInput::new("ime.rect").with_text("ab");
+        let mut event_ctx = ctx();
+        input.event(&mut event_ctx, &UiEvent::Focus(true));
+        assert_eq!(
+            input.ime_caret_rect(),
+            None,
+            "尚未 arrange 时不得伪造 IME 矩形"
+        );
+
+        mount(&mut input);
+        let anchor = input.ime_anchor().expect("聚焦输入框应有 IME 锚点");
+        let rect = input.ime_caret_rect().expect("布局后应有完整 caret 矩形");
+        assert_eq!(anchor, Pos::new(24.0, 20.0));
+        assert_eq!((rect.x, rect.y, rect.w, rect.h), (24.0, 4.0, CARET_W, 16.0));
+        assert_eq!(rect.x, anchor.x);
+        assert_eq!(rect.bottom(), anchor.y);
+
+        assert_eq!(key(&mut input, Key::Home, false), EventResult::Redraw);
+        let anchor = input.ime_anchor().expect("Home 后仍有 IME 锚点");
+        let rect = input.ime_caret_rect().expect("Home 后仍有 caret 矩形");
+        assert_eq!((rect.x, rect.y, rect.w, rect.h), (8.0, 4.0, CARET_W, 16.0));
+        assert_eq!(rect.x, anchor.x);
+        assert_eq!(rect.bottom(), anchor.y);
+
+        input.set_text("abcdefghijklmnopqrstuvwxyz0123456789");
+        mount(&mut input);
+        assert!(input.scroll_x() > 0.0, "长文本必须水平滚动到光标");
+        let anchor = input.ime_anchor().expect("滚动后仍有 IME 锚点");
+        let rect = input.ime_caret_rect().expect("滚动后仍有 caret 矩形");
+        assert_eq!(rect.x, anchor.x);
+        assert_eq!(rect.bottom(), anchor.y);
+        assert!(
+            (rect.x - 230.5).abs() <= 0.01,
+            "滚动后的 caret X：{}",
+            rect.x
+        );
+        assert!(rect.x + rect.w <= 232.0, "caret 必须留在内框右侧以内");
+    }
+
+    #[test]
+    fn ime_caret_rect_follows_active_preedit_cursor() {
+        let mut input = TextInput::new("ime.rect.preedit").with_text("ab");
+        mount_focused(&mut input);
+        let plain = input.ime_caret_rect().expect("plain caret");
+        assert_eq!(plain.x, 24.0);
+
+        let mut preedit = Composition::empty();
+        preedit.set("中a", Some((0, 3)), Some(3));
+        let mut event_ctx = ctx();
+        input.event(&mut event_ctx, &UiEvent::ComposeSnapshot(preedit));
+        assert_eq!(input.preedit(), "中a");
+        let anchor = input.ime_anchor().expect("preedit anchor");
+        let rect = input.ime_caret_rect().expect("preedit caret rect");
+        // "中a" 的 UTF-8 字节 3 位于“中”之后；preedit 光标必须落在 16px 处，
+        // 不能错误地钉在整串末尾（24px）。
+        assert_eq!(rect.x, 40.0, "候选矩形必须落在完整 preedit 的光标处");
+        assert_eq!(rect.x, anchor.x);
+        assert_eq!(rect.bottom(), anchor.y);
+        assert_eq!(
+            event_ctx.ime_candidate,
+            Some(Pos::new(rect.x, rect.bottom()))
+        );
+    }
+
+    #[test]
+    fn masked_preedit_cursor_maps_source_offsets_to_display_stars() {
+        let mut input = TextInput::new("ime.rect.preedit.masked")
+            .password(true)
+            .with_text("ab");
+        mount_focused(&mut input);
+
+        let mut preedit = Composition::empty();
+        assert!(preedit.set("中a", None, Some(3)));
+        let mut event_ctx = ctx();
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::ComposeSnapshot(preedit)),
+            EventResult::Redraw
+        );
+
+        let anchor = input.ime_anchor().expect("masked preedit anchor");
+        let rect = input.ime_caret_rect().expect("masked preedit caret rect");
+        assert_eq!(input.preedit(), "中a");
+        assert_eq!(
+            rect.x, 32.0,
+            "源 UTF-8 偏移 3 必须映射到第一个 `*` 之后，而不是整串末尾"
+        );
+        assert_eq!(anchor.x, rect.x);
+        assert_eq!(anchor.y, rect.bottom());
+        assert_eq!(
+            event_ctx.ime_candidate,
+            Some(Pos::new(rect.x, rect.bottom()))
+        );
+
+        let mut recorder = Recorder::default();
+        input.render(&mut recorder);
+        assert!(recorder.texts.iter().any(|(_, text)| text == "**"));
+        assert!(
+            recorder
+                .fills
+                .iter()
+                .any(|fill| (fill.x - 32.0).abs() < 0.01 && (fill.w - CARET_W).abs() < 0.01),
+            "绘制 caret 也必须落在第一个打码字符之后：{:?}",
+            recorder.fills
+        );
+    }
+
+    #[test]
+    fn rtl_preedit_explicit_cursor_uses_directional_origin() {
+        let mut input = TextInput::new("ime.rect.preedit.rtl").with_text("x");
+        mount_focused(&mut input);
+
+        let mut preedit = Composition::empty();
+        assert!(preedit.set("אב", None, Some(2)));
+        let mut event_ctx = ctx();
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::ComposeSnapshot(preedit)),
+            EventResult::Redraw
+        );
+
+        let anchor = input.ime_anchor().expect("RTL preedit anchor");
+        let rect = input.ime_caret_rect().expect("RTL preedit caret rect");
+        assert_eq!(
+            rect.x, 8.0,
+            "RTL preedit 起点为 base-width=0，逻辑偏移 2 的显示 caret 在 x=8"
+        );
+        assert_eq!(anchor.x, rect.x);
+        assert_eq!(anchor.y, rect.bottom());
+        assert_eq!(
+            event_ctx.ime_candidate,
+            Some(Pos::new(rect.x, rect.bottom()))
+        );
+
+        let mut recorder = Recorder::default();
+        input.render(&mut recorder);
+        assert!(recorder
+            .texts
+            .iter()
+            .any(|(x, text)| text == "אב" && x.abs() < 0.01));
+        assert!(
+            recorder
+                .fills
+                .iter()
+                .any(|fill| (fill.x - 8.0).abs() < 0.01 && (fill.w - CARET_W).abs() < 0.01),
+            "RTL preedit 的显式光标必须画在方向化起点之后：{:?}",
+            recorder.fills
+        );
+    }
+
+    #[test]
+    fn ltr_preedit_width_extends_horizontal_scroll_extent() {
+        let mut input = TextInput::new("ime.scroll.preedit.ltr").with_text("ab");
+        mount_focused_sized(&mut input, 80.0, 24.0);
+        assert_eq!(input.scroll_x(), 0.0);
+
+        let mut preedit = Composition::empty();
+        assert!(preedit.set("abcdefgh", None, None));
+        let mut event_ctx = EventCtx::new(None, Size::new(80.0, 24.0));
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::ComposeSnapshot(preedit)),
+            EventResult::Redraw
+        );
+
+        assert!(
+            (input.scroll_x() - 17.5).abs() < 0.01,
+            "LTR preedit 右边界必须推动水平滚动：{}",
+            input.scroll_x()
+        );
+        let anchor = input.ime_anchor().expect("scrolled preedit anchor");
+        let rect = input.ime_caret_rect().expect("scrolled preedit caret rect");
+        assert!((rect.x - 70.5).abs() < 0.01, "preedit 后边界必须在视口右缘");
+        assert!(rect.x + rect.w <= 72.01);
+        assert_eq!(anchor.x, rect.x);
+        assert_eq!(
+            event_ctx.ime_candidate,
+            Some(Pos::new(rect.x, rect.bottom()))
+        );
+
+        let mut recorder = Recorder::default();
+        input.render(&mut recorder);
+        assert!(recorder
+            .texts
+            .iter()
+            .any(|(x, text)| text == "abcdefgh" && (x - 6.5).abs() < 0.01));
+        assert!(recorder
+            .fills
+            .iter()
+            .any(|fill| (fill.x - 70.5).abs() < 0.01 && (fill.w - CARET_W).abs() < 0.01));
+    }
+
+    #[test]
+    fn rtl_preedit_left_edge_participates_in_horizontal_scroll() {
+        let mut input = TextInput::new("ime.scroll.preedit.rtl").with_text("abcdefghij");
+        mount_focused_sized(&mut input, 80.0, 24.0);
+        assert!(
+            (input.scroll_x() - 17.5).abs() < 0.01,
+            "提交文本末尾先把视口推到右侧：{}",
+            input.scroll_x()
+        );
+
+        let mut preedit = Composition::empty();
+        assert!(preedit.set("אבגדהוזחטי", None, None));
+        let mut event_ctx = EventCtx::new(None, Size::new(80.0, 24.0));
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::ComposeSnapshot(preedit)),
+            EventResult::Redraw
+        );
+
+        assert_eq!(
+            input.scroll_x(),
+            0.0,
+            "RTL preedit 左边界在 x=0，必须回滚水平滚动以露出完整方向终点"
+        );
+        let anchor = input.ime_anchor().expect("RTL scrolled preedit anchor");
+        let rect = input
+            .ime_caret_rect()
+            .expect("RTL scrolled preedit caret rect");
+        assert!((rect.x - 8.0).abs() < 0.01);
+        assert_eq!(anchor.x, rect.x);
+        assert_eq!(
+            event_ctx.ime_candidate,
+            Some(Pos::new(rect.x, rect.bottom()))
+        );
+
+        let mut recorder = Recorder::default();
+        input.render(&mut recorder);
+        assert!(recorder
+            .texts
+            .iter()
+            .any(|(x, text)| text == "אבגדהוזחטי" && (x - 8.0).abs() < 0.01));
+        assert!(recorder
+            .fills
+            .iter()
+            .any(|fill| (fill.x - 8.0).abs() < 0.01 && (fill.w - CARET_W).abs() < 0.01));
+    }
+
+    #[test]
+    fn ime_anchor_reuses_last_rendered_shaped_preedit_metrics() {
         #[derive(Default)]
-        struct RingRecorder {
-            strokes: usize,
+        struct WidePreeditRender {
+            fills: Vec<Rect>,
         }
 
-        impl TextMetrics for RingRecorder {
+        impl TextMetrics for WidePreeditRender {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 8.0, 16.0)
+            }
+
+            fn shaped_line_directional(
+                &self,
+                text: &str,
+                _style: &TextStyle,
+                _direction: TextDirection,
+            ) -> Option<ShapedLineMetrics> {
+                let width = text.chars().count() as f32 * 12.0;
+                Some(ShapedLineMetrics {
+                    width,
+                    carets: cluster_boundaries(text)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, offset)| TextCaret {
+                            offset,
+                            x: index as f32 * 12.0,
+                        })
+                        .collect(),
+                })
+            }
+
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0
+            }
+
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+
+        impl RenderCtx for WidePreeditRender {
+            fn size(&self) -> Size {
+                Size::new(240.0, 24.0)
+            }
+
+            fn fill_rect(&mut self, rect: Rect, _color: Color) {
+                self.fills.push(rect);
+            }
+
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+            fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+                text.chars().count() as f32 * 12.0
+            }
+
+            fn push_clip(&mut self, _rect: Rect) {}
+
+            fn pop_clip(&mut self) {}
+        }
+
+        let mut input = TextInput::new("ime.cache.shaped").with_text("ab");
+        mount_focused(&mut input);
+
+        let mut preedit = Composition::empty();
+        assert!(preedit.set("ab", None, Some(1)));
+        let mut event_ctx = ctx();
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::ComposeSnapshot(preedit)),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            event_ctx.ime_candidate,
+            Some(Pos::new(32.0, 20.0)),
+            "尚未 render 时只能使用 8px 近似宽度"
+        );
+
+        let mut recorder = WidePreeditRender::default();
+        input.render(&mut recorder);
+        assert!(
+            recorder
+                .fills
+                .iter()
+                .any(|fill| (fill.x - 36.0).abs() < 0.01 && (fill.w - CARET_W).abs() < 0.01),
+            "真实 shaped caret 必须画在 base(24)+12：{:?}",
+            recorder.fills
+        );
+        let rect = input.ime_caret_rect().expect("shaped preedit caret rect");
+        assert_eq!(rect.x, 36.0, "render 后锚点必须复用真实 shaped 度量");
+        assert_eq!(input.ime_anchor().expect("anchor").x, 36.0);
+
+        let mut moved_cursor = Composition::empty();
+        assert!(moved_cursor.set("ab", None, Some(2)));
+        let mut second_ctx = ctx();
+        assert_eq!(
+            input.event(&mut second_ctx, &UiEvent::ComposeSnapshot(moved_cursor)),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            second_ctx.ime_candidate,
+            Some(Pos::new(48.0, 20.0)),
+            "同一显示串的纯光标更新也必须复用真实 shaped caret 表"
+        );
+    }
+
+    #[test]
+    fn text_store_snapshot_preserves_direction_revision_and_fails_closed() {
+        let mut input = TextInput::new("ime.store").with_text("e\u{0301}x");
+        mount_focused(&mut input);
+        let initial_revision = input.text_store_revision();
+        let full = input
+            .text_store_snapshot(
+                0.."e\u{0301}x".len(),
+                TextStoreCapabilities::READ_ONLY_SURROUNDING,
+            )
+            .expect("完整窗口应产生只读快照");
+        assert_eq!(full.revision(), initial_revision);
+        assert_eq!(full.text(), "e\u{0301}x");
+        assert_eq!(full.window_start(), 0);
+        assert_eq!(full.window_end(), 4);
+        assert_eq!(full.document_len(), 4);
+        assert_eq!(full.selection(), DocumentSelection::new(4, 4));
+        assert!(full.is_editable());
+        assert!(full.is_full_document());
+
+        assert_eq!(key(&mut input, Key::Home, true), EventResult::Redraw);
+        assert_eq!(input.selection(), Some((0, 4)));
+        assert!(
+            input.text_store_revision() > initial_revision,
+            "反向选区变化必须推进快照修订号"
+        );
+        let selected = input
+            .text_store_snapshot(0..4, TextStoreCapabilities::READ_ONLY_SURROUNDING)
+            .expect("覆盖选区的窗口");
+        assert_eq!(selected.selection(), DocumentSelection::new(4, 0));
+        assert_eq!(selected.selection().range(), (0, 4));
+
+        assert!(
+            input
+                .text_store_snapshot(0..1, TextStoreCapabilities::READ_ONLY_SURROUNDING)
+                .is_none(),
+            "字素簇内部窗口必须拒绝"
+        );
+        assert!(
+            input
+                .text_store_snapshot(0..3, TextStoreCapabilities::READ_ONLY_SURROUNDING)
+                .is_none(),
+            "未覆盖完整选区的窗口必须拒绝"
+        );
+
+        let mut event_ctx = ctx();
+        input.event(&mut event_ctx, &UiEvent::Compose("ni".into()));
+        assert!(!input.preedit().is_empty(), "组合串必须处于活动态");
+        assert!(
+            input
+                .text_store_snapshot(0..4, TextStoreCapabilities::READ_ONLY_SURROUNDING)
+                .is_none(),
+            "活动组合态不得伪装成已提交正文"
+        );
+
+        let secret = TextInput::new("ime.store.secret")
+            .password(true)
+            .with_text("secret");
+        assert!(
+            secret
+                .text_store_snapshot(0..6, TextStoreCapabilities::READ_ONLY_SURROUNDING)
+                .is_none(),
+            "密码框不得导出 surrounding text"
+        );
+        let disabled = TextInput::new("ime.store.disabled")
+            .disabled(true)
+            .with_text("plain");
+        assert!(
+            disabled
+                .text_store_snapshot(0..5, TextStoreCapabilities::READ_ONLY_SURROUNDING)
+                .is_none(),
+            "禁用控件不得导出可写 surrounding text"
+        );
+    }
+
+    #[test]
+    fn widget_ime_surrounding_snapshot_is_bounded_and_fail_closed() {
+        let text = format!("{}e\u{0301}x{}", "a".repeat(600), "b".repeat(600));
+        let mut input = TextInput::new("ime.bounded").with_text(&text);
+        mount_focused(&mut input);
+        let capabilities = TextStoreCapabilities::READ_ONLY_SURROUNDING;
+        let snapshot = Widget::ime_text_store_snapshot(&input, capabilities)
+            .expect("长文本应产生包含插入符的有界 surrounding 快照");
+        assert!(
+            !snapshot.is_full_document(),
+            "平台 surrounding 快照必须限制在插入符附近，不能泄露/发送整篇正文"
+        );
+        assert!(snapshot.text().len() <= IME_SURROUNDING_MAX_BYTES);
+        assert_eq!(snapshot.window_end(), text.len());
+        assert_eq!(snapshot.document_len(), text.len());
+        assert_eq!(
+            snapshot.selection(),
+            DocumentSelection::new(text.len(), text.len())
+        );
+        assert_eq!(
+            y901_ui::snap(&text, snapshot.window_start()),
+            snapshot.window_start(),
+            "surrounding 窗口起点必须落在字素簇边界"
+        );
+
+        let huge = "a".repeat(IME_SURROUNDING_MAX_BYTES + 1);
+        assert!(
+            ime_surrounding_window(&huge, DocumentSelection::new(0, huge.len())).is_none(),
+            "选区超过协议上限时不得裁剪或猜测"
+        );
+
+        let mut event_ctx = ctx();
+        input.event(&mut event_ctx, &UiEvent::Compose("ni".into()));
+        assert!(
+            Widget::ime_text_store_snapshot(&input, capabilities).is_none(),
+            "活动组合态必须对平台 surrounding-text 查询 fail closed"
+        );
+
+        let mut secret = TextInput::new("ime.bounded.secret")
+            .password(true)
+            .with_text("secret");
+        mount_focused(&mut secret);
+        assert!(Widget::ime_text_store_snapshot(&secret, capabilities).is_none());
+        let mut disabled = TextInput::new("ime.bounded.disabled")
+            .disabled(true)
+            .with_text("plain");
+        mount_focused(&mut disabled);
+        assert!(Widget::ime_text_store_snapshot(&disabled, capabilities).is_none());
+    }
+
+    #[test]
+    fn ime_preedit_attributes_draw_error_background_and_foreground_segments() {
+        #[derive(Default)]
+        struct AttrRecorder {
+            clip_stack: Vec<Rect>,
+            fills: Vec<(Rect, Color)>,
+            texts: Vec<(String, Color, Option<Rect>)>,
+        }
+
+        impl TextMetrics for AttrRecorder {
             fn measure_text(&self, text: &str, style: &TextStyle) -> Size {
                 Mono.measure_text(text, style)
             }
@@ -5530,59 +8672,696 @@ mod tests {
             }
         }
 
-        impl RenderCtx for RingRecorder {
+        impl RenderCtx for AttrRecorder {
             fn size(&self) -> Size {
                 Size::new(240.0, 24.0)
             }
 
-            fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
-
-            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {
-                self.strokes += 1;
+            fn fill_rect(&mut self, rect: Rect, color: Color) {
+                self.fills.push((rect, color));
             }
 
-            fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+            fn draw_text(&mut self, _origin: Pos, text: &str, style: &TextStyle) -> f32 {
+                self.texts
+                    .push((text.to_string(), style.fg, self.clip_stack.last().copied()));
                 text.chars().count() as f32 * 8.0
             }
 
-            fn push_clip(&mut self, _rect: Rect) {}
-            fn pop_clip(&mut self) {}
+            fn push_clip(&mut self, rect: Rect) {
+                self.clip_stack.push(rect);
+            }
+
+            fn pop_clip(&mut self) {
+                self.clip_stack.pop();
+            }
+
+            fn theme(&self) -> &Theme {
+                &Theme::DARK
+            }
         }
 
-        let mut input = TextInput::new("focus.ring");
-        mount(&mut input);
-
-        let mut c = ctx();
-        c.focus_visible = false;
+        let mut input = TextInput::new("ime.attrs");
+        mount_focused(&mut input);
+        let mut preedit = Composition::empty();
+        assert!(preedit.set_with_metadata(
+            "abcdef",
+            None,
+            None,
+            [
+                CompositionAttributeRange {
+                    start: 1,
+                    end: 2,
+                    attribute: CompositionAttribute::Background(0x0000_00FF),
+                },
+                CompositionAttributeRange {
+                    start: 2,
+                    end: 4,
+                    attribute: CompositionAttribute::UnderlineError,
+                },
+                CompositionAttributeRange {
+                    start: 4,
+                    end: 6,
+                    attribute: CompositionAttribute::Foreground(0x00FF_0000),
+                },
+            ],
+            [],
+        ));
+        let mut event_ctx = ctx();
         assert_eq!(
-            input.event(&mut c, &UiEvent::Focus(true)),
+            input.event(&mut event_ctx, &UiEvent::ComposeSnapshot(preedit)),
             EventResult::Redraw
         );
-        assert!(input.is_focused());
-        let mut rec = RingRecorder::default();
-        input.render(&mut rec);
-        assert_eq!(rec.strokes, 0, "指针聚焦不得画焦点环");
-        assert!(input.caret_visible, "指针聚焦仍应保留文本插入符");
 
-        let mut c = ctx();
-        c.focus_visible = true;
+        let mut recorder = AttrRecorder::default();
+        input.render(&mut recorder);
+        assert!(recorder.clip_stack.is_empty(), "前景着色剪辑必须完整配对");
+
+        let background = Color::from_rgb8(0, 0, 255);
+        assert!(recorder
+            .fills
+            .iter()
+            .any(|(rect, color)| { *color == background && (rect.w - 8.0).abs() < 0.01 }));
+
+        let error = Theme::DARK.error_color();
+        assert!(recorder.fills.iter().any(|(rect, color)| {
+            *color == error && (rect.w - 16.0).abs() < 0.01 && (rect.h - 2.0).abs() < 0.01
+        }));
+        assert!(recorder.fills.iter().any(|(rect, color)| {
+            *color == Theme::DARK.style(Role::TEXT_INPUT, State::Focused).caret
+                && (rect.w - 16.0).abs() < 0.01
+        }));
+
+        let foreground = Color::from_rgb8(255, 0, 0);
+        assert!(recorder.texts.iter().any(|(text, color, clip)| {
+            text == "abcdef"
+                && *color == foreground
+                && clip.is_some_and(|rect| (rect.w - 16.0).abs() < 0.01)
+        }));
+        assert!(recorder.texts.iter().any(|(text, color, clip)| {
+            text == "abcdef" && *color != foreground && clip.is_some()
+        }));
+    }
+
+    #[test]
+    fn masked_preedit_remaps_attributes_to_display_offsets() {
+        let mut input = TextInput::new("ime.attrs.mask").password(true);
+        mount_focused(&mut input);
+        let mut preedit = Composition::empty();
+        assert!(preedit.set_with_metadata(
+            "中ab",
+            None,
+            None,
+            [CompositionAttributeRange {
+                start: 3,
+                end: 5,
+                attribute: CompositionAttribute::UnderlineError,
+            }],
+            [],
+        ));
+        let mut event_ctx = ctx();
+        input.event(&mut event_ctx, &UiEvent::ComposeSnapshot(preedit));
+        let attributes =
+            preedit_display_attributes(&input.preedit, input.preedit_display_text().as_str(), true);
         assert_eq!(
-            input.event(&mut c, &UiEvent::Focus(true)),
-            EventResult::Redraw,
-            "同一输入框再次聚焦、仅可见性变化也必须重绘"
+            attributes,
+            vec![CompositionAttributeRange {
+                start: 1,
+                end: 3,
+                attribute: CompositionAttribute::UnderlineError,
+            }]
         );
-        let mut rec = RingRecorder::default();
-        input.render(&mut rec);
-        assert_eq!(rec.strokes, 1, "键盘/程序化聚焦必须画焦点环");
+    }
 
-        let mut c = ctx();
+    #[test]
+    fn ime_preedit_attributes_follow_rtl_visual_order() {
+        let mut input = TextInput::new("ime.attrs.rtl");
+        mount_focused(&mut input);
+        let mut preedit = Composition::empty();
+        assert!(preedit.set_with_metadata(
+            "אב",
+            None,
+            None,
+            [
+                CompositionAttributeRange {
+                    start: 0,
+                    end: 2,
+                    attribute: CompositionAttribute::Background(0x0000_00FF),
+                },
+                CompositionAttributeRange {
+                    start: 2,
+                    end: 4,
+                    attribute: CompositionAttribute::UnderlineError,
+                },
+            ],
+            [],
+        ));
+        let mut event_ctx = ctx();
         assert_eq!(
-            input.event(&mut c, &UiEvent::Focus(false)),
+            input.event(&mut event_ctx, &UiEvent::ComposeSnapshot(preedit)),
             EventResult::Redraw
         );
-        assert!(!input.is_focused());
-        let mut rec = RingRecorder::default();
+
+        let mut recorder = PreeditPaintRecorder::default();
+        input.render(&mut recorder);
+        assert!(recorder.clip_stack.is_empty());
+        let origin = recorder
+            .texts
+            .iter()
+            .find(|(_, text, _, _)| text == "אב")
+            .map(|(origin, _, _, _)| *origin)
+            .expect("RTL preedit 必须整 run 绘制");
+
+        let background = Color::from_rgb8(0, 0, 255);
+        let background_rect = recorder
+            .fills
+            .iter()
+            .find_map(|(rect, color)| (*color == background).then_some(*rect))
+            .expect("逻辑首字 א 的背景必须绘制");
+        assert!(
+            (background_rect.x - (origin.x + 8.0)).abs() < 0.01
+                && (background_rect.w - 8.0).abs() < 0.01,
+            "RTL 逻辑首字应落在视觉右侧：{background_rect:?}，preedit origin={origin:?}"
+        );
+
+        let error = Theme::DARK.error_color();
+        let error_rect = recorder
+            .fills
+            .iter()
+            .find_map(|(rect, color)| {
+                (*color == error && (rect.h - 2.0).abs() < 0.01).then_some(*rect)
+            })
+            .expect("错误下划线必须绘制");
+        assert!(
+            (error_rect.x - origin.x).abs() < 0.01 && (error_rect.w - 8.0).abs() < 0.01,
+            "错误下划线必须跟随逻辑次字 ב 的视觉左侧位置：{error_rect:?}"
+        );
+        assert!(
+            recorder.fills.iter().any(|(rect, color)| {
+                *color == Theme::DARK.style(Role::TEXT_INPUT, State::Focused).caret
+                    && (rect.x - (origin.x + 8.0)).abs() < 0.01
+                    && (rect.w - 8.0).abs() < 0.01
+            }),
+            "未标记错误的 ב 必须保留默认下划线：{:?}",
+            recorder.fills
+        );
+    }
+
+    #[test]
+    fn ime_preedit_attributes_render_masked_display() {
+        let mut input = TextInput::new("ime.attrs.mask.render").password(true);
+        mount_focused(&mut input);
+        let mut preedit = Composition::empty();
+        assert!(preedit.set_with_metadata(
+            "中ab",
+            None,
+            None,
+            [
+                CompositionAttributeRange {
+                    start: 3,
+                    end: 5,
+                    attribute: CompositionAttribute::Background(0x0000_00FF),
+                },
+                CompositionAttributeRange {
+                    start: 3,
+                    end: 5,
+                    attribute: CompositionAttribute::UnderlineError,
+                },
+                CompositionAttributeRange {
+                    start: 3,
+                    end: 5,
+                    attribute: CompositionAttribute::Foreground(0x00FF_0000),
+                },
+            ],
+            [],
+        ));
+        let mut event_ctx = ctx();
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::ComposeSnapshot(preedit)),
+            EventResult::Redraw
+        );
+
+        let mut recorder = PreeditPaintRecorder::default();
+        input.render(&mut recorder);
+        assert!(recorder.clip_stack.is_empty(), "着色剪辑必须完整配对");
+        assert!(
+            recorder
+                .texts
+                .iter()
+                .all(|(_, text, _, _)| !text.contains('中') && !text.contains('a')),
+            "密码模式不得泄露原始 preedit：{:?}",
+            recorder.texts
+        );
+        let origin = recorder
+            .texts
+            .iter()
+            .find(|(_, text, _, _)| text == "***")
+            .map(|(origin, _, _, _)| *origin)
+            .expect("打码 preedit 必须绘制为三个星号");
+
+        let background = Color::from_rgb8(0, 0, 255);
+        assert!(
+            recorder.fills.iter().any(|(rect, color)| {
+                *color == background
+                    && (rect.x - (origin.x + 8.0)).abs() < 0.01
+                    && (rect.w - 16.0).abs() < 0.01
+            }),
+            "属性必须按显示串字节重映射到后两个星号：{:?}",
+            recorder.fills
+        );
+
+        let error = Theme::DARK.error_color();
+        assert!(recorder.fills.iter().any(|(rect, color)| {
+            *color == error
+                && (rect.x - (origin.x + 8.0)).abs() < 0.01
+                && (rect.w - 16.0).abs() < 0.01
+                && (rect.h - 2.0).abs() < 0.01
+        }));
+
+        let foreground = Color::from_rgb8(255, 0, 0);
+        assert!(recorder.texts.iter().any(|(_, text, color, clip)| {
+            text == "***"
+                && *color == foreground
+                && clip.is_some_and(|rect| {
+                    (rect.x - (origin.x + 8.0)).abs() < 0.01 && (rect.w - 16.0).abs() < 0.01
+                })
+        }));
+    }
+
+    const STYLED_PROBE_ADVANCE: f32 = 7.0;
+    const STYLED_PROBE_HEIGHT: f32 = 20.0;
+    const STYLED_PROBE_BASELINE: f32 = 12.0;
+
+    #[derive(Clone, Debug)]
+    struct StyledDrawCall {
+        text: String,
+        style: TextStyle,
+        typography: TypographyStyle,
+        baseline_offset: f32,
+        via_line: bool,
+    }
+
+    #[derive(Default)]
+    struct StyledProbe {
+        measure_styled_calls: Cell<usize>,
+        line_height_styled_calls: Cell<usize>,
+        ink_bounds_styled_calls: Cell<usize>,
+        legacy_draws: Cell<usize>,
+        styled_calls: RefCell<Vec<StyledDrawCall>>,
+        fills: RefCell<Vec<Rect>>,
+    }
+
+    impl StyledProbe {
+        fn record(
+            &self,
+            text: &str,
+            style: &TextStyle,
+            typography: &TypographyStyle,
+            baseline_offset: f32,
+            via_line: bool,
+        ) -> f32 {
+            self.styled_calls.borrow_mut().push(StyledDrawCall {
+                text: text.to_owned(),
+                style: *style,
+                typography: typography.clone(),
+                baseline_offset,
+                via_line,
+            });
+            text.chars().count() as f32 * STYLED_PROBE_ADVANCE
+        }
+    }
+
+    impl TextMetrics for StyledProbe {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 10.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+
+        fn font_metrics(&self, _style: &TextStyle) -> FontMetrics {
+            FontMetrics::new(8.0, 4.0, 0.0, 16.0, 0)
+        }
+
+        fn styled_metrics_supported(&self) -> bool {
+            true
+        }
+
+        fn measure_text_styled(&self, text: &str, _style: &TypographyStyle) -> Size {
+            self.measure_styled_calls
+                .set(self.measure_styled_calls.get() + 1);
+            Size::new(
+                text.chars().count() as f32 * STYLED_PROBE_ADVANCE,
+                STYLED_PROBE_HEIGHT,
+            )
+        }
+
+        fn line_height_styled(&self, _style: &TypographyStyle) -> f32 {
+            self.line_height_styled_calls
+                .set(self.line_height_styled_calls.get() + 1);
+            STYLED_PROBE_HEIGHT
+        }
+
+        fn baseline_offset_styled(&self, _style: &TypographyStyle) -> f32 {
+            STYLED_PROBE_BASELINE
+        }
+
+        fn ink_bounds_styled(&self, _style: &TypographyStyle) -> (f32, f32) {
+            self.ink_bounds_styled_calls
+                .set(self.ink_bounds_styled_calls.get() + 1);
+            (0.0, 26.0)
+        }
+
+        fn font_metrics_styled(&self, _style: &TypographyStyle) -> FontMetrics {
+            FontMetrics::new(12.0, 4.0, 4.0, 20.0, 1000)
+        }
+
+        fn line_font_metrics_directional_styled(
+            &self,
+            _text: &str,
+            _style: &TypographyStyle,
+            _direction: TextDirection,
+        ) -> FontMetrics {
+            FontMetrics::new(12.0, 4.0, 4.0, 20.0, 1000)
+        }
+
+        fn line_font_metrics_with_runs_styled(
+            &self,
+            _text: &str,
+            _style: &TypographyStyle,
+            _runs: &[TextRun],
+        ) -> FontMetrics {
+            FontMetrics::new(12.0, 4.0, 4.0, 20.0, 1000)
+        }
+    }
+
+    impl RenderCtx for StyledProbe {
+        fn size(&self) -> Size {
+            Size::new(240.0, 80.0)
+        }
+
+        fn fill_rect(&mut self, rect: Rect, _color: Color) {
+            self.fills.borrow_mut().push(rect);
+        }
+
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+        fn draw_text(&mut self, _pos: Pos, text: &str, _style: &TextStyle) -> f32 {
+            self.legacy_draws.set(self.legacy_draws.get() + 1);
+            text.chars().count() as f32 * 10.0
+        }
+
+        fn draw_text_styled(
+            &mut self,
+            _origin: Pos,
+            text: &str,
+            style: &TextStyle,
+            typography: &TypographyStyle,
+        ) -> f32 {
+            self.record(text, style, typography, 0.0, false)
+        }
+
+        fn draw_text_directional_styled(
+            &mut self,
+            _origin: Pos,
+            text: &str,
+            style: &TextStyle,
+            typography: &TypographyStyle,
+            _direction: TextDirection,
+        ) -> f32 {
+            self.record(text, style, typography, 0.0, false)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn draw_text_line_styled(
+            &mut self,
+            _origin: Pos,
+            baseline_offset: f32,
+            text: &str,
+            style: &TextStyle,
+            typography: &TypographyStyle,
+            _runs: &[TextRun],
+            _direction: TextDirection,
+        ) -> f32 {
+            self.record(text, style, typography, baseline_offset, true)
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+    }
+
+    fn styled_probe_typography() -> TypographyStyle {
+        TypographyStyle::new("DejaVu Sans")
+            .with_weight(FontWeight::NORMAL)
+            .with_style(FontStyle::Italic)
+            .with_size(18.0)
+            .with_language(FontLanguage::parse("tr").expect("Turkish language tag"))
+    }
+
+    fn mount_with_probe<const SEARCH: bool>(
+        widget: &mut TextInputBase<SEARCH>,
+        probe: &StyledProbe,
+    ) -> Size {
+        if !widget.padding_explicit {
+            widget.padding = Edges::symmetric(8.0, 4.0);
+            widget.padding_explicit = true;
+        }
+        let mut cache = LayoutCache::new();
+        let measured = widget.measure(
+            probe,
+            Constraints::loose(Size::new(240.0, 60.0)),
+            &mut cache,
+        );
+        widget.arrange(Rect::new(0.0, 0.0, 240.0, 60.0), probe, &mut cache);
+        measured
+    }
+
+    #[test]
+    fn typography_input_uses_styled_measure_and_render_hooks() {
+        let typography = styled_probe_typography();
+        let mut input = TextInput::new("styled.input")
+            .with_text("abc")
+            .typography(typography.clone());
+        let mut probe = StyledProbe::default();
+        let measured = mount_with_probe(&mut input, &probe);
+        assert_eq!(
+            measured.h,
+            STYLED_PROBE_HEIGHT + 8.0,
+            "styled 行高必须来自 line_height_styled，而不是 legacy 16px"
+        );
+        assert!(probe.measure_styled_calls.get() > 0);
+        assert!(probe.line_height_styled_calls.get() > 0);
+        assert_eq!(input.line_h, STYLED_PROBE_HEIGHT);
+        assert_eq!(
+            input.cursor_x(),
+            3.0 * STYLED_PROBE_ADVANCE,
+            "光标 X 必须使用绑定 TypographyStyle 的 styled 度量"
+        );
+        assert_eq!(input.ink_overflow(&probe), Some(6.0));
+        assert!(probe.ink_bounds_styled_calls.get() > 0);
+
+        input.buffer.set_selection(0, 2);
+        input.render(&mut probe);
+        assert_eq!(
+            probe.legacy_draws.get(),
+            0,
+            "styled 输入框不得调用 legacy draw_text"
+        );
+        let fills = probe.fills.borrow();
+        assert!(
+            fills.iter().any(|rect| {
+                (rect.x - 8.0).abs() < 0.01
+                    && (rect.y - 4.0).abs() < 0.01
+                    && (rect.w - 2.0 * STYLED_PROBE_ADVANCE).abs() < 0.01
+                    && (rect.h - 52.0).abs() < 0.01
+            }),
+            "选区高亮几何必须来自 styled 度量：{:?}",
+            *fills
+        );
+        drop(fills);
+        let calls = probe.styled_calls.borrow();
+        let call = calls
+            .iter()
+            .find(|call| call.text == "abc" && call.typography == typography)
+            .expect("正文必须带完整 TypographyStyle 走 styled 绘制");
+        assert_eq!(call.style.size, Some(18.0));
+        assert!(call.style.italic);
+        assert!(!call.style.bold);
+        assert!(call.via_line, "带 runs 的整行必须走 draw_text_line_styled");
+        assert_eq!(call.baseline_offset, STYLED_PROBE_BASELINE);
+    }
+
+    #[test]
+    fn legacy_input_without_typography_never_uses_styled_hooks() {
+        let mut input = TextInput::new("legacy.input").with_text("abc");
+        let mut probe = StyledProbe::default();
+        let measured = mount_with_probe(&mut input, &probe);
+        assert_eq!(
+            measured.h,
+            16.0 + 8.0,
+            "未设置 typography 时行高必须保持 legacy 16px"
+        );
+        assert_eq!(probe.measure_styled_calls.get(), 0);
+        assert_eq!(probe.line_height_styled_calls.get(), 0);
+        assert_eq!(input.cursor_x(), 3.0 * 10.0);
+
+        input.render(&mut probe);
+        assert!(probe.legacy_draws.get() > 0);
+        assert!(
+            probe.styled_calls.borrow().is_empty(),
+            "未 opt-in typography 的输入框不得进入 styled 绘制"
+        );
+    }
+
+    #[test]
+    fn typography_input_preedit_uses_styled_metrics_and_draw() {
+        let typography = styled_probe_typography();
+        let mut input = TextInput::new("styled.preedit")
+            .with_text("")
+            .typography(typography.clone());
+        let mut probe = StyledProbe::default();
+        let _ = mount_with_probe(&mut input, &probe);
+        let mut event_ctx = EventCtx::new(None, Size::new(240.0, 60.0));
+        let _ = input.event(&mut event_ctx, &UiEvent::Focus(true));
+        let mut preedit = Composition::empty();
+        assert!(preedit.set("ab", None, None));
+        let mut event_ctx = EventCtx::new(None, Size::new(240.0, 60.0));
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::ComposeSnapshot(preedit)),
+            EventResult::Redraw
+        );
+
+        let before = probe.measure_styled_calls.get();
+        input.render(&mut probe);
+        assert!(
+            probe.measure_styled_calls.get() > before,
+            "preedit shaping 必须走绑定 TypographyStyle 的度量"
+        );
+        assert_eq!(
+            probe.legacy_draws.get(),
+            0,
+            "styled 输入框的 preedit 绘制不得回落 legacy draw_text"
+        );
+        let calls = probe.styled_calls.borrow();
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.text == "ab" && call.typography == typography),
+            "preedit 必须以完整 TypographyStyle 绘制：{:?}",
+            *calls
+        );
+    }
+
+    #[test]
+    fn render_uses_theme_for_body_placeholder_selection_and_caret() {
+        for theme in [Theme::DARK, Theme::LIGHT, Theme::HIGH_CONTRAST] {
+            let themed = theme.style(Role::TEXT_INPUT, State::Focused);
+            let mut input = TextInput::new("theme.input").with_text("ab");
+            mount_focused(&mut input);
+            input.buffer.set_selection(0, 1);
+
+            let mut rec = TokenRecorder::new(theme, 1.0);
+            input.render(&mut rec);
+            let body = rec
+                .texts
+                .iter()
+                .find(|text| text.text == "ab")
+                .expect("正文");
+            assert_eq!(body.fg, themed.fg, "正文前景色必须跟随主题");
+            assert!(
+                rec.fills
+                    .iter()
+                    .any(|fill| fill.color == themed.selection && fill.rect.w > 0.0),
+                "选区必须使用主题 Style::selection"
+            );
+            assert!(
+                rec.fills.iter().any(|fill| {
+                    fill.color == themed.caret && (fill.rect.w - CARET_W).abs() < 0.01
+                }),
+                "光标必须使用主题 Style::caret"
+            );
+
+            let mut hint_input = TextInput::new("theme.input.hint").placeholder("hint");
+            mount(&mut hint_input);
+            let mut hint_rec = TokenRecorder::new(theme, 1.0);
+            hint_input.render(&mut hint_rec);
+            let hint = hint_rec
+                .texts
+                .iter()
+                .find(|text| text.text == "hint")
+                .expect("占位提示");
+            assert_eq!(
+                hint.fg,
+                theme.muted_text_color(),
+                "占位提示必须使用主题 muted 文字色"
+            );
+            assert_ne!(
+                theme.muted_text_color(),
+                themed.fg,
+                "占位提示与正文必须保持层次"
+            );
+        }
+    }
+
+    #[test]
+    fn preedit_underline_follows_custom_theme_caret_color() {
+        let base = Theme::LIGHT;
+        let mut custom = base.style(Role::TEXT_INPUT, State::Focused);
+        custom.selection = Color::rgba(0.45, 0.55, 0.65, 0.5);
+        custom.caret = Color::rgba(0.12, 0.34, 0.56, 1.0);
+        let theme = base.with_role_style(Role::TEXT_INPUT, State::Focused, custom);
+
+        let mut input = TextInput::new("theme.preedit");
+        mount_focused(&mut input);
+        input.buffer.set_selection(0, 0);
+        let mut preedit = Composition::empty();
+        assert!(preedit.set("ab", None, None));
+        let mut event_ctx = ctx();
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::ComposeSnapshot(preedit)),
+            EventResult::Redraw
+        );
+
+        let mut rec = TokenRecorder::new(theme, 1.0);
         input.render(&mut rec);
-        assert_eq!(rec.strokes, 0, "失焦后焦点环必须消失");
+        assert!(
+            rec.fills.iter().any(|fill| {
+                fill.color == custom.caret
+                    && (fill.rect.w - 16.0).abs() < 0.01
+                    && (fill.rect.h - 1.5).abs() < 0.01
+            }),
+            "无属性 preedit 下划线必须使用当前主题的 caret 色：{:?}",
+            rec.fills
+        );
+        assert!(
+            rec.fills
+                .iter()
+                .all(|fill| fill.color != Color::rgba(0.55, 0.72, 1.0, 1.0)),
+            "不得回退旧的硬编码 preedit 下划线色"
+        );
+    }
+
+    #[test]
+    fn explicit_text_input_style_overrides_theme_foreground() {
+        let explicit = Color::rgba(0.8, 0.2, 0.1, 1.0);
+        let mut input = TextInput::new("theme.input.explicit")
+            .with_text("ab")
+            .style(TextStyle::fg(explicit));
+        mount_focused(&mut input);
+        let mut rec = TokenRecorder::new(Theme::LIGHT, 1.0);
+        input.render(&mut rec);
+        let body = rec
+            .texts
+            .iter()
+            .find(|text| text.text == "ab")
+            .expect("正文");
+        assert_eq!(body.fg, explicit, "显式 .style(...) 前景色必须优先于主题");
     }
 }

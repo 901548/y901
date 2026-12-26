@@ -217,14 +217,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     ENDSESSION_LOGOFF, GWLP_USERDATA, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
     IDC_SIZENS, IDC_SIZEWE, MINMAXINFO, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
     PBT_APMSUSPEND, PM_REMOVE, QS_ALLINPUT, SIZE_MAXIMIZED, SIZE_MINIMIZED, SW_MAXIMIZE,
-    SW_RESTORE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CHAR,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_GETMINMAXINFO,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_POWERBROADCAST,
-    WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_THEMECHANGED, WNDCLASSEXW, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION,
+    WM_FONTCHANGE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY,
+    WM_NULL, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE,
+    WM_POINTERUP, WM_POINTERUPDATE, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR,
+    WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WNDCLASSEXW, WS_MAXIMIZEBOX,
+    WS_OVERLAPPEDWINDOW, WS_THICKFRAME,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, MoveWindow, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
@@ -237,12 +239,14 @@ use y901_runtime::{
 };
 use y901_ui::tree::MAX_NATIVE_POPUP_LAYERS;
 use y901_ui::{
-    Cursor, Key, Modifiers, MouseButton, NativePopupStack, PopupFocusOwner, PopupHosting,
-    PopupImeAnchor, PopupPointerOwner, Pos, Rect, Role, Size, UiTree, Widget,
+    Composition, Cursor, Key, Modifiers, MouseButton, NativePopupStack, PopupFocusOwner,
+    PopupHosting, PopupImeAnchor, PopupPointerOwner, Pos, Rect, Role, Size, UiTree, Widget,
 };
 
 use crate::backend::D3dBackend;
 use crate::ime::{handle_ime_message, ImeAction, ImeState};
+
+mod pointer_input;
 
 thread_local! {
     /// 每个 GUI 线程一个高分辨率可等待定时器句柄；进程退出时由系统回收。
@@ -339,6 +343,78 @@ impl WindowLifecycle {
     }
 }
 
+const FONT_REFRESH_DEBOUNCE: Duration = Duration::from_millis(150);
+const FONT_REFRESH_RETRY_BASE: Duration = Duration::from_millis(250);
+const FONT_REFRESH_MAX_ATTEMPTS: u8 = 3;
+
+/// `WM_FONTCHANGE` 的去抖与有限重试状态。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FontRefreshState {
+    generation: u64,
+    pending_generation: Option<u64>,
+    deadline: Option<Instant>,
+    failures: u8,
+}
+
+impl FontRefreshState {
+    fn note(&mut self, now: Instant) {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.pending_generation = Some(self.generation);
+        self.deadline = Some(now + FONT_REFRESH_DEBOUNCE);
+        self.failures = 0;
+    }
+
+    fn due_generation(&self, now: Instant) -> Option<u64> {
+        let pending = self.pending_generation?;
+        self.deadline
+            .is_some_and(|deadline| deadline <= now)
+            .then_some(pending)
+    }
+
+    fn wait_cap(&self, now: Instant) -> Option<Duration> {
+        self.pending_generation?;
+        Some(self.deadline.map_or(Duration::ZERO, |deadline| {
+            deadline.saturating_duration_since(now)
+        }))
+    }
+
+    fn finish_success(&mut self, attempted_generation: u64) -> bool {
+        if self.pending_generation != Some(attempted_generation) {
+            return false;
+        }
+        self.pending_generation = None;
+        self.deadline = None;
+        self.failures = 0;
+        true
+    }
+
+    fn finish_failure(&mut self, attempted_generation: u64, now: Instant) -> bool {
+        if self.pending_generation != Some(attempted_generation) {
+            return self.pending_generation.is_some();
+        }
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= FONT_REFRESH_MAX_ATTEMPTS {
+            self.pending_generation = None;
+            self.deadline = None;
+            self.failures = 0;
+            return false;
+        }
+        let shift = u32::from(self.failures.saturating_sub(1)).min(4);
+        self.deadline = Some(now + FONT_REFRESH_RETRY_BASE * (1u32 << shift));
+        true
+    }
+}
+
+fn ceil_wait_ms(duration: Duration) -> u32 {
+    let millis = duration.as_millis();
+    let rounded = if duration.subsec_nanos().is_multiple_of(1_000_000) {
+        millis
+    } else {
+        millis.saturating_add(1)
+    };
+    rounded.min(u128::from(u32::MAX)) as u32
+}
+
 /// 每个窗口的共享状态，按 `HWND` 索引。
 ///
 /// **为何用表而非裸指针**：`wndproc` 是自由函数，只拿得到 `hwnd`；
@@ -391,6 +467,9 @@ struct WindowShared {
     /// `WM_SYSCOLORCHANGE`、`WM_THEMECHANGED` 时置位；窗口的主题阶段消费。
     /// 只做一次注册表/高对比度查询，不在消息回调里做重活。
     theme_change_pending: bool,
+    /// 系统字体变化待刷新状态：`WM_FONTCHANGE` 只记录去抖 deadline，
+    /// 实际 DirectWrite 目录刷新和引擎重建留给帧边界。
+    font_refresh: FontRefreshState,
     /// IME 组字状态。
     ///
     /// **必须每窗口一份**：它是输入法进程的**镜像**（正在组的那串字），
@@ -403,6 +482,8 @@ struct WindowShared {
     session_end_guard: Option<SessionEndGuard>,
     /// 当前窗口属性；`WM_GETMINMAXINFO` 在消息回调里直接读取。
     window_attributes: WindowAttributes,
+    /// 主窗口与原生弹层共享的触控/手写笔指针账本。
+    pointer_input: pointer_input::PointerInputState,
     /// 最近一次上报给应用的窗口状态；只在真实转换时入队。
     reported_window_state: WindowState,
     /// 最近一次上报的客户区左上角（屏幕坐标，物理像素）。
@@ -466,6 +547,7 @@ impl WindowShared {
             counted: false,
             pending_dpi: None,
             theme_change_pending: false,
+            font_refresh: FontRefreshState::default(),
             queue: Vec::new(),
             size: (0, 0),
             need_full_redraw: false,
@@ -480,6 +562,7 @@ impl WindowShared {
             ime: ImeState::default(),
             session_end_guard: None,
             window_attributes: WindowAttributes::default(),
+            pointer_input: pointer_input::PointerInputState::default(),
             reported_window_state: WindowState::Normal,
             reported_window_pos: None,
             lifecycle_state: PlatformLifecycleState::new(),
@@ -506,6 +589,12 @@ fn system_theme_update(
 /// 标记本窗口需要重新检查系统主题。
 fn note_theme_change(hwnd: HWND) {
     with_shared(hwnd, (), |shared| shared.theme_change_pending = true);
+}
+
+fn note_font_change(hwnd: HWND) {
+    with_shared(hwnd, (), |shared| {
+        shared.font_refresh.note(Instant::now());
+    });
 }
 
 /// `WM_SETTINGCHANGE` 的 `lParam` 是否可能描述外观/高对比度变化。
@@ -966,6 +1055,27 @@ pub(crate) fn request_pointer_capture_lost(owner: HWND) {
     });
 }
 
+/// 处理主窗口或原生弹层收到的 `WM_POINTER*` 消息。
+///
+/// 返回 `true` 表示事件已由统一 pointer 路径消费；`false` 必须交回
+/// `DefWindowProcW`，保留 PT_MOUSE 等传统输入行为。
+pub(crate) fn dispatch_pointer_input_message(
+    owner: HWND,
+    source: HWND,
+    msg: u32,
+    wparam: WPARAM,
+) -> bool {
+    pointer_input::dispatch_message(owner, source, msg, wparam)
+}
+
+pub(crate) fn cancel_pointer_input_for_source(owner: HWND, source: HWND) {
+    pointer_input::cancel_pointers_for_source(owner, source);
+}
+
+pub(crate) fn cancel_pointer_input_all(owner: HWND) {
+    pointer_input::cancel_all_pointers(owner);
+}
+
 /// 更新 owner 的激活状态，并在真实转换时把生命周期事件排进该窗口队列。
 pub(crate) fn set_window_active(owner: HWND, active: bool) {
     with_shared(owner, (), |shared| {
@@ -1085,9 +1195,8 @@ pub(crate) fn clear_ime_owner_if_source(owner: HWND, source: HWND) -> bool {
     if was_composing {
         push(
             owner,
-            RawEvent::Ime {
-                text: String::new(),
-                composition: true,
+            RawEvent::ImePreedit {
+                preedit: Composition::empty(),
                 epoch,
             },
         );
@@ -1160,21 +1269,25 @@ pub(crate) fn dispatch_ime_message(
         ImeAction::Unhandled => unsafe { DefWindowProcW(window_hwnd, msg, wparam, lparam) },
         ImeAction::Redraw => {
             // 不能在 with_shared 闭包里再次取 TABLE 锁。
-            let (text, epoch) = with_shared(queue_owner, (String::new(), 0), |shared| {
-                (shared.ime.composing_text(), shared.ime.epoch())
-            });
+            let (text, cursor, attributes, clauses, epoch) = with_shared(
+                queue_owner,
+                (String::new(), None, Vec::new(), Vec::new(), 0),
+                |shared| {
+                    (
+                        shared.ime.composing_text(),
+                        shared.ime.composing_cursor_utf8(),
+                        shared.ime.composing_attributes_utf8(),
+                        shared.ime.composing_clauses_utf8(),
+                        shared.ime.epoch(),
+                    )
+                },
+            );
             // `Redraw` 也可能携带空串（START/END、删掉最后一个拼音字符）。
             // 空串必须仍然走 `Compose("")` 清掉预编辑，不能降级成
             // `Text("")`，否则控件会把一次清空误当成文本提交。
-            let composition = true;
-            push(
-                queue_owner,
-                RawEvent::Ime {
-                    text,
-                    composition,
-                    epoch,
-                },
-            );
+            let mut preedit = Composition::empty();
+            preedit.set_with_metadata(text, None, cursor, attributes, clauses);
+            push(queue_owner, RawEvent::ImePreedit { preedit, epoch });
             0
         }
         ImeAction::Commit(text) => {
@@ -1298,6 +1411,32 @@ unsafe fn client_pos(hwnd: HWND) -> Pos {
     let _ = GetCursorPos(&mut pt);
     let _ = ScreenToClient(hwnd, &mut pt);
     Pos::new(pt.x as f32, pt.y as f32)
+}
+
+/// 解析 `WM_MOUSEWHEEL` 的 `lParam`：低 16 位为有符号 x，高 16 位为有符号 y
+/// （两者都是屏幕坐标，16 位补码）。
+pub(crate) fn mouse_wheel_screen_coords(lparam: isize) -> (i32, i32) {
+    let packed = lparam as u32;
+    let x = (packed as u16 as i16) as i32;
+    let y = ((packed >> 16) as u16 as i16) as i32;
+    (x, y)
+}
+
+/// 把 `WM_MOUSEWHEEL` 自带的屏幕坐标换算成 `hwnd` 的客户区坐标。
+///
+/// 滚轮消息的坐标以消息参数为准；用 `GetCursorPos` 重新取光标位置会在
+/// 鼠标捕获或消息排队期间与事件位置不一致。
+///
+/// # Safety
+///
+/// `hwnd` 必须仍是有效且未销毁的窗口句柄。
+pub(crate) unsafe fn wheel_client_pos(hwnd: HWND, lparam: isize) -> Option<Pos> {
+    let (x, y) = mouse_wheel_screen_coords(lparam);
+    let mut pt = POINT { x, y };
+    if ScreenToClient(hwnd, &mut pt) == 0 {
+        return None;
+    }
+    Some(Pos::new(pt.x as f32, pt.y as f32))
 }
 
 /// "下一帧必须整窗重绘"标记：由 `WM_PAINT` 置位，由 runtime 取走。
@@ -2071,6 +2210,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 if !crate::popup_surface::is_popup_owned_by(hwnd, next_active) {
                     set_window_active(hwnd, false);
                     request_native_popup_dismiss(hwnd);
+                    cancel_pointer_input_all(hwnd);
                     request_pointer_capture_lost(hwnd);
                 }
             } else {
@@ -2084,6 +2224,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if wparam == 0 {
                 set_window_active(hwnd, false);
                 request_native_popup_dismiss(hwnd);
+                cancel_pointer_input_all(hwnd);
                 request_pointer_capture_lost(hwnd);
             } else {
                 // 同进程可能有多个顶层窗口：只有前台窗口属于本 owner
@@ -2130,6 +2271,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             note_theme_change(hwnd);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_FONTCHANGE => {
+            note_font_change(hwnd);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        // **显示拓扑/分辨率变化**：只上报“需要重新查询显示环境”的通知。
+        //
+        // 本回调拿不到应用状态，也不能可靠地在这里重建布局；应用应在下一帧
+        // 重新查询显示器信息并按需恢复窗口位置。`WM_DISPLAYCHANGE` 可能因
+        // 分辨率、方向或显示器增减而广播，事件本身不做去重（物理变化很稀少，
+        // 而漏报会让应用停留在错误拓扑上）。
+        WM_DISPLAYCHANGE => {
+            push(
+                hwnd,
+                RawEvent::Window {
+                    event: WindowEvent::DisplayChanged,
+                },
+            );
+            // 工作区/显示器可能已变化，旧帧不再可信。
+            request_full_redraw(hwnd);
+            0
+        }
         // **DPI 变化**（拖窗口到另一个显示器）。
         //
         // `wParam`：LOWORD = 新的水平 DPI，HIWORD = 新的垂直 DPI（Windows 实践中两者相等）。
@@ -2163,6 +2325,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let y = ((lparam as u32 >> 16) & 0xFFFF) as i16 as f32;
             push(hwnd, RawEvent::MouseMove { x, y });
             0
+        }
+        WM_POINTERDOWN
+        | WM_POINTERUPDATE
+        | WM_POINTERUP
+        | WM_POINTERCAPTURECHANGED
+        | WM_POINTERENTER
+        | WM_POINTERLEAVE => {
+            if dispatch_pointer_input_message(hwnd, hwnd, msg, wparam) {
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
         | WM_MBUTTONUP => {
@@ -2202,8 +2376,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         WM_MOUSEWHEEL => {
-            let pos = client_pos(hwnd);
-            push(hwnd, wheel_event(pos.x, pos.y, wparam as u64, modifiers()));
+            if let Some(pos) = wheel_client_pos(hwnd, lparam) {
+                push(hwnd, wheel_event(pos.x, pos.y, wparam as u64, modifiers()));
+            }
             0
         }
         WM_DROPFILES => {
@@ -4202,6 +4377,43 @@ impl Window {
                     "{err}；已保留 pending DPI {:?} 并请求下一帧重试",
                     retained
                 ))
+            }
+        }
+    }
+
+    fn consume_pending_font_change(
+        &mut self,
+        tree: &mut UiTree,
+        now: Instant,
+    ) -> Result<bool, String> {
+        let Some(attempted_generation) =
+            self.with_live_shared(None, |shared| shared.font_refresh.due_generation(now))
+        else {
+            return Ok(false);
+        };
+        let font = y901_runtime::FontConfig::new(self.font_family.clone(), self.base_font_size);
+        match self.set_font(&font) {
+            Ok(()) => {
+                let completed = self.with_live_shared(false, |shared| {
+                    shared.font_refresh.finish_success(attempted_generation)
+                });
+                self.resize(tree);
+                tree.invalidate_all();
+                Ok(completed)
+            }
+            Err(error) => {
+                let retry_scheduled = self.with_live_shared(false, |shared| {
+                    shared
+                        .font_refresh
+                        .finish_failure(attempted_generation, now)
+                });
+                tree.invalidate_all();
+                request_full_redraw(self.hwnd);
+                if retry_scheduled {
+                    Err(format!("字体热刷新失败，已保留旧字体并安排重试：{error}"))
+                } else {
+                    Err(format!("字体热刷新失败，已达重试上限并保留旧字体：{error}"))
+                }
             }
         }
     }
@@ -8702,6 +8914,11 @@ mod multi_dirty_submit_tests {
 use y901_runtime::window::RenderOutcome;
 
 impl Window {
+    fn cap_wait_for_font_refresh(&self, wait_ms: u32) -> u32 {
+        self.with_live_shared(None, |shared| shared.font_refresh.wait_cap(Instant::now()))
+            .map_or(wait_ms, |remaining| wait_ms.min(ceil_wait_ms(remaining)))
+    }
+
     fn keyboard_focus_target(&self) -> HWND {
         self.popup_surfaces
             .keyboard_focus_target()
@@ -8763,6 +8980,48 @@ fn restore_window_for_focus(hwnd: HWND) {
     }
 }
 
+/// 把窗口切换到目标状态，并验证平台真实状态已经到达。
+///
+/// `ShowWindow` 的返回值只表示“调用前是否可见”，不能用来判断目标状态是否
+/// 达成；这里用 `IsIconic` / `IsZoomed` 读取真实状态再验证。已处于目标状态
+/// 时直接返回，避免重复的 `WM_SIZE` 与状态事件。Win32 的 `SW_RESTORE` 会
+/// 激活窗口；程序化恢复与聚焦是两条独立契约，`request_focus` 仍单独负责
+/// 前台请求。
+fn apply_window_state(hwnd: HWND, state: WindowState) -> Result<(), String> {
+    let current = if unsafe { IsIconic(hwnd) } != 0 {
+        WindowState::Minimized
+    } else if unsafe { IsZoomed(hwnd) } != 0 {
+        WindowState::Maximized
+    } else {
+        WindowState::Normal
+    };
+    if current == state {
+        return Ok(());
+    }
+    let command = match state {
+        WindowState::Normal => SW_RESTORE,
+        WindowState::Minimized => SW_MINIMIZE,
+        WindowState::Maximized => SW_MAXIMIZE,
+    };
+    unsafe {
+        ShowWindow(hwnd, command);
+    }
+    let actual = if unsafe { IsIconic(hwnd) } != 0 {
+        WindowState::Minimized
+    } else if unsafe { IsZoomed(hwnd) } != 0 {
+        WindowState::Maximized
+    } else {
+        WindowState::Normal
+    };
+    if actual != state {
+        return Err(format!(
+            "ShowWindow 后窗口状态未达到目标（期望 {:?}，实际 {:?}，hwnd=0x{:X}）",
+            state, actual, hwnd as isize
+        ));
+    }
+    Ok(())
+}
+
 impl y901_runtime::window::WindowBackend for Window {
     fn request_focus(&mut self) -> Result<(), String> {
         self.require_live_own("请求窗口聚焦")?;
@@ -8796,6 +9055,13 @@ impl y901_runtime::window::WindowBackend for Window {
 
     fn set_fullscreen(&mut self, on: bool) -> Result<(), String> {
         Window::set_fullscreen(self, on)
+    }
+
+    fn set_window_state(&mut self, state: WindowState) -> Result<(), String> {
+        self.require_live_own("切换窗口状态")?;
+        apply_window_state(self.hwnd, state)?;
+        self.require_live_own("切换窗口状态")?;
+        Ok(())
     }
 
     fn debug_waker(&self) -> Option<std::sync::Arc<dyn y901_runtime::Waker>> {
@@ -8833,6 +9099,7 @@ impl y901_runtime::window::WindowBackend for Window {
             .soft_present_retry
             .wait_cap_ms()
             .map_or(wait_ms, |retry_ms| wait_ms.min(retry_ms));
+        let wait_ms = self.cap_wait_for_font_refresh(wait_ms);
         let mut evs = self.drain_events();
         for e in &evs {
             if let RawEvent::SetCursor { x, y } = e {
@@ -8840,6 +9107,7 @@ impl y901_runtime::window::WindowBackend for Window {
             }
         }
         if evs.is_empty() && wait_ms > 0 {
+            let wait_ms = self.cap_wait_for_font_refresh(wait_ms);
             let _ = self.wait_message(wait_ms);
             if !self.pump() {
                 return Some(self.drain_events());
@@ -8983,6 +9251,9 @@ impl y901_runtime::window::WindowBackend for Window {
                 }
                 Err(err) => eprintln!("[y901] 切换字体失败: {err}"),
             }
+        }
+        if let Err(err) = self.consume_pending_font_change(tree, Instant::now()) {
+            eprintln!("[y901] 系统字体变化后刷新失败: {err}");
         }
         // ---- **DPI 变化消费**（WM_DPICHANGED 写入的标记）----
         //
@@ -9580,25 +9851,27 @@ mod show_window_dpi_tests {
 #[cfg(test)]
 mod window_attribute_tests {
     use super::{
-        apply_minmax_info, dip_coord_to_px, dip_size_to_px, fullscreen_failure_pending,
-        inject_fullscreen_failure, inject_test_failure, minmax_tracking_sizes, move_window_checked,
-        outer_size_for_client, outer_size_for_client_style, refresh_client_viewport,
-        refresh_window_frame_checked, restore_window_for_focus, startup_position_px,
-        style_with_resizable, test_failure_pending, window_style, Window, WindowAttributes,
-        WindowSize, FULLSCREEN_FAIL_MONITOR, FULLSCREEN_FAIL_POSITION,
-        TEST_FAIL_NEXT_POSITION_HWNDS, TEST_FAIL_NEXT_SIZE_HWNDS,
+        apply_minmax_info, apply_window_state, dip_coord_to_px, dip_size_to_px,
+        fullscreen_failure_pending, inject_fullscreen_failure, inject_test_failure,
+        minmax_tracking_sizes, move_window_checked, outer_size_for_client,
+        outer_size_for_client_style, refresh_client_viewport, refresh_window_frame_checked,
+        restore_window_for_focus, startup_position_px, style_with_resizable, take_full_redraw,
+        test_failure_pending, window_style, Window, WindowAttributes, WindowSize,
+        FULLSCREEN_FAIL_MONITOR, FULLSCREEN_FAIL_POSITION, TEST_FAIL_NEXT_POSITION_HWNDS,
+        TEST_FAIL_NEXT_SIZE_HWNDS,
     };
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetClientRect, GetWindowRect, IsIconic, IsZoomed, SendMessageW, SetWindowLongPtrW,
         SetWindowPos, ShowWindow, GWL_STYLE, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-        WM_GETMINMAXINFO, WM_MOVE, WM_SIZE,
+        WM_DISPLAYCHANGE, WM_GETMINMAXINFO, WM_MOVE, WM_SIZE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         MINMAXINFO, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
         WS_THICKFRAME, WS_VISIBLE,
     };
+    use y901_runtime::window::WindowBackend as _;
     use y901_runtime::{LifecycleEvent, RawEvent, WindowEvent, WindowState};
     use y901_runtime::{Options, WindowPosition};
 
@@ -10097,6 +10370,90 @@ mod window_attribute_tests {
     }
 
     #[test]
+    fn set_window_state_reaches_and_verifies_each_target() {
+        let options = Options::new("programmatic window state", 320, 200);
+        let mut window = Window::create_forced_soft(&options).expect("forced-soft window");
+        let hwnd = window.hwnd();
+
+        window
+            .set_window_state(WindowState::Maximized)
+            .expect("最大化必须成功");
+        assert_ne!(unsafe { IsZoomed(hwnd) }, 0, "目标状态必须是最大化");
+        assert_eq!(unsafe { IsIconic(hwnd) }, 0);
+
+        window
+            .set_window_state(WindowState::Normal)
+            .expect("从最大化恢复必须成功");
+        assert_eq!(unsafe { IsZoomed(hwnd) }, 0);
+        assert_eq!(unsafe { IsIconic(hwnd) }, 0);
+
+        window
+            .set_window_state(WindowState::Minimized)
+            .expect("最小化必须成功");
+        assert_ne!(unsafe { IsIconic(hwnd) }, 0, "目标状态必须是最小化");
+
+        window
+            .set_window_state(WindowState::Normal)
+            .expect("从最小化恢复必须成功");
+        assert_eq!(unsafe { IsIconic(hwnd) }, 0);
+        assert_eq!(unsafe { IsZoomed(hwnd) }, 0);
+
+        // 与目标状态相同时必须是无副作用的成功操作。
+        window
+            .set_window_state(WindowState::Normal)
+            .expect("重复设置同一状态必须成功");
+        assert_eq!(unsafe { IsIconic(hwnd) }, 0);
+        assert_eq!(unsafe { IsZoomed(hwnd) }, 0);
+    }
+
+    #[test]
+    fn apply_window_state_restores_maximized_window_to_normal() {
+        let options = Options::new("state helper", 320, 200);
+        let window = Window::create_forced_soft(&options).expect("forced-soft window");
+        let hwnd = window.hwnd();
+        unsafe {
+            ShowWindow(hwnd, SW_MAXIMIZE);
+        }
+        assert_ne!(unsafe { IsZoomed(hwnd) }, 0, "前置条件：窗口已最大化");
+        apply_window_state(hwnd, WindowState::Normal).expect("恢复正常必须成功");
+        assert_eq!(unsafe { IsZoomed(hwnd) }, 0);
+        assert_eq!(unsafe { IsIconic(hwnd) }, 0);
+    }
+
+    #[test]
+    fn display_change_queues_topology_notification_and_full_redraw() {
+        let options = Options::new("display change", 320, 200);
+        let window = Window::create_forced_soft(&options).expect("forced-soft window");
+        let hwnd = window.hwnd();
+        window.with_live_shared((), |shared| shared.queue.clear());
+        let _ = take_full_redraw(hwnd);
+
+        unsafe {
+            SendMessageW(hwnd, WM_DISPLAYCHANGE, 0, 0);
+        }
+
+        let queued =
+            window.with_live_shared(Vec::new(), |shared| std::mem::take(&mut shared.queue));
+        assert_eq!(
+            queued
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    RawEvent::Window {
+                        event: WindowEvent::DisplayChanged
+                    }
+                ))
+                .count(),
+            1,
+            "WM_DISPLAYCHANGE 必须恰好产生一条拓扑通知：{queued:?}"
+        );
+        assert!(
+            take_full_redraw(hwnd),
+            "拓扑变化后必须请求整窗重绘，避免继续使用旧工作区像素"
+        );
+    }
+
+    #[test]
     fn minimized_zero_size_does_not_advance_viewport_or_pending_resize() {
         let options = Options::new("minimized zero size", 320, 200);
         let mut window = Window::create_forced_soft(&options).expect("forced-soft window");
@@ -10521,6 +10878,210 @@ mod apply_dpi_transaction_tests {
             after_scale, after_set,
             "DPI/scale 重建不得递增 FontContextRevision"
         );
+    }
+}
+
+#[cfg(test)]
+mod font_refresh_tests {
+    use super::{
+        inject_test_failure, test_failure_pending, wndproc, FontRefreshState, Options, Window,
+        FONT_REFRESH_DEBOUNCE, FONT_REFRESH_RETRY_BASE, TEST_FAIL_NEXT_SET_FONT_HWNDS,
+        WM_FONTCHANGE,
+    };
+    use std::time::{Duration, Instant};
+    use y901_ui::layout::Flex;
+    use y901_ui::UiTree;
+
+    #[test]
+    fn font_refresh_state_debounces_coalesces_and_bounds_retries() {
+        let base = Instant::now();
+        let mut state = FontRefreshState::default();
+        assert_eq!(state.wait_cap(base), None);
+
+        state.note(base);
+        assert_eq!(state.due_generation(base), None);
+        assert_eq!(state.wait_cap(base), Some(FONT_REFRESH_DEBOUNCE));
+        assert_eq!(
+            state.due_generation(base + FONT_REFRESH_DEBOUNCE - Duration::from_millis(1)),
+            None
+        );
+
+        state.note(base + Duration::from_millis(50));
+        assert_eq!(
+            state.due_generation(base + FONT_REFRESH_DEBOUNCE),
+            None,
+            "新到达的 WM_FONTCHANGE 必须重置去抖窗口"
+        );
+        let due_at = base + Duration::from_millis(50) + FONT_REFRESH_DEBOUNCE;
+        let first = state.due_generation(due_at).expect("去抖窗口到期");
+
+        state.note(due_at);
+        assert!(
+            !state.finish_success(first),
+            "重建期间到达的新事件不得被旧尝试清掉"
+        );
+        let second = state
+            .due_generation(due_at + FONT_REFRESH_DEBOUNCE)
+            .expect("新事件仍须刷新");
+
+        assert!(state.finish_failure(second, due_at));
+        assert_eq!(
+            state.wait_cap(due_at),
+            Some(FONT_REFRESH_RETRY_BASE),
+            "首次失败按基础退避重试"
+        );
+        let retry_at = due_at + FONT_REFRESH_RETRY_BASE;
+        assert!(state.finish_failure(second, retry_at));
+        assert_eq!(
+            state.wait_cap(retry_at),
+            Some(FONT_REFRESH_RETRY_BASE * 2),
+            "第二次失败退避翻倍"
+        );
+        assert!(
+            !state.finish_failure(second, retry_at + FONT_REFRESH_RETRY_BASE * 2),
+            "达到尝试上限后停止自动重试"
+        );
+        assert_eq!(state.wait_cap(retry_at + FONT_REFRESH_RETRY_BASE * 2), None);
+    }
+
+    #[test]
+    fn wm_font_change_marks_pending_without_pumping_window_messages() {
+        let options = Options::new("font refresh message", 320, 200);
+        let window = Window::create_forced_soft(&options).expect("forced-soft window");
+        let hwnd = window.hwnd();
+        let _ = unsafe { wndproc(hwnd, WM_FONTCHANGE, 0, 0) };
+        assert!(
+            window.with_live_shared(false, |shared| {
+                shared.font_refresh.pending_generation.is_some()
+            }),
+            "WM_FONTCHANGE 必须登记待刷新，但不在 wndproc 里做重活"
+        );
+        assert!(
+            window.cap_wait_for_font_refresh(1_000) <= 150,
+            "空闲等待必须被字体刷新 deadline 截断"
+        );
+    }
+
+    #[test]
+    fn due_font_refresh_rebuilds_once_and_forces_full_relayout() {
+        let options = Options::new("font refresh success", 320, 200);
+        let mut window = Window::create_forced_soft(&options).expect("forced-soft window");
+        let mut tree = UiTree::new(Box::new(Flex::column("font-refresh-root")));
+        window.resize(&mut tree);
+        let _ = window.take_repaint_request();
+
+        let base = Instant::now();
+        window.with_live_shared((), |shared| shared.font_refresh.note(base));
+        let revision_before = window
+            .soft
+            .as_ref()
+            .expect("forced-soft 必须有 soft 后端")
+            .font_context()
+            .revision();
+
+        let due = base + FONT_REFRESH_DEBOUNCE;
+        assert!(!window
+            .consume_pending_font_change(&mut tree, base)
+            .expect("未到期不应执行刷新"));
+        assert_eq!(
+            window
+                .soft
+                .as_ref()
+                .expect("forced-soft 必须有 soft 后端")
+                .font_context()
+                .revision(),
+            revision_before
+        );
+
+        assert!(window
+            .consume_pending_font_change(&mut tree, due)
+            .expect("到期后刷新应成功"));
+        assert!(tree.dirty().is_full(), "字体刷新后必须整窗重排重绘");
+        let revision_after = window
+            .soft
+            .as_ref()
+            .expect("forced-soft 必须有 soft 后端")
+            .font_context()
+            .revision();
+        assert_eq!(
+            revision_after.get(),
+            revision_before.get() + 1,
+            "一次字体热刷新只能推进一次 FontContextRevision"
+        );
+        assert!(!window.with_live_shared(true, |shared| {
+            shared.font_refresh.pending_generation.is_some()
+        }));
+        assert!(!window
+            .consume_pending_font_change(&mut tree, due + Duration::from_secs(1))
+            .expect("无新事件时不得重复刷新"));
+        assert_eq!(
+            window
+                .soft
+                .as_ref()
+                .expect("forced-soft 必须有 soft 后端")
+                .font_context()
+                .revision(),
+            revision_after
+        );
+    }
+
+    #[test]
+    fn failed_font_refresh_keeps_old_backend_and_retries_safely() {
+        let options = Options::new("font refresh retry", 320, 200);
+        let mut window = Window::create_forced_soft(&options).expect("forced-soft window");
+        let mut tree = UiTree::new(Box::new(Flex::column("font-refresh-retry-root")));
+        window.resize(&mut tree);
+        let _ = window.take_repaint_request();
+        let base = Instant::now();
+        window.with_live_shared((), |shared| shared.font_refresh.note(base));
+        let revision_before = window
+            .soft
+            .as_ref()
+            .expect("forced-soft 必须有 soft 后端")
+            .font_context()
+            .revision();
+        let engine_before = window.active_font_engine_name();
+
+        inject_test_failure(&TEST_FAIL_NEXT_SET_FONT_HWNDS, window.hwnd());
+        let due = base + FONT_REFRESH_DEBOUNCE;
+        let error = window
+            .consume_pending_font_change(&mut tree, due)
+            .expect_err("注入失败后必须返回明确错误");
+        assert!(error.contains("保留旧字体"), "{error}");
+        assert!(
+            !test_failure_pending(&TEST_FAIL_NEXT_SET_FONT_HWNDS, window.hwnd()),
+            "失败注入必须恰好被消费一次"
+        );
+        assert_eq!(window.active_font_engine_name(), engine_before);
+        assert_eq!(
+            window
+                .soft
+                .as_ref()
+                .expect("forced-soft 必须有 soft 后端")
+                .font_context()
+                .revision(),
+            revision_before,
+            "失败路径不得推进 revision"
+        );
+        assert!(window.with_live_shared(true, |shared| {
+            shared.font_refresh.pending_generation.is_some()
+        }));
+        assert!(tree.dirty().is_full());
+        assert!(window.take_repaint_request());
+
+        window
+            .consume_pending_font_change(&mut tree, due + FONT_REFRESH_RETRY_BASE)
+            .expect("退避到期后应自动重试成功");
+        let revision_after = window
+            .soft
+            .as_ref()
+            .expect("forced-soft 必须有 soft 后端")
+            .font_context()
+            .revision();
+        assert_eq!(revision_after.get(), revision_before.get() + 1);
+        assert!(!window.with_live_shared(true, |shared| {
+            shared.font_refresh.pending_generation.is_some()
+        }));
     }
 }
 
@@ -11195,13 +11756,15 @@ mod ime_focus_cycle_tests {
         );
         assert_eq!(queue.len(), 1, "组字态失焦应恰好补发一条空 Compose");
         match &queue[0] {
-            RawEvent::Ime {
-                text,
-                composition,
+            RawEvent::ImePreedit {
+                preedit,
                 epoch: event_epoch,
             } => {
-                assert!(text.is_empty(), "补发事件必须是空串，不能走 Text 提交");
-                assert!(*composition, "补发事件必须是 Compose 而非 Text");
+                assert!(
+                    preedit.text().is_empty(),
+                    "补发事件必须是空串，不能走 Text 提交"
+                );
+                assert!(!preedit.is_active(), "补发事件必须结束组合态");
                 assert_eq!(*event_epoch, epoch, "必须携带清除后的新世代");
             }
             other => panic!("意外的补发事件：{other:?}"),
@@ -11255,5 +11818,46 @@ mod ime_focus_cycle_tests {
         );
 
         test_drop_shared(owner as isize);
+    }
+}
+
+#[cfg(test)]
+mod wheel_lparam_tests {
+    use super::mouse_wheel_screen_coords;
+
+    fn pack(x: i16, y: i16) -> isize {
+        (((y as u16 as u32) << 16) | (x as u16 as u32)) as isize
+    }
+
+    #[test]
+    fn parses_positive_screen_coordinates() {
+        assert_eq!(mouse_wheel_screen_coords(pack(100, 200)), (100, 200));
+        assert_eq!(mouse_wheel_screen_coords(pack(0, 0)), (0, 0));
+    }
+
+    #[test]
+    fn parses_negative_screen_coordinates_with_sign_extension() {
+        assert_eq!(mouse_wheel_screen_coords(pack(-5, -300)), (-5, -300));
+        assert_eq!(mouse_wheel_screen_coords(pack(-1, -1)), (-1, -1));
+    }
+
+    #[test]
+    fn parses_extreme_signed_16_bit_coordinates() {
+        assert_eq!(
+            mouse_wheel_screen_coords(pack(i16::MIN, i16::MAX)),
+            (i32::from(i16::MIN), i32::from(i16::MAX))
+        );
+        assert_eq!(
+            mouse_wheel_screen_coords(pack(i16::MAX, i16::MIN)),
+            (i32::from(i16::MAX), i32::from(i16::MIN))
+        );
+    }
+
+    #[test]
+    fn parses_negative_virtual_screen_coordinates_on_multi_monitor_layouts() {
+        assert_eq!(mouse_wheel_screen_coords(pack(-1920, -120)), (-1920, -120));
+        // 64 位 LPARAM 的高 32 位可能是符号扩展；解析只能看低 32 位。
+        let sign_extended = pack(10, -20) as i32 as isize;
+        assert_eq!(mouse_wheel_screen_coords(sign_extended), (10, -20));
     }
 }

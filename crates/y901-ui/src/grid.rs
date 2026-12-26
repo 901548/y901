@@ -4,14 +4,21 @@
 //!
 //! 未显式定位的子控件按树序从左到右、从上到下填入第一个可用格；
 //! `place(id, col, row)` 显式指定单元格区间，`span(id, cols, rows)` 只声明
-//! 自动流项的跨格尺寸。显式定位与自动流共用一张占用表，冲突在 `place`
-//! 时立即返回 `Err`。
+//! 自动流项的跨格尺寸。两者互斥：`place` 成功会清除该 id 之前的 `span`；
+//! 先 `place` 后 `span` 时以 `place` 为准并忽略本次 `span`（警告一次）。
+//! 显式定位与自动流共用一张占用表，冲突在 `place` 时立即返回 `Err`。
 //!
 //! ## 隐式行
 //!
-//! 声明的行轨道用完后，自动流会在底部追加隐式行（`GridTrack::Auto`），
-//! 不会回退到 `(0,0)` 与其他子控件重叠。列数由构造时的列轨道固定，
-//! 不生成隐式列。
+//! 声明的行轨道用完后，自动流和显式 `place` 都会在底部使用隐式行
+//! （`GridTrack::Auto`），不会回退到 `(0,0)` 与其他子控件重叠。列数由构造时的
+//! 列轨道固定，不生成隐式列。
+//!
+//! ## 内在尺寸
+//!
+//! `min_content_size` / `max_content_size` 按子项真实内在尺寸与轨道规则求
+//! 自然尺寸（`Fraction` 在无确定可用空间时按内容宽度计），不提交正式
+//! `measure` / `arrange` 快照。
 //!
 //! ## 轨道
 //!
@@ -19,6 +26,9 @@
 //! - `Fraction`：按权重瓜分剩余空间；
 //! - `Auto`：取轨道内子控件的内容尺寸；
 //! - `MinMax`：内容自适应但夹在 `[min, max]` 内（`max` 可为 `f32::INFINITY`）。
+//!
+//! 跨格约束按 `(跨度, 起点)` 顺序求解：先扣除区间内部间距，再按轨道增长上限
+//! 分配缺口；所有相关轨道都触顶时才均摊超出上限的部分，避免跨格内容被裁掉。
 
 use y901_core::interval::IntervalSet;
 
@@ -68,7 +78,11 @@ fn sanitize_tracks(tracks: Vec<GridTrack>) -> Vec<GridTrack> {
 pub enum GridTrack {
     /// 固定像素长度
     Fixed(f32),
-    /// 按比例瓜分剩余空间（类似 CSS 的 `fr`）
+    /// 按比例瓜分**有界可用空间**的剩余部分（类似 CSS 的 `fr`）。
+    ///
+    /// 当前不实现 CSS `minmax(auto, 1fr)` 的自动 min-content 下限：可用空间
+    /// 不足时 `Fraction` 轨道可以缩到内容以下并溢出。需要内容下限时使用
+    /// `Auto` 或 `MinMax`；在无确定可用空间的内在尺寸查询中按内容宽度计。
     Fraction(f32),
     /// 按该轨道内子控件的内容尺寸自适应
     Auto,
@@ -282,6 +296,37 @@ impl Grid {
         self.index_dirty = false;
     }
 
+    /// 子控件 id 当前是否仍在 `children` 中。
+    fn has_child(&self, id: &str) -> bool {
+        if !self.index_dirty && self.id_index.len() == self.children.len() {
+            self.id_index
+                .get(id)
+                .and_then(|&index| self.children.get(index))
+                .is_some_and(|child| child.id() == id)
+        } else {
+            self.children.iter().any(|child| child.id() == id)
+        }
+    }
+
+    /// 清理已删除子控件留下的定位/跨度记录并重建占用表。
+    ///
+    /// 子控件集合通过 `children_mut()` 变化后，旧 id 的 `placements` /
+    /// `auto_spans` 不得继续撑开隐式行、占用格子或污染公开查询。
+    fn prune_stale_records(&mut self) {
+        if self.index_dirty || self.id_index.len() != self.children.len() {
+            self.rebuild_index();
+        }
+        let live = &self.id_index;
+        let placement_before = self.placements.len();
+        self.placements.retain(|id, _| live.contains_key(id));
+        let placement_removed = self.placements.len() != placement_before;
+        self.auto_spans.retain(|id, _| live.contains_key(id));
+        self.warned_span_ids.retain(|id| live.contains_key(id));
+        if placement_removed {
+            self.rebuild_occupancy();
+        }
+    }
+
     /// 第 `i` 个子控件落在 `(col, row)`。
     ///
     /// 显式定位过的走 `placement`（见 `child_rects`），这里只处理**自动流**：
@@ -319,17 +364,20 @@ impl Grid {
         }
         self.cells_dirty = false;
         self.placement_revision = self.placement_revision.wrapping_add(1);
+        self.prune_stale_records();
 
-        // 行数可以增长：声明的行用完后，自动流会在底部追加隐式行。
+        // 行数可以增长：声明的行用完后，显式定位与自动流都可以使用底部隐式行。
         // 列数由声明固定，不生成隐式列。
         let mut rows = declared_rows;
+        for (id, span) in &self.placements {
+            if !self.is_absolute_id(id) {
+                rows = rows.max(span.row_end as usize);
+            }
+        }
         // **扁平占用位图**：`rows × cols` 的 bool 放在一个 Vec 里。
         // 旧实现 `vec![vec![false; cols]; rows]` 是 rows+1 次分配（100×100 网格 = 101 次），
         // 每次重排都付一遍。扁平版只有 1 次分配，缓存局部性也更好。
         let mut taken = vec![false; rows * cols];
-        if self.index_dirty || self.id_index.len() != self.children.len() {
-            self.rebuild_index();
-        }
         // 绝对定位子项脱离网格流：即使它被误 `place` 过，也不占格。
         // （`place` 的冲突检测仍按显式区间走，但几何上以 absolute 为准。）
         for (id, span) in &self.placements {
@@ -484,13 +532,13 @@ impl Grid {
     fn row_count(&self) -> usize {
         let mut rows = self.rows.len().max(1);
         for (id, span) in &self.placements {
-            if self.is_absolute_id(id) {
-                // 绝对定位不占行。
+            if !self.has_child(id) || self.is_absolute_id(id) {
+                // 已删除子项与绝对定位项都不占行。
                 continue;
             }
             rows = rows.max(span.row_end as usize);
         }
-        if self.auto_cache.len() == self.children.len() {
+        if !self.cells_dirty && self.auto_cache.len() == self.children.len() {
             for (i, &(_, row)) in self.auto_cache.iter().enumerate() {
                 let h = self
                     .auto_effective
@@ -505,14 +553,17 @@ impl Grid {
 
     /// 子控件 `id` 是否是绝对定位项。
     ///
-    /// 索引可能未建或已失效（`child_rects` 允许在 measure 前调用），
-    /// 因此这里不信任 `id_index`，直接按 id 扫描；`placements` 通常很少，
-    /// 这个 O(n) 扫描不会进入每帧的热路径。
+    /// 索引已建立且长度匹配时走 `id_index` 快路径；`child_rects` 允许在
+    /// measure 前调用，索引失效时退回按 id 扫描。
     fn is_absolute_id(&self, id: &str) -> bool {
-        self.children
-            .iter()
-            .find(|child| child.id() == id)
-            .is_some_and(|child| child.flex().absolute.is_some())
+        let child = if !self.index_dirty && self.id_index.len() == self.children.len() {
+            self.id_index
+                .get(id)
+                .and_then(|&index| self.children.get(index))
+        } else {
+            self.children.iter().find(|child| child.id() == id)
+        };
+        child.is_some_and(|child| child.flex().absolute.is_some())
     }
 
     /// 生成与 `row_count()` 对齐的行轨道。
@@ -956,22 +1007,17 @@ impl Grid {
         out
     }
 
-    /// 按**区间约束的最长路**求轨道尺寸（跨格归因的精确解）。
+    /// 按单格内容、固定下限与跨格约束求轨道尺寸。
     ///
-    /// 形式化：设前缀和 `P[0] = 0`、`w_j = P[j] - P[j-1]`，
-    /// 每条约束 `(区间 a..b, 最小尺寸 d)` 变为
+    /// 先建立每条轨道的基线与增长上限：`Fixed` 不主动增长，`MinMax` 可长到
+    /// `max`，`Auto`/`Fraction` 不设硬上限。跨格约束按 `(跨度, 起点)` 的确定性
+    /// 顺序处理，把缺口优先分配给尚未触顶的轨道；只有跨格内所有轨道都触顶时，
+    /// 才把剩余缺口均摊到全部轨道（避免跨格内容被硬上限裁掉）。
     ///
-    /// ```text
-    /// P[b] >= P[a] + d + gap * (b - a - 1)
-    /// ```
+    /// 跨格内容宽度包含区间内部的 `gap`，所以轨道总和约束需要先扣除这些间距，
+    /// 不能再重复计入一次。所有增长都是单调的，约束一旦满足，后续增长不会破坏它。
     ///
-    /// 因为 `a < b`，所有边都指向更大下标 → 约束图是 **DAG**，
-    /// 下标顺序本身就是拓扑序，一遍松弛即得**最小总宽的精确解**（`O(m + n)`）。
-    ///
-    /// 为什么不用两遍 min/max-content 启发式：那是近似解，误差上界 `n·d_max`；
-    /// 而这里的精确解反而更快（纯浮点运算，不再调 `measure`）。
-    ///
-    /// 注意：跨格约束**可以撑开 `Fixed` 轨道**（否则跨格内容放不下）。
+    /// 注意：跨格约束**可以撑开 `Fixed` 与 `MinMax.max`**（否则跨格内容放不下）。
     fn resolve_by_spans(
         tracks: &[GridTrack],
         available: f32,
@@ -988,73 +1034,116 @@ impl Grid {
         spans: &[(usize, usize, f32)],
         fill_fraction: bool,
     ) -> Vec<f32> {
-        let m = tracks.len().max(1);
+        if tracks.is_empty() {
+            return vec![0.0];
+        }
+        let m = tracks.len();
         // 同 `resolve_tracks`：无界可用空间时退化为"只看内容"，不要算出 inf。
         let available = if available.is_finite() {
             available
         } else {
             0.0
         };
-        let mut p = vec![0.0f32; m + 1];
-
-        // 约束按"终点 b"分桶，便于一遍扫描
-        let mut by_end: Vec<Vec<(usize, f32)>> = vec![Vec::new(); m + 1];
-        // 固定轨道与 MinMax 下限自身也是约束：长度 >= v / min
-        for (j, t) in tracks.iter().enumerate() {
-            if j >= m {
+        let mut widths: Vec<f32> = tracks
+            .iter()
+            .map(|track| match *track {
+                GridTrack::Fixed(value) => value.max(0.0),
+                GridTrack::MinMax { min, .. } => min.max(0.0),
+                GridTrack::Fraction(_) | GridTrack::Auto => 0.0,
+            })
+            .collect();
+        let mut multi_spans: Vec<(usize, usize, f32)> = Vec::new();
+        for &(a, b, requested) in spans {
+            if a >= b || b > m || !requested.is_finite() {
                 continue;
             }
-            match t {
-                GridTrack::Fixed(v) => by_end[j + 1].push((j, v.max(0.0))),
-                GridTrack::MinMax { min, .. } => by_end[j + 1].push((j, min.max(0.0))),
-                _ => {}
-            }
-        }
-        for &(a, b, d) in spans {
-            if a < b && b <= m {
-                // 单格 MinMax 的内容约束不得超过上限（跨格约束仍可撑开）。
-                let d = if b == a + 1 {
-                    match tracks.get(a) {
-                        Some(GridTrack::MinMax { min, max }) if max.is_finite() => {
-                            d.min(max.max(min.max(0.0)))
-                        }
-                        _ => d,
+            let requested = requested.max(0.0);
+            if b == a + 1 {
+                // 单格 MinMax 内容约束不得超过上限；跨格约束仍可超过 max。
+                let value = match tracks[a] {
+                    GridTrack::MinMax { min, max } if max.is_finite() => {
+                        requested.min(max.max(min.max(0.0)))
                     }
-                } else {
-                    d
+                    _ => requested,
                 };
-                let extra = gap * (b - a - 1) as f32;
-                // 与固定轨道的下界取 max
-                by_end[b].push((a, d + extra));
+                widths[a] = widths[a].max(value);
+            } else {
+                let inner_gaps = gap * (b - a - 1) as f32;
+                multi_spans.push((a, b, (requested - inner_gaps).max(0.0)));
             }
         }
 
-        for k in 1..=m {
-            let mut best = p[k - 1];
-            for &(a, need) in &by_end[k] {
-                best = best.max(p[a] + need);
-            }
-            p[k] = best;
-        }
-
-        let mut out: Vec<f32> = (0..m).map(|j| (p[j + 1] - p[j]).max(0.0)).collect();
-
-        // 剩余空间给弹性轨道（与旧 `resolve_tracks` 的 Fraction 语义一致）
-        let weight: f32 = tracks
+        let limits: Vec<Option<f32>> = tracks
             .iter()
-            .filter_map(|t| t.fraction())
-            .map(|f| f.max(0.0))
-            .sum();
-        if fill_fraction && weight > 0.0 {
-            let used: f32 = out.iter().sum::<f32>() + gap * (m.saturating_sub(1)) as f32;
-            let free = (available - used).max(0.0);
-            for (j, t) in tracks.iter().enumerate() {
-                if let Some(f) = t.fraction() {
-                    out[j] += free * f.max(0.0) / weight;
+            .enumerate()
+            .map(|(index, track)| match *track {
+                GridTrack::Fixed(_) => Some(widths[index]),
+                GridTrack::MinMax { min, max } if max.is_finite() => {
+                    Some(max.max(min.max(0.0)).max(widths[index]))
+                }
+                GridTrack::MinMax { .. } | GridTrack::Auto | GridTrack::Fraction(_) => None,
+            })
+            .collect();
+
+        multi_spans.sort_by_key(|&(start, end, _)| (end - start, start, end));
+        for (start, end, required) in multi_spans {
+            let mut deficit = required - widths[start..end].iter().sum::<f32>();
+            if deficit <= 0.0 {
+                continue;
+            }
+
+            // 先按增长上限水位分配：每轮把缺口均分给仍有增长空间的轨道，
+            // 触顶的轨道只拿到剩余容量，其余缺口留给未触顶轨道。
+            loop {
+                let eligible: Vec<usize> = (start..end)
+                    .filter(|&index| limits[index].is_none_or(|limit| widths[index] < limit - 1e-5))
+                    .collect();
+                if eligible.is_empty() {
+                    break;
+                }
+                let before = deficit;
+                let mut remaining = deficit;
+                for (position, &index) in eligible.iter().enumerate() {
+                    let remaining_tracks = (eligible.len() - position) as f32;
+                    let share = remaining / remaining_tracks;
+                    let take = match limits[index] {
+                        Some(limit) => share.min((limit - widths[index]).max(0.0)),
+                        None => share,
+                    };
+                    widths[index] += take;
+                    remaining = (remaining - take).max(0.0);
+                }
+                deficit = required - widths[start..end].iter().sum::<f32>();
+                if deficit <= 1e-4 || (before - deficit).abs() <= 1e-5 {
+                    break;
+                }
+            }
+
+            // 所有轨道都已触顶：跨格约束仍必须成立，缺额均摊到整个跨度。
+            if deficit > 1e-4 {
+                let share = deficit / (end - start) as f32;
+                for width in &mut widths[start..end] {
+                    *width += share;
                 }
             }
         }
-        out
+
+        // 剩余空间给弹性轨道（与 `Fraction` 语义一致）。
+        let weight: f32 = tracks
+            .iter()
+            .filter_map(|track| track.fraction())
+            .map(|factor| factor.max(0.0))
+            .sum();
+        if fill_fraction && weight > 0.0 {
+            let used: f32 = widths.iter().sum::<f32>() + gap * (m.saturating_sub(1)) as f32;
+            let free = (available - used).max(0.0);
+            for (index, track) in tracks.iter().enumerate() {
+                if let Some(factor) = track.fraction() {
+                    widths[index] += free * factor.max(0.0) / weight;
+                }
+            }
+        }
+        widths
     }
 
     /// 每个子控件的目标矩形（解析后的结果，供测试与调试直接断言）。
@@ -1202,7 +1291,10 @@ impl Grid {
             + self.gap.0 * (provisional.len().saturating_sub(1)) as f32;
         let needs_min = inner_w.is_finite()
             && provisional_total > inner_w + 0.01
-            && self.cols.iter().any(|t| matches!(t, GridTrack::Auto));
+            && self
+                .cols
+                .iter()
+                .any(|t| matches!(t, GridTrack::Auto | GridTrack::MinMax { .. }));
         if needs_min && self.child_min_widths.len() != self.children.len() {
             self.child_min_widths =
                 Self::measure_child_min_widths(&mut self.children, metrics, cache);
@@ -1238,6 +1330,89 @@ impl Grid {
             + self.gap.1 * rh.len().saturating_sub(1) as f32
             + self.padding.vertical();
         height.is_finite().then_some(height.max(0.0))
+    }
+
+    /// 计算 Grid 的内在尺寸（`min_content_size` / `max_content_size`）。
+    ///
+    /// 不提交任何正式布局快照；只读取/更新结构性的自动落位缓存，并把所有
+    /// 子项 intrinsic 查询包在 `LayoutCache::with_intrinsic` 作用域内。
+    ///
+    /// 流程与正式布局一致：
+    /// 1. 每个非绝对定位子项取 min-content 或 max-content 尺寸；
+    /// 2. 按跨度收集列内容，用无界可用空间求自然列宽；
+    /// 3. 用最终列宽回填宽度相关高度（复用 `row_content_for_widths`）；
+    /// 4. 按行跨度求内在行高，再加上 gap 与 padding。
+    fn intrinsic_content_size(
+        &mut self,
+        metrics: &dyn TextMetrics,
+        cache: &mut LayoutCache,
+        min_mode: bool,
+    ) -> Size {
+        self.ensure_cells();
+        let spans: Vec<GridSpan> = (0..self.children.len())
+            .map(|i| self.effective_span(i))
+            .collect();
+        let rows = self.row_count();
+        let (col_widths, row_content, row_spans) = cache.with_intrinsic(|cache| {
+            let mut sizes = Vec::with_capacity(self.children.len());
+            for child in self.children.iter_mut() {
+                if child.flex().absolute.is_some() {
+                    sizes.push(Size::ZERO);
+                    continue;
+                }
+                let size = if min_mode {
+                    child.min_content_size(metrics, cache)
+                } else {
+                    child.max_content_size(metrics, cache)
+                };
+                sizes.push(Size::new(
+                    if size.w.is_finite() {
+                        size.w.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    if size.h.is_finite() {
+                        size.h.max(0.0)
+                    } else {
+                        0.0
+                    },
+                ));
+            }
+            let (col_content, col_spans) = self.column_content_from_sizes(&spans, &sizes);
+            let col_widths = self.resolve_column_tracks(f32::INFINITY, &col_content, col_spans);
+            let (row_content, row_spans, _) = Self::row_content_for_widths(
+                &mut self.children,
+                &sizes,
+                &spans,
+                &col_widths,
+                rows,
+                self.gap.0,
+                metrics,
+                cache,
+            );
+            (col_widths, row_content, row_spans)
+        });
+        let row_tracks = self.effective_row_tracks(rows);
+        let row_heights =
+            Self::resolve_row_tracks_intrinsic(&row_tracks, &row_content, row_spans, self.gap.1);
+        let width = col_widths.iter().sum::<f32>()
+            + self.gap.0 * col_widths.len().saturating_sub(1) as f32
+            + self.padding.horizontal();
+        let height = row_heights.iter().sum::<f32>()
+            + self.gap.1 * row_heights.len().saturating_sub(1) as f32
+            + self.padding.vertical();
+        Size::new(
+            if width.is_finite() {
+                width.max(0.0)
+            } else {
+                0.0
+            },
+            if height.is_finite() {
+                height.max(0.0)
+            } else {
+                0.0
+            },
+        )
     }
 }
 
@@ -1291,7 +1466,9 @@ pub enum PlacementError {
         /// 终点。
         end: u32,
     },
-    /// 区间超出声明的轨道数量。
+    /// 列区间超出固定的列轨道数量。
+    ///
+    /// 行方向不返回该错误：声明行用完后会生成隐式 `Auto` 行。
     OutOfBounds {
         /// 出错的轴。
         axis: &'static str,
@@ -1352,11 +1529,15 @@ impl Grid {
     /// 显式定位：把子控件 `id` 放到 `col`×`row` 区间。
     ///
     /// 输入：`id`（必须已在 `children` 里）、列区间、行区间（半开）。
-    /// 输出：`Ok` = 已记录；`Err` = 空区间 / 越界 / 未知 id / 与已有定位重叠。
+    /// 输出：`Ok` = 已记录；`Err` = 空区间 / 列越界 / 未知 id / 与已有定位重叠。
     /// 副作用：成功时 **触发重排**（自动 bump `layout_version`）——
     /// 否则用户改了定位却看不到变化，是更难排查的 bug。
     ///
+    /// 行区间可以超过声明的行轨道数：缺少的行按隐式 `Auto` 行补齐，与自动流
+    /// 共享同一套行扩展规则。列数仍由构造时的列轨道固定。
+    ///
     /// 对同一个 id 重复调用 = **重新定位**（先释放旧占用再检查新位置）。
+    /// 成功定位会清除该 id 之前的 `span` 声明（`place` 与 `span` 互斥）。
     pub fn place(
         &mut self,
         id: impl Into<String>,
@@ -1387,7 +1568,6 @@ impl Grid {
         }
 
         let col_limit = self.cols.len().max(1) as u32;
-        let row_limit = self.rows.len().max(1) as u32;
         if span.col_end > col_limit {
             return Err(PlacementError::OutOfBounds {
                 axis: "col",
@@ -1395,51 +1575,53 @@ impl Grid {
                 limit: col_limit,
             });
         }
-        if span.row_end > row_limit {
-            return Err(PlacementError::OutOfBounds {
-                axis: "row",
-                end: span.row_end,
-                limit: row_limit,
-            });
-        }
 
-        // 索引可能失效：长度不匹配或被标脏就重建。
-        if self.index_dirty || self.id_index.len() != self.children.len() {
-            self.rebuild_index();
-        }
+        // 索引可能失效：长度不匹配或被标脏就重建；同时清掉已删除子项的旧记录。
+        self.prune_stale_records();
         if !self.id_index.contains_key(&id) {
             return Err(PlacementError::UnknownChild { id });
         }
 
-        // 重新定位：先把自己的旧占用拿掉
-        if self.placements.remove(&id).is_some() {
-            self.rebuild_occupancy();
-        }
+        let target_is_absolute = self
+            .id_index
+            .get(&id)
+            .and_then(|&index| self.children.get(index))
+            .is_some_and(|child| child.flex().absolute.is_some());
 
-        // 先查所有相关行（本次覆盖的行范围），全部通过才写入。
-        self.sync_occupancy_rows();
-        for r in span.row_start..span.row_end {
-            if self.occupancy[r as usize].overlaps(span.col_start, span.col_end) {
-                let with = self
-                    .placements
-                    .iter()
-                    .find(|(_, other)| other.intersects(&span))
-                    .map(|(k, _)| k.clone());
-                let existing = with.as_ref().and_then(|k| self.placements.get(k)).copied();
-                return Err(PlacementError::Overlap {
-                    id,
-                    with,
-                    requested: span,
-                    existing,
+        // 事务性检查：在提交前不得移除目标 id 的旧占用。绝对定位项脱离网格流，
+        // 既不占用格子，也不与任何显式定位冲突。
+        if !target_is_absolute {
+            let occupancy_overlaps = (span.row_start..span.row_end).any(|r| {
+                self.occupancy
+                    .get(r as usize)
+                    .is_some_and(|row| row.overlaps(span.col_start, span.col_end))
+            });
+            if occupancy_overlaps {
+                let conflict = self.placements.iter().find_map(|(other_id, other)| {
+                    if other_id == &id || !other.intersects(&span) {
+                        return None;
+                    }
+                    let &index = self.id_index.get(other_id)?;
+                    let other_is_absolute = self
+                        .children
+                        .get(index)
+                        .is_some_and(|child| child.flex().absolute.is_some());
+                    (!other_is_absolute).then(|| (other_id.clone(), *other))
                 });
+                if let Some((with, existing)) = conflict {
+                    return Err(PlacementError::Overlap {
+                        id,
+                        with: Some(with),
+                        requested: span,
+                        existing: Some(existing),
+                    });
+                }
             }
         }
 
-        for r in span.row_start..span.row_end {
-            // 已在上面检查过不重叠，这里的 insert 不会失败
-            let _ = self.occupancy[r as usize].insert(span.col_start, span.col_end);
-        }
+        self.auto_spans.remove(&id);
         self.placements.insert(id, span);
+        self.rebuild_occupancy();
         self.cells_dirty = true;
         self.version = self.version.wrapping_add(1);
         Ok(())
@@ -1456,7 +1638,8 @@ impl Grid {
     ///
     /// 与 `place` 的关系：`place` 定"在哪"，`span` 只定"多大"，
     /// 两者**互斥**。对同一个 id 先 `place` 后 `span`：**以 `place` 为准**并警告一次（不报错，
-    /// 因为这是"多写了一句"而不是"请求无法满足"）。
+    /// 因为这是"多写了一句"而不是"请求无法满足"）。反过来先 `span` 后 `place`
+    /// 成功时，由 `place` 替换并清除之前声明的自动跨度。
     ///
     /// 现有行里没有足够连续空位时会**追加隐式行**，不会退化为 1×1，也不会
     /// 回退到 `(0,0)` 与其他子控件重叠。
@@ -1489,9 +1672,7 @@ impl Grid {
                 limit: col_limit,
             });
         }
-        if self.index_dirty || self.id_index.len() != self.children.len() {
-            self.rebuild_index();
-        }
+        self.prune_stale_records();
         if !self.id_index.contains_key(&id) {
             return Err(PlacementError::UnknownChild { id });
         }
@@ -1517,32 +1698,50 @@ impl Grid {
     }
 
     /// 自动流子控件声明的跨格尺寸（未声明则 `None`）。
+    ///
+    /// 已从 `children` 删除的 id 返回 `None`；其残留记录会在下一次布局时清理。
     pub fn span_of(&self, id: &str) -> Option<(u32, u32)> {
+        if !self.has_child(id) {
+            return None;
+        }
         self.auto_spans.get(id).copied()
     }
 
     /// 子控件是否有显式定位。
+    ///
+    /// 已从 `children` 删除的 id 返回 `None`；其残留记录会在下一次布局时清理。
     pub fn placement_of(&self, id: &str) -> Option<GridSpan> {
+        if !self.has_child(id) {
+            return None;
+        }
         self.placements.get(id).copied()
     }
 
     /// 按已有定位重建占用表（重新定位时用）。
     fn rebuild_occupancy(&mut self) {
         self.occupancy.clear();
-        self.sync_occupancy_rows();
-        let spans: Vec<GridSpan> = self.placements.values().copied().collect();
-        for span in spans {
+        // 绝对定位项不占格：occupancy 只反映流内显式定位。
+        let active_spans: Vec<GridSpan> = self
+            .placements
+            .iter()
+            .filter_map(|(id, span)| {
+                let &index = self.id_index.get(id)?;
+                let child = self.children.get(index)?;
+                (child.flex().absolute.is_none()).then_some(*span)
+            })
+            .collect();
+        self.occupancy.clear();
+        let rows = active_spans
+            .iter()
+            .map(|span| span.row_end as usize)
+            .max()
+            .unwrap_or(0)
+            .max(self.rows.len().max(1));
+        self.occupancy.resize(rows, IntervalSet::new());
+        for span in active_spans {
             for r in span.row_start..span.row_end {
                 let _ = self.occupancy[r as usize].insert(span.col_start, span.col_end);
             }
-        }
-    }
-
-    /// 保证 `occupancy` 的行数与声明的行数一致。
-    fn sync_occupancy_rows(&mut self) {
-        let rows = self.rows.len().max(1);
-        if self.occupancy.len() < rows {
-            self.occupancy.resize(rows, IntervalSet::new());
         }
     }
 
@@ -1791,6 +1990,14 @@ impl Widget for Grid {
         }
     }
 
+    fn min_content_size(&mut self, metrics: &dyn TextMetrics, cache: &mut LayoutCache) -> Size {
+        self.intrinsic_content_size(metrics, cache, true)
+    }
+
+    fn max_content_size(&mut self, metrics: &dyn TextMetrics, cache: &mut LayoutCache) -> Size {
+        self.intrinsic_content_size(metrics, cache, false)
+    }
+
     fn arrange(&mut self, rect: Rect, metrics: &dyn TextMetrics, cache: &mut LayoutCache) {
         self.rect = rect;
         self.scale = metrics.scale();
@@ -1900,6 +2107,7 @@ impl Widget for Grid {
         self.child_clip_rects.clear();
         self.child_clip_rects.extend_from_slice(&rects);
         for (child, r) in self.children.iter_mut().zip(rects) {
+            let r = crate::layout::relative_rect(child.flex(), r, metrics.scale());
             child.arrange(r, metrics, cache);
         }
     }
@@ -1986,6 +2194,7 @@ mod tests {
     struct TestLeaf {
         id: String,
         rect: Rect,
+        item: crate::FlexItem,
     }
 
     impl TestLeaf {
@@ -1993,7 +2202,13 @@ mod tests {
             Self {
                 id: id.to_string(),
                 rect: Rect::ZERO,
+                item: crate::FlexItem::NO_LIMITS,
             }
+        }
+
+        fn with_item(mut self, item: crate::FlexItem) -> Self {
+            self.item = item;
+            self
         }
     }
 
@@ -2014,6 +2229,9 @@ mod tests {
         }
         fn rect(&self) -> Rect {
             self.rect
+        }
+        fn flex(&self) -> crate::FlexItem {
+            self.item
         }
         fn event(&mut self, _c: &mut EventCtx, _e: &UiEvent) -> EventResult {
             EventResult::Ignored
@@ -2322,6 +2540,39 @@ mod tests {
         assert_eq!(r[3], Rect::new(160.0, 225.0, 50.0, 20.0), "右下");
     }
 
+    #[test]
+    fn grid_arrange_applies_relative_offset_without_moving_tracks() {
+        let mut g = Grid::new(
+            "relative",
+            vec![GridTrack::Fixed(50.0)],
+            vec![GridTrack::Fixed(20.0), GridTrack::Fixed(20.0)],
+        )
+        .with_children(vec![
+            Box::new(
+                TestLeaf::new("a").with_item(crate::FlexItem::NO_LIMITS.relative_offset(4.0, -2.0)),
+            ),
+            Box::new(TestLeaf::new("b")),
+        ]);
+        let mut cache = LayoutCache::new();
+        let metrics = Mono;
+        let _ = g.measure(
+            &metrics,
+            crate::Constraints::loose(Size::new(50.0, 40.0)),
+            &mut cache,
+        );
+        g.arrange(Rect::from_size(Size::new(50.0, 40.0)), &metrics, &mut cache);
+        let rects = g.child_rects();
+
+        assert_eq!(rects[0], Rect::new(0.0, 0.0, 50.0, 20.0));
+        assert_eq!(g.children[0].rect(), Rect::new(4.0, -2.0, 50.0, 20.0));
+        assert_eq!(g.children[1].rect(), Rect::new(0.0, 20.0, 50.0, 20.0));
+        assert_eq!(
+            g.children_clip(g.children[0].rect()),
+            Some(Rect::new(0.0, 0.0, 50.0, 20.0)),
+            "视觉偏移不得移动该控件的格子裁剪"
+        );
+    }
+
     // ================= 显式定位（place）=================
 
     /// 一个 3×3 网格，每列 50 / 每行 20，间距 (10, 5)，原点 (100, 200)。
@@ -2409,20 +2660,12 @@ mod tests {
     }
 
     #[test]
-    fn place_rejects_out_of_bounds_and_unknown_ids() {
+    fn place_rejects_column_out_of_bounds_and_unknown_ids() {
         let mut g = grid_3x3();
         assert_eq!(
             g.place("a", 0..4, 0..1),
             Err(PlacementError::OutOfBounds {
                 axis: "col",
-                end: 4,
-                limit: 3
-            })
-        );
-        assert_eq!(
-            g.place("a", 0..1, 0..4),
-            Err(PlacementError::OutOfBounds {
-                axis: "row",
                 end: 4,
                 limit: 3
             })
@@ -2458,6 +2701,45 @@ mod tests {
         g.place("a", 0..2, 0..1).expect("a 占 0..2");
         g.place("a", 2..3, 0..1).expect("改到 2..3（已释放旧格）");
         g.place("b", 0..2, 0..1).expect("旧格已空出，应能放 b");
+    }
+
+    #[test]
+    fn failed_replacement_is_transactional() {
+        let mut g = grid_3x3();
+        g.place("a", 0..2, 0..1).expect("a");
+        g.place("b", 2..3, 0..1).expect("b");
+        let before = g.placement_of("a");
+        let version = g.version;
+
+        let error = g.place("a", 2..3, 0..1).expect_err("与 b 冲突必须失败");
+        assert!(matches!(
+            error,
+            PlacementError::Overlap {
+                with: Some(ref other),
+                existing: Some(existing),
+                ..
+            } if other == "b" && existing == GridSpan {
+                col_start: 2,
+                col_end: 3,
+                row_start: 0,
+                row_end: 1,
+            }
+        ));
+        assert_eq!(g.placement_of("a"), before, "失败不得移除旧的定位");
+        assert_eq!(g.version, version, "失败不得 bump layout_version");
+        assert!(
+            matches!(
+                g.place("c", 0..1, 0..1),
+                Err(PlacementError::Overlap {
+                    with: Some(ref other),
+                    ..
+                }) if other == "a"
+            ),
+            "旧定位仍必须保留在冲突检查中"
+        );
+
+        g.place("a", 1..2, 0..1).expect("成功重定位");
+        g.place("c", 0..1, 0..1).expect("成功重定位后旧格必须释放");
     }
 
     // ================= 跨格归因（最长路）=================
@@ -2946,6 +3228,34 @@ mod tests {
     }
 
     #[test]
+    fn height_for_width_uses_compressed_minmax_column_width() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::MinMax {
+                min: 0.0,
+                max: 100.0,
+            }],
+            vec![GridTrack::Auto],
+        )
+        .with_children(vec![Box::new(CompressibleHeightLeaf { rect: Rect::ZERO })]);
+        let mut cache = LayoutCache::new();
+        let _ = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(200.0, 400.0)),
+            &mut cache,
+        );
+        assert_eq!(g.col_widths, vec![80.0], "宽布局按 max-content 80 排");
+
+        let height = g
+            .height_for_width(&Mono, 40.0, &mut cache)
+            .expect("MinMax 列下宽度相关高度应可回填");
+        assert_eq!(
+            height, 90.0,
+            "MinMax 列在窄宽度下也必须压到 40px 再回填高度"
+        );
+    }
+
+    #[test]
     fn grid_span_reflow_uses_final_width_on_arrange() {
         let mut g = Grid::new(
             "g",
@@ -3010,6 +3320,146 @@ mod tests {
             g.col_widths[0] <= 150.1 && g.col_widths[1] <= 150.1,
             "不应把 150 全塞进一列：{:?}",
             g.col_widths
+        );
+    }
+
+    #[test]
+    fn spanning_tracks_account_for_inner_gaps_once() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Auto, GridTrack::Auto],
+            vec![GridTrack::Auto],
+        )
+        .gap(10.0, 0.0)
+        .with_children(vec![Box::new(SizedLeaf::new("wide", 150.0, 10.0))]);
+        g.place("wide", 0..2, 0..1).expect("跨两列");
+        let mut cache = LayoutCache::new();
+        let size = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(400.0, 100.0)),
+            &mut cache,
+        );
+        assert!(
+            (g.col_widths.iter().sum::<f32>() - 140.0).abs() <= 0.01,
+            "跨格宽 150 含一个 10px 间距，轨道总和必须恰为 140：{:?}",
+            g.col_widths
+        );
+        g.arrange(Rect::new(0.0, 0.0, 400.0, size.h), &Mono, &mut cache);
+        let rect = rect_of(&g, "wide");
+        assert!(
+            (rect.w - 150.0).abs() <= 0.01,
+            "跨格矩形必须含区间内间距但不重复放大：{rect:?}"
+        );
+    }
+
+    #[test]
+    fn spanning_tracks_distribute_growth_under_minmax_limits() {
+        let mut g = Grid::new(
+            "g",
+            vec![
+                GridTrack::MinMax {
+                    min: 10.0,
+                    max: 50.0,
+                },
+                GridTrack::Auto,
+            ],
+            vec![GridTrack::Auto],
+        )
+        .with_children(vec![Box::new(SizedLeaf::new("wide", 120.0, 10.0))]);
+        g.place("wide", 0..2, 0..1).expect("跨两列");
+        let mut cache = LayoutCache::new();
+        let size = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(300.0, 100.0)),
+            &mut cache,
+        );
+        assert!(
+            (g.col_widths[0] - 50.0).abs() <= 0.01 && (g.col_widths[1] - 70.0).abs() <= 0.01,
+            "MinMax 先长到上限 50，剩余 70 必须由 Auto 轨道承接：{:?}",
+            g.col_widths
+        );
+        g.arrange(Rect::new(0.0, 0.0, 300.0, size.h), &Mono, &mut cache);
+        assert_eq!(rect_of(&g, "wide").w, 120.0);
+    }
+
+    #[test]
+    fn spanning_tracks_keep_fixed_base_and_grow_free_tracks() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Fixed(80.0), GridTrack::Auto],
+            vec![GridTrack::Auto],
+        )
+        .gap(10.0, 0.0)
+        .with_children(vec![Box::new(SizedLeaf::new("wide", 150.0, 10.0))]);
+        g.place("wide", 0..2, 0..1).expect("跨两列");
+        let mut cache = LayoutCache::new();
+        let size = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(400.0, 100.0)),
+            &mut cache,
+        );
+        assert!(
+            (g.col_widths[0] - 80.0).abs() <= 0.01 && (g.col_widths[1] - 60.0).abs() <= 0.01,
+            "Fixed 轨道保持 80，含 10px gap 的缺口由 Auto 轨道补足：{:?}",
+            g.col_widths
+        );
+        g.arrange(Rect::new(0.0, 0.0, 400.0, size.h), &Mono, &mut cache);
+        assert_eq!(rect_of(&g, "wide").w, 150.0);
+    }
+
+    #[test]
+    fn spanning_tracks_overflow_uniformly_after_all_growth_limits() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Fixed(40.0), GridTrack::Fixed(40.0)],
+            vec![GridTrack::Auto],
+        )
+        .gap(10.0, 0.0)
+        .with_children(vec![Box::new(SizedLeaf::new("wide", 100.0, 10.0))]);
+        g.place("wide", 0..2, 0..1).expect("跨两列");
+        let mut cache = LayoutCache::new();
+        let size = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(400.0, 100.0)),
+            &mut cache,
+        );
+        assert!(
+            (g.col_widths[0] - 45.0).abs() <= 0.01 && (g.col_widths[1] - 45.0).abs() <= 0.01,
+            "所有固定轨道触顶后，跨格缺额必须均摊而不是只挤压末轨：{:?}",
+            g.col_widths
+        );
+        g.arrange(Rect::new(0.0, 0.0, 400.0, size.h), &Mono, &mut cache);
+        assert_eq!(rect_of(&g, "wide").w, 100.0);
+    }
+
+    #[test]
+    fn overlapping_spans_resolve_independently_of_child_insertion_order() {
+        fn run(sorted_wide_first: bool) -> Vec<f32> {
+            let wide = || Box::new(SizedLeaf::new("wide", 150.0, 10.0)) as Box<dyn Widget>;
+            let pair = || Box::new(SizedLeaf::new("pair", 100.0, 10.0)) as Box<dyn Widget>;
+            let children = if sorted_wide_first {
+                vec![wide(), pair()]
+            } else {
+                vec![pair(), wide()]
+            };
+            let mut g = Grid::new("g", vec![GridTrack::Auto; 3], vec![GridTrack::Auto; 2])
+                .with_children(children);
+            g.place("wide", 0..3, 0..1).expect("跨三列");
+            g.place("pair", 1..3, 1..2).expect("跨后两列");
+            measured(g, 300.0, 100.0).col_widths
+        }
+
+        let first = run(true);
+        let second = run(false);
+        assert_eq!(
+            first, second,
+            "轨道分配不得随子项插入顺序改变：{first:?} vs {second:?}"
+        );
+        assert!(
+            (first[0] - 50.0 / 3.0).abs() <= 0.01
+                && (first[1] - 200.0 / 3.0).abs() <= 0.01
+                && (first[2] - 200.0 / 3.0).abs() <= 0.01,
+            "短跨格先满足，再均摊长跨格缺额：{first:?}"
         );
     }
 
@@ -3228,6 +3678,99 @@ mod tests {
             Rect::new(0.0, 0.0, 50.0, 60.0),
             "跨两行合计 60"
         );
+    }
+
+    #[test]
+    fn place_uses_implicit_rows_and_reserves_them_from_auto_flow() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Fixed(50.0)],
+            vec![GridTrack::Fixed(20.0); 2],
+        )
+        .with_children(vec![
+            Box::new(SizedLeaf::new("far", 20.0, 30.0)),
+            Box::new(SizedLeaf::new("a0", 20.0, 10.0)),
+            Box::new(SizedLeaf::new("a1", 20.0, 10.0)),
+            Box::new(SizedLeaf::new("a2", 20.0, 10.0)),
+        ]);
+        g.place("far", 0..1, 2..3)
+            .expect("显式定位应接受声明行之后的隐式行");
+
+        let mut cache = LayoutCache::new();
+        let size = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(300.0, 300.0)),
+            &mut cache,
+        );
+        assert_eq!(g.row_count(), 4);
+        assert_eq!(size, Size::new(50.0, 80.0), "固定 20+20 + 隐式 30+10");
+        g.arrange(Rect::from_size(size), &Mono, &mut cache);
+        assert_eq!(g.row_heights, vec![20.0, 20.0, 30.0, 10.0]);
+        assert_eq!(
+            g.placement_of("far"),
+            Some(GridSpan {
+                col_start: 0,
+                col_end: 1,
+                row_start: 2,
+                row_end: 3,
+            })
+        );
+        let rects = g.child_rects();
+        assert_eq!(rects[0], Rect::new(0.0, 40.0, 50.0, 30.0));
+        assert_eq!(rects[1], Rect::new(0.0, 0.0, 50.0, 20.0));
+        assert_eq!(rects[2], Rect::new(0.0, 20.0, 50.0, 20.0));
+        assert_eq!(
+            rects[3],
+            Rect::new(0.0, 70.0, 50.0, 10.0),
+            "自动流必须跳过显式占用的隐式行"
+        );
+    }
+
+    #[test]
+    fn place_spanning_implicit_rows_reports_overlaps() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Fixed(50.0); 2],
+            vec![GridTrack::Fixed(20.0)],
+        )
+        .with_children(vec![
+            Box::new(SizedLeaf::new("tall", 40.0, 40.0)),
+            Box::new(SizedLeaf::new("other", 40.0, 10.0)),
+        ]);
+        g.place("tall", 0..2, 1..3).expect("跨两条隐式行");
+        let err = g
+            .place("other", 1..2, 2..3)
+            .expect_err("隐式行也必须检测冲突");
+        match err {
+            PlacementError::Overlap {
+                id,
+                with,
+                requested,
+                existing,
+            } => {
+                assert_eq!(id, "other");
+                assert_eq!(with.as_deref(), Some("tall"));
+                assert_eq!(
+                    requested,
+                    GridSpan {
+                        col_start: 1,
+                        col_end: 2,
+                        row_start: 2,
+                        row_end: 3,
+                    }
+                );
+                assert_eq!(
+                    existing,
+                    Some(GridSpan {
+                        col_start: 0,
+                        col_end: 2,
+                        row_start: 1,
+                        row_end: 3,
+                    })
+                );
+            }
+            other => panic!("应为 Overlap，实际 {other:?}"),
+        }
     }
 
     #[test]
@@ -3486,6 +4029,116 @@ mod tests {
         );
     }
 
+    #[test]
+    fn placing_after_span_replaces_span_with_placement() {
+        let mut g = grid_3x3();
+        g.span("a", 2, 2).expect("先声明自动跨度");
+        assert_eq!(g.span_of("a"), Some((2, 2)));
+
+        g.place("a", 1..2, 0..1).expect("再显式定位");
+        assert_eq!(g.span_of("a"), None, "place 成功后旧 span 不得残留");
+        assert_eq!(
+            g.placement_of("a"),
+            Some(GridSpan {
+                col_start: 1,
+                col_end: 2,
+                row_start: 0,
+                row_end: 1,
+            })
+        );
+        assert_eq!(
+            rect_of(&g, "a"),
+            Rect::new(160.0, 200.0, 50.0, 20.0),
+            "最终几何必须服从显式 placement"
+        );
+    }
+
+    #[test]
+    fn removing_placed_child_drops_placement_and_implicit_rows() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Fixed(50.0), GridTrack::Fixed(50.0)],
+            vec![GridTrack::Fixed(10.0)],
+        )
+        .with_children(vec![
+            Box::new(TestLeaf::new("a")),
+            Box::new(TestLeaf::new("b")),
+        ]);
+        g.place("a", 0..1, 3..4).expect("放到第 4 行（隐式行）");
+        let mut cache = LayoutCache::new();
+        let _ = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(200.0, 200.0)),
+            &mut cache,
+        );
+        assert_eq!(g.row_count(), 4, "显式定位撑出隐式行");
+        assert_eq!(g.row_heights.len(), 4);
+
+        g.children_mut()
+            .expect("Grid 支持直接修改子项")
+            .retain(|child| child.id() != "a");
+
+        assert_eq!(g.placement_of("a"), None, "已删除 id 不再返回旧定位");
+        assert_eq!(g.row_count(), 1, "删除后不得残留幽灵隐式行");
+        assert_eq!(
+            g.measure(
+                &Mono,
+                Constraints::loose(Size::new(200.0, 200.0)),
+                &mut cache
+            ),
+            Size::new(100.0, 10.0),
+            "只剩 b：声明行 10px 高，列宽由 Fixed 决定"
+        );
+        assert_eq!(g.row_heights.len(), 1);
+        assert_eq!(
+            g.child_rects()[0],
+            Rect::new(0.0, 0.0, 50.0, 10.0),
+            "剩余子项应回到第一行第一列"
+        );
+    }
+
+    #[test]
+    fn removing_auto_span_child_clears_span_and_reflows_remaining() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Fixed(50.0), GridTrack::Fixed(50.0)],
+            vec![GridTrack::Fixed(10.0)],
+        )
+        .with_children(vec![
+            Box::new(TestLeaf::new("a")),
+            Box::new(TestLeaf::new("b")),
+            Box::new(TestLeaf::new("c")),
+        ]);
+        g.span("a", 2, 1).expect("a 跨两列");
+        let mut cache = LayoutCache::new();
+        let _ = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(200.0, 200.0)),
+            &mut cache,
+        );
+        assert_eq!(g.row_count(), 2, "第三个子项换到隐式第二行");
+        let rects = g.child_rects();
+        assert_eq!(rects[0], Rect::new(0.0, 0.0, 100.0, 10.0));
+        assert_eq!(rects[1], Rect::new(0.0, 10.0, 50.0, 10.0));
+        assert_eq!(rects[2], Rect::new(50.0, 10.0, 50.0, 10.0));
+
+        g.children_mut()
+            .expect("Grid 支持直接修改子项")
+            .retain(|child| child.id() != "a");
+
+        assert_eq!(g.span_of("a"), None, "已删除 id 不再返回旧跨度");
+        assert_eq!(g.span_of("b"), None);
+        let _ = g.measure(
+            &Mono,
+            Constraints::loose(Size::new(200.0, 200.0)),
+            &mut cache,
+        );
+        assert_eq!(g.row_count(), 1, "删除跨两列项后不再需要隐式行");
+        let rects = g.child_rects();
+        assert_eq!(rects[0], Rect::new(0.0, 0.0, 50.0, 10.0), "b 应前移");
+        assert_eq!(rects[1], Rect::new(50.0, 0.0, 50.0, 10.0), "c 应补位");
+    }
+
     struct CountingConstraintLeaf {
         id: &'static str,
         measured: std::rc::Rc<std::cell::Cell<u32>>,
@@ -3595,6 +4248,92 @@ mod tests {
         assert_eq!(measured.get(), 2, "arrange 不得触发额外 measure");
     }
 
+    #[test]
+    fn grid_intrinsic_sizes_follow_child_min_and_max_content() {
+        let mut g = auto_grid(1, 1, vec![Box::new(CompressibleLeaf::new("c", 80.0, 30.0))]);
+        let mut cache = LayoutCache::new();
+        assert_eq!(
+            g.max_content_size(&Mono, &mut cache),
+            Size::new(80.0, 10.0),
+            "max-content 必须取子项自然宽度"
+        );
+        assert_eq!(
+            g.min_content_size(&Mono, &mut cache),
+            Size::new(30.0, 10.0),
+            "min-content 必须取真实子项最小宽度，而不是退化为 max-content"
+        );
+    }
+
+    #[test]
+    fn grid_minmax_intrinsic_sizes_clamp_child_content() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::MinMax {
+                min: 40.0,
+                max: 100.0,
+            }],
+            vec![GridTrack::Auto],
+        )
+        .with_children(vec![Box::new(CompressibleLeaf::new("c", 180.0, 30.0))]);
+        let mut cache = LayoutCache::new();
+        assert_eq!(
+            g.max_content_size(&Mono, &mut cache),
+            Size::new(100.0, 10.0)
+        );
+        assert_eq!(g.min_content_size(&Mono, &mut cache), Size::new(40.0, 10.0));
+    }
+
+    #[test]
+    fn grid_intrinsic_queries_preserve_formal_layout_snapshot() {
+        let measured = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut g = auto_grid(
+            1,
+            1,
+            vec![Box::new(CountingConstraintLeaf::new(
+                "leaf",
+                measured.clone(),
+            ))],
+        );
+        let mut cache = LayoutCache::new();
+        let formal = Constraints::loose(Size::new(100.0, 100.0));
+        assert_eq!(g.measure(&Mono, formal, &mut cache), Size::new(80.0, 10.0));
+        assert_eq!(measured.get(), 1);
+        let revision = g.placement_revision();
+        let col_widths = g.col_widths.clone();
+        let row_heights = g.row_heights.clone();
+        let child_sizes = g.child_sizes.clone();
+
+        assert_eq!(
+            g.min_content_size(&Mono, &mut cache),
+            Size::new(200.0, 10.0)
+        );
+        assert_eq!(
+            g.max_content_size(&Mono, &mut cache),
+            Size::new(200.0, 10.0)
+        );
+        assert_eq!(measured.get(), 3, "min/max 各触发一次子项测量");
+        assert_eq!(
+            g.placement_revision(),
+            revision,
+            "结构性落位缓存不得因 intrinsic 查询重算"
+        );
+        assert_eq!(g.col_widths, col_widths);
+        assert_eq!(g.row_heights, row_heights);
+        assert_eq!(g.child_sizes, child_sizes);
+
+        g.arrange(Rect::from_size(Size::new(100.0, 100.0)), &Mono, &mut cache);
+        assert_eq!(g.children()[0].rect().w, 80.0);
+        assert_eq!(measured.get(), 3, "arrange 必须继续使用正式 child_sizes");
+    }
+
+    #[test]
+    fn empty_grid_intrinsic_sizes_are_zero() {
+        let mut g = Grid::new("g", Vec::new(), Vec::new());
+        let mut cache = LayoutCache::new();
+        assert_eq!(g.min_content_size(&Mono, &mut cache), Size::ZERO);
+        assert_eq!(g.max_content_size(&Mono, &mut cache), Size::ZERO);
+    }
+
     // ================= 绝对定位 =================
 
     /// 带 `FlexItem::absolute` 的叶子：尺寸固定，用于验证脱流几何。
@@ -3682,6 +4421,39 @@ mod tests {
             Rect::new(50.0, 0.0, 50.0, 20.0),
             "第二个流内子项仍落在 (1,0)：absolute 不占格"
         );
+    }
+
+    #[test]
+    fn absolute_child_does_not_create_explicit_placement_conflicts() {
+        let mut g = Grid::new(
+            "g",
+            vec![GridTrack::Fixed(50.0), GridTrack::Fixed(50.0)],
+            vec![GridTrack::Fixed(20.0)],
+        )
+        .with_children(vec![
+            Box::new(AbsoluteLeaf::new(
+                "abs",
+                Size::new(20.0, 10.0),
+                crate::AbsolutePlacement::new().right(0.0).bottom(0.0),
+            )) as Box<dyn Widget>,
+            Box::new(SizedLeaf::new("flow-a", 10.0, 10.0)) as Box<dyn Widget>,
+            Box::new(SizedLeaf::new("flow-b", 10.0, 10.0)) as Box<dyn Widget>,
+        ]);
+
+        g.place("abs", 0..2, 0..1).expect("absolute 可记录显式定位");
+        g.place("flow-a", 0..1, 0..1)
+            .expect("absolute 不得占用格子而阻塞流内子项");
+        g.place("flow-b", 1..2, 0..1)
+            .expect("第二个流内子项占用另一格");
+        g.place("abs", 1..2, 0..1)
+            .expect("重新定位 absolute 不得与流内子项冲突");
+        assert!(matches!(
+            g.place("flow-a", 1..2, 0..1),
+            Err(PlacementError::Overlap {
+                with: Some(ref other),
+                ..
+            }) if other == "flow-b"
+        ));
     }
 
     #[test]

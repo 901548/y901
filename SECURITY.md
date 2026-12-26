@@ -3,8 +3,8 @@
 ## 支持范围
 
 Y901 目前处于 **0.x 实验阶段**。安全修复只保证打在**最新发布版**上
-（截至 2026-12-19，crates.io 最新发布为 `0.14.0`；工作树中的 `0.15.0`
-是未发布的 release candidate）。更早的版本请先升级。
+（crates.io 最新发布为 `0.15.0`；当前工作树在其后还有尚未发布的 `0.16.0`
+候选变更，发布准备时才会统一提升版本号）。更早的版本请先升级。
 
 ## 报告漏洞
 
@@ -44,6 +44,6 @@ Y901 目前处于 **0.x 实验阶段**。安全修复只保证打在**最新发�
   `-sys` 白名单与 `build.rs` 源码扫描）。`windows-sys` 等平台绑定是白名单例外，
   不编译 C/C++ 源码。
 - `scripts/check-feature-graph.ps1` 校验默认依赖图、feature 转发和 wasm 平台隔离；
-  `scripts/check-packaging.ps1` 校验 12 个 crate 的打包产物。
+  `scripts/check-packaging.ps1` 校验 13 个 crate 的打包产物。
 - 发现依赖安全问题时请同时提供 `Cargo.lock` 版本、受影响 crate 和可复现路径；
   不要在公开 issue 中粘贴未修复漏洞的利用代码。

@@ -1,12 +1,16 @@
 # crates.io 发布流程
 
-Y901 workspace 当前包含 12 个发布 crate。所有 crate 共享 workspace 版本号，
-并在同一发布波次中按依赖顺序发布。
+Y901 workspace 当前包含 13 个 crate。`0.15.0` 已发布其中的 12 个；实验性
+`y901-backend-wayland` 是 `0.15.0` 之后加入的第 13 个 workspace 成员，尚未
+发布到 crates.io。当前工作树已提升为 `0.16.0` 发布候选，下一次发布波次必须
+把它纳入同一版本。所有 crate 共享 workspace 版本号，并按依赖顺序发布。
 
 ## 当前版本状态
 
-- Workspace：`0.15.0`（**已于 2026-12-20 发布到 crates.io，12/12 crate**）。
-- crates.io 最新已发布：`0.15.0`（12/12 crate）；上一版为 `0.14.0`。
+- Workspace：`0.16.0`（**未发布候选**；尚未创建 tag 或上传 crates.io）。
+- crates.io 最新已发布：`0.15.0`（当时 12/12 crate）；上一版为 `0.14.0`。
+- 当前工作树有 13 个 workspace crate：12 个已发布成员 + 尚未发布的实验性
+  `y901-backend-wayland`。下一次发布必须以 13/13 为目标，而不是沿用旧版数量。
 - 0.15.0 的变更见 [CHANGELOG.md](../CHANGELOG.md)、
   [RELEASE_NOTES_v0.15.0.md](RELEASE_NOTES_v0.15.0.md) 与
   [MIGRATION_0.15.md](MIGRATION_0.15.md)。
@@ -28,6 +32,7 @@ y901-runtime
 y901-extras
 y901-backend-win32
 y901-backend-x11
+y901-backend-wayland
 y901-backend-web
 y901-shell
 y901
@@ -110,8 +115,9 @@ path 依赖版本、docs.rs 元数据和文件包含规则问题。`web-build.ps
 
 ## 发布后验证
 
-- crates.io 上 12 个 crate 的版本一致且未被 yank。
-- docs.rs 12 个 crate 构建成功（feature 由各 manifest 的
+- 下一次发布后，crates.io 上 13 个 workspace crate 的版本一致且未被 yank
+  （`0.15.0` 的历史记录是当时 12/12）。
+- docs.rs 为全部 13 个 crate 构建成功（feature 由各 manifest 的
   `[package.metadata.docs.rs]` 定义）。
 - `cargo install` / 独立消费者项目可解析 `y901 = "x.y.z"` 并编译。
 - 在 GitHub 创建与 tag 对应的 Release，记录 Release Notes、验证边界和未验证项。

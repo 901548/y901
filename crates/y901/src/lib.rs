@@ -169,10 +169,10 @@ pub mod prelude {
     };
     pub use crate::widgets::{
         Accordion, AccordionMode, AccordionSection, Badge, Button, Checkbox, ComboBox,
-        CommandPalette, Date, DatePicker, DockLayout, DockSide, DockState, Form, FormField, Image,
-        ProgressBar, RadioGroup, ScrollView, SearchField, Slider, Spinner, StatusBar,
-        StatusBarItem, StatusBarSide, Switch, Table, Tabs, TextArea, TextInput, TextLabel, Toast,
-        ToastAction, ToastKind, ToastQueue, Tooltip, VerticalList,
+        CommandPalette, Date, DatePicker, DatePickerText, DockLayout, DockSide, DockState, Form,
+        FormField, Image, ProgressBar, RadioGroup, ScrollView, SearchField, Slider, Spinner,
+        StatusBar, StatusBarItem, StatusBarSide, Switch, Table, Tabs, TextArea, TextInput,
+        TextLabel, Toast, ToastAction, ToastKind, ToastQueue, Tooltip, VerticalList,
     };
 }
 
@@ -204,7 +204,9 @@ mod tests {
             .is_valid());
         // M3 产品组件也必须能从门面 prelude 直接使用。
         let _ = CommandPalette::new("prelude.palette");
-        let _ = DatePicker::new("prelude.date").value(Date::new(2026, 12, 8));
+        let _ = DatePicker::new("prelude.date")
+            .value(Date::new(2026, 12, 8))
+            .text(DatePickerText::default());
         let _ = Table::new("prelude.table").column(y901_widgets::TableColumn::flex("名称"));
         let _ = ToastQueue::new("prelude.toasts");
         let _ = StatusBar::new("prelude.status")

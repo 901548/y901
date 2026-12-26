@@ -39,15 +39,16 @@ UTF-8 source range、glyph ownership、grapheme association 一直到 UI 几何�
 
 所有验收测试通过 `include_bytes!` 加载 `crates/y901-render/testdata/fonts/`
 中的固定字体，不安装、不查询宿主机字体。`test_fonts.rs` 的 fixture 测试
-校验 `SHA256SUMS` 覆盖全部 14 个字体 payload，并验证新增字体的 cmap 覆盖
+校验 `SHA256SUMS` 覆盖全部 17 个字体 payload，并验证新增字体的 cmap 覆盖
 预期字符。来源、版本、版权、生成方式与许可证记录在
 `testdata/fonts/README.md`；Noto 子集使用 `LICENSE-OFL-1.1.txt`，DejaVu
 系列使用 `LICENSE-DejaVu.txt`。
 
 基础矩阵使用 8 个 fallback slot face 加 `DejaVuSansMono.ttf`（替换/缓存
-测试）共 9 个基础 payload；P2.5/P2.6 又加入双 face 的 `DejaVu-test.ttc`
-以及四个 deterministic partial-coverage / sequence-negative 子集，因此当前
-`SHA256SUMS` 共 14 个字体 payload，另有许可证、README 与校验清单。
+测试）共 9 个基础 payload；P2.5/P2.6 又加入双 face 的 `DejaVu-test.ttc`、
+四个 deterministic partial-coverage / sequence-negative 子集，以及 CFF OTC
+`Y901Cff-test.otc`、`NotoSansVar-test.ttf` 与 `Y901Locale-test.ttf`，因此
+当前 `SHA256SUMS` 共 17 个字体 payload，另有许可证、README 与校验清单。
 
 | Fallback slot | Fixture | 用途 |
 |---|---|---|

@@ -18,13 +18,7 @@
 <body>
   <canvas id="y901-canvas" width="800" height="600"></canvas>
   <script type="module">
-    import init, {
-      y901_clipboard_probe,
-      y901_event_probe,
-      y901_start_a11y_form,
-      y901_text_input_probe,
-      y901_tree_probe,
-    } from './pkg-a11y/y901_shell.js?v=a11y-form-20261206';
+    import init, * as shell from './pkg-a11y/y901_shell.js?v=a11y-form-20261206';
 
     window.y901A11yFormConfig = Object.freeze({
       emailId: 'form.email.input',
@@ -45,11 +39,19 @@
 
     try {
       await init({ module_or_path: './pkg-a11y/y901_shell_bg.wasm?v=a11y-form-20261206' });
-      y901_start_a11y_form();
-      window.y901TreeProbe = y901_tree_probe;
-      window.y901TextInputProbe = y901_text_input_probe;
-      window.y901EventProbe = y901_event_probe;
-      window.y901ClipboardProbe = y901_clipboard_probe;
+      shell.y901_start_a11y_form();
+      if (typeof shell.y901_tree_probe === 'function') {
+        window.y901TreeProbe = shell.y901_tree_probe;
+      }
+      if (typeof shell.y901_text_input_probe === 'function') {
+        window.y901TextInputProbe = shell.y901_text_input_probe;
+      }
+      if (typeof shell.y901_event_probe === 'function') {
+        window.y901EventProbe = shell.y901_event_probe;
+      }
+      if (typeof shell.y901_clipboard_probe === 'function') {
+        window.y901ClipboardProbe = shell.y901_clipboard_probe;
+      }
       document.title = 'Y901 a11y form ready';
     } catch (e) {
       document.title = `Y901 a11y form FAIL ${e && (e.message || e)}`;

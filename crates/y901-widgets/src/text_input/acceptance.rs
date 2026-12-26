@@ -2,8 +2,11 @@ use std::collections::BTreeSet;
 
 use super::*;
 use y901_render::{MyFontEngine, SoftBackend};
+use y901_ui::shape_line_runs_with_visual_stops;
 
 const CLOSE_TOLERANCE: f32 = 1e-3;
+type SelectionSpan = (usize, usize, &'static [(f32, f32)]);
+type SelectionCase = (&'static str, &'static [SelectionSpan]);
 
 fn fixture_engine() -> MyFontEngine {
     let mut engine =
@@ -231,7 +234,7 @@ fn input_layout_matches_shaped_backend_and_hit_testing() {
 #[test]
 fn selection_spans_preserve_graphemes_and_disjoint_bidi_runs() {
     let backend = backend();
-    let cases: &[(&str, &[(usize, usize, &[(f32, f32)])])] = &[
+    let cases: &[SelectionCase] = &[
         (
             "Hello",
             &[

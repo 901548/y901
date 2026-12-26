@@ -45,6 +45,12 @@ pub struct Image {
     /// 为什么记张标志：`retain` 需要 `RenderCtx`，而它只在渲染阶段存在；
     /// 重复 retain 会让计数偏高 → 纹理永不释放。
     retained: bool,
+    /// 当前纹理是否由本控件上传并拥有。
+    ///
+    /// 收养纹理只有在真正渲染并 `retain` 成功后才允许在卸载时 `release`；
+    /// 本控件自己上传的纹理则从上传成功起由本控件拥有。两者不能只靠
+    /// `retained` 判断，否则“收养但从未渲染”的纹理会被错误释放。
+    owns_texture: bool,
     /// 布局矩形
     rect: Rect,
     /// 在 Flex 中的尺寸约束
@@ -81,6 +87,7 @@ impl Image {
             style: ImageStyle::default(),
             texture: None,
             retained: false,
+            owns_texture: false,
             rect: Rect::ZERO,
             item: y901_ui::FlexItem::default(),
         }
@@ -117,6 +124,7 @@ impl Image {
             style: ImageStyle::default(),
             texture: Some(texture),
             retained: false,
+            owns_texture: false,
             rect: Rect::ZERO,
             item: y901_ui::FlexItem::default(),
         }
@@ -161,6 +169,7 @@ impl Image {
             style: ImageStyle::default(),
             texture: None,
             retained: false,
+            owns_texture: false,
             rect: Rect::ZERO,
             item: y901_ui::FlexItem::default(),
         }
@@ -215,6 +224,8 @@ impl Image {
     #[doc(hidden)]
     pub fn adopt_texture_for_test(&mut self, id: y901_ui::image::TextureId) {
         self.texture = Some(id);
+        self.retained = false;
+        self.owns_texture = false;
     }
 
     /// 位图尺寸。
@@ -290,6 +301,8 @@ impl Widget for Image {
             _ => {
                 let t = ctx.upload_texture(self.width, self.height, &self.rgba);
                 self.texture = Some(t);
+                self.retained = false;
+                self.owns_texture = t.is_valid();
                 t
             }
         };
@@ -309,10 +322,15 @@ impl Widget for Image {
     /// 框架会把这些 id 堆到下一帧渲染前统一交给 `RenderCtx::release_texture`。
     fn release_textures(&mut self, out: &mut Vec<y901_ui::image::TextureId>) {
         if let Some(id) = self.texture.take() {
-            if id.is_valid() {
+            // 收养的纹理只有在 render 阶段成功 retain 后才算持有一次引用；
+            // 由本控件上传的纹理从上传成功起就是自己的引用。二者都未成立时
+            // 不能把句柄交给后端 release，否则会提前释放其他控件共享的纹理。
+            if id.is_valid() && (self.owns_texture || self.retained) {
                 out.push(id);
             }
         }
+        self.retained = false;
+        self.owns_texture = false;
     }
 
     fn semantics(&self) -> Semantics {
@@ -322,5 +340,70 @@ impl Widget for Image {
             .prop("width", self.width.to_string())
             .prop("height", self.height.to_string())
             .prop("fit", format!("{:?}", self.style.fit))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use y901_render::soft::SoftBackend;
+    use y901_render::MyFontEngine;
+    use y901_ui::layout::LayoutCache;
+    use y901_ui::{RenderCtx, Widget};
+
+    fn soft() -> SoftBackend {
+        let (cw, ch) = y901_render::cell_metrics_for(15.0);
+        let cell = Size::new(cw, ch);
+        let engine = MyFontEngine::new(crate::test_fonts::latin(), 15.0, cell).expect("engine");
+        SoftBackend::new_headless(32, 32, Box::new(engine), cell).expect("soft")
+    }
+
+    fn arrange(image: &mut Image, metrics: &SoftBackend) {
+        let mut cache = LayoutCache::new();
+        image.arrange(Rect::new(0.0, 0.0, 16.0, 16.0), metrics, &mut cache);
+    }
+
+    #[test]
+    fn adopted_texture_is_not_released_before_it_is_retained_by_render() {
+        let mut image = Image::from_texture("icon", TextureId(42), 1, 1);
+        let mut released = Vec::new();
+        image.release_textures(&mut released);
+        assert!(
+            released.is_empty(),
+            "adopted texture must not be released without a matching retain"
+        );
+    }
+
+    #[test]
+    fn adopted_texture_is_released_once_after_render_retains_it() {
+        let mut metrics = soft();
+        let texture = metrics.upload_texture(1, 1, &[255, 0, 0, 255]);
+        assert!(texture.is_valid());
+        let mut image = Image::from_texture("icon", texture, 1, 1);
+        arrange(&mut image, &metrics);
+        image.render(&mut metrics);
+
+        let mut released = Vec::new();
+        image.release_textures(&mut released);
+        assert_eq!(released, vec![texture]);
+
+        image.release_textures(&mut released);
+        assert_eq!(released, vec![texture], "release must be one-shot");
+    }
+
+    #[test]
+    fn uploaded_texture_is_released_once_for_owned_image() {
+        let mut metrics = soft();
+        let mut image = Image::from_rgba("pixel", 1, 1, &[0, 255, 0, 255]);
+        arrange(&mut image, &metrics);
+        image.render(&mut metrics);
+
+        let mut released = Vec::new();
+        image.release_textures(&mut released);
+        assert_eq!(released.len(), 1);
+        assert!(released[0].is_valid());
+
+        image.release_textures(&mut released);
+        assert_eq!(released.len(), 1, "release must be one-shot");
     }
 }

@@ -2,7 +2,9 @@
 //!
 //! Run with `cargo bench -p y901 --bench framework` for the full pass, or
 //! `cargo bench -p y901 --bench framework -- --smoke` for a fast CI sanity run.
-//! Output is tab-separated: `name iterations total_ms us_per_op`.
+//! Timing output is tab-separated: `name iterations total_ms us_per_op`.
+//! A final `memory_metric value unit` section reports exact buffers owned by
+//! the standard benchmark fixture; it is not process RSS.
 
 #[cfg(not(target_arch = "wasm32"))]
 mod bench {
@@ -13,12 +15,16 @@ mod bench {
     use y901::render::gpu::{GpuCanvas, GpuScene};
     use y901::render::soft::SoftBackend;
     use y901::ui::theme::{State, Theme};
-    use y901::ui::{Color, Edges, Pos, Rect, RenderCtx, Role, Size, TextBuffer, TextStyle, UiTree};
+    use y901::ui::{
+        Color, Edges, Pos, ProportionalEngine, Rect, RenderCtx, Role, Size, TextBuffer, TextStyle,
+        UiTree,
+    };
     use y901::widgets::{Button, VerticalList};
 
     const LATIN: &[u8] = include_bytes!("../../y901-render/testdata/fonts/DejaVuSans.ttf");
     const TEXT: &str = "The quick brown fox jumps over the lazy dog. 0123456789";
     const MIXED: &str = "The quick brown fox — مرحبا بالعالم — नमस्ते — 你好世界";
+    const ACCENTED: &str = "ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞß";
 
     fn cell() -> Size {
         Size::new(9.0, 18.0)
@@ -67,6 +73,33 @@ mod bench {
             tree.layout(viewport, &metrics);
             black_box(&tree);
         });
+    }
+
+    fn bench_layout_reflow(iterations: u32, warmup: u32) {
+        let mut list = VerticalList::new("bench-reflow-root")
+            .padding(Edges::all(8.0))
+            .gap(4.0);
+        for index in 0..100 {
+            list = list.push(Box::new(Button::new(
+                format!("bench-reflow-button-{index}"),
+                format!("Button {index}"),
+            )));
+        }
+        let mut tree = UiTree::new(Box::new(list));
+        let metrics = soft_headless(16, 16);
+        let viewports = [Size::new(1280.0, 800.0), Size::new(1279.0, 800.0)];
+        let mut flip = false;
+        run(
+            "ui.layout.100_widgets.width_change",
+            iterations,
+            warmup,
+            || {
+                let viewport = viewports[usize::from(flip)];
+                flip = !flip;
+                tree.layout(viewport, &metrics);
+                black_box(&tree);
+            },
+        );
     }
 
     fn bench_text_edit(iterations: u32, warmup: u32) {
@@ -173,6 +206,66 @@ mod bench {
         });
     }
 
+    fn bench_soft_frames(iterations: u32, warmup: u32) {
+        let mut soft = soft_headless(512, 512);
+        let style = TextStyle {
+            fg: Color::WHITE,
+            size: Some(16.0),
+            ..TextStyle::default()
+        };
+        let rects: Vec<Rect> = (0..64)
+            .map(|index| {
+                let x = (index % 8) as f32 * 60.0 + 8.0;
+                let y = (index / 8) as f32 * 56.0 + 8.0;
+                Rect::new(x, y, 44.0, 36.0)
+            })
+            .collect();
+        run("render.soft.frame_512x512", iterations, warmup, || {
+            soft.clear();
+            for (index, &rect) in rects.iter().enumerate() {
+                let red = 0.25 + (index % 7) as f32 * 0.1;
+                soft.fill_rect(rect, Color::rgba(red, 0.4, 0.8, 0.65));
+            }
+            let advance = soft.draw_text(Pos::new(12.0, 12.0), TEXT, &style);
+            black_box(advance);
+            black_box(soft.pixels()[0]);
+        });
+
+        let dirty = Rect::new(224.0, 224.0, 64.0, 64.0);
+        run("render.soft.dirty_frame_64x64", iterations, warmup, || {
+            soft.clear_rects(&[dirty]);
+            soft.push_clip(dirty);
+            for &rect in &rects {
+                soft.fill_rect(rect, Color::rgba(0.2, 0.4, 0.8, 0.75));
+            }
+            let advance = soft.draw_text(Pos::new(224.0, 224.0), TEXT, &style);
+            soft.pop_clip();
+            black_box(advance);
+            black_box(soft.pixels()[0]);
+        });
+    }
+
+    fn bench_text_layout_cache(iterations: u32, warmup: u32) {
+        let soft = soft_headless(512, 128);
+        let style = TextStyle {
+            fg: Color::WHITE,
+            size: Some(16.0),
+            ..TextStyle::default()
+        };
+        let engine = ProportionalEngine::new(&soft).with_cache_capacity(64);
+        let initial = engine.layout_shared(MIXED, &style, 480.0);
+        black_box(initial.lines.len());
+        run(
+            "render.text_layout_cache_hit.mixed",
+            iterations,
+            warmup,
+            || {
+                let layout = engine.layout_shared(MIXED, &style, 480.0);
+                black_box(layout.lines.len());
+            },
+        );
+    }
+
     fn bench_gpu_scene(iterations: u32, warmup: u32) {
         let mut soft = soft_headless(512, 512);
         let mut scene = GpuScene::new(None);
@@ -191,6 +284,63 @@ mod bench {
             let meta = scene.finish(soft.font_engine_mut());
             black_box(meta.instance_count);
         });
+    }
+
+    fn bench_gpu_upload_stage(iterations: u32, warmup: u32) {
+        let mut soft = soft_headless(512, 512);
+        let style = TextStyle {
+            fg: Color::WHITE,
+            size: Some(16.0),
+            ..TextStyle::default()
+        };
+        let mut scene = GpuScene::new(None);
+        scene.set_viewport(512, 512);
+        // The first frame consumes the engine's initial full-atlas reset.
+        {
+            let mut canvas = GpuCanvas::new(&mut soft, &mut scene);
+            canvas.begin_frame();
+            canvas.draw_text(Pos::new(8.0, 8.0), TEXT, &style);
+        }
+        let initial = scene.finish(soft.font_engine_mut());
+        assert!(
+            initial.atlas_reset,
+            "fresh font engine must request an initial full atlas upload"
+        );
+        {
+            let mut canvas = GpuCanvas::new(&mut soft, &mut scene);
+            canvas.begin_frame();
+            canvas.draw_text(Pos::new(8.0, 8.0), ACCENTED, &style);
+        }
+        let meta = scene.finish(soft.font_engine_mut());
+        assert!(
+            !meta.atlas_updates.is_empty(),
+            "GPU upload benchmark requires at least one dirty glyph atlas update"
+        );
+        let updates = meta.atlas_updates;
+        let (atlas, atlas_size) = soft.font_atlas();
+        let patch_bytes: usize = updates
+            .iter()
+            .map(|update| update.w as usize * update.h as usize * 4)
+            .sum();
+        let mut staging = Vec::with_capacity(patch_bytes);
+        run(
+            "render.gpu_upload.d3d_atlas_patch_stage",
+            iterations,
+            warmup,
+            || {
+                staging.clear();
+                for update in &updates {
+                    let row_bytes = update.w as usize * 4;
+                    for row in 0..update.h as usize {
+                        let start = (((update.y as usize + row) * atlas_size as usize)
+                            + update.x as usize)
+                            * 4;
+                        staging.extend_from_slice(&atlas[start..start + row_bytes]);
+                    }
+                }
+                black_box(staging.len());
+            },
+        );
     }
 
     fn bench_theme(iterations: u32, warmup: u32) {
@@ -244,20 +394,71 @@ mod bench {
         });
     }
 
+    fn report_memory() {
+        let mut soft = soft_headless(512, 512);
+        let style = TextStyle {
+            fg: Color::WHITE,
+            size: Some(16.0),
+            ..TextStyle::default()
+        };
+        let _ = soft.draw_text(Pos::new(8.0, 8.0), TEXT, &style);
+        let framebuffer_bytes = soft.pixels().len();
+        let (atlas, atlas_size) = soft.font_atlas();
+        let atlas_bytes = atlas.len();
+
+        let mut glyphs = MyFontEngine::new(LATIN.to_vec(), 16.0, cell()).expect("font fixture");
+        for ch in TEXT.chars() {
+            let _ = glyphs.glyph(ch);
+        }
+        let layout_engine = ProportionalEngine::new(&soft).with_cache_capacity(64);
+        let _ = layout_engine.layout_shared(TEXT, &style, 480.0);
+
+        println!();
+        println!("memory_metric\tvalue\tunit");
+        println!(
+            "soft.framebuffer_{}x{}\t{}\tbytes",
+            soft.width(),
+            soft.height(),
+            framebuffer_bytes
+        );
+        println!("soft.glyph_atlas_{atlas_size}x{atlas_size}\t{atlas_bytes}\tbytes");
+        println!(
+            "soft.defined_buffers_total\t{}\tbytes",
+            framebuffer_bytes + atlas_bytes
+        );
+        println!(
+            "fixture.glyph_cache_entries\t{}\titems",
+            glyphs.glyph_count()
+        );
+        println!(
+            "fixture.glyph_atlas_occupancy_ppm\t{}\tppm",
+            (glyphs.occupancy() * 1_000_000.0).round() as u64
+        );
+        println!(
+            "fixture.text_layout_cache_entries\t{}\titems",
+            layout_engine.cached_layout_count()
+        );
+    }
+
     pub fn main() {
         let smoke = std::env::args().any(|arg| arg == "--smoke");
         let (iterations, warmup) = if smoke { (5, 2) } else { (200, 20) };
         println!("benchmark\titerations\ttotal_ms\tus_per_op");
         bench_layout(iterations, warmup);
+        bench_layout_reflow(iterations, warmup);
         bench_text_edit(iterations, warmup);
         bench_tree_update(iterations, warmup);
         bench_glyph_raster(iterations, warmup);
         bench_glyph_cache(iterations, warmup);
         bench_soft_primitives(iterations, warmup);
         bench_soft_text(iterations, warmup);
+        bench_soft_frames(iterations, warmup);
+        bench_text_layout_cache(iterations, warmup);
         bench_gpu_scene(iterations, warmup);
+        bench_gpu_upload_stage(iterations, warmup);
         bench_theme(iterations, warmup);
         bench_shaping(iterations, warmup);
+        report_memory();
     }
 }
 

@@ -19,6 +19,8 @@
 use crate::color::TextStyle;
 use crate::widget::TextMetrics;
 use std::collections::VecDeque;
+use std::ops::ControlFlow;
+use unicode_segmentation::UnicodeSegmentation;
 use web_time::Instant;
 
 /// 撤销历史里最多保留多少步。
@@ -51,12 +53,76 @@ enum EditKind {
     Other,
 }
 
-/// 这个字符算不算"词"的一部分（Ctrl+←/→ 与双击选词的边界依据）。
+/// 这个字符是否属于可编辑的"词"载荷。
 ///
-/// 规则刻意简单、可预期：字母/数字/下划线成词，其余（空白、标点、emoji）成界。
-/// 不做语言相关分词 —— 那需要词典，且猜错时用户更难纠正。
+/// 词边界由 UAX #29（[`UnicodeSegmentation::split_word_bounds`]）决定；
+/// 本函数只用于区分含字母/数字/下划线的词段与空白/标点/emoji 分隔段。
 fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
+}
+
+/// 一个连续的词段或分隔段（UTF-8 字节半开区间）。
+///
+/// 相邻分隔段会合并，保证连续空白/标点一次跨过；相邻词段保持独立，因此
+/// CJK 等按 UAX #29 逐词切分的文字不会被当成一个超长词。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WordRun {
+    start: usize,
+    end: usize,
+    is_word: bool,
+}
+
+/// 按 UAX #29 词边界扫描分段，并把相邻非词段合并成一个分隔段。
+///
+/// 采用流式访问，避免在最大 16 MiB 文本上为每次按键物化全部词段。
+fn visit_word_runs(
+    text: &str,
+    mut visit: impl FnMut(WordRun) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    let mut offset = 0usize;
+    let mut separator: Option<(usize, usize)> = None;
+    for segment in text.split_word_bounds() {
+        if segment.is_empty() {
+            continue;
+        }
+        let start = offset;
+        let end = start + segment.len();
+        offset = end;
+        if segment.chars().any(is_word_char) {
+            if let Some((start, end)) = separator.take() {
+                if visit(WordRun {
+                    start,
+                    end,
+                    is_word: false,
+                })
+                .is_break()
+                {
+                    return ControlFlow::Break(());
+                }
+            }
+            if visit(WordRun {
+                start,
+                end,
+                is_word: true,
+            })
+            .is_break()
+            {
+                return ControlFlow::Break(());
+            }
+        } else if let Some((start, _)) = separator {
+            separator = Some((start, end));
+        } else {
+            separator = Some((start, end));
+        }
+    }
+    if let Some((start, end)) = separator {
+        return visit(WordRun {
+            start,
+            end,
+            is_word: false,
+        });
+    }
+    ControlFlow::Continue(())
 }
 
 /// 文本长度上限（字节）：16 MiB。
@@ -377,6 +443,11 @@ impl TextBuffer {
         self.transaction_depth > 0
     }
 
+    /// 当前事务内是否真的发生过正文修改（供同 crate 的编辑会话判断回滚结果）。
+    pub(crate) fn transaction_was_modified(&self) -> bool {
+        self.transaction_modified
+    }
+
     /// 把"当前状态"存进撤销栈（**在改文本之前**调用）。
     ///
     /// 合并规则：`Typing` 与上一步同类且间隔小于 [`TYPING_COALESCE`] 时不重复入栈 ——
@@ -489,7 +560,7 @@ impl TextBuffer {
 
     // ---------- 词移动 / 选词（Ctrl+←/→、双击）----------
 
-    /// 词首（Ctrl+←）：先跳过紧邻的非单词字符，再跳过单词字符。
+    /// 词首（Ctrl+←）：先跳过紧邻的分隔段，再跳到前一个 UAX #29 词段起点。
     ///
     /// 结果会吸附到字素簇边界，绝不把 `e` 与它的重音拆开。
     pub fn move_word_left(&mut self, extend: bool) -> bool {
@@ -505,7 +576,9 @@ impl TextBuffer {
         true
     }
 
-    /// 词尾（Ctrl+→）：先跳过单词字符，再跳过紧邻的非单词字符（与上文对称）。
+    /// 下一个词首（Ctrl+→）：越过当前词段及其后紧邻的分隔段。
+    ///
+    /// 最后一个词的下一站是文本末尾；与 [`Self::move_word_left`] 对称。
     pub fn move_word_right(&mut self, extend: bool) -> bool {
         let target = self.word_right_target(self.cursor);
         if target == self.cursor {
@@ -520,129 +593,115 @@ impl TextBuffer {
     }
 
     fn word_left_target(&self, pos: usize) -> usize {
-        let mut idx = crate::cluster::snap(&self.text, pos);
-        // 1) 跳过非词簇
-        while let Some(prev) = crate::cluster::prev_boundary(&self.text, idx) {
-            if self.is_word_cluster_at(prev) {
-                break;
-            }
-            idx = prev;
+        let idx = crate::cluster::snap(&self.text, pos);
+        if idx == 0 {
+            return 0;
         }
-        // 2) 跳过词簇
-        while let Some(prev) = crate::cluster::prev_boundary(&self.text, idx) {
-            if !self.is_word_cluster_at(prev) {
-                break;
+        let mut previous = None;
+        let mut before_previous = None;
+        let _ = visit_word_runs(&self.text, |run| {
+            if run.start >= idx {
+                return ControlFlow::Break(());
             }
-            idx = prev;
+            before_previous = previous;
+            previous = Some(run);
+            ControlFlow::Continue(())
+        });
+        match previous {
+            Some(run) if run.is_word => run.start,
+            Some(_) => before_previous
+                .filter(|run| run.is_word)
+                .map_or(0, |run| run.start),
+            None => 0,
         }
-        idx
     }
 
     fn word_right_target(&self, pos: usize) -> usize {
-        let mut idx = crate::cluster::snap(&self.text, pos);
-        // 1) 跳过词簇
-        while idx < self.text.len() {
-            if !self.is_word_cluster_at(idx) {
-                break;
-            }
-            let Some(next) = crate::cluster::next_boundary(&self.text, idx) else {
-                break;
-            };
-            idx = next;
+        let idx = crate::cluster::snap(&self.text, pos);
+        if idx >= self.text.len() {
+            return self.text.len();
         }
-        // 2) 跳过非词簇
-        while idx < self.text.len() {
-            if self.is_word_cluster_at(idx) {
-                break;
+        let mut current = None;
+        let mut following = None;
+        let _ = visit_word_runs(&self.text, |run| {
+            if current.is_none() {
+                if run.start <= idx && idx < run.end {
+                    current = Some(run);
+                    return ControlFlow::Continue(());
+                }
+                return if run.start >= idx {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                };
             }
-            let Some(next) = crate::cluster::next_boundary(&self.text, idx) else {
-                break;
-            };
-            idx = next;
+            following = Some(run);
+            ControlFlow::Break(())
+        });
+        let Some(run) = current else {
+            return idx;
+        };
+        if !run.is_word {
+            return run.end;
         }
-        idx
-    }
-
-    /// `start` 处的整个字素簇是否算"词"。
-    ///
-    /// 分类只看簇的首字符：`e` + 组合重音仍以 `e` 成词，`👩‍💻` 等 emoji
-    /// 序列以非字母基字符成界。扫描本身一次跨完整簇，绝不切开组合序列。
-    fn is_word_cluster_at(&self, start: usize) -> bool {
-        self.text
-            .get(start..)
-            .and_then(|tail| tail.chars().next())
-            .is_some_and(is_word_char)
+        following
+            .filter(|run| !run.is_word)
+            .map_or(run.end, |separator| separator.end)
     }
 
     /// `byte` 所在"词"的区间（双击选中用）。
     ///
-    /// 规则：落在单词字符上 → 选中该词；落在空白/标点上 → **优先选右边那个词**
-    /// （与主流编辑器一致：双击行尾空格选最后一个词，否则什么也选不中）；
-    /// 右边没有词就选左边那个。返回值一定落在字素簇边界上。
+    /// 规则：落在 UAX #29 词段上 → 选中该词段；落在分隔段上 → **优先选右边
+    /// 那个词**（双击行尾空格选最后一个词）；右边没有词就选左边那个。整段
+    /// 没有任何词时选中所在分隔段。返回值一定落在字素簇边界上。
     pub fn word_range_at(&self, byte: usize) -> Option<(usize, usize)> {
         if self.text.is_empty() {
             return None;
         }
         let pos = crate::cluster::snap(&self.text, byte.min(self.text.len()));
-        if self.is_word_cluster_at(pos) {
-            return Some(self.word_bounds_around(pos));
-        }
-        // 非词簇：找右边的词
-        let mut p = pos;
-        while let Some(next) = crate::cluster::next_boundary(&self.text, p) {
-            p = next;
-            if self.is_word_cluster_at(p) {
-                return Some(self.word_bounds_around(p));
-            }
-        }
-        // 右边没有词：选左边的词
-        while let Some(previous) = crate::cluster::prev_boundary(&self.text, p) {
-            p = previous;
-            if self.is_word_cluster_at(p) {
-                return Some(self.word_bounds_around(p));
-            }
-        }
-        // 整段没有任何词簇（如全是标点）：选中这串非词簇
-        let start = {
-            let mut s = pos;
-            while let Some(previous) = crate::cluster::prev_boundary(&self.text, s) {
-                if self.is_word_cluster_at(previous) {
-                    break;
+        let mut containing = None;
+        let mut next_word = None;
+        let mut previous_word = None;
+        let mut last_run = None;
+        let _ = visit_word_runs(&self.text, |run| {
+            last_run = Some(run);
+            if containing.is_some() {
+                if run.is_word {
+                    next_word = Some(run);
+                    return ControlFlow::Break(());
                 }
-                s = previous;
+                return ControlFlow::Continue(());
             }
-            s
-        };
-        let end = {
-            let mut end = pos;
-            while let Some(next) = crate::cluster::next_boundary(&self.text, end) {
-                end = next;
+            if pos >= run.start && pos < run.end {
+                containing = Some(run);
+                if run.is_word {
+                    return ControlFlow::Break(());
+                }
+                return ControlFlow::Continue(());
             }
-            end
-        };
-        Some((start, end))
-    }
-
-    /// 从 `pos`（必须是指向词簇的位置）向两侧扩展成一整段词。
-    fn word_bounds_around(&self, pos: usize) -> (usize, usize) {
-        let mut start = pos;
-        while let Some(previous) = crate::cluster::prev_boundary(&self.text, start) {
-            if !self.is_word_cluster_at(previous) {
-                break;
+            if run.end <= pos && run.is_word {
+                previous_word = Some(run);
             }
-            start = previous;
+            ControlFlow::Continue(())
+        });
+        if let Some(run) = containing {
+            if run.is_word {
+                return Some((run.start, run.end));
+            }
+            if let Some(word) = next_word {
+                return Some((word.start, word.end));
+            }
+            if let Some(word) = previous_word {
+                return Some((word.start, word.end));
+            }
+            return Some((run.start, run.end));
         }
-        let mut end = pos;
-        while end < self.text.len() {
-            if !self.is_word_cluster_at(end) {
-                break;
-            }
-            let Some(next) = crate::cluster::next_boundary(&self.text, end) else {
-                break;
-            };
-            end = next;
+        if let Some(word) = previous_word {
+            return Some((word.start, word.end));
         }
-        (start, end)
+        last_run
+            .filter(|run| !run.is_word)
+            .map(|run| (run.start, run.end))
     }
 
     /// 选中 `byte` 所在的词（双击）。没有词时返回 `false`。
@@ -748,6 +807,13 @@ impl TextBuffer {
         self.delete_selection_raw();
         self.text.insert_str(self.cursor, &s[..take]);
         self.cursor += take;
+        if self.snap(self.cursor) != self.cursor {
+            // 插入的尾部字符与后继组合记号合并成了同一字素簇时，光标必须
+            // 停在整簇之后；停在簇内部会让下一次输入插进基字母与重音之间。
+            if let Some(end) = crate::cluster::next_boundary(&self.text, self.cursor) {
+                self.cursor = end;
+            }
+        }
         self.anchor = self.cursor;
         true
     }
@@ -930,6 +996,276 @@ impl TextBuffer {
     }
 }
 
+/// IME 预编辑串中一个语义区间的属性。
+///
+/// Windows IMM 的 `GCS_COMPATTR` 语义状态与 IBus 的下划线/前景色/背景色
+/// 元数据都归一化到该枚举；不认识的平台属性不会伪造为已知语义。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CompositionAttribute {
+    /// 尚未转换的输入文本。
+    Input,
+    /// 当前候选目标且已经转换。
+    TargetConverted,
+    /// 已转换但不是当前候选目标。
+    Converted,
+    /// 当前候选目标但尚未转换。
+    TargetNotConverted,
+    /// 输入法报告的输入错误。
+    InputError,
+    /// 已固定的转换结果。
+    FixedConverted,
+    /// 普通下划线装饰。
+    Underline,
+    /// 错误下划线装饰。
+    UnderlineError,
+    /// 前景色（平台颜色值，按来源原样保存）。
+    Foreground(u32),
+    /// 背景色（平台颜色值，按来源原样保存）。
+    Background(u32),
+}
+
+/// 预编辑串内带属性的 UTF-8 字节区间 `[start, end)`。
+///
+/// `start`/`end` 永远是 `Composition::text()` 的合法 UTF-8 字节边界，并且
+/// 在写入 [`Composition`] 时会按 UAX #29 字素簇边界吸附；区间可能重叠
+/// （例如前景色与下划线同时作用在同一段文本上）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CompositionAttributeRange {
+    /// 区间起点（UTF-8 字节偏移）。
+    pub start: usize,
+    /// 区间终点（UTF-8 字节偏移，开区间）。
+    pub end: usize,
+    /// 该区间的语义属性。
+    pub attribute: CompositionAttribute,
+}
+
+/// IME 预编辑串内的一个子句区间 `[start, end)`。
+///
+/// 子句是平台输入法给出的候选分段；框架不解释其语言学含义，只负责把
+/// UTF-8 字节区间安全地随组合快照传递。越界或落在字素内部的端点按
+/// [`Composition`] 的统一规则吸附。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CompositionClauseRange {
+    /// 子句起点（UTF-8 字节偏移）。
+    pub start: usize,
+    /// 子句终点（UTF-8 字节偏移，开区间）。
+    pub end: usize,
+}
+
+/// 进行中的 IME 组合输入（preedit）值。
+///
+/// `Composition` 与 [`TextBuffer`] 分离：它承载尚未提交的预编辑串以及可选的
+/// 预编辑内选区/光标以及属性/子句区间（UTF-8 字节偏移），不会写入正文或
+/// 撤销历史。所有偏移在写入时都会先钳制到当前预编辑文本长度，再按 UAX #29
+/// 扩展字素簇边界向下吸附；任意字节位置（包括落在 UTF-8 字符中间或越界的
+/// 值）都不会 panic。
+///
+/// 生命周期：
+/// - [`Composition::empty`]：建立空组合态；
+/// - [`Composition::set`]：以完整快照开始或替换组合态；
+/// - [`Composition::set_with_metadata`]：以完整快照替换组合态并携带属性/
+///   子句区间；
+/// - [`Composition::update`]：更新组合串并复用未显式给出的旧偏移；
+/// - [`Composition::clear`]：结束或取消组合并丢弃全部偏移与元数据。
+///
+/// `selection` 始终是规范化后的 `[start, end)` 区间；`start == end` 的折叠选区
+/// 会归一化为 `None`。`cursor` 是独立的可选字节偏移，不强制落在选区内。
+/// 属性与子句区间会钳制、吸附、去掉空区间、排序并去重；重叠的属性区间
+/// （例如同时存在下划线与前景色）会保留，调用方不得假定它们互不相交。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Composition {
+    text: String,
+    selection: Option<(usize, usize)>,
+    cursor: Option<usize>,
+    attributes: Vec<CompositionAttributeRange>,
+    clauses: Vec<CompositionClauseRange>,
+}
+
+impl Composition {
+    /// 建立空组合态（没有预编辑串、选区、光标或区间元数据）。
+    pub const fn empty() -> Self {
+        Self {
+            text: String::new(),
+            selection: None,
+            cursor: None,
+            attributes: Vec::new(),
+            clauses: Vec::new(),
+        }
+    }
+
+    /// 是否有非空预编辑串（即组合输入是否进行中）。
+    pub fn is_active(&self) -> bool {
+        !self.text.is_empty()
+    }
+
+    /// 当前预编辑串。
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// 预编辑内可选选区 `(start, end)`（规范化且已吸附的字节偏移）。
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        self.selection
+    }
+
+    /// 预编辑内可选光标字节偏移。
+    pub fn cursor(&self) -> Option<usize> {
+        self.cursor
+    }
+
+    /// 预编辑内规范化的属性区间快照。
+    pub fn attributes(&self) -> &[CompositionAttributeRange] {
+        &self.attributes
+    }
+
+    /// 预编辑内规范化的子句区间快照。
+    pub fn clauses(&self) -> &[CompositionClauseRange] {
+        &self.clauses
+    }
+
+    /// 以一份完整快照开始或替换组合态。
+    ///
+    /// `text` 为空时等价于 [`Self::clear`] 并返回 `false`。非空时，`selection`
+    /// 与 `cursor` 均按新文本钳制并吸附到字素簇边界；显式 `None` 会清空对应
+    /// 偏移，并清空旧的属性与子句区间。返回组合态是否处于活动状态。
+    pub fn set(
+        &mut self,
+        text: impl Into<String>,
+        selection: Option<(usize, usize)>,
+        cursor: Option<usize>,
+    ) -> bool {
+        self.set_with_metadata(text, selection, cursor, [], [])
+    }
+
+    /// 以完整快照开始或替换组合态，并附带属性/子句区间。
+    ///
+    /// `text` 为空时等价于 [`Self::clear`] 并返回 `false`。非空时，选区、
+    /// 光标、属性区间与子句区间都会按新文本钳制并吸附到字素簇边界；空区间
+    /// 会被删除，输出按起点、终点、属性稳定排序并去重。平台没有提供的
+    /// 元数据传空迭代器即可。
+    pub fn set_with_metadata(
+        &mut self,
+        text: impl Into<String>,
+        selection: Option<(usize, usize)>,
+        cursor: Option<usize>,
+        attributes: impl IntoIterator<Item = CompositionAttributeRange>,
+        clauses: impl IntoIterator<Item = CompositionClauseRange>,
+    ) -> bool {
+        let text = text.into();
+        if text.is_empty() {
+            self.clear();
+            return false;
+        }
+        let selection = selection.and_then(|range| snap_composition_selection(&text, range));
+        let cursor = cursor.map(|byte| snap_composition_offset(&text, byte));
+        let attributes = normalize_composition_attributes(&text, attributes);
+        let clauses = normalize_composition_clauses(&text, clauses);
+        self.text = text;
+        self.selection = selection;
+        self.cursor = cursor;
+        self.attributes = attributes;
+        self.clauses = clauses;
+        true
+    }
+
+    /// 用新的预编辑串更新组合态。
+    ///
+    /// 若组合态尚未开始，本方法会开始组合。对每个偏移参数：`Some` 以新值
+    /// 替换并按新文本重新钳制/吸附；`None` 保留现有偏移并重新钳制/吸附到新
+    /// 文本。属性与子句区间绑定到上一份预编辑快照，因此本方法会清空它们；
+    /// 需要携带新区间时使用 [`Self::set_with_metadata`]。`text` 为空时清除
+    /// 整个组合态。返回组合态是否仍处于活动状态。
+    pub fn update(
+        &mut self,
+        text: impl Into<String>,
+        selection: Option<(usize, usize)>,
+        cursor: Option<usize>,
+    ) -> bool {
+        let previous_selection = self.selection;
+        let previous_cursor = self.cursor;
+        let text = text.into();
+        if text.is_empty() {
+            self.clear();
+            return false;
+        }
+        let selection = selection
+            .or(previous_selection)
+            .and_then(|range| snap_composition_selection(&text, range));
+        let cursor = cursor
+            .or(previous_cursor)
+            .map(|byte| snap_composition_offset(&text, byte));
+        self.text = text;
+        self.selection = selection;
+        self.cursor = cursor;
+        self.attributes.clear();
+        self.clauses.clear();
+        true
+    }
+
+    /// 结束或取消组合，清空预编辑串以及选区/光标/区间元数据。
+    ///
+    /// 返回 `true` 表示此前存在活动组合态。
+    pub fn clear(&mut self) -> bool {
+        let was_active = self.is_active();
+        self.text.clear();
+        self.selection = None;
+        self.cursor = None;
+        self.attributes.clear();
+        self.clauses.clear();
+        was_active
+    }
+}
+
+fn snap_composition_offset(text: &str, byte: usize) -> usize {
+    crate::cluster::snap(text, byte.min(text.len()))
+}
+
+fn snap_composition_selection(text: &str, range: (usize, usize)) -> Option<(usize, usize)> {
+    let anchor = snap_composition_offset(text, range.0);
+    let focus = snap_composition_offset(text, range.1);
+    let start = anchor.min(focus);
+    let end = anchor.max(focus);
+    (start < end).then_some((start, end))
+}
+
+fn normalize_composition_attributes(
+    text: &str,
+    ranges: impl IntoIterator<Item = CompositionAttributeRange>,
+) -> Vec<CompositionAttributeRange> {
+    let mut normalized = Vec::new();
+    for range in ranges {
+        let start = snap_composition_offset(text, range.start);
+        let end = snap_composition_offset(text, range.end);
+        if start < end {
+            normalized.push(CompositionAttributeRange {
+                start,
+                end,
+                attribute: range.attribute,
+            });
+        }
+    }
+    normalized.sort_unstable();
+    normalized.dedup();
+    normalized
+}
+
+fn normalize_composition_clauses(
+    text: &str,
+    ranges: impl IntoIterator<Item = CompositionClauseRange>,
+) -> Vec<CompositionClauseRange> {
+    let mut normalized = Vec::new();
+    for range in ranges {
+        let start = snap_composition_offset(text, range.start);
+        let end = snap_composition_offset(text, range.end);
+        if start < end {
+            normalized.push(CompositionClauseRange { start, end });
+        }
+    }
+    normalized.sort_unstable();
+    normalized.dedup();
+    normalized
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -965,6 +1301,329 @@ mod tests {
         "1\u{FE0F}\u{20E3}",
         "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
     ];
+
+    // ---------- IME 组合态 ----------
+
+    #[test]
+    fn composition_lifecycle_tracks_set_update_and_clear() {
+        let mut composition = Composition::empty();
+        assert_eq!(composition, Composition::default());
+        assert!(!composition.is_active());
+        assert_eq!(composition.text(), "");
+        assert_eq!(composition.selection(), None);
+        assert_eq!(composition.cursor(), None);
+        assert!(!composition.clear(), "空组合态没有可清理的状态");
+
+        assert!(composition.set("ni", Some((0, 2)), Some(1)));
+        assert!(composition.is_active());
+        assert_eq!(composition.text(), "ni");
+        assert_eq!(composition.selection(), Some((0, 2)));
+        assert_eq!(composition.cursor(), Some(1));
+
+        assert!(composition.update("nihao", None, None));
+        assert_eq!(composition.text(), "nihao");
+        assert_eq!(
+            composition.selection(),
+            Some((0, 2)),
+            "未显式给出的选区应在更新后保留"
+        );
+        assert_eq!(
+            composition.cursor(),
+            Some(1),
+            "未显式给出的光标应在更新后保留"
+        );
+
+        assert!(composition.update("ni", Some((1, 1)), Some(2)));
+        assert_eq!(composition.selection(), None, "折叠选区归一化为无选区");
+        assert_eq!(composition.cursor(), Some(2));
+
+        assert!(composition.set("x", None, None));
+        assert_eq!(composition.selection(), None, "set 的 None 必须清空旧选区");
+        assert_eq!(composition.cursor(), None, "set 的 None 必须清空旧光标");
+
+        assert!(!composition.set("", Some((0, 0)), Some(1)));
+        assert!(!composition.is_active(), "空串 set 必须结束组合态");
+        assert_eq!(composition.selection(), None);
+        assert_eq!(composition.cursor(), None);
+
+        assert!(composition.update("中", None, None));
+        assert!(composition.is_active(), "update 可以开始新的组合态");
+        assert_eq!(composition.text(), "中");
+        assert!(!composition.update("", Some((0, 0)), Some(0)));
+        assert!(!composition.is_active(), "空串 update 也必须结束组合态");
+        assert_eq!(composition.selection(), None);
+        assert_eq!(composition.cursor(), None);
+        assert!(composition.update("中", None, None));
+        assert!(composition.clear());
+        assert!(!composition.is_active());
+        assert_eq!(composition.selection(), None);
+        assert_eq!(composition.cursor(), None);
+        assert!(!composition.clear(), "重复 clear 必须是安全 no-op");
+    }
+
+    #[test]
+    fn composition_clamps_and_snaps_offsets_to_grapheme_boundaries() {
+        let mut composition = Composition::empty();
+        let combining = "e\u{0301}x";
+        composition.set(combining, Some((1, usize::MAX)), Some(2));
+        assert_eq!(composition.text(), combining);
+        assert_eq!(
+            composition.cursor(),
+            Some(0),
+            "落在 e+组合重音内部的光标必须吸附到簇首"
+        );
+        assert_eq!(
+            composition.selection(),
+            Some((0, combining.len())),
+            "选区两端必须分别吸附与钳制"
+        );
+
+        let emoji = "a👩🏽‍💻b";
+        let boundaries = crate::cluster::cluster_boundaries(emoji);
+        composition.set(emoji, Some((boundaries[1] + 1, usize::MAX)), Some(2));
+        assert_eq!(
+            composition.selection(),
+            Some((boundaries[1], emoji.len())),
+            "emoji ZWJ 簇内部的选区端点必须整体吸附"
+        );
+        assert_eq!(composition.cursor(), Some(boundaries[1]));
+
+        composition.set("abc", Some((3, 1)), Some(99));
+        assert_eq!(composition.selection(), Some((1, 3)), "反向选区必须规范化");
+        assert_eq!(composition.cursor(), Some(3), "越界光标必须钳制到末尾");
+
+        composition.set("é", None, Some(1));
+        assert_eq!(
+            composition.cursor(),
+            Some(0),
+            "UTF-8 字符内部偏移不得 panic"
+        );
+        composition.set("é", None, Some(usize::MAX));
+        assert_eq!(composition.cursor(), Some("é".len()));
+    }
+
+    #[test]
+    fn composition_update_reclamps_preserved_offsets() {
+        let mut composition = Composition::empty();
+        assert!(composition.set("e\u{0301}x", Some((0, 3)), Some(4)));
+        assert_eq!(composition.text(), "e\u{0301}x");
+
+        // 收缩到单字节文本：保留的旧偏移必须重新钳制，不能越界。
+        assert!(composition.update("a", None, None));
+        assert_eq!(composition.selection(), Some((0, 1)));
+        assert_eq!(composition.cursor(), Some(1));
+
+        // 显式给出的新值覆盖旧值，并继续按新文本吸附。
+        assert!(composition.update("a中", Some((4, 0)), Some(2)));
+        assert_eq!(composition.selection(), Some((0, 4)));
+        assert_eq!(composition.cursor(), Some(1));
+    }
+
+    #[test]
+    fn composition_metadata_normalizes_and_clears_with_the_snapshot() {
+        let mut composition = Composition::empty();
+        let text = "e\u{0301}x";
+        assert!(composition.set_with_metadata(
+            text,
+            Some((1, 3)),
+            Some(2),
+            [
+                CompositionAttributeRange {
+                    start: 3,
+                    end: 4,
+                    attribute: CompositionAttribute::Underline,
+                },
+                CompositionAttributeRange {
+                    start: 2,
+                    end: 4,
+                    attribute: CompositionAttribute::Input,
+                },
+                CompositionAttributeRange {
+                    start: 1,
+                    end: 1,
+                    attribute: CompositionAttribute::InputError,
+                },
+                CompositionAttributeRange {
+                    start: 2,
+                    end: 4,
+                    attribute: CompositionAttribute::Input,
+                },
+                CompositionAttributeRange {
+                    start: 0,
+                    end: 3,
+                    attribute: CompositionAttribute::Foreground(0x12_34_56),
+                },
+                CompositionAttributeRange {
+                    start: usize::MAX,
+                    end: usize::MAX,
+                    attribute: CompositionAttribute::TargetConverted,
+                },
+            ],
+            [
+                CompositionClauseRange {
+                    start: 3,
+                    end: usize::MAX
+                },
+                CompositionClauseRange { start: 1, end: 3 },
+                CompositionClauseRange { start: 2, end: 2 },
+                CompositionClauseRange {
+                    start: 3,
+                    end: usize::MAX
+                },
+            ],
+        ));
+
+        assert_eq!(composition.selection(), Some((0, 3)));
+        assert_eq!(composition.cursor(), Some(0));
+        assert_eq!(
+            composition.attributes(),
+            &[
+                CompositionAttributeRange {
+                    start: 0,
+                    end: 3,
+                    attribute: CompositionAttribute::Foreground(0x12_34_56),
+                },
+                CompositionAttributeRange {
+                    start: 0,
+                    end: 4,
+                    attribute: CompositionAttribute::Input,
+                },
+                CompositionAttributeRange {
+                    start: 3,
+                    end: 4,
+                    attribute: CompositionAttribute::Underline,
+                },
+            ],
+            "属性区间必须钳制、吸附、去掉空/重复项并确定性排序"
+        );
+        assert_eq!(
+            composition.clauses(),
+            &[
+                CompositionClauseRange { start: 0, end: 3 },
+                CompositionClauseRange { start: 3, end: 4 },
+            ],
+            "子句端点必须吸附到合法字素边界"
+        );
+
+        assert!(composition.update("x", None, None));
+        assert!(
+            composition.attributes().is_empty() && composition.clauses().is_empty(),
+            "update 不得把旧文本的区间继续挂到新文本上"
+        );
+
+        assert!(composition.set_with_metadata(
+            "ab",
+            None,
+            None,
+            [CompositionAttributeRange {
+                start: 0,
+                end: 2,
+                attribute: CompositionAttribute::Converted,
+            }],
+            [CompositionClauseRange { start: 0, end: 2 }],
+        ));
+        assert!(composition.set("cd", None, None));
+        assert!(
+            composition.attributes().is_empty() && composition.clauses().is_empty(),
+            "文本-only set 必须清掉旧区间"
+        );
+
+        assert!(composition.set_with_metadata(
+            "ab",
+            None,
+            None,
+            [CompositionAttributeRange {
+                start: 0,
+                end: 2,
+                attribute: CompositionAttribute::Converted,
+            }],
+            [CompositionClauseRange { start: 0, end: 2 }],
+        ));
+        assert!(!composition.set_with_metadata(
+            "",
+            None,
+            None,
+            [CompositionAttributeRange {
+                start: 0,
+                end: 1,
+                attribute: CompositionAttribute::Converted,
+            }],
+            [CompositionClauseRange { start: 0, end: 1 }],
+        ));
+        assert!(composition.attributes().is_empty() && composition.clauses().is_empty());
+        assert!(!composition.clear());
+    }
+
+    #[test]
+    fn composition_metadata_snapping_never_panics_for_any_byte_offset() {
+        for text in ["", "é", "e\u{0301}x", "a👩🏽‍💻b", "مرحبا"] {
+            let boundaries = crate::cluster::cluster_boundaries(text);
+            let limit = text.len().saturating_add(3);
+            for start in 0..=limit {
+                for end in [0, start, limit] {
+                    let mut composition = Composition::empty();
+                    composition.set_with_metadata(
+                        text,
+                        None,
+                        None,
+                        [CompositionAttributeRange {
+                            start,
+                            end,
+                            attribute: CompositionAttribute::TargetNotConverted,
+                        }],
+                        [CompositionClauseRange { start, end }],
+                    );
+                    if text.is_empty() {
+                        assert!(!composition.is_active());
+                        assert!(composition.attributes().is_empty());
+                        assert!(composition.clauses().is_empty());
+                        continue;
+                    }
+                    for range in composition.attributes() {
+                        assert!(range.start < range.end);
+                        assert!(boundaries.contains(&range.start));
+                        assert!(boundaries.contains(&range.end));
+                        assert!(text.is_char_boundary(range.start));
+                        assert!(text.is_char_boundary(range.end));
+                    }
+                    for range in composition.clauses() {
+                        assert!(range.start < range.end);
+                        assert!(boundaries.contains(&range.start));
+                        assert!(boundaries.contains(&range.end));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn composition_snapping_never_panics_for_any_byte_offset() {
+        for text in ["", "é", "e\u{0301}x", "a👩🏽‍💻b", "مرحبا"] {
+            let boundaries = crate::cluster::cluster_boundaries(text);
+            let limit = text.len().saturating_add(3);
+            for byte in 0..=limit {
+                let mut composition = Composition::empty();
+                let other = if byte >= text.len() { 0 } else { usize::MAX };
+                composition.set(text, Some((byte, other)), Some(byte));
+                if text.is_empty() {
+                    assert!(!composition.is_active());
+                    assert_eq!(composition.selection(), None);
+                    assert_eq!(composition.cursor(), None);
+                    continue;
+                }
+                assert_eq!(composition.text(), text);
+                let cursor = composition.cursor().expect("非空组合串应保留光标");
+                assert!(
+                    boundaries.contains(&cursor),
+                    "offset {byte} 在 {text:?} 中吸附到非字素边界 {cursor}"
+                );
+                assert!(text.is_char_boundary(cursor));
+                let (start, end) = composition.selection().expect("非空选区应保留");
+                assert!(boundaries.contains(&start) && boundaries.contains(&end));
+                assert!(start < end);
+            }
+        }
+    }
 
     // ---------- 插入 ----------
 
@@ -1607,6 +2266,28 @@ mod tests {
     }
 
     #[test]
+    fn insert_before_combining_mark_keeps_cursor_after_merged_cluster() {
+        // 独立分配的组合重音本身是一个簇；在它前面插入基字母后会与 `a`
+        // 合并成 `á` 一个簇。光标必须推到簇尾，否则接下来输入 `b` 会
+        // 写进 `a` 与重音之间，变成 `ab́` 而不是 `áb`。
+        let mut buf = TextBuffer::from_text("\u{0301}");
+        buf.set_cursor(0);
+        assert_eq!(buf.cursor(), 0);
+
+        assert!(buf.insert_str("a"));
+        assert_eq!(buf.text(), "a\u{0301}");
+        assert_eq!(buf.cursor(), 3, "光标必须停在合并后的字素簇之后");
+
+        assert!(buf.insert_str("b"));
+        assert_eq!(buf.text(), "a\u{0301}b");
+        assert_eq!(buf.cursor(), 4);
+        assert_eq!(buf.anchor(), 4);
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "\u{0301}");
+        assert_eq!(buf.cursor(), 0);
+    }
+
+    #[test]
     fn history_respects_the_step_limit() {
         let mut buf = TextBuffer::new();
         // 每步之间用删除打断合并，制造大量独立步骤。
@@ -1727,6 +2408,106 @@ mod tests {
         assert_eq!(buf.cursor(), 8, "bar 的词首");
         buf.move_word_left(false);
         assert_eq!(buf.cursor(), 0, "一次跨过 ' --- ' 到 foo 的词首");
+    }
+
+    #[test]
+    fn word_operations_follow_uax29_cjk_contractions_and_numeric_segments() {
+        let mut buf = TextBuffer::from_text("你好");
+        assert_eq!(
+            buf.word_range_at(0),
+            Some((0, 3)),
+            "每个汉字是独立 UAX #29 词段"
+        );
+        assert_eq!(buf.word_range_at(3), Some((3, 6)));
+
+        buf.move_word_left(false);
+        assert_eq!(buf.cursor(), 3, "从末尾跳到第二个汉字词首");
+        buf.move_word_left(false);
+        assert_eq!(buf.cursor(), 0, "再跳到第一个汉字词首");
+        assert!(!buf.move_word_left(false), "已在开头 no-op");
+        buf.move_word_right(false);
+        assert_eq!(buf.cursor(), 3, "Ctrl+→ 落到下一个词首");
+        buf.move_word_right(false);
+        assert_eq!(buf.cursor(), 6, "最后一个词的下一站是末尾");
+        assert!(!buf.move_word_right(false));
+
+        let buf = TextBuffer::from_text("don't stop");
+        assert_eq!(buf.word_range_at(2), Some((0, 5)), "缩写中的撇号不拆分词段");
+        assert_eq!(buf.word_range_at(5), Some((6, 10)), "分隔段优先选择右侧词");
+        let mut buf = TextBuffer::from_text("don't stop");
+        buf.set_cursor(0);
+        buf.move_word_right(false);
+        assert_eq!(buf.cursor(), 6, "越过 don't 与紧跟的空白");
+        buf.move_word_left(false);
+        assert_eq!(buf.cursor(), 0);
+        assert!(buf.select_word_at(1));
+        assert_eq!(buf.selection(), Some((0, 5)));
+
+        let buf = TextBuffer::from_text("29.3 km");
+        assert_eq!(
+            buf.word_range_at(1),
+            Some((0, 4)),
+            "小数点连接的数值属于同一 UAX #29 词段"
+        );
+        let mut buf = TextBuffer::from_text("29.3 km");
+        buf.set_cursor(0);
+        buf.move_word_right(false);
+        assert_eq!(buf.cursor(), 5, "数值词段后的下一站是 km");
+    }
+
+    #[test]
+    fn word_selection_and_deletion_cover_whole_uax29_segments() {
+        let mut buf = TextBuffer::from_text("你好");
+        assert!(buf.select_word_at(4));
+        assert_eq!(buf.selection(), Some((3, 6)));
+        buf.set_cursor(6);
+        assert!(buf.delete_word_left());
+        assert_eq!(buf.text(), "你");
+        assert_eq!(buf.cursor(), 3);
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "你好");
+        assert_eq!(buf.cursor(), 6);
+
+        let mut buf = TextBuffer::from_text("don't stop");
+        buf.set_cursor(0);
+        assert!(buf.delete_word_right());
+        assert_eq!(buf.text(), "stop");
+        assert_eq!(buf.cursor(), 0);
+    }
+
+    #[test]
+    fn word_boundaries_never_split_grapheme_clusters() {
+        for text in [
+            "e\u{301}clair don't 你好",
+            "\u{1F469}\u{200D}\u{1F4BB} 29.3 \u{645}\u{631}\u{62D}\u{628}\u{627}",
+            "\u{1F1E8}\u{1F1F3} a\u{301} ***",
+        ] {
+            let boundaries = crate::cluster::cluster_boundaries(text);
+            let mut buf = TextBuffer::from_text(text);
+            buf.set_cursor(0);
+            let mut previous = 0;
+            while buf.move_word_right(false) {
+                let cursor = buf.cursor();
+                assert!(cursor > previous, "词移动必须严格前进：{text:?}");
+                assert!(
+                    boundaries.contains(&cursor),
+                    "词移动落在字素簇内部：{text:?} @ {cursor}"
+                );
+                previous = cursor;
+            }
+            assert_eq!(previous, text.len(), "反复 Ctrl+→ 必须到达末尾：{text:?}");
+
+            for &byte in &boundaries {
+                let (start, end) = buf
+                    .word_range_at(byte)
+                    .unwrap_or_else(|| panic!("非空文本必须返回可选区间：{text:?} @ {byte}"));
+                assert!(
+                    boundaries.contains(&start) && boundaries.contains(&end),
+                    "双击选词端点必须位于字素簇边界：{text:?} -> {start}..{end}"
+                );
+                assert!(start < end, "选词区间不得为空：{text:?} @ {byte}");
+            }
+        }
     }
 
     #[test]

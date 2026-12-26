@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use y901_ui::UiTree;
 
-use crate::{Host, Options, Waker, WindowAttributes};
+use crate::{Host, Options, Waker, WindowAttributes, WindowState};
 
 /// 应用会话内的稳定窗口身份。
 ///
@@ -88,6 +88,16 @@ pub enum WindowRequest {
     Close(WindowId),
     /// 请求把指定窗口带到前台。
     Focus(WindowId),
+    /// 请求把指定窗口切换到普通、最小化或最大化状态。
+    ///
+    /// [`WindowState::Normal`] 表示从最小化/最大化恢复。成功只表示请求
+    /// 已入队；平台失败通过 [`SessionEvent::WindowStateFailed`] 报告。
+    SetState {
+        /// 目标窗口身份。
+        id: WindowId,
+        /// 目标窗口状态。
+        state: WindowState,
+    },
     /// 增量更新指定窗口的平台属性。
     Update {
         /// 目标窗口身份。
@@ -172,6 +182,15 @@ pub enum SessionEvent {
     WindowUpdateFailed {
         /// 窗口身份。
         id: WindowId,
+        /// 失败原因。
+        error: String,
+    },
+    /// 窗口状态切换没有送达，或平台应用失败。
+    WindowStateFailed {
+        /// 窗口身份。
+        id: WindowId,
+        /// 未成功应用的目标状态。
+        state: WindowState,
         /// 失败原因。
         error: String,
     },
@@ -308,6 +327,15 @@ impl SessionHandle {
     /// 请求把窗口带到前台。
     pub fn focus(&self, id: WindowId) -> Result<(), SessionError> {
         self.send_control(WindowRequest::Focus(id))
+    }
+
+    /// 请求把窗口切换到指定状态。
+    ///
+    /// [`WindowState::Normal`] 表示恢复；非法/未知状态由平台后端拒绝。
+    /// 成功只表示请求已入队；窗口不存在、控制接收端已关闭或平台不支持时，
+    /// 通过 [`SessionEvent::WindowStateFailed`] 异步报告。
+    pub fn set_window_state(&self, id: WindowId, state: WindowState) -> Result<(), SessionError> {
+        self.send_control(WindowRequest::SetState { id, state })
     }
 
     /// 增量更新指定窗口的位置、尺寸约束或可缩放性。
@@ -552,6 +580,8 @@ pub enum WindowControlAction {
     Close,
     /// 请求平台把窗口带到前台。
     Focus,
+    /// 请求平台切换窗口状态。
+    SetState(WindowState),
     /// 应用一次窗口属性增量；`token` 必须在成功/失败回调中原样回传。
     ApplyWindowAttributes {
         /// 本次增量更新。
@@ -614,6 +644,12 @@ pub trait WindowControlSource {
     /// 只有会话接收器会把错误回写成 [`SessionEvent::FocusFailed`]；测试或
     /// 自定义控制源可以保持无操作。
     fn record_focus_failure(&mut self, _error: String) {}
+
+    /// 记录后端窗口状态切换失败；默认实现忽略。
+    ///
+    /// 只有会话接收器会把错误回写成
+    /// [`SessionEvent::WindowStateFailed`]；测试或自定义控制源可以保持无操作。
+    fn record_window_state_failure(&mut self, _state: WindowState, _error: String) {}
 
     /// 记录不带 token 的属性更新失败事件；默认实现忽略。
     ///
@@ -828,6 +864,13 @@ impl Drop for WindowControlReceiver {
                     id: self.id,
                     error: "窗口线程已退出，聚焦请求未执行".to_string(),
                 }),
+                WindowControlAction::SetState(state) => {
+                    self.session.record(SessionEvent::WindowStateFailed {
+                        id: self.id,
+                        state,
+                        error: "窗口线程已退出，状态切换请求未执行".to_string(),
+                    });
+                }
                 WindowControlAction::Close | WindowControlAction::Abort => {}
             }
         }
@@ -852,6 +895,14 @@ impl WindowControlSource for WindowControlReceiver {
     fn record_focus_failure(&mut self, error: String) {
         self.session
             .record(SessionEvent::FocusFailed { id: self.id, error });
+    }
+
+    fn record_window_state_failure(&mut self, state: WindowState, error: String) {
+        self.session.record(SessionEvent::WindowStateFailed {
+            id: self.id,
+            state,
+            error,
+        });
     }
 
     fn record_window_update_failure(&mut self, error: String) {
@@ -1028,6 +1079,22 @@ impl<S: SessionSpawner> Coordinator<'_, S> {
                 }
                 None => self.handle.record(SessionEvent::FocusFailed {
                     id,
+                    error: "窗口不存在或已经关闭".to_string(),
+                }),
+            },
+            WindowRequest::SetState { id, state } => match self.live.get(&id) {
+                Some(control) => {
+                    if !control.send(WindowControlAction::SetState(state)) {
+                        self.handle.record(SessionEvent::WindowStateFailed {
+                            id,
+                            state,
+                            error: "窗口控制通道已关闭".to_string(),
+                        });
+                    }
+                }
+                None => self.handle.record(SessionEvent::WindowStateFailed {
+                    id,
+                    state,
                     error: "窗口不存在或已经关闭".to_string(),
                 }),
             },
@@ -1362,6 +1429,7 @@ mod tests {
                         }
                         Ok((
                             WindowControlAction::Focus
+                            | WindowControlAction::SetState(_)
                             | WindowControlAction::ApplyWindowAttributes { .. },
                             _,
                         )) => {}
@@ -1399,6 +1467,7 @@ mod tests {
                         Ok((
                             WindowControlAction::Close
                             | WindowControlAction::Focus
+                            | WindowControlAction::SetState(_)
                             | WindowControlAction::ApplyWindowAttributes { .. },
                             _,
                         )) => {}
@@ -1449,6 +1518,7 @@ mod tests {
                         }
                         Ok((
                             WindowControlAction::Focus
+                            | WindowControlAction::SetState(_)
                             | WindowControlAction::ApplyWindowAttributes { .. },
                             _,
                         )) => {}
@@ -1513,6 +1583,7 @@ mod tests {
                         }
                         Ok((
                             WindowControlAction::Focus
+                            | WindowControlAction::SetState(_)
                             | WindowControlAction::ApplyWindowAttributes { .. },
                             _,
                         )) => {}
@@ -1560,6 +1631,7 @@ mod tests {
                         }
                         Ok((
                             WindowControlAction::Focus
+                            | WindowControlAction::SetState(_)
                             | WindowControlAction::ApplyWindowAttributes { .. },
                             _,
                         )) => {}
@@ -2610,6 +2682,84 @@ mod tests {
                     if *event_id == id && error.contains("窗口线程已退出")
             ),
             "接收端退出时必须把已排队的 Focus 回写为 FocusFailed：{events:?}"
+        );
+    }
+
+    #[test]
+    fn set_window_state_request_routes_target_state() {
+        let (tx, rx) = mpsc::channel();
+        let handle = SessionHandle::new(tx);
+        let id = WindowId::from_raw(412).expect("非零 id");
+
+        handle
+            .set_window_state(id, WindowState::Maximized)
+            .expect("状态切换请求必须入队");
+
+        match rx.try_recv().expect("状态切换请求") {
+            SessionMessage::Request(request) => match *request {
+                WindowRequest::SetState {
+                    id: request_id,
+                    state,
+                } => {
+                    assert_eq!(request_id, id);
+                    assert_eq!(state, WindowState::Maximized);
+                }
+                other => panic!("期望 SetState，实际为 {other:?}"),
+            },
+            _ => panic!("不应收到非 Request 消息"),
+        }
+    }
+
+    #[test]
+    fn set_window_state_of_missing_window_reports_failure() {
+        let (session_tx, _session_rx) = mpsc::channel();
+        let handle = SessionHandle::new(session_tx);
+        let (spawn_tx, _spawn_rx) = mpsc::channel();
+        let mut spawner = FakeSpawner { sessions: spawn_tx };
+        let mut coordinator = test_coordinator(&mut spawner, handle.clone());
+        let missing = WindowId::from_raw(413).expect("非零 id");
+
+        coordinator.request(WindowRequest::SetState {
+            id: missing,
+            state: WindowState::Minimized,
+        });
+
+        let events = handle.drain_events();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [SessionEvent::WindowStateFailed { id, state, error }]
+                    if *id == missing
+                        && *state == WindowState::Minimized
+                        && error.contains("不存在")
+            ),
+            "不存在的窗口不能被静默吞掉：{events:?}"
+        );
+    }
+
+    #[test]
+    fn queued_state_change_survives_receiver_drop_as_failure() {
+        let (tx, _rx) = mpsc::channel();
+        let handle = SessionHandle::new(tx);
+        let id = WindowId::from_raw(414).expect("非零 id");
+        let (control_tx, control_rx) = WindowControlSender::pair(id, handle.clone());
+
+        assert!(
+            control_tx.send(WindowControlAction::SetState(WindowState::Normal)),
+            "状态切换请求应先进入控制队列"
+        );
+        drop(control_rx);
+
+        let events = handle.drain_events();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [SessionEvent::WindowStateFailed { id: event_id, state, error }]
+                    if *event_id == id
+                        && *state == WindowState::Normal
+                        && error.contains("窗口线程已退出")
+            ),
+            "接收端退出时必须把已排队的 SetState 回写为 WindowStateFailed：{events:?}"
         );
     }
 

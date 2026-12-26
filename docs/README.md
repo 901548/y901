@@ -1,11 +1,12 @@
 # Y901 文档索引
 
-> 当前工作树版本为 `0.15.0`（已发布到 crates.io）。发布状态见 [STATUS.md](STATUS.md)，平台边界见
+> 当前工作树版本为 `0.16.0`（未发布候选）；crates.io 最新已发布版本为 `0.15.0`。发布状态见 [STATUS.md](STATUS.md)，平台边界见
 > [PLATFORMS.md](PLATFORMS.md)。本索引中的相对链接由
 > `scripts/check-doc-links.ps1` 校验。
 
 ## 1. 入门
 
+- [安装与 feature 选择](../README.md#install)：crates.io 安装片段、可选 feature 与最小程序。
 - [QUICKSTART.md](QUICKSTART.md)：从空项目到第一个窗口。
 - [PLATFORMS.md](PLATFORMS.md)：平台支持层级、构建边界与出范围声明。
 - [runbooks/win32.md](runbooks/win32.md)：Windows / Win32 构建、运行与调试。
@@ -48,6 +49,8 @@
 - [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)：发布前完整检查清单与签核表。
 - [RELEASE_NOTES_v0.15.0.md](RELEASE_NOTES_v0.15.0.md)：0.15.0 发布说明。
 - [MIGRATION_0.15.md](MIGRATION_0.15.md)：0.14 → 0.15 迁移说明。
+- [RELEASE_NOTES_v0.16.0.md](RELEASE_NOTES_v0.16.0.md)：0.16.0 候选发布说明（未发布）。
+- [MIGRATION_0.16.md](MIGRATION_0.16.md)：0.15 → 0.16 迁移说明（候选）。
 - [CHANGELOG.md](../CHANGELOG.md)：累计变更记录。
 
 ## 4. 专题设计记录
@@ -55,8 +58,12 @@
 - [design/a2-multi-fragment-mapping.md](design/a2-multi-fragment-mapping.md)：A2/A3 mapping 契约。
 - [design/a4-diagnostics.md](design/a4-diagnostics.md)：结构化缺字诊断。
 - [design/a5-unicode-acceptance.md](design/a5-unicode-acceptance.md)：Unicode shaping 验收矩阵。
+- [design/ime-composition-metadata.md](design/ime-composition-metadata.md)：IME 组合属性/子句元数据契约。
+- [design/win32-ime-tsf-evaluation.md](design/win32-ime-tsf-evaluation.md)：Win32 IMM32 现状与 TSF 集成评估（TSF 未实现）。
 - [design/runtime-architecture.md](design/runtime-architecture.md)：运行时架构设计。
 - [design/glyph-atlas-contract.md](design/glyph-atlas-contract.md)：图集增量与所有权契约。
+- [design/gpu-layer-isolation.md](design/gpu-layer-isolation.md)：GPU 离屏图层隔离与组透明度契约。
+- [design/gpu-resource-lifecycle.md](design/gpu-resource-lifecycle.md)：GPU 设备/资源创建、丢失、重建、驱逐、同步与关闭契约（P7.4）。
 - [design/dpi-policy.md](design/dpi-policy.md)：DPI 策略。
 - [design/text-sharpness.md](design/text-sharpness.md)：文本锐度与 gamma 讨论。
 - [design/multi-window-session.md](design/multi-window-session.md)：多窗口会话设计。

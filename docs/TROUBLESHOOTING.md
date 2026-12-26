@@ -1,6 +1,6 @@
 # 故障排查
 
-> 当前事实基线：workspace 版本为 `0.15.0`（**已发布**，crates.io `0.15.0`）。本文基于当前源码、脚本与可验证错误
+> 当前事实基线：crates.io 最新已发布版本为 `0.15.0`；当前工作树是未发布的 `0.16.0` 候选。本文基于当前源码、脚本与可验证错误
 > 消息整理，不伪造命令输出；无法确认的运行时项目明确标记 **NOT VERIFIED**。
 
 排查时先把问题分成环境/工具链、feature/构建图、字体/文本、无障碍、平台运行时
@@ -136,11 +136,13 @@ Y901_BACKEND=wayland，但当前构建未启用 `wayland` feature；请启用 `y
 
 - Linux Wayland 会话：使用默认 X11/XWayland 路径，或启用 `y901/wayland` 并设置
   `Y901_BACKEND=wayland`。原生路径仍是实验性：剪贴板仅支持 UTF-8 文本且需要焦点
-  窗口，指针光标通过客户端侧 `wl_pointer.set_cursor` 提供 Xcursor 主题与六种内置
-  形状（真实桌面主题视觉与高 DPI 未验证）；键盘使用私有 XKB keymap/keysym 解析与
+  窗口，指针光标机会式使用 compositor `wp_cursor_shape_v1`，协议缺失时回退客户端侧
+  `wl_pointer.set_cursor`（Xcursor 主题与六种内置形状）；支持该协议的真实 compositor
+  路径、真实桌面主题视觉与高 DPI 未验证；键盘使用私有 XKB keymap/keysym 解析与
   dead-key/Compose 状态机，German Weston 冒烟通过，但完整 IME、非 Latin 布局与真实
-  桌面多布局切换、分数缩放、无障碍、原生弹层与 GPU 未实现或未验证
-  （**NOT VERIFIED**）。
+  桌面多布局切换、分数缩放、原生弹层与 GPU 未实现或未验证；实验性主窗口 AT-SPI
+  需同时启用 `wayland,a11y`，其 bounds 为 surface-local 物理像素，真实
+  GNOME/KDE/Orca 验收未完成（**NOT VERIFIED**）。
 - macOS：当前没有受支持的 Y901 原生后端，也没有承诺的兼容层。不要让应用
   回退到未编译的 X11 后端。
 - Web/wasm32 可以在浏览器中运行，但它属于 T3 且不是原生桌面后端；当前浏览器
@@ -204,7 +206,8 @@ cargo tree --locked -p y901 --no-default-features --features shaping
 
 **原因**：`a11y` 默认关闭；启用后由 `y901-shell` 转发到当前平台后端的宿主适配器
 （Windows UIA、Linux AT-SPI、Web 隐藏 ARIA 镜像）。不会同时拉入其他平台的
-AccessKit 适配器。
+AccessKit 适配器。原生 Wayland 的 AT-SPI 适配器只在同时启用 `wayland,a11y`
+时编译，单独启用 `a11y` 不会顺带启用 Wayland 后端。
 
 **诊断**：
 
@@ -215,6 +218,8 @@ cargo tree --locked -p y901 --no-default-features --features a11y
 **处理**：
 
 - 从 `y901` 显式启用 `a11y`。
+- 在原生 Wayland 上同时启用 `wayland,a11y`；仅启用 `a11y` 时不会得到 Wayland
+  AT-SPI。Wayland 适配器目前只覆盖主 surface，且没有任何 `xdg_popup` 独立根。
 - 检查是否把 `a11y` 加到错误的目标平台 crate，或通过 `web-editable-mirror`
   间接开启（它隐含 `a11y`，且本身是实验性 Web 特性）。
 - 语义树中的控件需要提供有效角色、可读 label、状态与 `sensitive` 标记；平台
@@ -275,8 +280,9 @@ cargo tree --locked -p y901 --no-default-features --features a11y
 1. 确认是否启用了 `shaping`（复杂文本必须显式 opt-in）。
 2. 确认选择的是实际存在的 family，而不是仅凭字体文件名推断。
 3. 对 TTC/OTC 字体确认传入的 `face_index` 正确；默认通常为 face 0。
-4. 确认字体字节与 face index 在同一 `FontResourceId` / `ResolvedFaceId` 身份下
-   交给 shaping 和 rasterization，不要混用不同 font engine 产生的 glyph ID。
+4. 确认字体字节、face index 与（如使用）variation 在同一
+   `FontResourceId` / `ResolvedFaceId` 身份下交给 shaping 和 rasterization，
+   不要混用不同 font engine 产生的 glyph ID。
 
 ### 4.3 TTC face index 错误
 
@@ -286,7 +292,9 @@ cargo tree --locked -p y901 --no-default-features --features a11y
 font face index {n} is out of range for a collection with {count} faces
 font face index {n} requires a font collection
 invalid font data: ...
-variable font instances are not supported in this stage
+font face variation coordinates are unsupported
+font face has no variation axis 'wght'
+variation axis 'wght' value 99 is outside [100, 900]
 ```
 
 **原因与处理**：
@@ -294,7 +302,14 @@ variable font instances are not supported in this stage
 - 单 face 字体不支持非零 `face_index`；需要选择 collection 字体并使用合法范围
   内的 face 索引。
 - `font_registry` 的 face 越界或字体损坏会让整个操作失败并保留旧状态，不会半提交。
-- 当前阶段不支持可变字体实例（variable font instances），错误中会明确说明。
+- Web 显式注册表支持 `VariationKey` 实例；只有 variable font 的 `fvar` 声明轴
+  且值落在 `[min, max]` 内才接受。非有限值、重复 tag、未知轴、越界值或对
+  非 variable 字体请求 variation 都会 fail closed，保留旧 catalog/revision。
+- JS 边界的 variation tag 为四字节大端整数（`"wght"` = `0x77676874`），
+  tag/value 数组必须等长；Win32/X11 locator 会自动把已验证 `fvar` 命名实例
+  展开进 catalog，并按 `wght`/`wdth`/`ital`/`slnt` 投影选择元数据；损坏的
+  命名实例表不会阻断默认 face。真实系统 variable font 的运行验收仍为
+  **NOT VERIFIED**。
 - TTC 的 face 1 与 CFF OTC 的 face 0/1 已在测试中验证解析、shape 与
   rasterization；但平台 locator 发现真实系统 CFF OTC 仍未验收
   （**NOT VERIFIED**）。
@@ -306,13 +321,15 @@ variable font instances are not supported in this stage
 
 - 确认已启用 `a11y`，而不是只在代码里构造了 `Semantics`。
 - 确认当前平台有对应适配器：Windows UIA、Linux X11 AT-SPI、Web ARIA 镜像；
-  macOS 没有已实现后端，原生 Wayland 实验性后端尚未接入 AT-SPI。
+  原生 Wayland 需同时启用 `wayland,a11y` 才启用实验性主窗口 AT-SPI（surface-local
+  bounds、无独立弹层根）；macOS 没有已实现后端。
 - 检查控件的 `label`、角色、状态（disabled/selected/checked/expanded/value）、
   焦点与虚拟子节点映射是否符合 [FRAMEWORK_GUIDE.md](FRAMEWORK_GUIDE.md)。
 - **已知限制**：原生 AccessKit 已映射文本 selection/caret；Web 只读 ARIA 镜像
   不复制选区，选区由隐藏原生输入代理持有。
 - 真实读屏器（Narrator、Orca、浏览器读屏器）未在当前版本重验，均为
-  **NOT VERIFIED**；旧 `0.14.0` 验收材料已归档，不能当作当前版本证据，见
+  **NOT VERIFIED**；Wayland AT-SPI 也尚未在真实 GNOME/KDE/Orca 验收，旧
+  `0.14.0` 验收材料已归档，不能当作当前版本证据，见
   [A11Y_ACCEPTANCE.md](A11Y_ACCEPTANCE.md)。
 
 ### 5.2 敏感字段仍暴露内容
@@ -353,22 +370,24 @@ X11 的 `Y901_SYSTEM_THEME` / `GTK_THEME` 是显式覆盖：设置后实时模�
 
 | Bundle | 硬预算 |
 |---|---:|
-| `www/pkg` | 1.5 MiB |
-| `www/pkg-a11y` | 1.75 MiB |
-| `www/pkg-shaping` | 2.25 MiB |
-| `www/pkg-webgl` | 1.5 MiB |
+| `www/pkg` | 1.75 MiB |
+| `www/pkg-a11y` | 2.1 MiB |
+| `www/pkg-shaping` | 2.5 MiB |
+| `www/pkg-webgl` | 1.9 MiB |
 
 **处理**：
 
 - 检查是否无意启用了 `devtools`、`web-editable-mirror`、WebGL 或额外字体数据。
 - 对照 [PERFORMANCE.md](PERFORMANCE.md) 与 [runbooks/web.md](runbooks/web.md)
-  确认构建配置；不要修改预算数字或删除门禁来“修复”。
+  确认构建配置；除非同步更新版本级性能基线并重新评审，否则不要修改预算数字
+  或删除门禁来“修复”。
 - `-Profile dev` 仅报告大小并输出 `SKIP_RELEASE_BUDGET`，不能作为发布体积通过
   的证据。
 - `www/pkg-a11y-editable`（`-EditableMirror`）是实验性包，不在预算矩阵内；不能用
   它替代 `www/pkg-a11y` 的 release 验证。
-- 当前没有自动浏览器 smoke 与真实读屏器验收；相关运行时结论为
-  **NOT VERIFIED**。
+- 已有可选的无头 Chrome 启动/首帧、ARIA DOM+AXTree 与
+  WebGL2/SwiftShader smoke；真实 GPU、IME、真实输入、跨浏览器和真人读屏器
+  验收仍为 **NOT VERIFIED**。
 
 ### 6.2 `-DevTools` 与 release 组合失败
 
@@ -440,11 +459,13 @@ MSRV 或为单个错误降低依赖要求。
 - v1 默认在消息处理后**重建整棵根树**，并通过状态迁移保留焦点、输入框选区与滚动
   等状态；控件自己打开的 popup/overlay 不属于迁移状态，重建时会关闭。需要持久
   弹层或细粒度局部更新时使用 retained-mode。
-- 初始化消息若依赖循环，达到 64 轮仍未清空会 panic：
-  `y901::app::AppHost::new 的 init 消息超过 64 轮仍未清空`。确保 `init` 中投递的
-  消息最终收敛。
-- 树内显式 ID 必须唯一；重复 ID 会在替换旧树前 fail fast 并 panic。自定义命令名
-  也不得重复注册。
+- 初始化消息若依赖循环，达到 64 轮仍未清空会返回
+  `AppError::InitMessageLimitExceeded { max_rounds: 64 }`；`AppHost::try_new*`
+  返回该错误，兼容入口 `AppHost::new*` 则 panic。确保 `init` 中投递的消息最终收敛。
+- 树内显式 ID 必须唯一；重复 ID、重复命令名和多个
+  `custom_with_commands` 回退在 `AppHost::try_new*` 中返回对应 `AppError`，
+  在 `AppHost::new*` 中 panic。运行期重建失败不会替换旧树，应通过
+  `AppHost::take_error()` 观察错误。
 - 重建期间进行中的 IME composition 会被取消；需要稳定 IME 组合态的场景应评估
   是否继续使用 retained-mode。
 - `system_theme()` 仍是快照；实时跟随必须显式使用 `Options::theme_mode(

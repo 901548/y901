@@ -70,6 +70,12 @@ pub mod window;
 pub mod xauth;
 /// **XDND 拖放接收端**：协议常量、URI 列表解析与事件构造（纯函数，宿主机可测）。
 pub mod xdnd;
+#[cfg(unix)]
+/// XInput2（XI2）2.2+ 触控事件私有协议闭环。
+mod xinput2;
+#[cfg(any(unix, test))]
+/// X11 XKEYBOARD（XKB）KeyTypes / KeySyms 私有解析与 group 查表。
+mod xkb;
 
 pub use decode::{decode_event, DecodeError, X11Event};
 pub use encode::{
