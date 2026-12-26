@@ -1695,7 +1695,7 @@ impl Connection {
     ///
     /// 返回：事件列表与错误列表（错误不吞掉，交给调用方决定）。
     ///
-    /// XInput2 触控只通过 crate 内部的 [`Self::poll_input_events`] 交付，
+    /// XInput2 触控只通过 crate 内部的 `Self::poll_input_events` 交付，
     /// 不进入公开的 [`X11Event`] 枚举；本函数保持既有公开签名并过滤触控项。
     pub fn poll_events(
         &mut self,

@@ -1380,7 +1380,7 @@ pub fn dpi_scale_with_xsettings(
 /// 会落在哪块屏。多显示器 DPI 不同时，任一全局选择都会让另一块屏的字号偏。
 /// 因此本函数只在 **恰好一个** XRandR 输出可用时用它（此时它等价于更精确的屏幕毫米
 /// 估算），多输出时**保持原来的整屏毫米估算**。运行期已经知道主窗口根坐标时改走
-/// [`dpi_scale_with_output_origin`]，按包含窗口原点的输出选择 DPI。
+/// `dpi_scale_with_output_origin`，按包含窗口原点的输出选择 DPI。
 ///
 /// 优先级（高 → 低）：环境变量 → XSettings → `Xft.dpi` → **单一 XRandR 输出物理 DPI**
 /// → 屏幕毫米估算 → 1.0。前三级不吸附；后两级吸附到 1.0 / ≥1.25 的 0.25 档位。
@@ -7049,7 +7049,7 @@ impl WindowBackend for X11Window {
     /// 程序化窗口状态切换（EWMH 最大化 / ICCCM 最小化 / Map 恢复）。
     ///
     /// 后台协议只负责“请求”：真正的状态转换由窗口管理器实施，随后由
-    /// [`Self::refresh_window_state`] 读取 `WM_STATE` / `_NET_WM_STATE` 并上报
+    /// `Self::refresh_window_state` 读取 `WM_STATE` / `_NET_WM_STATE` 并上报
     /// [`WindowEvent::StateChanged`]。这里不伪造事件；无 WM 时请求被忽略。
     fn set_window_state(&mut self, state: WindowState) -> Result<(), String> {
         if self.terminated {
