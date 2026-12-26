@@ -102,7 +102,10 @@ jobs:
           }
 
           pwsh -NoProfile -File scripts/check-version-consistency.ps1
-          pwsh -NoProfile -File scripts/check-semver-bump.ps1 -RequireApiDiff
+          # Clean runners have no populated registry index; allow the API
+          # diff tool to resolve dependencies online (same reason as the
+          # feature-graph gate below).
+          pwsh -NoProfile -File scripts/check-semver-bump.ps1 -RequireApiDiff -Online
           pwsh -NoProfile -File scripts/check-architecture.ps1
           pwsh -NoProfile -File scripts/check-doc-consistency.ps1
           # A clean runner has no populated registry index, so the offline

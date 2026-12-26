@@ -23,6 +23,7 @@
 #   pwsh -NoProfile -File scripts/check-semver-bump.ps1
 #   pwsh -NoProfile -File scripts/check-semver-bump.ps1 -Tag v0.2.5
 #   pwsh -NoProfile -File scripts/check-semver-bump.ps1 -RequireApiDiff
+#   pwsh -NoProfile -File scripts/check-semver-bump.ps1 -RequireApiDiff -Online
 param(
     [string]$Tag = '',
     # 首次发布且尚无 v* tag 时，必须显式选择 bootstrap；CI 用仓库变量
@@ -30,7 +31,10 @@ param(
     [switch]$Bootstrap,
     # 发布门禁使用：要求真实 cargo-semver-checks 可用，且破坏性 API 必须由
     # 符合 0.x/1.x 规则的版本提升覆盖；缺工具或 API 破坏未升版都会失败。
-    [switch]$RequireApiDiff
+    [switch]$RequireApiDiff,
+    # 干净 CI runner 没有预热的 registry 索引；使用本开关时不再强制
+    # CARGO_NET_OFFLINE，让 cargo-semver-checks 能联网解析依赖。
+    [switch]$Online
 )
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
@@ -64,6 +68,11 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     exit 0
 }
 
+$current = Get-WorkspaceVersion
+if (-not $current) { Fail '读不到 workspace 版本号' }
+$currentSem = Parse-Semver $current
+if (-not $currentSem) { Fail "workspace 版本不是稳定 SemVer：$current" }
+
 if (-not $Tag) {
     $Tag = (git describe --tags --abbrev=0 --match 'v[0-9]*' 2>$null)
 }
@@ -75,10 +84,16 @@ if (-not $Tag) {
     Fail '找不到任何 v* tag；首次发布必须显式设置 Y901_SEMVER_BOOTSTRAP=1（或传 -Bootstrap）'
 }
 
-$current = Get-WorkspaceVersion
-if (-not $current) { Fail '读不到 workspace 版本号' }
-$currentSem = Parse-Semver $current
-if (-not $currentSem) { Fail "workspace 版本不是稳定 SemVer：$current" }
+# 发布 tag 触发 CI 时，最近 tag 就是待发布版本自身；回溯到它的父提交找
+# 上一个版本 tag（例如 v0.16.0 -> v0.15.0），避免把当前版本与自身比较、
+# 并让 `git log $Tag..HEAD` 覆盖真实发布差异。
+if ($Tag.TrimStart('v') -eq $current) {
+    $previousTag = (git describe --tags --abbrev=0 --match 'v[0-9]*' "${Tag}^{commit}^" 2>$null)
+    if ($previousTag -and $previousTag -ne $Tag) {
+        Write-Host "[semver] current release tag $Tag matches workspace version $current; comparing against previous tag $previousTag"
+        $Tag = $previousTag
+    }
+}
 
 $tagVersion = $Tag.TrimStart('v')
 $tagSem = Parse-Semver $tagVersion
@@ -175,13 +190,19 @@ else {
     $apiToolErrors = New-Object 'System.Collections.Generic.List[string]'
     $apiChecked = 0
     $apiSkippedNew = 0
-    # 守卫声明为离线；cargo-semver-checks 在 facade/all-features 场景会嵌套
+    # 默认离线：cargo-semver-checks 在 facade/all-features 场景会嵌套
     # 执行 `cargo update`，必须显式禁止继承环境后意外访问 crates.io。
+    # -Online（Release Readiness 的干净 runner）则允许联网解析 registry。
     # 强制 `--release-type patch`：在 0.15 -> 0.16 这种 0.x minor 升级上，
     # 工具自动推导会把 0.16 当成允许任意破坏的 major change 并跳过全部 lint；
     # patch 口径才会实际执行 223 项检查，随后由本脚本按项目 0.x 规则解释破坏项。
     $previousCargoNetOffline = $env:CARGO_NET_OFFLINE
-    $env:CARGO_NET_OFFLINE = 'true'
+    if ($Online) {
+        Remove-Item Env:\CARGO_NET_OFFLINE -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:CARGO_NET_OFFLINE = 'true'
+    }
     foreach ($crate in $crateManifests) {
         & git cat-file -e "${Tag}:$($crate.Rel)" 2>$null
         if ($LASTEXITCODE -ne 0) {

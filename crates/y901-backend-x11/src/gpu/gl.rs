@@ -1165,7 +1165,10 @@ mod tests {
             .map(|offset| start + offset)
             .expect("atlas_size 紧随 destroy");
         let body = &src[start..end];
-        assert!(body.contains("self.layer_targets"));
+        assert!(
+            body.contains(".layer_targets"),
+            "destroy 必须排空 SceneResources.layer_targets"
+        );
         assert!(body.contains("(gl.delete_framebuffers)"));
         assert!(body.contains("layer_textures"));
     }

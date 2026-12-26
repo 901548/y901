@@ -266,7 +266,10 @@ mod tests {
         );
 
         let render = function_body(window, "fn render_gpu_frame(", "fn resize_gpu_surface");
-        assert!(render.contains("self.gpu_scene"));
+        assert!(
+            render.contains(".gpu_scene"),
+            "render_gpu_frame 必须使用窗口持久 GpuScene"
+        );
         assert!(render.contains("gpu.submit(scene,"));
         assert!(
             !render.contains("gpu.scene_mut()"),
