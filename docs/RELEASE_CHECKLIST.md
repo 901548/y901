@@ -190,18 +190,29 @@ cargo doc --locked --workspace --no-deps
 
 ## 12. 0.16.0 发布验证快照（2026-12-26）
 
-以下记录是 **0.16.0 发布前**的当前源码直接验证快照；§1–§10 中的
-复选框仍需在干净提交、annotated tag 与托管 CI 环境上最终确认。
+以下记录是 **0.16.0 发布前**的当前源码直接验证快照；干净提交、annotated tag
+与托管 CI 环境上的最终确认及发布后核查结果见 §13。
 
 | 项目 | 结果 | 当前工作树证据 | 备注 |
 |---|---|---|---|
-| 版本与范围 | PASS | `check-version-consistency.ps1` exit 0；13 个 workspace crate、冻结 lock 与模板一致 | 快照在发布元数据提交前采集；发布结果见完成后记录 |
+| 版本与范围 | PASS | `check-version-consistency.ps1` exit 0；13 个 workspace crate、冻结 lock 与模板一致 | 快照在发布元数据提交前采集；发布后结果见 §13 |
 | API/SemVer/MSRV | PASS WITH CAVEATS | `check-semver-bump.ps1 -RequireApiDiff` exit 0；12 个既有 crate × 223 checks；MSRV 1.92 一致 | 4 个 crate 的破坏项已入 `MIGRATION_0.16.md`；新 Wayland crate 无基线 |
 | 单元/集成/golden/鲁棒性 | PASS | workspace lib `3159 passed / 0 failed / 4 ignored`；integration 8、golden 10、font robustness 4、UI robustness 2、zero-C 1；shaping/a11y 特征测试全部通过 | 真实设备/平台手工验收未执行 |
 | 静态检查与编译矩阵 | PASS | fmt、check、clippy `-D warnings`、17 doctests、rustdoc `-D warnings` exit 0；WASM 全目标与 feature 矩阵、Linux/X11 cross-check、Wayland compile-only、模板 native/wasm 检查通过 | Linux/Wayland/WASM 为编译检查，非运行时验收 |
 | Fuzz 与鲁棒性 | PASS WITH CAVEATS | `scripts/fuzz-smoke.ps1` 3 passed；fuzz target clippy exit 0；`check-feature-graph.ps1` 125 checks / 13 crates | 真实 libFuzzer campaign 未运行（**NOT VERIFIED**） |
 | 依赖/许可证/安全 | PASS WITH CAVEATS | 离线 `cargo deny --locked --all-features check` exit 0；`cargo audit` 1662 advisories / 203 deps / 0 vulnerabilities；secret 与绝对路径扫描通过 | 在线 RustSec 刷新因 `Connection was reset` 失败；4 处预期测试常量命中位于 smoke 测试/页面 |
-| 打包与发布顺序 | PASS | `check-packaging.ps1` 13/13 crate 通过；4.05 MiB 归档内容审计通过；发布顺序与 `publish-crates.ps1`/`CRATES_IO.md` 一致 | `release.yml` 已只读审计，托管 runner 尚未执行 |
+| 打包与发布顺序 | PASS | `check-packaging.ps1` 13/13 crate 通过；4.05 MiB 归档内容审计通过；发布顺序与 `publish-crates.ps1`/`CRATES_IO.md` 一致 | 发布时 Release Readiness 6/6 通过（见 §13） |
 | Web release 预算 | PASS | `web-build.ps1 -Profile release -A11y -Shaping -WebGl` exit 0；1,582,476 / 1,919,322 / 2,208,175 / 1,678,258 B | 构建默认 `LTO=fat` + `codegen-units=1`；预算 1.75 / 2.1 / 2.5 / 1.9 MiB |
 | 文档/性能 | PASS | 文档链接 111 files / 629 links（542 local / 87 external）；文档一致性、15 项 benchmark smoke 与 fixture 17 payload 校验通过 | 真实浏览器/GPU/性能验收仍 **NOT VERIFIED** |
-| 托管 CI/真实平台 | NOT VERIFIED | 未触发 GitHub Actions；未执行真实 GPU、X11/Wayland 桌面、系统 IME、Narrator/Orca/浏览器读屏器与 Chrome e2e | 不得用编译或本机单测替代 |
+| 托管 CI/真实平台 | PASS（托管 CI）/ NOT VERIFIED（真实平台） | Release Readiness 6/6 job 通过（见 §13）；真实 GPU、X11/Wayland 桌面、系统 IME、Narrator/Orca/浏览器读屏器与 Chrome e2e 未执行 | 不得用编译或本机单测替代 |
+
+## 13. 0.16.0 发布结果（2026-12-26）
+
+| 项目 | 结果 | 证据 |
+|---|---|---|
+| 版本、tag 与托管 CI | PASS | annotated tag `v0.16.0` 指向 `05f456ba0631177a9f12a22213d21d980d37b756`；tag 触发的 Release Readiness 6/6 job 通过（preflight、deny、Windows、Linux/X11、Web bundle、crate packaging readiness） |
+| crates.io | PASS | 13/13 crate `0.16.0` 已按依赖顺序上传；API 复核均存在且未被 yank（上一版 `0.15.0` 为 12/12） |
+| docs.rs | PASS | 13/13 crate 的 `0.16.0` `status.json` 均报告 `doc_status: true` |
+| Registry 消费者 | PASS | `scripts/check-consumer.ps1 -Version 0.16.0` 4/4 通过（prelude/components、shaping、a11y、terminal；非 path 依赖） |
+| GitHub Release | PASS | `v0.16.0` 已创建：<https://github.com/901548/y901/releases/tag/v0.16.0> |
+| 真实平台/读屏器 | NOT VERIFIED | 真实 GPU/D3D11/EGL/WebGL2、实体 X11/Wayland 桌面、系统 IME、Narrator/Orca/浏览器读屏器、真实浏览器与性能验收仍未执行 |

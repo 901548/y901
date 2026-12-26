@@ -2,14 +2,17 @@
 
 ## 当前版本
 
-- Workspace 版本：`0.16.0`（**v0.16.0 发布提交；发布后验证记录随本分支更新**）。
-- crates.io 上一已发布版本：`0.15.0`（12/12 crate，2026-12-20）；更早为 `0.14.0`。
+- Workspace 版本：`0.16.0`（**已发布；13/13 crate 在 crates.io 且未被 yank**）。
+- crates.io 最新已发布版本：`0.16.0`（13/13 crate，2026-12-26）；上一版
+  `0.15.0`（12/12 crate，2026-12-20）；更早为 `0.14.0`。
 - `0.16.0` 发布说明与迁移指南见
   [RELEASE_NOTES_v0.16.0.md](RELEASE_NOTES_v0.16.0.md) 与
   [MIGRATION_0.16.md](MIGRATION_0.16.md)。
 - `0.16.0` 变更见 [CHANGELOG.md](../CHANGELOG.md) 与
-  [RELEASE_NOTES_v0.16.0.md](RELEASE_NOTES_v0.16.0.md)；crates.io/docs.rs/GitHub
-  Release 的最终核查结果将在发布完成后补记到本节。
+  [RELEASE_NOTES_v0.16.0.md](RELEASE_NOTES_v0.16.0.md)；发布后核查结果：
+  crates.io 13/13 未被 yank、docs.rs 13/13 `doc_status=true`、registry
+  消费者 4/4 通过、GitHub Release `v0.16.0` 已创建（tag 指向
+  `05f456ba`，Release Readiness 6/6 job 通过）。
 - 默认 feature 全部为空；可选能力通过显式 feature 开启，详见
   [FEATURES.md](FEATURES.md) 与 [COMPONENT_CATALOG.md](COMPONENT_CATALOG.md)。
 - `y901::app` 是实验性声明式应用层 v1：能力已实现，但尚未承诺 1.0 API 稳定性；
@@ -244,7 +247,7 @@
   AT-SPI 树/动作冒烟覆盖同一控件集；Web 无头冒烟同时检查序列化 DOM 与 Chrome
   AXTree，并在交互后复查值/焦点更新与敏感脱敏；Narrator/Orca/真人读屏器验收
   仍未执行。
-- **工程设施**：13 crate（12 个已发布 + 实验性 Wayland 后端）、MSRV 1.92、
+- **工程设施**：13 crate（13/13 已发布，含实验性 Wayland 后端）、MSRV 1.92、
   零 C 源码守卫、feature graph 守卫、架构
   白名单、文档链接审计、打包检查、集成/golden/鲁棒性测试、框架微基准与
   无头 Chrome Web dev 冒烟脚本（CPU 2D 与 WebGL2/SwiftShader、ARIA DOM/AXTree

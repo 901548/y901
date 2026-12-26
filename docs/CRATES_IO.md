@@ -6,16 +6,18 @@ Y901 workspace 当前包含 13 个 crate。`0.15.0` 发布时包含 12 个；`0.
 
 ## 当前版本状态
 
-- Workspace：`0.16.0`（**v0.16.0 发布波次，13/13 crate**）。
-- crates.io 上一已发布版本：`0.15.0`（当时 12/12 crate）；更早为 `0.14.0`。
-- 本版本新增第 13 个成员 `y901-backend-wayland`；发布后的 crates.io、docs.rs
-  与 GitHub Release 核查结果记录在 [STATUS.md](STATUS.md) 与
-  [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。
+- Workspace：`0.16.0`（**v0.16.0 已发布，13/13 crate**，2026-12-26）。
+- crates.io 最新已发布版本：`0.16.0`（13/13 crate）；上一版 `0.15.0`（当时
+  12/12 crate）；更早为 `0.14.0`。
+- 本版本新增第 13 个成员 `y901-backend-wayland`；发布后核查结果：crates.io
+  13/13 未被 yank、docs.rs 13/13 构建成功、registry 消费者 4/4 通过、GitHub
+  Release `v0.16.0` 已创建，详见 [STATUS.md](STATUS.md) 与
+  [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) §13。
 - 版本变更见 [CHANGELOG.md](../CHANGELOG.md)、
   [RELEASE_NOTES_v0.16.0.md](RELEASE_NOTES_v0.16.0.md) 与
   [MIGRATION_0.16.md](MIGRATION_0.16.md)。
-- 只有实际执行 `publish-crates.ps1`、确认 crates.io/docs.rs 与 GitHub Release
-  后，才可在状态文档中写成完整发布记录。
+- 只有实际执行发布、确认 crates.io/docs.rs 与 GitHub Release 后，才可在状态
+  文档中写成完整发布记录；本版本已完成该核查。
 
 ## 发布顺序
 

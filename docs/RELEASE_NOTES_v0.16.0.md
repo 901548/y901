@@ -1,9 +1,13 @@
 # Y901 v0.16.0
 
-> **发布状态：`v0.16.0` 发布。** 本版本覆盖 13 个 workspace crate；
-> crates.io 上传、docs.rs 构建与 GitHub Release 的最终核查结果记录在
-> [STATUS.md](STATUS.md)、[RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) 与本文
-> 发布后验证段。实现内容以 [CHANGELOG.md](../CHANGELOG.md) 为准。
+> **发布状态：已发布（2026-12-26）。** 本版本覆盖 13 个 workspace crate：
+> 13/13 crate 已按依赖顺序上传 crates.io（`0.16.0`，均未被 yank），docs.rs
+> 13/13 构建成功；GitHub annotated tag `v0.16.0` 指向 `05f456ba`，GitHub
+> Release 已创建。核查结果同步记录在 [STATUS.md](STATUS.md)、
+> [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) 与本文发布后验证段。实现内容以
+> [CHANGELOG.md](../CHANGELOG.md) 为准。
+
+发布日期：2026-12-26。
 
 ## 发布内容
 
@@ -159,12 +163,28 @@
   87 external），文档一致性检查通过；15 项 benchmark smoke 与 `memory_metric`
   正常输出，性能基线记录在 [PERFORMANCE.md](PERFORMANCE.md)。
 
-以下项目在本轮**未执行（NOT VERIFIED）**：GitHub 托管 CI/平台冒烟工作流、真实
+以下项目在本轮**未执行（NOT VERIFIED）**：GitHub 托管平台冒烟工作流、真实
 D3D11/EGL/WebGL2 GPU 设备、真实 X11/Wayland 桌面、真实系统 IME/物理输入、
 Windows Narrator/Linux Orca/浏览器读屏器、真实浏览器 e2e（Chrome/Chromium 本机
-不可用）、以及发布后的 crates.io/docs.rs/GitHub Release 验证（发布后补记）。
+不可用）；这些不能由编译、单测或托管 Release Readiness 替代。
 历史 `0.15.0` 的验证结果见
 [RELEASE_NOTES_v0.15.0.md](RELEASE_NOTES_v0.15.0.md)，不能替代本版本的验证。
+
+## 发布后验证（2026-12-26）
+
+- annotated tag `v0.16.0` 指向 `05f456ba0631177a9f12a22213d21d980d37b756`；
+  tag 触发的 Release Readiness 工作流 6/6 job 通过（release metadata、
+  dependencies/licenses、crate packaging readiness、Windows、Linux/X11、
+  Web bundle）。
+- 13/13 crate 按依赖顺序上传 crates.io；API 复核全部存在 `0.16.0` 且未被
+  yank。
+- docs.rs：13/13 crate 的 `0.16.0` `status.json` 均报告 `doc_status: true`。
+- 独立 registry 消费者（非 path）`scripts/check-consumer.ps1 -Version 0.16.0`
+  4/4 项检查通过：prelude + `create_runtime` + 真实产品组件、`shaping`、
+  `a11y`、`terminal`。
+- GitHub Release `v0.16.0` 已创建：
+  <https://github.com/901548/y901/releases/tag/v0.16.0>。
+  真实设备、平台运行时、读屏器与性能手工验收仍为 **NOT VERIFIED**。
 
 相关文档：
 
