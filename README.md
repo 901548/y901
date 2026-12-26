@@ -10,13 +10,12 @@ Win32/D3D11, X11/EGL-GLES3 and Web/WebGL2 backends.
 [中文说明](https://github.com/901548/y901/blob/main/README.zh-CN.md) ·
 [Quick start](https://github.com/901548/y901/blob/main/docs/QUICKSTART.md) ·
 [Platform support](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) ·
-[v0.15.0 release notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.15.0.md)
+[v0.16.0 release notes](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.16.0.md)
 
 ## Status
 
-`0.15.0` is the current release and the latest published version on crates.io
-(`0.14.0` was the previous release); `main` currently carries the unpublished
-`0.16.0` release candidate. The framework is experimental (0.x),
+`0.16.0` is the current release and the latest published version on crates.io
+(`0.15.0` was the previous release). The framework is experimental (0.x),
 but the repository, packaging metadata and public entry points are kept in a
 release-ready state.
 
@@ -35,22 +34,22 @@ full support matrix.
 
 ```toml
 [dependencies]
-y901 = "0.15.0" # latest published release
+y901 = "0.16.0" # latest published release
 ```
 
 `y901` is the single entry point. Optional capabilities are explicit features:
 
 ```toml
-y901 = { version = "0.15.0", features = ["shaping"] } # shaped/bidi text (opt-in)
-y901 = { version = "0.15.0", features = ["a11y"] }    # AccessKit bridge (opt-in)
-y901 = { version = "0.15.0", features = ["terminal"] } # optional terminal extension
+y901 = { version = "0.16.0", features = ["shaping"] } # shaped/bidi text (opt-in)
+y901 = { version = "0.16.0", features = ["a11y"] }    # AccessKit bridge (opt-in)
+y901 = { version = "0.16.0", features = ["terminal"] } # optional terminal extension
 ```
 
 For unreleased changes in this worktree, use a path or git dependency; pin
-`0.15.0` for the latest published release. Web-only experimental features
+`0.16.0` for the latest published release. Web-only experimental features
 `webgl` and `web-editable-mirror` are forwarded through the facade as explicit opt-ins.
-The experimental native Wayland backend is not part of the published `0.15.0`
-release; use a path/git dependency with `features = ["wayland"]` on Linux.
+The experimental native Wayland backend is included in `0.16.0` on Linux behind
+the opt-in `wayland` feature; the default Linux backend remains X11/XWayland.
 
 The default dependency graph contains no terminal widget, VT parser, PTY or process
 spawning crate. Terminal support lives in `y901-extras` and is opt-in.
@@ -207,7 +206,7 @@ still a separate manual verification step.
 - Windows UI Automation is covered by an automated real-HWND smoke
   (`scripts/uia-smoke.ps1`), but Narrator read-aloud/focus-order acceptance, Linux
   Orca/AT-SPI and browser screen-reader acceptance have not been re-run for this
-  candidate; old evidence is historical. Native AccessKit exposes text
+  release; old evidence is historical. Native AccessKit exposes text
   selection/caret through `TextRun`/`TextSelection`; the Web read-only ARIA mirror
   does not copy selection. The application-level live-announcement queue
   (`UiTree::announce`) is exported through AccessKit and ARIA live nodes, while
@@ -274,6 +273,8 @@ still a separate manual verification step.
 - [docs/CRATES_IO.md](https://github.com/901548/y901/blob/main/docs/CRATES_IO.md) — release process
 - [docs/STATUS.md](https://github.com/901548/y901/blob/main/docs/STATUS.md) — current repository status
 - [docs/TROUBLESHOOTING.md](https://github.com/901548/y901/blob/main/docs/TROUBLESHOOTING.md) — common failures and fixes
+- [docs/RELEASE_NOTES_v0.16.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.16.0.md) — 0.16.0 release notes
+- [docs/MIGRATION_0.16.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.16.md) — 0.15 → 0.16 migration
 - [docs/RELEASE_NOTES_v0.15.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.15.0.md) — 0.15.0 release notes
 - [docs/MIGRATION_0.15.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.15.md) — 0.14 → 0.15 migration
 - [CHANGELOG.md](https://github.com/901548/y901/blob/main/CHANGELOG.md) — change history

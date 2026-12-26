@@ -1,6 +1,6 @@
 # 组件目录与质量线
 
-> 本文是 0.16.0 候选的公开控件目录。源码与
+> 本文是 0.16.0 发布版本的公开控件目录。源码与
 > `crates/y901-widgets/src/lib.rs` 是最终事实来源。
 > 下表中的“示例”列指历史组件画廊或 `v0.14.0` 归档页面；当前工作树只保留
 > 最小示例 `crates/y901/examples/hello.rs` 与三个 Web 页面（见 §6）。
@@ -112,7 +112,7 @@ cargo run --manifest-path templates/y901-app/Cargo.toml
 
 `RadioGroup`、`MenuBar`、`ContextMenu`、`Tooltip`、`ScrollView` 与
 `SplitView` 的历史组合示例保存在 `v0.14.0`；当前工作树只保留 rustdoc 与
-`hello` 最小示例。已发布 `0.15.0` 与当前 `0.16.0` 候选的公开组件均至少有
+`hello` 最小示例。`0.15.0` 与当前 `0.16.0` 发布的公开组件均至少有
 rustdoc 或历史可运行示例；DockLayout 的独立桌面示例留到后续版本。
 
 其他边界：

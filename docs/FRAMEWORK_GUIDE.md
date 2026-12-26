@@ -13,16 +13,16 @@ cargo run --manifest-path templates/y901-app/Cargo.toml
 
 ```toml
 [dependencies]
-y901 = "0.15.0"
+y901 = "0.16.0"
 ```
 
-`0.15.0` 已发布到 crates.io（上一版 `0.14.0`）。验证尚未发布的工作树改动时，
+`0.16.0` 已发布到 crates.io（上一版 `0.15.0`）。验证尚未发布的工作树改动时，
 请使用 path/git 依赖。
 
 常用 feature：
 
 ```toml
-y901 = { version = "0.15.0", features = ["shaping", "a11y"] }
+y901 = { version = "0.16.0", features = ["shaping", "a11y"] }
 ```
 
 ## 2. 声明式应用层（v1）
@@ -241,7 +241,7 @@ impl Widget for StatusText {
 默认 `CellGridEngine` 保持等宽兼容。需要比例排版时启用 `shaping`：
 
 ```toml
-y901 = { version = "0.15.0", features = ["shaping"] }
+y901 = { version = "0.16.0", features = ["shaping"] }
 ```
 
 要求：

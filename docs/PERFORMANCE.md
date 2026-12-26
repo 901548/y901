@@ -93,7 +93,7 @@ cargo bench --locked -p y901 --bench framework -- --smoke
 
 `scripts/web-build.ps1 -Profile release` 使用 `opt-level=z`、`LTO=fat` 与
 `codegen-units=1`，并用 wasm-bindgen（0.2.129）移除 `name` 与 `producers` 段。
-以下为 2026-12-26、Windows 11 x86_64、rustc 1.92.0 在当前 0.16 候选源码上的
+以下为 2026-12-26、Windows 11 x86_64、rustc 1.92.0 在 `0.16.0` 发布源码上的
 实测值；脚本按每项约 15–20% 的回归余量执行硬门禁，超限时构建失败。
 
 | Bundle | 实测 wasm | Release 预算 |

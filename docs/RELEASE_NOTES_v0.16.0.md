@@ -1,14 +1,14 @@
-# Y901 v0.16.0（候选）
+# Y901 v0.16.0
 
-> **发布状态：未发布。** 当前 workspace 版本已提升为 `0.16.0`；在 annotated
-> tag `v0.16.0` 创建、crates.io 上传与 docs.rs 构建完成之前，不应将本文描述为
-> 已发布能力。实现进度以
-> [STATUS.md](STATUS.md) 与 [CHANGELOG.md](../CHANGELOG.md) 为准。
+> **发布状态：`v0.16.0` 发布。** 本版本覆盖 13 个 workspace crate；
+> crates.io 上传、docs.rs 构建与 GitHub Release 的最终核查结果记录在
+> [STATUS.md](STATUS.md)、[RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) 与本文
+> 发布后验证段。实现内容以 [CHANGELOG.md](../CHANGELOG.md) 为准。
 
 ## 发布内容
 
 - Workspace 扩展到 13 个 crate，新增实验性、Linux-only、opt-in 的
-  `y901-backend-wayland`。`0.15.0` 发布过 12 个 crate；下一次完整发布应覆盖
+  `y901-backend-wayland`。`0.15.0` 发布过 12 个 crate；`0.16.0` 完整发布
   13/13。
 - 字体身份与文本基础设施继续演进：显式字节 variable-font `VariationKey`
   在 metrics、advance、shaping 与 rasterization 间保持一致；Web 显式字体
@@ -126,7 +126,7 @@
 
 ## 验证状态
 
-2026-12-26 在当前 0.16.0 未发布候选工作树、Windows 11 x86_64、Rust 1.92.0 与
+2026-12-26 在 0.16.0 发布工作树、Windows 11 x86_64、Rust 1.92.0 与
 独立外部 target 上的直接验证快照：
 
 - **单元与集成**：workspace library `3159 passed / 0 failed / 4 ignored`；
@@ -162,9 +162,9 @@
 以下项目在本轮**未执行（NOT VERIFIED）**：GitHub 托管 CI/平台冒烟工作流、真实
 D3D11/EGL/WebGL2 GPU 设备、真实 X11/Wayland 桌面、真实系统 IME/物理输入、
 Windows Narrator/Linux Orca/浏览器读屏器、真实浏览器 e2e（Chrome/Chromium 本机
-不可用）、以及发布后的 crates.io/docs.rs/GitHub Release 验证。`0.16.0` 仍未
-创建 tag、未发布；历史 `0.15.0` 的验证结果见
-[RELEASE_NOTES_v0.15.0.md](RELEASE_NOTES_v0.15.0.md)，不能替代本候选的验证。
+不可用）、以及发布后的 crates.io/docs.rs/GitHub Release 验证（发布后补记）。
+历史 `0.15.0` 的验证结果见
+[RELEASE_NOTES_v0.15.0.md](RELEASE_NOTES_v0.15.0.md)，不能替代本版本的验证。
 
 相关文档：
 

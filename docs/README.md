@@ -1,6 +1,6 @@
 # Y901 文档索引
 
-> 当前工作树版本为 `0.16.0`（未发布候选）；crates.io 最新已发布版本为 `0.15.0`。发布状态见 [STATUS.md](STATUS.md)，平台边界见
+> 当前发布版本为 `0.16.0`（上一版为 `0.15.0`）。发布状态见 [STATUS.md](STATUS.md)，平台边界见
 > [PLATFORMS.md](PLATFORMS.md)。本索引中的相对链接由
 > `scripts/check-doc-links.ps1` 校验。
 
@@ -49,8 +49,8 @@
 - [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)：发布前完整检查清单与签核表。
 - [RELEASE_NOTES_v0.15.0.md](RELEASE_NOTES_v0.15.0.md)：0.15.0 发布说明。
 - [MIGRATION_0.15.md](MIGRATION_0.15.md)：0.14 → 0.15 迁移说明。
-- [RELEASE_NOTES_v0.16.0.md](RELEASE_NOTES_v0.16.0.md)：0.16.0 候选发布说明（未发布）。
-- [MIGRATION_0.16.md](MIGRATION_0.16.md)：0.15 → 0.16 迁移说明（候选）。
+- [RELEASE_NOTES_v0.16.0.md](RELEASE_NOTES_v0.16.0.md)：0.16.0 发布说明。
+- [MIGRATION_0.16.md](MIGRATION_0.16.md)：0.15 → 0.16 迁移说明。
 - [CHANGELOG.md](../CHANGELOG.md)：累计变更记录。
 
 ## 4. 专题设计记录

@@ -1,8 +1,8 @@
 # 主题系统指南（THEME）
 
-> 事实基线：crates.io 最新已发布版本为 `0.15.0`；当前工作树是未发布的 `0.16.0` 候选。本文描述 `y901-ui::theme` 与运行时/后端的主题接线；
+> 事实基线：crates.io 最新已发布版本为 `0.16.0`（上一版 `0.15.0`）。本文描述 `y901-ui::theme` 与运行时/后端的主题接线；
 > `y901::app` 为实验性 v1。`system_theme()` 仍是**一次性快照**；需要实时跟随系统时使用
-> `Options::theme_mode(ThemeMode::System)`（post-0.15.0 实验性，见 §3.3）。
+> `Options::theme_mode(ThemeMode::System)`（`0.16.0` 新增实验性，见 §3.3）。
 
 主题把颜色、圆角、边框、选区/光标色与设计令牌从控件实现中抽离，按
 `(Role, State)` 查固定表。主题是复制值（`Copy`），由后端持有并传给
@@ -201,7 +201,7 @@ let options = y901::Options::new("App", 800, 600)
     .theme_mode(ThemeMode::System);
 ```
 
-`Options::theme_mode(ThemeMode::System)` 在 post-0.15.0 中提供以下语义：
+`Options::theme_mode(ThemeMode::System)` 在 `0.16.0` 中提供以下语义：
 
 1. **启动**：后端读取当前系统快照并解析内置 `LIGHT` / `DARK` /
    `HIGH_CONTRAST` 主题；

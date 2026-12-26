@@ -6,7 +6,7 @@ annotated tag、干净工作树和 crates.io 凭据齐备后运行
 `scripts/publish-crates.ps1`。
 
 > 当前仓库有 13 个 workspace crate：`0.15.0` 发布时为 12 个，随后加入实验性
-> `y901-backend-wayland`。当前工作树是 `0.16.0` 发布候选；下面未标记
+> `y901-backend-wayland`。当前工作树是 `0.16.0` 发布；下面未标记
 > “0.15 历史签核”的门禁均按当前 13-crate 范围执行。
 
 ## 1. 版本与范围
@@ -16,11 +16,11 @@ annotated tag、干净工作树和 crates.io 凭据齐备后运行
 - [ ] `templates/y901-app/Cargo.toml` 的 `y901` 依赖版本与 workspace 一致。
 - [ ] [CHANGELOG.md](../CHANGELOG.md)、
       当前目标版本的 `docs/RELEASE_NOTES_vX.Y.Z.md` 与
-      `docs/MIGRATION_X.Y.md` 已更新并标明 candidate/已发布状态
-      （`0.16.0` 候选文件为 [RELEASE_NOTES_v0.16.0.md](RELEASE_NOTES_v0.16.0.md)
+      `docs/MIGRATION_X.Y.md` 已更新并标明发布状态
+      （`0.16.0` 文件为 [RELEASE_NOTES_v0.16.0.md](RELEASE_NOTES_v0.16.0.md)
       与 [MIGRATION_0.16.md](MIGRATION_0.16.md)）。
-- [ ] [STATUS.md](STATUS.md) 区分最新已发布版本（当前历史基线仍为 `0.15.0`）
-      与工作树中的未发布候选；不要把候选能力记成已发布。
+- [ ] [STATUS.md](STATUS.md) 与 [RELEASE_NOTES_v0.16.0.md](RELEASE_NOTES_v0.16.0.md)
+      准确记录当前发布版本与上一版 `0.15.0`；发布证据以实际 crates.io/docs.rs 为准。
 - [ ] 没有临时 spike、target、日志、截图、个人环境文件或生成物进入提交范围。
 - [ ] 仓库收敛 policy 与 [ARCHITECTURE_BLOCKS.md](ARCHITECTURE_BLOCKS.md) 一致；
       历史 Demo/探针证据明确归档在 `v0.14.0`，没有声称仍在当前树。
@@ -30,7 +30,7 @@ annotated tag、干净工作树和 crates.io 凭据齐备后运行
 - [ ] 公共 API 分级与 [API_STABILITY.md](API_STABILITY.md) 一致；实验性
       `y901::app`、Web editable mirror 等没有写成稳定承诺。
 - [ ] 破坏性或需要迁移的变更在当前目标版本的
-      `docs/MIGRATION_X.Y.md` 中有明确条目。当前未发布候选见
+      `docs/MIGRATION_X.Y.md` 中有明确条目。当前版本见
       [MIGRATION_0.16.md](MIGRATION_0.16.md)（新增枚举变体、`FlexItem` 字段等）。
 - [ ] Workspace MSRV 仍为 Rust `1.92`；`rust-toolchain.toml` 与 manifest
       `rust-version` 一致。
@@ -40,7 +40,7 @@ annotated tag、干净工作树和 crates.io 凭据齐备后运行
       commit body `BREAKING CHANGE:`。Release Readiness preflight 用
       `-RequireApiDiff` 强制：缺少工具、工具错误或 API 破坏但版本未升到允许破坏的
       级别都会失败；本地缺工具时仅打印 **NOT VERIFIED** 警告，不能当作通过。
-- [ ] 当前 `0.16.0` 候选相对 `v0.15.0` 的破坏性 API diff 精确覆盖迁移说明：
+- [ ] 当前 `0.16.0` 相对 `v0.15.0` 的破坏性 API diff 精确覆盖迁移说明：
       `y901-ui`、`y901-runtime`、`y901-backend-web`、`y901-widgets` 四项已分别
       记录于 [MIGRATION_0.16.md](MIGRATION_0.16.md) §3.5；新增
       `y901-backend-wayland` crate 无基线并单独记录，不得误报为已比较。
@@ -174,7 +174,7 @@ cargo doc --locked --workspace --no-deps
 ## 11. 签核记录
 
 以下签核表是 **0.15.0 历史记录**（12-crate 工作区），不是当前 13-crate
-未发布候选的验证结果：签核日期 2026-12-20（Windows 11 x86_64，Rust `1.92.0`，
+0.16.0 的验证结果：签核日期 2026-12-20（Windows 11 x86_64，Rust `1.92.0`，
 独立外部 target 目录；已创建 annotated tag `v0.15.0` 并发布 12/12 crate）。
 
 | 项目 | 结果 | 证据/命令 | 备注 |
@@ -188,14 +188,14 @@ cargo doc --locked --workspace --no-deps
 | Web 预算 | PASS | `web-build.ps1 -Profile release -A11y -Shaping -WebGl` exit 0；4 个 bundle 为 1,325,110 / 1,619,034 / 2,005,987 / 1,391,921 B，均低于预算 | 基线记录见 `PERFORMANCE.md` |
 | 真实平台/读屏器验收 | NOT VERIFIED | 未运行真实 GPU/D3D11/EGL/WebGL2、X11、浏览器/IME、Windows Narrator/UIA、Linux Orca/AT-SPI 手工测试 | 编译与单测结果不能替代真实平台验收 |
 
-## 12. 0.16.0 候选验证快照（2026-12-26）
+## 12. 0.16.0 发布验证快照（2026-12-26）
 
-以下记录是**未发布候选**的当前源码直接验证快照，不构成发布签核；§1–§10 中的
+以下记录是 **0.16.0 发布前**的当前源码直接验证快照；§1–§10 中的
 复选框仍需在干净提交、annotated tag 与托管 CI 环境上最终确认。
 
 | 项目 | 结果 | 当前工作树证据 | 备注 |
 |---|---|---|---|
-| 版本与范围 | PASS | `check-version-consistency.ps1` exit 0；13 个 workspace crate、冻结 lock 与模板一致 | 无 staged/commit；`0.16.0` 仍未发布 |
+| 版本与范围 | PASS | `check-version-consistency.ps1` exit 0；13 个 workspace crate、冻结 lock 与模板一致 | 快照在发布元数据提交前采集；发布结果见完成后记录 |
 | API/SemVer/MSRV | PASS WITH CAVEATS | `check-semver-bump.ps1 -RequireApiDiff` exit 0；12 个既有 crate × 223 checks；MSRV 1.92 一致 | 4 个 crate 的破坏项已入 `MIGRATION_0.16.md`；新 Wayland crate 无基线 |
 | 单元/集成/golden/鲁棒性 | PASS | workspace lib `3159 passed / 0 failed / 4 ignored`；integration 8、golden 10、font robustness 4、UI robustness 2、zero-C 1；shaping/a11y 特征测试全部通过 | 真实设备/平台手工验收未执行 |
 | 静态检查与编译矩阵 | PASS | fmt、check、clippy `-D warnings`、17 doctests、rustdoc `-D warnings` exit 0；WASM 全目标与 feature 矩阵、Linux/X11 cross-check、Wayland compile-only、模板 native/wasm 检查通过 | Linux/Wayland/WASM 为编译检查，非运行时验收 |

@@ -4,7 +4,11 @@ All notable changes to Y901 are documented here. Versions use workspace-wide
 SemVer; breaking changes in `0.x` bump the minor version and include a migration
 guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
 
-## [Unreleased]
+## [0.16.0] — 2026-12-26
+
+> **Status:** release `v0.16.0` for all 13 workspace crates. Publication and
+> hosted-CI verification are recorded in [docs/STATUS.md](docs/STATUS.md) and
+> [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md). Previous release: `0.15.0`.
 
 ### Added
 
@@ -19,11 +23,10 @@ guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
   `scripts/web-build.ps1 -Profile release` now defaults to `LTO=fat` and
   `codegen-units=1`; the 0.16 budgets are explicitly re-baselined to
   1.75 / 2.1 / 2.5 / 1.9 MiB (measured 1,582,476 / 1,919,322 / 2,208,175 /
-  1,678,258 B). No public API, dependency or feature was changed, and `0.16.0`
-  remains an unpublished candidate.
+  1,678,258 B). No public API, dependency or feature was changed.
 - **Documentation accuracy and discoverability (P13)**: installation,
   quick-start and architecture guides now distinguish the published `0.15.0`
-  release from the unpublished `0.16.0` candidate and include an explicit
+  release from the then-unpublished `0.16.0` release candidate and include an explicit
   installation entry path. Documentation link validation covers 111 files and
   629 links (542 local / 87 external), with document consistency checks passing.
 - **Cross-platform validation closure (P12)**: the 0.16 candidate passed 3,159
@@ -50,7 +53,7 @@ guide. See [docs/STATUS.md](docs/STATUS.md) for the latest published version.
   0.16 minor bump and recorded in `docs/MIGRATION_0.16.md`), while the other
   eight existing crates pass and the new `y901-backend-wayland` crate has no
   baseline. No public API, dependency, default feature or runtime behavior was
-  changed by this phase; the `0.16.0` candidate remains unpublished.
+  changed by this phase.
 - **Theme system hardening (P10)**: the built-in light theme now overrides the
   dark-oriented text selection/caret defaults with a light-visible selection
   tint and dark-blue caret, while high contrast keeps its opaque blue selection

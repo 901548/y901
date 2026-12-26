@@ -3,12 +3,12 @@
 [English README](https://github.com/901548/y901/blob/main/README.md) ·
 [快速开始](https://github.com/901548/y901/blob/main/docs/QUICKSTART.md) ·
 [平台支持](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) ·
-[v0.15.0 发布说明](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.15.0.md)
+[v0.16.0 发布说明](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.16.0.md)
 
 纯 Rust、零 C 依赖的跨平台**通用 GUI 框架**，自带 Win32/D3D11、X11/EGL-GLES3
 和 Web/WebGL2 后端。框架采用 retained-mode 控件、统一渲染管线和后端无关的文本模型：
 
-- crates.io 最新已发布版本为 `0.15.0`（上一版为 `0.14.0`）；当前 `main` 是未发布的 `0.16.0` 发布候选。
+- crates.io 最新已发布版本为 `0.16.0`（上一版为 `0.15.0`）。
 - `CellGridEngine` 保留 `0.5em × 1em` 单元格兼容路径。
 - 可选 `shaping` feature 启用比例排版、rustybuzz shaping、Unicode bidi 和字素簇光标。
 - 实验性声明式应用层 `y901::app` 已随 `0.15.0` 提供，但尚未承诺 1.0
@@ -19,20 +19,21 @@
 
 ```toml
 [dependencies]
-y901 = "0.15.0" # crates.io 最新发布版本
+y901 = "0.16.0" # crates.io 最新发布版本
 ```
 
 可选能力：
 
 ```toml
-y901 = { version = "0.15.0", features = ["shaping"] }  # 复杂文本
-y901 = { version = "0.15.0", features = ["a11y"] }     # AccessKit 桥
-y901 = { version = "0.15.0", features = ["terminal"] } # 终端扩展
+y901 = { version = "0.16.0", features = ["shaping"] }  # 复杂文本
+y901 = { version = "0.16.0", features = ["a11y"] }     # AccessKit 桥
+y901 = { version = "0.16.0", features = ["terminal"] } # 终端扩展
 ```
 
 `y901` 是唯一入口。默认依赖图不包含终端控件、VT 解析器、PTY 或进程启动 crate。
-`0.15.0` 已发布到 crates.io；当前工作树在它之后仍有尚未发布的开发变更，
-请使用 path/git 依赖验证这些变更。Web 实验 feature `webgl` /
+`0.16.0` 已发布到 crates.io；尚未发布的工作树改动请使用 path/git 依赖验证。
+原生 Wayland 后端随 `0.16.0` 在 Linux 上通过显式 `wayland` feature 提供，
+默认 Linux 后端仍是 X11/XWayland。Web 实验 feature `webgl` /
 `web-editable-mirror` 也已通过 `y901` 显式转发。
 
 ## 运行
@@ -136,7 +137,7 @@ node scripts/web-smoke.mjs --page a11y-form
   跨浏览器行为、浏览器原生弹层、真人读屏器验收和部分剪贴板权限路径仍有限制
   或 NOT VERIFIED。
 - Windows 已有真实 HWND 的 UIA 自动化冒烟（`scripts/uia-smoke.ps1`），但 Narrator
-  朗读/焦点顺序、Linux AT-SPI/Orca 与 Web 真人读屏器验收未在本次候选版本上重跑；
+  朗读/焦点顺序、Linux AT-SPI/Orca 与 Web 真人读屏器验收未在本次发布版本上重跑；
   旧证据只代表历史版本。原生 AccessKit 已映射文本 selection/caret，Web 只读 ARIA
   镜像不复制选区。应用级 live announcement 队列（`UiTree::announce`）可经
   AccessKit 与 ARIA live 节点导出，但平台播报调度及真实
@@ -188,6 +189,8 @@ node scripts/web-smoke.mjs --page a11y-form
 - [docs/CRATES_IO.md](https://github.com/901548/y901/blob/main/docs/CRATES_IO.md)：发布流程
 - [docs/STATUS.md](https://github.com/901548/y901/blob/main/docs/STATUS.md)：当前状态
 - [docs/TROUBLESHOOTING.md](https://github.com/901548/y901/blob/main/docs/TROUBLESHOOTING.md)：故障排查
+- [docs/RELEASE_NOTES_v0.16.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.16.0.md)：0.16.0 发布说明
+- [docs/MIGRATION_0.16.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.16.md)：0.15 → 0.16 迁移
 - [docs/RELEASE_NOTES_v0.15.0.md](https://github.com/901548/y901/blob/main/docs/RELEASE_NOTES_v0.15.0.md)：0.15.0 发布说明
 - [docs/MIGRATION_0.15.md](https://github.com/901548/y901/blob/main/docs/MIGRATION_0.15.md)：0.14 → 0.15 迁移
 - [CHANGELOG.md](https://github.com/901548/y901/blob/main/CHANGELOG.md)：变更历史

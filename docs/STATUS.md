@@ -2,17 +2,14 @@
 
 ## 当前版本
 
-- Workspace 版本：`0.16.0`（**未发布候选**；尚未创建 tag 或上传 crates.io）。
-- crates.io 最新已发布：`0.15.0`（12/12 crate，2026-12-20）；上一版为 `0.14.0`。
-  `0.15.0` 的发布说明、迁移指南
-  和发布清单在 [RELEASE_NOTES_v0.15.0.md](RELEASE_NOTES_v0.15.0.md)、
-  [MIGRATION_0.15.md](MIGRATION_0.15.md) 与 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。
-- `0.16.0` 候选说明与迁移指南见
+- Workspace 版本：`0.16.0`（**v0.16.0 发布提交；发布后验证记录随本分支更新**）。
+- crates.io 上一已发布版本：`0.15.0`（12/12 crate，2026-12-20）；更早为 `0.14.0`。
+- `0.16.0` 发布说明与迁移指南见
   [RELEASE_NOTES_v0.16.0.md](RELEASE_NOTES_v0.16.0.md) 与
   [MIGRATION_0.16.md](MIGRATION_0.16.md)。
-- 当前 `main` 是 `0.16.0` 发布候选工作树（变更见
-  [CHANGELOG.md](../CHANGELOG.md) 的 `Unreleased` 段）；版本号已统一提升，但在
-  tag 与上传完成前仍未发布，不能把候选能力误认为已发布 `0.15.0` 的 API。
+- `0.16.0` 变更见 [CHANGELOG.md](../CHANGELOG.md) 与
+  [RELEASE_NOTES_v0.16.0.md](RELEASE_NOTES_v0.16.0.md)；crates.io/docs.rs/GitHub
+  Release 的最终核查结果将在发布完成后补记到本节。
 - 默认 feature 全部为空；可选能力通过显式 feature 开启，详见
   [FEATURES.md](FEATURES.md) 与 [COMPONENT_CATALOG.md](COMPONENT_CATALOG.md)。
 - `y901::app` 是实验性声明式应用层 v1：能力已实现，但尚未承诺 1.0 API 稳定性；
@@ -219,8 +216,8 @@
   `y901-backend-web`、`y901-widgets` 四个 crate 的破坏性 API 差异，全部已由
   0.16 minor 策略覆盖并记录在 [MIGRATION_0.16.md](MIGRATION_0.16.md) §3.5；
   其余 8 个既有 crate 通过，新增 `y901-backend-wayland` 无基线并单独记录。
-  本轮未新增公共 API、依赖或默认 feature；0.16.0 仍为未发布候选。
-- **跨平台验证收口（P12）**：在 0.16 候选工作树上完成 workspace library
+  本轮未新增公共 API、依赖或默认 feature。
+- **跨平台验证收口（P12）**：在 0.16 发布工作树上完成 workspace library
   3159 passed / 0 failed / 4 ignored；integration/golden/robustness 测试、
   shaping/a11y/feature 矩阵、P12.5 fuzz smoke（3 passed）、benchmark smoke
   （15 项）、doctest（17 passed）、rustdoc、fmt、check、clippy 与 125 项
@@ -238,7 +235,7 @@
   影响）；13/13 crate 打包校验与发布顺序/CI 工作流审计通过。Web release 构建
   默认启用 `LTO=fat` 与 `codegen-units=1`，四个 bundle 通过重设后的
   1.75 / 2.1 / 2.5 / 1.9 MiB 硬预算（实测 1,582,476 / 1,919,322 / 2,208,175 /
-  1,678,258 B）。`0.16.0` 仍是未发布候选，托管 CI 与真实平台验收仍为
+  1,678,258 B）。托管 CI 与真实平台验收仍为
   **NOT VERIFIED**。
 - **Accessibility**：AccessKit 语义映射、Win32 UIA、X11 AT-SPI、Web ARIA 隐藏
   镜像，以及同时启用 `wayland,a11y` 时的实验性 Wayland 主窗口 AT-SPI；

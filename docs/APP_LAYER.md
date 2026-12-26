@@ -493,8 +493,8 @@ impl<M> Cx<M> {
 
 > 状态：`v1.3 / experimental`。`progress`、`slider`、`select`、`tabs`、`tree`、
 > `table` 以及 `Cx::focus` / `Cx::clear_focus` / `Cx::set_theme` 是当前
-> `0.16.0` 候选工作树中的实验 API，自 `0.15.0` 起提供（不在 `0.14.0` 中）；
-> 在已发布 `0.15.0` 与当前 `0.16.0` 候选中均标记为实验性，签名与语义可能调整。
+> `0.16.0` 发布版中的实验 API，自 `0.15.0` 起提供（不在 `0.14.0` 中）；
+> 在 `0.15.0` 与当前 `0.16.0` 发布版中均标记为实验性，签名与语义可能调整。
 
 这些元素沿用 v1 的整树重建模型。每个元素应设置稳定 `.id(...)` 或 `.key(...)`；
 交互命令名就是最终有效 ID。
@@ -751,8 +751,8 @@ fn update(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
 ## v1.4 实验性表单控件
 
 > 状态：`v1.4 / experimental`。`radio_group`、`switch`、`number_input`、`spinner`
-> 与 `list_view` 自 `0.15.0` 起提供（不属于 `0.14.0`），在已发布 `0.15.0` 与
-> 当前 `0.16.0` 候选中仍标记为实验性；签名与行为仍可能调整。
+> 与 `list_view` 自 `0.15.0` 起提供（不属于 `0.14.0`），在 `0.15.0` 与
+> 当前 `0.16.0` 发布版中仍标记为实验性；签名与行为仍可能调整。
 
 这些元素沿用 v1 的整树重建模型。每个元素应设置稳定 `.id(...)` 或 `.key(...)`；
 交互命令名就是最终有效 ID。
@@ -1002,7 +1002,7 @@ Msg::RowsSelected(selection) => {
 ## v1.5 实验性状态与组合工厂
 
 > 状态：`v1.5 / experimental`。`badge`、`badge_dot`、`alert`、`empty_state`、
-> `error_state`、`form_field` 与 `status_bar` 是当前候选工作树中的实验 API，签名与
+> `error_state`、`form_field` 与 `status_bar` 是当前 `0.16.0` 发布版中的实验 API，签名与
 > 行为仍可能调整。它们都在主树内构建普通控件，不创建浮层或原生窗口，不提供通知
 > 队列、自动消失或堆叠管理。
 

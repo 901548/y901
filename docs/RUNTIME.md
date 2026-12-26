@@ -1,6 +1,6 @@
 # 运行时权威指南
 
-> 事实基线：crates.io 最新已发布版本为 `0.15.0`；当前工作树是未发布的 `0.16.0` 候选；`y901::app` 为实验性声明式应用层 v1。本文与
+> 事实基线：crates.io 最新已发布版本为 `0.16.0`（上一版 `0.15.0`）；`y901::app` 为实验性声明式应用层 v1。本文与
 > [design/runtime-architecture.md](design/runtime-architecture.md) 保持一致，并按
 > 当前 `y901-runtime` 与 `y901::app` 源码核对；两者冲突时以源码与平台状态文档
 > [PLATFORMS.md](PLATFORMS.md) 为准。本文不表示已完成真实设备验收。
@@ -265,7 +265,7 @@ Task          y901_runtime::task（TaskRuntime / TaskSpawner / JoinHandle）
   原生 AccessKit 已映射文本 selection/caret，Web 只读 ARIA 镜像不复制选区；
   Win32 文件对话框与 WinRT Toast 通知已有自动化配置测试，但真实交互/显示
   （Toast 需注册 AUMID）仍为手工验收项。
-- 历史 `v0.14.0` 的设备、读屏器或手工验收证据不能冒充当前 `0.16.0` 候选版本的
+- 历史 `v0.14.0` 的设备、读屏器或手工验收证据不能冒充当前 `0.16.0` 发布版本的
   验收结果。
 
 相关文档：[design/runtime-architecture.md](design/runtime-architecture.md)、

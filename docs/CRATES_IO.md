@@ -1,21 +1,21 @@
 # crates.io 发布流程
 
-Y901 workspace 当前包含 13 个 crate。`0.15.0` 已发布其中的 12 个；实验性
-`y901-backend-wayland` 是 `0.15.0` 之后加入的第 13 个 workspace 成员，尚未
-发布到 crates.io。当前工作树已提升为 `0.16.0` 发布候选，下一次发布波次必须
-把它纳入同一版本。所有 crate 共享 workspace 版本号，并按依赖顺序发布。
+Y901 workspace 当前包含 13 个 crate。`0.15.0` 发布时包含 12 个；`0.16.0`
+将实验性、Linux-only、opt-in 的 `y901-backend-wayland` 纳入同一发布波次。
+所有 crate 共享 workspace 版本号，并按依赖顺序发布。
 
 ## 当前版本状态
 
-- Workspace：`0.16.0`（**未发布候选**；尚未创建 tag 或上传 crates.io）。
-- crates.io 最新已发布：`0.15.0`（当时 12/12 crate）；上一版为 `0.14.0`。
-- 当前工作树有 13 个 workspace crate：12 个已发布成员 + 尚未发布的实验性
-  `y901-backend-wayland`。下一次发布必须以 13/13 为目标，而不是沿用旧版数量。
-- 0.15.0 的变更见 [CHANGELOG.md](../CHANGELOG.md)、
-  [RELEASE_NOTES_v0.15.0.md](RELEASE_NOTES_v0.15.0.md) 与
-  [MIGRATION_0.15.md](MIGRATION_0.15.md)。
-- 不要把本文档中的“候选门禁”描述成已完成的发布记录；只有实际执行
-  `publish-crates.ps1`、确认 crates.io/docs.rs 与 GitHub Release 后才算发布完成。
+- Workspace：`0.16.0`（**v0.16.0 发布波次，13/13 crate**）。
+- crates.io 上一已发布版本：`0.15.0`（当时 12/12 crate）；更早为 `0.14.0`。
+- 本版本新增第 13 个成员 `y901-backend-wayland`；发布后的 crates.io、docs.rs
+  与 GitHub Release 核查结果记录在 [STATUS.md](STATUS.md) 与
+  [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)。
+- 版本变更见 [CHANGELOG.md](../CHANGELOG.md)、
+  [RELEASE_NOTES_v0.16.0.md](RELEASE_NOTES_v0.16.0.md) 与
+  [MIGRATION_0.16.md](MIGRATION_0.16.md)。
+- 只有实际执行 `publish-crates.ps1`、确认 crates.io/docs.rs 与 GitHub Release
+  后，才可在状态文档中写成完整发布记录。
 
 ## 发布顺序
 

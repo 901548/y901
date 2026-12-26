@@ -1,9 +1,8 @@
-# Y901 0.15 → 0.16 迁移说明（候选）
+# Y901 0.15 → 0.16 迁移说明
 
-> **状态：未发布候选。** 本文记录 `0.15.0` → `0.16.0` 的公开 API 与行为变化；
-> workspace 版本已提升为 `0.16.0`；在 tag 与发布完成前，以
-> [CHANGELOG.md](../CHANGELOG.md) 的 `Unreleased` 段和
-> [STATUS.md](STATUS.md) 为准。
+> **状态：`v0.16.0` 发布。** 本文记录 `0.15.0` → `0.16.0` 的公开 API 与行为变化；
+> 发布状态与发布后验证以 [STATUS.md](STATUS.md) 和
+> [RELEASE_NOTES_v0.16.0.md](RELEASE_NOTES_v0.16.0.md) 为准。
 
 ## 1. 兼容性摘要
 
@@ -224,7 +223,7 @@
 
 ### 3.4 Feature 与平台
 
-| Feature / 平台 | 0.15 | 0.16 候选 |
+| Feature / 平台 | 0.15 | 0.16 |
 |---|---|---|
 | `y901/wayland` | 无 | 转至 `y901-shell/wayland` → `y901-backend-wayland`；仅 Linux |
 | `y901-backend-wayland` | 不在 workspace | 新增实验性 crate；默认空 feature |
