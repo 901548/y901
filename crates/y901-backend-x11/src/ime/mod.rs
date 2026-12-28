@@ -12,6 +12,7 @@
 //!    因此 IME 客户端内部用**独立线程 + `mpsc`** 收集信号，主循环只做非阻塞的 `try_recv`
 //!    —— 与 `clipboard.rs` 已有的线程模式一致。
 
+#[cfg(test)]
 use std::sync::mpsc::Receiver;
 
 use y901_ui::{CompositionAttributeRange, TextStoreSnapshot};
@@ -37,6 +38,19 @@ pub enum ImeEvent {
     },
     /// 已提交文本：**插入到输入框**（对应 `RawEvent::Ime { composition: false }`）。
     Commit(String),
+    /// 删除周围文本：**绑定最近一次提交的只读快照**。
+    ///
+    /// `offset_chars` 与 `count_chars` 是 IBus 的 Unicode 标量参数；窗口层
+    /// 结合当前世代调用 [`y901_ui::TextStoreDeleteRequest::from_ibus`] 构造
+    /// fail-closed 写回请求。没有 surrounding-text 上下文时后端不会产出本事件。
+    DeleteSurroundingText {
+        /// 信号到达时锁定的只读文本存储快照。
+        snapshot: TextStoreSnapshot,
+        /// 相对光标的起始偏移（Unicode 标量）。
+        offset_chars: i32,
+        /// 要删除的 Unicode 标量数量。
+        count_chars: u32,
+    },
 }
 
 /// 一个按键交给输入法处理后的结果。
@@ -122,29 +136,34 @@ impl ImeClient for NoIme {
     }
 }
 
+/// 追加一条事件，并去掉紧随其后的连续相同预编辑串。
+pub(crate) fn push_event(out: &mut Vec<ImeEvent>, ev: ImeEvent) {
+    if let (
+        Some(ImeEvent::Preedit {
+            text: prev,
+            cursor: prev_cursor,
+            attributes: prev_attributes,
+        }),
+        ImeEvent::Preedit {
+            text: next,
+            cursor: next_cursor,
+            attributes: next_attributes,
+        },
+    ) = (out.last(), &ev)
+    {
+        if prev == next && prev_cursor == next_cursor && prev_attributes == next_attributes {
+            return;
+        }
+    }
+    out.push(ev);
+}
+
 /// 事件接收端的通用小工具：把 `Receiver` 里能拿到的全部事件取出来。
+#[cfg(test)]
 pub(crate) fn drain(rx: &Receiver<ImeEvent>) -> Vec<ImeEvent> {
     let mut out = Vec::new();
     while let Ok(ev) = rx.try_recv() {
-        // 连续相同预编辑串没有意义：去重可以省一次重绘。
-        if let (
-            Some(ImeEvent::Preedit {
-                text: prev,
-                cursor: prev_cursor,
-                attributes: prev_attributes,
-            }),
-            ImeEvent::Preedit {
-                text: next,
-                cursor: next_cursor,
-                attributes: next_attributes,
-            },
-        ) = (out.last(), &ev)
-        {
-            if prev == next && prev_cursor == next_cursor && prev_attributes == next_attributes {
-                continue;
-            }
-        }
-        out.push(ev);
+        push_event(&mut out, ev);
     }
     out
 }
@@ -153,6 +172,7 @@ pub(crate) fn drain(rx: &Receiver<ImeEvent>) -> Vec<ImeEvent> {
 mod tests {
     use super::*;
     use std::sync::mpsc::channel;
+    use y901_ui::TextStoreCapabilities;
 
     /// `NoIme` 必须**不吞键、不产生事件、不抢焦点行为**。
     #[test]
@@ -190,6 +210,28 @@ mod tests {
         .unwrap();
         tx.send(ImeEvent::Commit("\u{4f60}\u{597d}".into()))
             .unwrap();
+        let snapshot = TextStoreSnapshot::capture(
+            y901_ui::TextStoreRevision::new(1),
+            "abc",
+            0..3,
+            y901_ui::DocumentSelection::new(3, 3),
+            true,
+            false,
+            TextStoreCapabilities::READ_ONLY_SURROUNDING.with_delete_surrounding_text(true),
+        )
+        .unwrap();
+        tx.send(ImeEvent::DeleteSurroundingText {
+            snapshot: snapshot.clone(),
+            offset_chars: -1,
+            count_chars: 1,
+        })
+        .unwrap();
+        tx.send(ImeEvent::Preedit {
+            text: "nih".into(),
+            cursor: Some(3),
+            attributes: Vec::new(),
+        })
+        .unwrap();
         let evs = drain(&rx);
         assert_eq!(
             evs,
@@ -205,6 +247,16 @@ mod tests {
                     attributes: Vec::new(),
                 },
                 ImeEvent::Commit("\u{4f60}\u{597d}".into()),
+                ImeEvent::DeleteSurroundingText {
+                    snapshot,
+                    offset_chars: -1,
+                    count_chars: 1,
+                },
+                ImeEvent::Preedit {
+                    text: "nih".into(),
+                    cursor: Some(3),
+                    attributes: Vec::new(),
+                },
             ]
         );
     }

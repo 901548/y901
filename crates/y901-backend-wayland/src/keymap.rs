@@ -1104,10 +1104,11 @@ impl Parser {
         }
         let word = self.next_word()?;
         let lower = word.to_ascii_lowercase();
-        let number = lower
-            .strip_prefix("group")
-            .ok_or(KeymapError::UnsupportedGroup)?;
-        let group = number
+        let digits = lower.strip_prefix("group").unwrap_or(&lower);
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(KeymapError::UnsupportedGroup);
+        }
+        let group = digits
             .parse::<usize>()
             .map_err(|_| KeymapError::UnsupportedGroup)?;
         if group == 0 || group > MAX_GROUPS {
@@ -1831,5 +1832,85 @@ mod tests {
         );
         assert_eq!(decode_keymap_bytes(Vec::new()), Err(KeymapError::Empty));
         assert_eq!(decode_keymap_bytes(vec![0]), Err(KeymapError::Empty));
+    }
+
+    #[test]
+    fn numeric_group_selectors_match_named_groups() {
+        let source = r#"
+        xkb_keymap {
+            xkb_keycodes "test" {
+                <AB01> = 52;
+                <AC01> = 38;
+                <RALT> = 108;
+            };
+            xkb_types "test" {
+                virtual_modifiers LevelThree;
+                type "ALPHABETIC" {
+                    modifiers= Shift+Lock;
+                    map[Shift]= 2;
+                    map[Lock]= 2;
+                };
+                type "FOUR_LEVEL" {
+                    modifiers= Shift+LevelThree;
+                    map[Shift]= 2;
+                    map[LevelThree]= 3;
+                    map[Shift+LevelThree]= 4;
+                };
+            };
+            xkb_compatibility "test" {};
+            xkb_symbols "test" {
+                name[1]= "German";
+                key <AB01> {
+                    type[1]= "FOUR_LEVEL",
+                    symbols[1]= [ y, Y, guillemotright, U203A ]
+                };
+                key <AC01> {
+                    type[1]= "ALPHABETIC",
+                    symbols[1]= [ a, A ]
+                };
+                key <RALT> {
+                    type[1]= "FOUR_LEVEL",
+                    symbols[1]= [ ISO_Level3_Shift, ISO_Level3_Shift, ISO_Level3_Shift, ISO_Level3_Shift ],
+                    actions[1]= [ NoAction(), NoAction(), NoAction(), NoAction() ]
+                };
+            };
+        };
+        "#;
+        let keymap = XkbKeymap::parse(source).expect("numeric group selectors must parse");
+        assert_eq!(char_at(&keymap, 44, ModifierState::default()), Some('y'));
+        assert_eq!(char_at(&keymap, 44, mods(MOD_SHIFT, 0, 0, 0)), Some('Y'));
+        assert_eq!(
+            resolve_keysym(Some(&keymap), 44, mods(MOD_LEVEL3, 0, 0, 0)),
+            keysym_from_name("guillemotright")
+        );
+        assert_eq!(
+            resolve_keysym(Some(&keymap), 44, mods(MOD_SHIFT | MOD_LEVEL3, 0, 0, 0)),
+            keysym_from_name("U203A")
+        );
+        assert_eq!(char_at(&keymap, 30, mods(0, 0, MOD_LOCK, 0)), Some('A'));
+        assert_eq!(char_at(&keymap, 30, mods(MOD_SHIFT, 0, 0, 0)), Some('A'));
+    }
+
+    #[test]
+    fn invalid_group_selectors_fail_closed() {
+        for selector in ["0", "9", "Group0", "Group9", "+1", "Group+1", "one"] {
+            let source = format!(
+                r#"
+                xkb_keymap {{
+                    xkb_keycodes "test" {{ <AC01> = 38; }};
+                    xkb_symbols "test" {{
+                        key <AC01> {{
+                            type[{selector}]= "ONE_LEVEL",
+                            symbols[1]= [ a ]
+                        }};
+                    }};
+                }};
+                "#
+            );
+            match XkbKeymap::parse(&source) {
+                Err(KeymapError::UnsupportedGroup | KeymapError::InvalidSyntax) => {}
+                other => panic!("selector {selector:?}: expected a mapped error, got {other:?}"),
+            }
+        }
     }
 }

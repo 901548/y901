@@ -4,9 +4,10 @@
 //! through the same entry points the nightly fuzz targets call.
 
 use y901_fuzz::{
-    event_sequences, fixtures_supported, font_parse, layout_constraints, reconcile_widget,
-    shaping_cluster, utf8_text,
+    event_sequences, fixtures_supported, font_parse, layout_constraints, png_decode,
+    reconcile_widget, shaping_cluster, utf8_text, vt_paste,
 };
+use y901_widgets::Image;
 
 const CORPUS: &[&[u8]] = &[
     b"",
@@ -95,6 +96,25 @@ fn structured_corpus() -> Vec<Vec<u8>> {
     out
 }
 
+fn encode_png(
+    width: u32,
+    height: u32,
+    color: png::ColorType,
+    depth: png::BitDepth,
+    pixels: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(color);
+        encoder.set_depth(depth);
+        let mut writer = encoder.write_header().expect("PNG header");
+        writer.write_image_data(pixels).expect("PNG pixels");
+        writer.finish().expect("PNG finish");
+    }
+    out
+}
+
 #[test]
 fn harnesses_survive_the_deterministic_corpus() {
     let mut inputs: Vec<Vec<u8>> = CORPUS.iter().map(|entry| entry.to_vec()).collect();
@@ -107,6 +127,8 @@ fn harnesses_survive_the_deterministic_corpus() {
         layout_constraints(data);
         event_sequences(data);
         reconcile_widget(data);
+        png_decode(data);
+        vt_paste(data);
     }
 }
 
@@ -133,4 +155,97 @@ fn bundled_fixtures_parse() {
         fixtures_supported(),
         "bundled font fixtures must remain valid for shaping/font fuzz targets"
     );
+}
+
+#[test]
+fn png_decoder_normalizes_valid_images_and_survives_truncation() {
+    let images = [
+        (
+            1u32,
+            1u32,
+            encode_png(
+                1,
+                1,
+                png::ColorType::Rgba,
+                png::BitDepth::Eight,
+                &[10, 20, 30, 40],
+            ),
+        ),
+        (
+            2,
+            2,
+            encode_png(
+                2,
+                2,
+                png::ColorType::Rgb,
+                png::BitDepth::Eight,
+                &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            ),
+        ),
+        (
+            2,
+            1,
+            encode_png(
+                2,
+                1,
+                png::ColorType::Grayscale,
+                png::BitDepth::Eight,
+                &[12, 200],
+            ),
+        ),
+        (
+            2,
+            1,
+            encode_png(
+                2,
+                1,
+                png::ColorType::GrayscaleAlpha,
+                png::BitDepth::Eight,
+                &[12, 255, 200, 64],
+            ),
+        ),
+        (
+            1,
+            1,
+            encode_png(
+                1,
+                1,
+                png::ColorType::Grayscale,
+                png::BitDepth::Sixteen,
+                &[0x12, 0x34],
+            ),
+        ),
+    ];
+
+    for (width, height, encoded) in images {
+        let image = Image::from_png("smoke", &encoded).expect("generated PNG must decode");
+        assert_eq!(image.image_size(), (width, height));
+        png_decode(&encoded);
+
+        for cut in [0usize, 4, 8, encoded.len() / 2, encoded.len() - 1] {
+            if cut < encoded.len() {
+                png_decode(&encoded[..cut]);
+            }
+        }
+    }
+}
+
+#[test]
+fn terminal_vt_and_paste_edge_cases_are_panic_free() {
+    let cases: &[&[u8]] = &[
+        b"",
+        b"\x1b[?2004h",
+        b"\x1b[?2004l",
+        b"\x1b[?1049hhello\x1b[?1049l",
+        b"\x1b[38;2;255;100;0mX\x1b[0m",
+        b"\x1b]0;title\x07text",
+        b"\x1b]0;title\x1b\\text",
+        b"\x1b[999999999999A\x1b[2J\x1b[K",
+        "中文😀".as_bytes(),
+        b"a\nb\r\nc\x1b[31mred\x07",
+        b"\xff\xfe\xe4\xb8",
+    ];
+    for case in cases {
+        vt_paste(case);
+    }
 }

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use y901::render::soft::SoftBackend;
 use y901::render::MyFontEngine;
 use y901::ui::{
-    Command, Edges, Modifiers, MouseButton, NodeInfo, Pos, Role, Size, UiEvent, UiTree,
+    Command, Edges, Modifiers, MouseButton, NodeInfo, Pos, Rect, Role, Size, UiEvent, UiTree,
 };
 use y901::widgets::{Button, Checkbox, Slider, TextInput, VerticalList};
 
@@ -159,5 +159,132 @@ fn widgets_layout_render_and_route_state_updates() {
             Command::App { name, .. } if name == "click"
         )),
         "clicking the button must emit the app click command; got {commands:?}"
+    );
+}
+
+fn pixel_in_rect(rect: Rect, x: i32, y: i32) -> bool {
+    let x0 = rect.x.floor() as i32;
+    let x1 = (rect.x + rect.w).ceil() as i32;
+    let y0 = rect.y.floor() as i32;
+    let y1 = (rect.y + rect.h).ceil() as i32;
+    x >= x0 && x < x1 && y >= y0 && y < y1
+}
+
+#[test]
+fn button_selected_state_update_repaints_locally_without_relayout() {
+    let root = VerticalList::new("root")
+        .padding(Edges::all(12.0))
+        .gap(8.0)
+        .push(Box::new(Button::new("first", "First")))
+        .push(Box::new(Button::new("second", "Second")));
+    let mut tree = UiTree::new(Box::new(root));
+    let mut soft = soft();
+    let viewport = Size::new(400.0, 300.0);
+    tree.layout(viewport, &soft);
+    soft.clear();
+    tree.invalidate_all();
+    tree.render(&mut soft);
+    assert!(tree.dirty().is_empty(), "baseline frame must consume dirty");
+
+    let target_rect = tree.rect_of("first").expect("first button rect");
+    let other_rect = tree.rect_of("second").expect("second button rect");
+    assert!(!target_rect.is_empty());
+    assert!(!other_rect.is_empty());
+    let before_pixels = soft.pixels().to_vec();
+    let before_rev = tree.effective_revision("first");
+
+    assert!(tree.with_node_state_mut("first", &mut |node| {
+        if let Some(any) = node.as_any_mut() {
+            if let Some(button) = any.downcast_mut::<Button>() {
+                button.set_selected(true);
+            }
+        }
+    }));
+    assert!(
+        !tree.take_layout_request(),
+        "visual-only state update must not request relayout"
+    );
+    assert!(!tree.dirty().is_full(), "state update should stay local");
+    let dirty_rects = tree.dirty().rects().to_vec();
+    assert!(!dirty_rects.is_empty());
+    assert!(
+        dirty_rects
+            .iter()
+            .any(|rect| !rect.intersect(target_rect).is_empty()),
+        "target button must be included in the dirty region"
+    );
+    assert!(
+        dirty_rects
+            .iter()
+            .all(|rect| rect.intersect(other_rect).is_empty()),
+        "unrelated sibling button must stay outside the dirty region"
+    );
+    assert_eq!(
+        tree.effective_revision("first"),
+        before_rev + 1,
+        "selected state must advance the effective semantic revision"
+    );
+    let snapshot = tree.snapshot();
+    let first = find(&snapshot, "first").expect("first button in snapshot");
+    assert_eq!(
+        first
+            .semantics
+            .state
+            .get("selected")
+            .and_then(y901::ui::Json::as_bool),
+        Some(true)
+    );
+
+    tree.layout(viewport, &soft);
+    assert!(tree.layout_stats().skipped);
+    soft.clear_rects(&dirty_rects);
+    tree.render(&mut soft);
+    let partial_pixels = soft.pixels().to_vec();
+
+    let mut changed = 0usize;
+    for y in 0..300 {
+        for x in 0..400 {
+            let offset = (y * 400 + x) * 4;
+            if before_pixels[offset..offset + 4] != partial_pixels[offset..offset + 4] {
+                changed += 1;
+                assert!(
+                    dirty_rects
+                        .iter()
+                        .any(|rect| pixel_in_rect(*rect, x as i32, y as i32)),
+                    "pixel ({x}, {y}) changed outside dirty rects {dirty_rects:?}"
+                );
+            }
+        }
+    }
+    assert!(changed > 0, "selected-state update must change pixels");
+
+    tree.invalidate_all();
+    soft.clear();
+    tree.render(&mut soft);
+    let full_pixels = soft.pixels();
+    let mut mismatch = 0usize;
+    let mut mismatch_outside_dirty = 0usize;
+    let mut first_mismatch = None;
+    for y in 0..300 {
+        for x in 0..400 {
+            let offset = (y * 400 + x) * 4;
+            if partial_pixels[offset..offset + 4] != full_pixels[offset..offset + 4] {
+                mismatch += 1;
+                if !dirty_rects
+                    .iter()
+                    .any(|rect| pixel_in_rect(*rect, x as i32, y as i32))
+                {
+                    mismatch_outside_dirty += 1;
+                }
+                if first_mismatch.is_none() {
+                    first_mismatch = Some((x, y));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        mismatch, 0,
+        "partial redraw must match a full redraw pixel-for-pixel; first mismatch at \
+         {first_mismatch:?}, outside dirty={mismatch_outside_dirty}, dirty={dirty_rects:?}"
     );
 }

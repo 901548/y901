@@ -96,10 +96,9 @@ impl Widget for Tooltip {
         self.rect
     }
 
-    /// opt-in Typography 下的墨迹溢出（脏区外扩用）；未设置时保持默认 `None`。
+    /// 弹出提示的墨迹溢出：合并主题投影 halo 与 opt-in Typography 墨迹外扩。
     fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
-        let typography = self.typography.as_ref()?;
-        Some(crate::style::typography_ink_overflow(metrics, typography))
+        crate::style::popup_ink_overflow(metrics, self.typography.as_ref())
     }
 
     fn event(&mut self, _c: &mut EventCtx, _e: &UiEvent) -> EventResult {
@@ -112,6 +111,7 @@ impl Widget for Tooltip {
         let scale = ctx.scale();
         let (pad_x, pad_y) = padding(tokens, scale);
         let radius = tokens.radius.md.max(0.0) * scale;
+        crate::style::paint_popup_shadow(ctx, self.rect, radius);
         ctx.fill_round_rect(self.rect, s.bg, radius);
         if s.border.a > 0.0 {
             ctx.stroke_round_rect(
@@ -211,7 +211,7 @@ impl TooltipHost {
         let id = self.tooltip_id();
         let text = self.text.clone();
         let typography = self.typography.clone();
-        ctx.request_popup(
+        ctx.request_popup_following(
             Box::new(move || {
                 let mut tip = Tooltip::new(id, text);
                 if let Some(typography) = &typography {
@@ -219,6 +219,7 @@ impl TooltipHost {
                 }
                 Box::new(tip)
             }),
+            self.id.clone(),
             self.anchor(),
         );
         self.tooltip_open = true;
@@ -257,6 +258,13 @@ impl Widget for TooltipHost {
 
     fn children_mut_for_traversal(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
         Some(&mut self.children)
+    }
+
+    fn on_popup_closed(&mut self, popup_id: &str) {
+        if popup_id == self.tooltip_id() {
+            self.tooltip_open = false;
+            self.hover_started = None;
+        }
     }
 
     fn wants_tick(&self) -> bool {
@@ -373,7 +381,10 @@ mod tests {
     use y901_ui::layout::{Flex, LayoutCache};
     use y901_ui::{Color, MouseButton, TextStyle, Theme, UiTree};
 
-    use crate::typography_test_support::{probe_typography, StyledProbe, STYLED_HEIGHT};
+    use crate::typography_test_support::{
+        expected_popup_shadow_overflow, probe_typography, GaussianShadowCall, StyledProbe,
+        STYLED_HEIGHT,
+    };
 
     const W: u32 = 240;
     const H: u32 = 200;
@@ -700,6 +711,83 @@ mod tests {
     }
 
     #[test]
+    fn framework_popup_close_resyncs_host_and_allows_fresh_hover_to_reopen() {
+        let mut tree = UiTree::new(Box::new(host(5)));
+        tree.layout(Size::new(W as f32, H as f32), &soft());
+        enter(&mut tree);
+        assert!(poll_until(&mut tree, 300, |t| !t.popups().is_empty()));
+
+        assert!(tree.close_popup("h__tooltip"));
+        assert!(tree.popups().is_empty());
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(2));
+            tree.dispatch(&UiEvent::Tick);
+        }
+        assert!(
+            tree.popups().is_empty(),
+            "被框架关闭后不得仅凭旧 hover 计时自动重新弹出"
+        );
+
+        tree.dispatch_to("h", &UiEvent::Focus(true));
+        assert_eq!(
+            tree.popups().len(),
+            1,
+            "框架关闭 Popup 后，TooltipHost 必须同步状态并允许键盘聚焦重新打开"
+        );
+        assert_eq!(tree.close_all_popups(), 1);
+        assert!(tree.popups().is_empty());
+        tree.dispatch_to("h", &UiEvent::Focus(true));
+        assert_eq!(
+            tree.popups().len(),
+            1,
+            "close_all_popups 也必须同步 TooltipHost 状态并允许再次打开"
+        );
+    }
+
+    #[test]
+    fn outside_click_closes_tooltip_and_resyncs_host_for_focus_reopen() {
+        let mut tree = UiTree::new(Box::new(host(5)));
+        tree.layout(Size::new(W as f32, H as f32), &soft());
+        enter(&mut tree);
+        assert!(
+            poll_until(&mut tree, 300, |t| !t.popups().is_empty()),
+            "先要能弹出"
+        );
+
+        let outside = Pos::new(200.0, 150.0);
+        assert_eq!(
+            tree.dispatch(&UiEvent::MouseDown {
+                pos: outside,
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+            }),
+            EventResult::Handled
+        );
+        assert!(tree.popups().is_empty(), "浮层外按下必须关闭 Tooltip");
+        tree.dispatch(&UiEvent::MouseUp {
+            pos: outside,
+            button: MouseButton::Left,
+            modifiers: Default::default(),
+        });
+
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(2));
+            tree.dispatch(&UiEvent::Tick);
+        }
+        assert!(
+            tree.popups().is_empty(),
+            "外部点击关闭后不得仅凭旧 hover 计时自动重新弹出"
+        );
+
+        tree.dispatch_to("h", &UiEvent::Focus(true));
+        assert_eq!(
+            tree.popups().len(),
+            1,
+            "外部点击关闭后 TooltipHost 必须已同步状态并允许聚焦重新打开"
+        );
+    }
+
+    #[test]
     fn no_ticks_are_requested_after_the_tooltip_opens() {
         let mut tree = UiTree::new(Box::new(host(5)));
         tree.layout(Size::new(W as f32, H as f32), &soft());
@@ -729,6 +817,11 @@ mod tests {
             .popup_rect("h__tooltip")
             .expect("浮层应有矩形（layout 后）");
 
+        // 开启动画从 progress=0 开始，此时隔离层整组透明；
+        // 像素测试验证的是稳定态，先把动画推进到完成。
+        tree.tick_animations(std::time::Duration::from_millis(
+            y901_ui::animation::POPUP_OPEN_MS,
+        ));
         tree.invalidate_all();
         soft.clear();
         tree.render(&mut soft);
@@ -883,6 +976,7 @@ mod tests {
         theme: Theme,
         scale: f32,
         fills: Vec<(Rect, Color, f32)>,
+        gaussian_shadows: Vec<GaussianShadowCall>,
         strokes: Vec<(Rect, Color, f32, f32)>,
         texts: Vec<(Pos, String)>,
     }
@@ -893,6 +987,7 @@ mod tests {
                 theme,
                 scale,
                 fills: Vec::new(),
+                gaussian_shadows: Vec::new(),
                 strokes: Vec::new(),
                 texts: Vec::new(),
             }
@@ -931,6 +1026,18 @@ mod tests {
 
         fn fill_round_rect(&mut self, rect: Rect, color: Color, radius: f32) {
             self.fills.push((rect, color, radius));
+        }
+
+        fn fill_gaussian_shadow(
+            &mut self,
+            rect: Rect,
+            color: Color,
+            radius: f32,
+            offset: (f32, f32),
+            sigma: f32,
+        ) {
+            self.gaussian_shadows
+                .push((rect, color, radius, offset, sigma));
         }
 
         fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
@@ -985,6 +1092,21 @@ mod tests {
 
         let panel = theme.style(Role::PANEL, State::Normal);
         assert_eq!(recorder.fills, vec![(rect, panel.bg, 18.0)]);
+        assert_eq!(
+            recorder.gaussian_shadows,
+            vec![(
+                rect,
+                Color::rgba(0.0, 0.0, 0.0, tokens.shadow.alpha),
+                18.0,
+                (0.0, tokens.shadow.offset_y * 2.0),
+                tokens.shadow.blur,
+            )],
+            "Tooltip 必须在面板填充前按主题令牌绘制随 DPI 缩放的投影"
+        );
+        assert_eq!(
+            tooltip.ink_overflow(&metrics),
+            Some(expected_popup_shadow_overflow(&metrics))
+        );
         if panel.border.a > 0.0 {
             assert_eq!(
                 recorder.strokes,
@@ -1017,7 +1139,10 @@ mod tests {
             )
         );
         assert!(probe.measure_styled_calls.get() > 0);
-        assert_eq!(tooltip.ink_overflow(&probe), Some(6.0));
+        assert_eq!(
+            tooltip.ink_overflow(&probe),
+            Some(expected_popup_shadow_overflow(&probe))
+        );
 
         tooltip.arrange(
             Rect::new(5.0, 7.0, measured.w, measured.h),
@@ -1052,7 +1177,11 @@ mod tests {
             Size::new(3.0 * 10.0 + pad_x * 2.0, 16.0 + pad_y * 2.0)
         );
         assert_eq!(probe.measure_styled_calls.get(), 0);
-        assert_eq!(tooltip.ink_overflow(&probe), None);
+        assert_eq!(
+            tooltip.ink_overflow(&probe),
+            Some(expected_popup_shadow_overflow(&probe)),
+            "未启用 Typography 时仍必须报告主题投影 halo"
+        );
 
         tooltip.arrange(
             Rect::new(5.0, 7.0, measured.w, measured.h),

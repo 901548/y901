@@ -6,6 +6,7 @@
 #   * 当前 workspace 版本的 Release Notes 与 MIGRATION 文档存在；
 #   * release.yml 按 workspace version 派生文档路径，而非硬编码旧版本；
 #   * docs/README.md 链接当前版本的 release / migration 文档。
+#   * 审计、基准与 1.0 清单存在；ROADMAP 引用的反引号 docs 路径存在。
 #
 # 用法：pwsh -NoProfile -File scripts/check-doc-consistency.ps1
 # 退出码：0 = 一致；1 = 有不一致。
@@ -40,6 +41,13 @@ function Get-QuotedValues {
 Push-Location $root
 try {
     $cargo = Read-Text 'Cargo.toml'
+    foreach ($required in @(
+        'docs/audit/PROJECT_AUDIT.md',
+        'docs/performance/BENCHMARKS.md',
+        'docs/RELEASE/1.0_CHECKLIST.md'
+    )) {
+        [void](Read-Text $required)
+    }
     $workspace = [regex]::Match($cargo, '(?ms)\[workspace\](.*?)(?=^\[|\z)').Groups[1].Value
     $memberPaths = Get-QuotedValues $workspace '(?m)^\s*members\s*=\s*\[(.*?)\]' '"'
     if ($null -eq $memberPaths -or $memberPaths.Count -eq 0) {
@@ -123,6 +131,21 @@ try {
             if ($readme -notmatch [regex]::Escape("($link)")) {
                 Add-Failure "docs/README.md is missing link to $link"
             }
+        }
+    }
+
+    $roadmap = Read-Text 'docs/ROADMAP.md'
+    $roadmapPaths = @(
+        [regex]::Matches($roadmap, '`(docs/[A-Za-z0-9_./-]+\.md)`') |
+            ForEach-Object { $_.Groups[1].Value } |
+            Sort-Object -Unique
+    )
+    if ($roadmapPaths.Count -eq 0) {
+        Add-Failure 'docs/ROADMAP.md must reference current docs paths with backticks'
+    }
+    foreach ($relative in $roadmapPaths) {
+        if (-not (Test-Path -LiteralPath (Join-Path $root $relative) -PathType Leaf)) {
+            Add-Failure "docs/ROADMAP.md references a missing path: $relative"
         }
     }
 }

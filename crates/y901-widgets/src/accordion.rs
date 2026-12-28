@@ -630,11 +630,12 @@ impl Accordion {
     }
 
     fn virtual_header(&self, target: &str) -> Option<usize> {
-        target
+        let index: usize = target
             .strip_prefix(self.id.as_str())?
             .strip_prefix("#header")?
             .parse()
-            .ok()
+            .ok()?;
+        (index < self.sections.len()).then_some(index)
     }
 }
 
@@ -810,10 +811,6 @@ impl Widget for Accordion {
                     EventResult::Ignored
                 }
             }
-            UiEvent::KeyRepeat {
-                key: Key::Enter | Key::Char(' '),
-                ..
-            } => EventResult::Handled,
             UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
                 if matches!(key, Key::Up | Key::Down | Key::Home | Key::End) {
                     if *modifiers != Modifiers::default() {
@@ -826,6 +823,12 @@ impl Widget for Accordion {
                     };
                 }
                 if matches!(key, Key::Enter | Key::Char(' ')) {
+                    if *modifiers != Modifiers::default() {
+                        return EventResult::Ignored;
+                    }
+                    if matches!(event, UiEvent::KeyRepeat { .. }) {
+                        return EventResult::Handled;
+                    }
                     return if self.set_from_input(ctx, self.active, None) {
                         EventResult::Relayout
                     } else {
@@ -1361,6 +1364,62 @@ mod tests {
     }
 
     #[test]
+    fn modified_enter_and_space_are_ignored_and_repeats_do_not_toggle() {
+        let mut accordion = Accordion::new("a", sections());
+        arrange(&mut accordion, 300.0, 1.0);
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 500.0));
+        let baseline = accordion.expanded_indices();
+        let modifiers = [
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        ];
+
+        for key in [Key::Enter, Key::Char(' ')] {
+            for modifiers in modifiers {
+                assert_eq!(
+                    accordion.event(&mut ctx, &UiEvent::Key { key, modifiers }),
+                    EventResult::Ignored
+                );
+                assert_eq!(
+                    accordion.event(&mut ctx, &UiEvent::KeyRepeat { key, modifiers }),
+                    EventResult::Ignored
+                );
+                assert_eq!(accordion.expanded_indices(), baseline);
+            }
+        }
+        assert!(ctx.commands.is_empty());
+
+        assert_eq!(
+            accordion.event(
+                &mut ctx,
+                &UiEvent::KeyRepeat {
+                    key: Key::Enter,
+                    modifiers: Modifiers::default(),
+                }
+            ),
+            EventResult::Handled,
+            "默认修饰键的长按仍消费事件，但不能重复切换"
+        );
+        assert_eq!(accordion.expanded_indices(), baseline);
+
+        assert_eq!(
+            accordion.event(&mut ctx, &key(Key::Enter)),
+            EventResult::Relayout
+        );
+        assert!(!accordion.is_expanded(0));
+    }
+
+    #[test]
     fn single_mode_closes_previous_section() {
         let mut accordion = Accordion::new("a", sections());
         arrange(&mut accordion, 300.0, 1.0);
@@ -1426,9 +1485,24 @@ mod tests {
         assert!(header.semantics.disabled);
         assert!(header.semantics.actions.is_empty());
         assert_eq!(header.semantics.expanded, Some(false));
+        assert_eq!(
+            accordion.a11y_virtual_parent("a#header1").as_deref(),
+            Some("a"),
+            "已导出的禁用标题仍需映射回父控件"
+        );
+        assert_eq!(accordion.a11y_virtual_parent("a#header99"), None);
         assert!(accordion
             .a11y_virtual_event(
                 "a#header1",
+                &UiEvent::Action {
+                    name: "click".to_string(),
+                    args: Json::Null,
+                }
+            )
+            .is_none());
+        assert!(accordion
+            .a11y_virtual_event(
+                "a#header99",
                 &UiEvent::Action {
                     name: "click".to_string(),
                     args: Json::Null,

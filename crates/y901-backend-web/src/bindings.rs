@@ -557,6 +557,13 @@ extern "C" {
     #[wasm_bindgen(method, getter)]
     pub fn hidden(this: &Document) -> bool;
 
+    /// `document.hasFocus()`：页面当前是否持有键盘焦点。
+    ///
+    /// 用于给 Web 后端的 active 生命周期轴种入真实初始值：后台标签页 /
+    /// 未获焦 iframe 加载后不应假装已经激活。
+    #[wasm_bindgen(method, js_name = "hasFocus")]
+    pub fn has_focus(this: &Document) -> bool;
+
     /// `document.execCommand(command)`：**同步**的旧式命令入口。
     ///
     /// 为什么还需要这个已废弃的 API：它是浏览器里**唯一**能在"没有用户手势、

@@ -10,6 +10,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -78,6 +80,40 @@ pub(crate) struct DiscoveredFace {
 struct FileStamp {
     len: u64,
     modified: Option<SystemTime>,
+    identity: FileIdentity,
+}
+
+/// 文件身份；Unix 上包含设备号、inode 与 ctime，用于发现同长度、同 mtime
+/// 的替换。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+struct FileIdentity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    changed_seconds: i64,
+    #[cfg(unix)]
+    changed_nanoseconds: i64,
+}
+
+impl FileIdentity {
+    fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                changed_seconds: metadata.ctime(),
+                changed_nanoseconds: metadata.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = metadata;
+            Self::default()
+        }
+    }
 }
 
 struct CachedResource {
@@ -87,9 +123,10 @@ struct CachedResource {
 
 /// 一次系统字体环境快照的结构化签名。
 ///
-/// 签名由路径、条目类型与文件/目录元数据（长度 + mtime）组成，不读取字体
-/// 内容，也不使用未经碰撞处理的短哈希：比较是逐条目的精确相等。任何字体或
-/// 配置目录的增删/改名，以及已发现字体文件的元数据变化都会改变签名。
+/// 签名由路径、条目类型与文件/目录元数据（长度、mtime，以及 Unix 上的
+/// dev/ino/ctime）组成，不读取字体内容，也不使用未经碰撞处理的短哈希：
+/// 比较是逐条目的精确相等。任何字体或配置目录的增删/改名，以及已发现字体
+/// 文件的元数据变化都会改变签名。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SystemFontSignature {
     entries: Vec<SignatureEntry>,
@@ -101,6 +138,7 @@ struct SignatureEntry {
     kind: SignatureKind,
     len: u64,
     modified: Option<SystemTime>,
+    identity: FileIdentity,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -116,9 +154,9 @@ enum SignatureKind {
 impl SystemFontSignature {
     /// 采集 `roots`（递归目录树）与 `files`（上次发现的字体文件）的元数据签名。
     ///
-    /// 目录树记录每个目录与条目的路径/类型/长度/mtime，因此即使文件系统的
-    /// 目录 mtime 粒度较粗，新增或删除文件也会改变条目集合；`files` 额外覆盖
-    /// 字体发现层报告、但不在标准字体目录下的字体文件。
+    /// 目录树记录每个目录与条目的路径/类型/长度/mtime/文件身份，因此即使
+    /// 文件系统的目录 mtime 粒度较粗，新增或删除文件也会改变条目集合；
+    /// `files` 额外覆盖字体发现层报告、但不在标准字体目录下的字体文件。
     pub(crate) fn capture(roots: &[PathBuf], files: &[PathBuf]) -> Self {
         let mut entries = Vec::new();
         let mut seen_roots = HashSet::new();
@@ -176,7 +214,8 @@ pub(crate) fn refresh_if_signature_changed<T, E>(
 /// Linux 系统字体定位器：按文件元数据缓存资源快照并构建/发布 `FontCatalog`。
 ///
 /// 未变化的字体文件复用同一个 [`FontResourceSnapshot`]，因此重复刷新保持
-/// [`FontResourceId`] 稳定；文件大小或 mtime 变化时重新读取字节并产生新 ID。
+/// [`FontResourceId`] 稳定；文件大小、mtime 或 Unix 文件身份
+/// （dev/ino/ctime）变化时重新读取字节并产生新 ID。
 pub(crate) struct LinuxFontLocator {
     resources: HashMap<PathBuf, CachedResource>,
     #[cfg(target_os = "linux")]
@@ -402,6 +441,7 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     Some(FileStamp {
         len: metadata.len(),
         modified: metadata.modified().ok(),
+        identity: FileIdentity::from_metadata(&metadata),
     })
 }
 
@@ -520,6 +560,7 @@ fn signature_entry_for_path(path: &Path) -> (SignatureEntry, bool, Option<PathBu
                     kind: SignatureKind::Missing,
                     len: 0,
                     modified: None,
+                    identity: FileIdentity::default(),
                 },
                 false,
                 None,
@@ -556,6 +597,7 @@ fn signature_entry_for_path(path: &Path) -> (SignatureEntry, bool, Option<PathBu
             kind,
             len: metadata.len(),
             modified: metadata.modified().ok(),
+            identity: FileIdentity::from_metadata(metadata),
         },
         is_dir,
         canonical,
@@ -1028,6 +1070,77 @@ mod tests {
             "previous published snapshot must remain intact"
         );
         assert_eq!(locator.cached_resource_count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_length_replacement_with_restored_mtime_invalidates_identity() {
+        let font = TempFontFile::new("same-stamp", &test_fonts::latin());
+        let before = file_stamp(font.path()).expect("initial file stamp");
+        let original_mtime = std::fs::metadata(font.path())
+            .and_then(|metadata| metadata.modified())
+            .expect("initial modified time");
+        let files = vec![font.path().to_path_buf()];
+        let initial_signature = SystemFontSignature::capture(&[], &files);
+        let faces = vec![face(
+            font.path(),
+            0,
+            "DejaVu Sans",
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+        )];
+        let context = FontContext::new().expect("font context");
+        let mut locator = LinuxFontLocator::new();
+        locator
+            .refresh_from_faces(&faces, &context)
+            .expect("initial refresh");
+        let initial_id = context
+            .catalog()
+            .faces()
+            .next()
+            .expect("initial face")
+            .id()
+            .resource();
+
+        // 文件时间戳可能只有毫秒/秒级粒度；先跨过一个 tick，确保替换后的
+        // ctime 可以与初始 ctime 区分，再验证同长度、同 mtime 的替换。
+        std::thread::sleep(Duration::from_millis(1_200));
+        let mut replacement = test_fonts::latin_mono();
+        replacement.resize(test_fonts::latin().len(), 0);
+        std::fs::write(font.path(), &replacement).expect("replace same-length font bytes");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(font.path())
+            .and_then(|file| file.set_modified(original_mtime))
+            .expect("restore modified time");
+
+        let after = file_stamp(font.path()).expect("replacement file stamp");
+        assert_eq!(before.len, after.len);
+        assert_eq!(
+            before.modified, after.modified,
+            "test setup must restore the original mtime"
+        );
+        assert_ne!(
+            before, after,
+            "identity metadata must detect same-length same-mtime replacement"
+        );
+        assert_ne!(
+            SystemFontSignature::capture(&[], &files),
+            initial_signature,
+            "system signature must not accept stale bytes"
+        );
+
+        locator
+            .refresh_from_faces(&faces, &context)
+            .expect("refresh after replacement");
+        let refreshed = context.catalog();
+        let refreshed_face = refreshed.faces().next().expect("refreshed face");
+        assert_ne!(
+            refreshed_face.id().resource(),
+            initial_id,
+            "reloaded bytes must allocate a new resource identity"
+        );
+        assert_eq!(refreshed_face.data().as_ref(), replacement.as_slice());
     }
 
     #[test]

@@ -232,6 +232,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, MoveWindow, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_POPUP, WS_VISIBLE,
 };
+#[cfg(test)]
+use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, WS_EX_ACCEPTFILES};
 
 use y901_runtime::{
     LifecycleEvent, Options, RawEvent, SessionEndGuard, SessionEndInfo, WindowAttributes,
@@ -240,7 +242,8 @@ use y901_runtime::{
 use y901_ui::tree::MAX_NATIVE_POPUP_LAYERS;
 use y901_ui::{
     Composition, Cursor, Key, Modifiers, MouseButton, NativePopupStack, PopupFocusOwner,
-    PopupHosting, PopupImeAnchor, PopupPointerOwner, Pos, Rect, Role, Size, UiTree, Widget,
+    PopupHosting, PopupImeAnchor, PopupPointerOwner, Pos, Rect, Role, Size, TextStoreCapabilities,
+    UiTree, Widget,
 };
 
 use crate::backend::D3dBackend;
@@ -841,6 +844,7 @@ fn mark_shared_destroyed(hwnd: HWND, shared: &WindowShared) {
 /// 系统已确认窗口不存在、但不保证留下 `WM_NCDESTROY` 时的兜底收口。
 fn finalize_destroyed_window(hwnd: HWND, lifecycle: &Arc<WindowLifecycle>) {
     if let Some(shared) = take_shared_if_lifecycle(hwnd, lifecycle) {
+        crate::ime::tsf_destroy_owner(hwnd as isize);
         mark_shared_destroyed(hwnd, &shared);
     } else {
         // 表项已被 `WM_NCDESTROY` 移除，或 HWND 已属于另一个新窗口：
@@ -1173,7 +1177,31 @@ pub(crate) fn request_native_popup_dismiss(owner: HWND) {
 ///
 /// 同一来源幂等；来源变化会推进 epoch 并清掉旧组字。
 pub(crate) fn bind_ime_owner(owner: HWND, source: HWND) -> u64 {
-    with_shared(owner, 0, |shared| shared.ime.bind_source(source))
+    let (epoch, previous) = with_shared(owner, (0, None), |shared| {
+        let previous = shared
+            .ime
+            .source_hwnd()
+            .filter(|previous| *previous != source);
+        let epoch = shared.ime.bind_source(source);
+        (epoch, previous)
+    });
+    if let Some(previous) = previous {
+        // 不在 TABLE 锁内调用 TSF/COM：失焦清理可能同步回调并入队事件。
+        crate::ime::tsf_deactivate_source(owner as isize, previous as isize);
+    }
+    epoch
+}
+
+/// 仅当 owner 的当前 IME 事实源仍是 `source` 时返回其世代。
+///
+/// 用于异步/迟到失焦路径：旧来源销毁时不能把空预编辑挂到已经绑定到新来源的
+/// 世代上，否则会误清新焦点控件的组合态。
+pub(crate) fn current_ime_epoch_if_source(owner: HWND, source: HWND) -> Option<u64> {
+    with_shared(owner, None, |shared| {
+        (shared.ime.source_hwnd() == Some(source))
+            .then(|| shared.ime.epoch())
+            .filter(|epoch| *epoch != 0)
+    })
 }
 
 /// 仅当 IME 事实源仍是 `source` 时清空，避免迟到失焦消息误清新焦点。
@@ -1189,10 +1217,13 @@ pub(crate) fn clear_ime_owner_if_source(owner: HWND, source: HWND) -> bool {
             .clear_source_if(source)
             .then(|| (was_composing, shared.ime.epoch()))
     });
+    // TSF 与 IMM 共用同一 owner/source 身份；即使 IMM 侧已经先行清空，
+    // 幂等解除 TSF 焦点也不会误伤后续绑定到其他来源的文档。
+    let tsf_preedit = crate::ime::tsf_deactivate_source(owner as isize, source as isize);
     let Some((was_composing, epoch)) = cleared else {
         return false;
     };
-    if was_composing {
+    if was_composing || tsf_preedit {
         push(
             owner,
             RawEvent::ImePreedit {
@@ -1211,15 +1242,20 @@ fn ensure_ime_source(owner: HWND, window_hwnd: HWND) -> Option<u64> {
     if focus != window_hwnd {
         return None;
     }
-    let epoch = with_shared(owner, None, |shared| {
-        if shared.ime.source_hwnd() == Some(window_hwnd) {
-            Some(shared.ime.epoch())
-        } else {
-            Some(shared.ime.bind_source(window_hwnd))
-        }
-    })?;
+    if !with_shared(owner, false, |_| true) {
+        return None;
+    }
+    // 与 WM_SETFOCUS 共用来源重绑路径：旧来源的 TSF 组合同样需要失效，
+    // 不能因为漏掉系统焦点消息而把旧弹层/窗口的 context 留在激活状态。
+    let epoch = bind_ime_owner(owner, window_hwnd);
+    if epoch == 0 {
+        return None;
+    }
     if window_hwnd != owner {
-        crate::popup_surface::bind_popup_ime_source(window_hwnd, owner)?;
+        let popup_epoch = crate::popup_surface::bind_popup_ime_source(window_hwnd, owner)?;
+        if popup_epoch != epoch {
+            return None;
+        }
     }
     Some(epoch)
 }
@@ -1250,6 +1286,10 @@ pub(crate) fn dispatch_ime_message(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if crate::ime::tsf_source_is_owned(queue_owner as isize, window_hwnd as isize) {
+        // TSF 已接管该来源：IMM32 兼容层消息不得再次驱动预编辑或提交。
+        return 0;
+    }
     let Some(current_epoch) = ensure_ime_source(queue_owner, window_hwnd) else {
         // 来源已经失去焦点：迟到的 START/COMPOSITION/END 不得触碰新 owner 的组字。
         return 0;
@@ -1437,6 +1477,55 @@ pub(crate) unsafe fn wheel_client_pos(hwnd: HWND, lparam: isize) -> Option<Pos> 
         return None;
     }
     Some(Pos::new(pt.x as f32, pt.y as f32))
+}
+
+/// 让窗口接收 OS 文件拖放（`WM_DROPFILES`）。
+///
+/// 主窗口与每个原生弹层都必须分别注册；只在主窗口调用时，落在独立弹层上的
+/// 文件会被系统当成“没有目标”而拒绝。
+pub(crate) fn enable_file_drop(hwnd: HWND) {
+    unsafe {
+        DragAcceptFiles(hwnd, 1);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn file_drop_enabled(hwnd: HWND) -> bool {
+    (unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_ACCEPTFILES) != 0
+}
+
+/// 读取并释放一次 `WM_DROPFILES` 载荷，返回路径和接收窗口客户区内的落点。
+///
+/// 无论路径是否解析成功都必须调用 `DragFinish`，否则系统不会释放该次拖放
+/// 分配的内存。调用方随后负责把客户区落点换算到主窗口坐标系。
+pub(crate) fn take_file_drop(drop: *mut std::ffi::c_void) -> (Vec<std::path::PathBuf>, POINT) {
+    if drop.is_null() {
+        return (Vec::new(), POINT { x: 0, y: 0 });
+    }
+    let mut paths = Vec::new();
+    let count = unsafe { DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0) };
+    for index in 0..count {
+        let len = unsafe { DragQueryFileW(drop, index, std::ptr::null_mut(), 0) };
+        if len == 0 {
+            continue;
+        }
+        let mut buffer = vec![0u16; len as usize + 1];
+        let written =
+            unsafe { DragQueryFileW(drop, index, buffer.as_mut_ptr(), buffer.len() as u32) };
+        if written == 0 {
+            continue;
+        }
+        buffer.truncate(written as usize);
+        if let Ok(text) = String::from_utf16(&buffer) {
+            paths.push(std::path::PathBuf::from(text));
+        }
+    }
+    let mut point = POINT { x: 0, y: 0 };
+    unsafe {
+        DragQueryPoint(drop, &mut point);
+        DragFinish(drop);
+    }
+    (paths, point)
 }
 
 /// "下一帧必须整窗重绘"标记：由 `WM_PAINT` 置位，由 runtime 取走。
@@ -2382,28 +2471,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         WM_DROPFILES => {
-            // OS 级文件拖放：取路径 + 松手点，再 DragFinish 释放
-            let mut paths = Vec::new();
-            let drop = wparam as *mut std::ffi::c_void;
-            let count = DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0);
-            for i in 0..count {
-                let len = DragQueryFileW(drop, i, std::ptr::null_mut(), 0);
-                if len == 0 {
-                    continue;
-                }
-                let mut buf = vec![0u16; len as usize + 1];
-                let written = DragQueryFileW(drop, i, buf.as_mut_ptr(), buf.len() as u32);
-                if written == 0 {
-                    continue;
-                }
-                buf.truncate(written as usize);
-                if let Ok(text) = String::from_utf16(&buf) {
-                    paths.push(std::path::PathBuf::from(text));
-                }
-            }
-            let mut pt = POINT { x: 0, y: 0 };
-            DragQueryPoint(drop, &mut pt);
-            DragFinish(drop);
+            let (paths, pt) = take_file_drop(wparam as *mut std::ffi::c_void);
             if !paths.is_empty() {
                 push(
                     hwnd,
@@ -2537,6 +2605,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_NCDESTROY => {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            crate::ime::tsf_destroy_owner(hwnd as isize);
             // 移除表项（与 `WM_NCCREATE` 的插入配对），并在移除时先置
             // destroyed：窗口对象可能还活着，它的下一次 `pump` 必须能退出。
             let shared = take_shared(hwnd);
@@ -3012,6 +3081,59 @@ struct NativePopupImeSnapshot {
     ime_anchor: Option<PopupImeAnchor>,
 }
 
+/// 当前帧 TSF 文本存储应绑定的原生来源。
+///
+/// 这个决定必须与原生弹层栈共用同一份计划：原生表面不可用、代次未追上、
+/// 键盘焦点未落地或栈快照失败闭合时，宁可不激活 TSF，也不能把某个控件的
+/// surrounding text 挂到无关 HWND 上。
+#[derive(Clone, Debug, PartialEq)]
+enum TsfSourceRoute {
+    Main,
+    Popup { rect: Rect },
+    Deactivate,
+}
+
+/// 用于纯路由判断的原生弹层表面事实；不持有 HWND 或可变引用。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PopupImeSurfaceFacts<'a> {
+    id: &'a str,
+    generation: u64,
+    alive: bool,
+    keyboard_focused: bool,
+    rect: Rect,
+}
+
+fn plan_tsf_source_route(
+    plan: &NativePopupSyncPlan,
+    focus_owner: Option<&PopupFocusOwner>,
+    surface: Option<PopupImeSurfaceFacts<'_>>,
+) -> TsfSourceRoute {
+    if matches!(plan, NativePopupSyncPlan::FailClosed(_)) {
+        return TsfSourceRoute::Deactivate;
+    }
+    let focus_owner = match focus_owner {
+        None | Some(PopupFocusOwner::Main) => return TsfSourceRoute::Main,
+        Some(PopupFocusOwner::Popup(id)) => id,
+    };
+    let NativePopupSyncPlan::ShowStack(target) = plan else {
+        return TsfSourceRoute::Deactivate;
+    };
+    if !target.layers.iter().any(|layer| &layer.id == focus_owner) {
+        return TsfSourceRoute::Deactivate;
+    }
+    let Some(surface) = surface else {
+        return TsfSourceRoute::Deactivate;
+    };
+    if surface.id != focus_owner.as_str()
+        || surface.generation != target.generation
+        || !surface.alive
+        || !surface.keyboard_focused
+    {
+        return TsfSourceRoute::Deactivate;
+    }
+    TsfSourceRoute::Popup { rect: surface.rect }
+}
+
 /// 读取栈快照，并直接消费快照里布局发布的 native 选择算出计划。
 ///
 /// 不直接使用 `native_popup_surface()`：后者是单表面兼容入口，不能表达
@@ -3363,7 +3485,7 @@ impl Window {
         });
         let built = (|| -> Result<Self, String> {
             // 接受 OS 级文件拖放：没这一步 WM_DROPFILES 永远不会来。
-            DragAcceptFiles(hwnd, 1);
+            enable_file_drop(hwnd);
 
             let mut rect = RECT {
                 left: 0,
@@ -4293,7 +4415,7 @@ impl Window {
 
     /// D3D11 直通路径是否真正启用了 shaped 文本。
     ///
-    /// 纯 CPU 后端或启动期自动降级时返回 `false`；测试/诊断可据此区分
+    /// 纯 CPU 后端或显式 `Y901_FONT=legacy` 时返回 `false`；测试/诊断可据此区分
     /// “像素看似正确”与“实际走了 shaping”。
     #[cfg(feature = "shaping")]
     pub fn shaping_active(&self) -> bool {
@@ -5459,6 +5581,13 @@ impl Window {
         }
 
         if repaint {
+            let layout_metrics: &dyn y901_ui::TextMetrics = if let Some(soft) = self.soft.as_ref() {
+                soft
+            } else if let Some(backend) = self.backend.as_ref() {
+                backend
+            } else {
+                return Err("渲染原生弹层时缺少主窗口文本度量".to_string());
+            };
             for target in &desired.layers {
                 let entry = self
                     .popup_surfaces
@@ -5466,7 +5595,7 @@ impl Window {
                     .ok_or_else(|| format!("渲染时缺少层 {}", target.id))?;
                 entry
                     .surface
-                    .render(tree)
+                    .render(tree, layout_metrics)
                     .map_err(|err| format!("渲染原生弹层 {} 失败：{err}", target.id))?;
             }
         }
@@ -5524,6 +5653,7 @@ impl Window {
         self.popup_surfaces.entries.clear();
         for hwnd in dropped_hwnds {
             self.forget_ime_target_for_hwnd(hwnd);
+            crate::ime::tsf_destroy_source(self.hwnd as isize, hwnd as isize);
         }
         self.native_popup_rebuild_credits.clear();
         self.last_requested_native_popup_ids.clear();
@@ -5733,6 +5863,9 @@ impl Window {
         if !self.is_live_own() {
             return;
         }
+        if crate::ime::tsf_source_is_owned(self.hwnd as isize, self.hwnd as isize) {
+            return;
+        }
         // SAFETY：`set_composition_position` 只使用 `hwnd` 与两个坐标值，不持有指针；
         // `hwnd` 由本 `Window` 保证在 `self` 存活期间有效。
         // 违反后果：对已销毁的 HWND 设置 IME 位置会静默失败 —— 候选窗口出现在屏幕角落。
@@ -5753,6 +5886,11 @@ impl Window {
         if hwnd == self.hwnd && !self.is_live_own() {
             return;
         }
+        if crate::ime::tsf_source_is_owned(self.hwnd as isize, hwnd as isize) {
+            // TSF 已接管该来源：候选窗位置由 GetTextExt/GetScreenExt 提供，
+            // 不能再让 IMM32 兼容层覆盖。
+            return;
+        }
         let (screen_x, screen_y) = unsafe { crate::ime::composition_screen_position(hwnd, x, y) };
         if self.last_ime_screen_target == Some((hwnd, screen_x, screen_y)) {
             return;
@@ -5769,6 +5907,109 @@ impl Window {
             self.last_ime_target = None;
             self.last_ime_screen_target = None;
         }
+    }
+
+    /// 把当前焦点控件的只读文本存储快照与几何同步到 TSF。
+    ///
+    /// `begin_frame` 为真时推进 TSF 帧边界并广播 effect；事件边界传 `false`，
+    /// 让已应用的替换在帧过期判定之前确认在途请求，但不在事件中途 flush。
+    /// 树内焦点与 OS 焦点不一致时不猜测来源，直接解除本 owner 的 TSF 焦点。
+    fn sync_tsf_for_tree(&mut self, tree: &mut UiTree, begin_frame: bool) {
+        if !self.is_live_own() {
+            return;
+        }
+        let popup_snapshot = native_popup_ime_snapshot(tree);
+        let popup_entry = match (&popup_snapshot.plan, popup_snapshot.focus_owner.as_ref()) {
+            (NativePopupSyncPlan::ShowStack(target), Some(PopupFocusOwner::Popup(id)))
+                if target.layers.iter().any(|layer| &layer.id == id) =>
+            {
+                self.popup_surfaces.get(id)
+            }
+            _ => None,
+        };
+        let surface = popup_entry.map(|entry| PopupImeSurfaceFacts {
+            id: entry.id(),
+            generation: entry.generation,
+            alive: entry.surface.identity_alive(),
+            keyboard_focused: entry.keyboard_focused(),
+            rect: entry.rect,
+        });
+        let route = plan_tsf_source_route(
+            &popup_snapshot.plan,
+            popup_snapshot.focus_owner.as_ref(),
+            surface,
+        );
+        let (source_hwnd, popup_rect) = match route {
+            TsfSourceRoute::Main => (self.hwnd, None),
+            TsfSourceRoute::Popup { rect } => {
+                let Some(entry) = popup_entry else {
+                    crate::ime::tsf_deactivate_owner(self.hwnd as isize);
+                    return;
+                };
+                (entry.hwnd(), Some(rect))
+            }
+            TsfSourceRoute::Deactivate => {
+                crate::ime::tsf_deactivate_owner(self.hwnd as isize);
+                return;
+            }
+        };
+        let actual_focus = unsafe { GetFocus() };
+        if actual_focus != source_hwnd {
+            // 树内焦点与 OS 实际焦点处于过渡帧（例如弹层刚创建或正在关闭）：
+            // 先解除 TSF 焦点，避免把新控件快照挂到旧窗口来源上。
+            crate::ime::tsf_deactivate_owner(self.hwnd as isize);
+            return;
+        }
+        let Some(epoch) = ensure_ime_source(self.hwnd, source_hwnd) else {
+            return;
+        };
+        let capabilities = TextStoreCapabilities::READ_ONLY_SURROUNDING
+            .with_delete_surrounding_text(true)
+            .with_caret_rect(true);
+        let focus_id = tree.focus().map(str::to_owned);
+        let mut snapshot = tree.focused_ime_text_store_snapshot(capabilities);
+        if let Some(selection) =
+            crate::ime::tsf_take_pending_selection(self.hwnd as isize, source_hwnd as isize, epoch)
+        {
+            let matches_snapshot = selection.focus_id.as_deref() == focus_id.as_deref()
+                && snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.revision() == selection.revision
+                        && snapshot.is_editable()
+                        && snapshot.capabilities().selection
+                        && selection.anchor >= snapshot.window_start()
+                        && selection.anchor <= snapshot.window_end()
+                        && selection.focus >= snapshot.window_start()
+                        && selection.focus <= snapshot.window_end()
+                });
+            if matches_snapshot {
+                let _ = tree.dispatch(&y901_ui::UiEvent::SetTextSelection {
+                    anchor: selection.anchor,
+                    focus: selection.focus,
+                });
+                // 控件可能夹紧或吸附选区；回写 TSF 的必须是修改后的真实快照。
+                snapshot = tree.focused_ime_text_store_snapshot(capabilities);
+            }
+        }
+        let caret_rect = tree.focused_ime_caret_rect().and_then(|rect| {
+            let local = match popup_rect {
+                Some(popup_rect) => {
+                    Rect::new(rect.x - popup_rect.x, rect.y - popup_rect.y, rect.w, rect.h)
+                }
+                None => rect,
+            };
+            crate::ime::tsf_caret_screen_rect(source_hwnd as isize, local)
+        });
+        let screen_ext = crate::ime::tsf_screen_rect_for_window(source_hwnd as isize);
+        crate::ime::tsf_sync_document(crate::ime::TsfSync {
+            owner: self.hwnd as isize,
+            source: source_hwnd as isize,
+            epoch,
+            focus_id: focus_id.as_deref(),
+            snapshot,
+            caret_rect,
+            screen_ext,
+            begin_frame,
+        });
     }
 
     /// 框架内部焦点变化时取消系统 IME 组合。
@@ -5799,10 +6040,15 @@ impl Window {
             ime_active,
         );
         let target = self.keyboard_focus_target();
+        if focus != Some(old_focus) {
+            crate::ime::tsf_prepare_focus_change(self.hwnd as isize, target as isize);
+        }
         let restore = if needs_cycle {
             // SAFETY：目标 HWND 来自当前存活主窗口或已应用原生弹层，本函数在
             // 窗口自己的 UI 线程、after_event/after_frame 中调用。
-            let _accepted = unsafe { crate::ime::cancel_composition(target) };
+            if !crate::ime::tsf_source_is_owned(self.hwnd as isize, target as isize) {
+                let _accepted = unsafe { crate::ime::cancel_composition(target) };
+            }
             // 微软拼音走 TSF 时，IMM32 兼容层的 CPS_CANCEL 只清组合串，自绘的
             // `SoPY_Comp` 候选窗仍会留在屏幕上。自定义控件共用同一个 HWND，系统
             // 看不到"控件级"焦点变化；这里做一次同线程的键盘焦点摘除/恢复，让
@@ -9189,6 +9435,13 @@ impl y901_runtime::window::WindowBackend for Window {
         system_theme_update(Some(mode), crate::system_theme(), self.popup_theme)
     }
 
+    fn suppress_system_theme_updates(&mut self) {
+        self.theme_mode = None;
+        self.with_live_shared((), |shared| {
+            shared.theme_change_pending = false;
+        });
+    }
+
     fn set_font(&mut self, font: &y901_runtime::FontConfig) -> Result<(), String> {
         Window::set_font(self, font)
     }
@@ -9196,6 +9449,7 @@ impl y901_runtime::window::WindowBackend for Window {
     fn after_event(&mut self, tree: &mut UiTree) {
         if self.is_live_own() {
             self.cancel_ime_on_focus_change(tree);
+            self.sync_tsf_for_tree(tree, false);
         }
     }
 
@@ -9243,6 +9497,7 @@ impl y901_runtime::window::WindowBackend for Window {
                 self.submit_ime_target(self.hwnd, x, y);
             }
         }
+        self.sync_tsf_for_tree(tree, true);
         if let Some(font) = host.take_font_request() {
             match Window::set_font(self, &font) {
                 Ok(()) => {
@@ -9361,14 +9616,17 @@ impl Window {
     /// **异步**到达的，按序号反查就会点到邻居身上（审计 #6 的原始症状）。
     /// 用表还有一个好处：**已删除节点**的动作查不到 → 显式丢弃，不会误路由。
     fn pump_a11y(&mut self, tree: &mut UiTree) {
-        let active_popup_ids: Vec<String> = self
+        let active_popups: Vec<(String, u32, u32)> = self
             .popup_surfaces
             .entries
             .iter()
             .filter(|entry| entry.surface.a11y_active())
-            .map(|entry| entry.id().to_string())
+            .map(|entry| {
+                let (width, height) = entry.surface.physical_size();
+                (entry.id().to_string(), width, height)
+            })
             .collect();
-        if self.a11y.borrow().is_none() && active_popup_ids.is_empty() {
+        if self.a11y.borrow().is_none() && active_popups.is_empty() {
             return;
         }
 
@@ -9383,7 +9641,7 @@ impl Window {
             id,
             update,
             node_ids,
-        } in prepare_popup_a11y_updates(&snapshot, &active_popup_ids)
+        } in prepare_popup_a11y_updates(&snapshot, &active_popups)
         {
             let committed = self
                 .popup_surfaces
@@ -9458,11 +9716,11 @@ struct PreparedPopupA11y {
 #[cfg(feature = "a11y")]
 fn prepare_popup_a11y_updates(
     snapshot: &y901_ui::NodeInfo,
-    candidate_ids: &[String],
+    candidates: &[(String, u32, u32)],
 ) -> Vec<PreparedPopupA11y> {
-    candidate_ids
+    candidates
         .iter()
-        .filter_map(|id| {
+        .filter_map(|(id, physical_width, physical_height)| {
             let Some(mut popup_root) = snapshot
                 .children
                 .iter()
@@ -9473,7 +9731,12 @@ fn prepare_popup_a11y_updates(
                 return None;
             };
             let origin = popup_root.rect;
-            if !y901_a11y::rebase_subtree_to_surface(&mut popup_root, origin) {
+            if !y901_a11y::rebase_subtree_to_surface_with_size(
+                &mut popup_root,
+                origin,
+                *physical_width as f32,
+                *physical_height as f32,
+            ) {
                 warn_invalid_popup_a11y_bounds(id);
                 return None;
             }
@@ -9548,13 +9811,17 @@ mod popup_a11y_fallback_tests {
         prepared.iter().map(|popup| popup.id.clone()).collect()
     }
 
+    fn candidates(ids: &[&str]) -> Vec<(String, u32, u32)> {
+        ids.iter().map(|id| ((*id).to_string(), 120, 40)).collect()
+    }
+
     #[test]
     fn invalid_popup_origin_keeps_popup_in_main_tree() {
         let root = snapshot(
             Rect::new(f32::NAN, 200.0, 120.0, 40.0),
             Rect::new(310.0, 210.0, 100.0, 20.0),
         );
-        let prepared = prepare_popup_a11y_updates(&root, &["menu".to_string()]);
+        let prepared = prepare_popup_a11y_updates(&root, &candidates(&["menu"]));
         assert!(prepared.is_empty(), "非有限 origin 不得生成独立弹层更新");
 
         let (main, popups) = y901_a11y::split_root_popup_subtrees(root, &prepared_ids(&prepared));
@@ -9569,7 +9836,7 @@ mod popup_a11y_fallback_tests {
             Rect::new(300.0, 200.0, 120.0, 40.0),
             Rect::new(310.0, 210.0, f32::INFINITY, 20.0),
         );
-        let prepared = prepare_popup_a11y_updates(&root, &["menu".to_string()]);
+        let prepared = prepare_popup_a11y_updates(&root, &candidates(&["menu"]));
         assert!(prepared.is_empty(), "子树任一非法坐标都不得发布独立弹层根");
 
         let (main, _) = y901_a11y::split_root_popup_subtrees(root, &prepared_ids(&prepared));
@@ -9583,7 +9850,7 @@ mod popup_a11y_fallback_tests {
             Rect::new(300.0, 200.0, 120.0, 40.0),
             Rect::new(310.0, 210.0, 100.0, 20.0),
         );
-        let prepared = prepare_popup_a11y_updates(&root, &["menu".to_string()]);
+        let prepared = prepare_popup_a11y_updates(&root, &candidates(&["menu"]));
         assert_eq!(prepared.len(), 1);
 
         // 模拟 `push_a11y` 失败：没有 committed id，主树仍保留完整弹层子树。
@@ -9599,7 +9866,7 @@ mod popup_a11y_fallback_tests {
             Rect::new(300.0, 200.0, 120.0, 40.0),
             Rect::new(310.0, 210.0, 100.0, 20.0),
         );
-        let prepared = prepare_popup_a11y_updates(&root, &["menu".to_string()]);
+        let prepared = prepare_popup_a11y_updates(&root, &candidates(&["menu"]));
         assert_eq!(prepared.len(), 1);
         assert!(
             prepared[0].node_ids.accesskit_of("menu#item0").is_some(),
@@ -9610,6 +9877,32 @@ mod popup_a11y_fallback_tests {
         assert_eq!(popups.len(), 1);
         assert!(main.find("menu").is_none(), "已提交独立根的弹层不得重复");
         assert!(main.find("menu#item0").is_none());
+    }
+
+    #[test]
+    fn popup_a11y_bounds_follow_physical_surface_scale() {
+        let root = snapshot(
+            Rect::new(300.0, 200.0, 120.0, 40.0),
+            Rect::new(310.0, 210.0, 100.0, 20.0),
+        );
+        let prepared = prepare_popup_a11y_updates(&root, &[("menu".to_string(), 180, 60)]);
+        assert_eq!(prepared.len(), 1);
+        let target = prepared[0]
+            .node_ids
+            .accesskit_of("menu#item0")
+            .expect("弹层子项的 AccessKit id");
+        let bounds = prepared[0]
+            .update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == target)
+            .and_then(|(_, node)| node.bounds())
+            .expect("弹层子项 bounds");
+        assert_eq!(
+            (bounds.x0, bounds.y0, bounds.x1, bounds.y1),
+            (15.0, 15.0, 165.0, 45.0),
+            "独立表面 1.5x 物理尺寸必须同步缩放到 UIA bounds"
+        );
     }
 }
 
@@ -11199,9 +11492,10 @@ mod dirty_stats_tests {
 mod native_popup_adapter_tests {
     use super::{
         classify_native_popup_focus_sync, native_layer_ids_from_stack, plan_external_loss_rebuild,
-        plan_native_popup_stack, plan_popup_ime_target, AppliedNativePopupSurface,
-        ExternalLossAction, NativePopupFocusSyncOutcome, NativePopupStackTarget,
-        NativePopupSyncPlan, PopupImeTarget,
+        plan_native_popup_stack, plan_popup_ime_target, plan_tsf_source_route,
+        AppliedNativePopupSurface, ExternalLossAction, NativePopupFocusSyncOutcome,
+        NativePopupStackTarget, NativePopupSyncPlan, PopupImeSurfaceFacts, PopupImeTarget,
+        TsfSourceRoute,
     };
     use crate::popup_surface::PopupFocusSyncError;
     use y901_ui::{
@@ -11610,6 +11904,113 @@ mod native_popup_adapter_tests {
             ),
             PopupImeTarget::Ignore,
             "候选 owner 与焦点 owner 不一致时不得定位"
+        );
+    }
+
+    #[test]
+    fn tsf_routes_main_when_no_popup_owns_focus() {
+        assert_eq!(
+            plan_tsf_source_route(&NativePopupSyncPlan::NoSurface, None, None),
+            TsfSourceRoute::Main
+        );
+        assert_eq!(
+            plan_tsf_source_route(
+                &NativePopupSyncPlan::ModalOverlay,
+                Some(&PopupFocusOwner::Main),
+                None
+            ),
+            TsfSourceRoute::Main,
+            "主窗口焦点在 Overlay/Modal 帧仍必须使用主 HWND"
+        );
+    }
+
+    #[test]
+    fn tsf_routes_popup_only_when_plan_surface_generation_and_focus_all_match() {
+        let mut stack = test_stack_with_native(51, false, &["top"], Some(0));
+        stack.focus_owner = PopupFocusOwner::Popup("top".into());
+        let plan = plan_native_popup_stack(Some(&stack), &["top"]);
+        let rect = stack.layers[0].rect;
+        let facts = PopupImeSurfaceFacts {
+            id: "top",
+            generation: 51,
+            alive: true,
+            keyboard_focused: true,
+            rect,
+        };
+        assert_eq!(
+            plan_tsf_source_route(
+                &plan,
+                Some(&PopupFocusOwner::Popup("top".into())),
+                Some(facts)
+            ),
+            TsfSourceRoute::Popup { rect }
+        );
+        assert_eq!(
+            plan_tsf_source_route(&plan, Some(&PopupFocusOwner::Main), Some(facts)),
+            TsfSourceRoute::Main,
+            "焦点回到主窗口后不能继续把 surrounding text 绑在弹层"
+        );
+    }
+
+    #[test]
+    fn tsf_fails_closed_for_stale_missing_or_unfocused_popup_surfaces() {
+        let mut stack = test_stack_with_native(61, false, &["top"], Some(0));
+        stack.focus_owner = PopupFocusOwner::Popup("top".into());
+        let plan = plan_native_popup_stack(Some(&stack), &["top"]);
+        let rect = stack.layers[0].rect;
+        let base = PopupImeSurfaceFacts {
+            id: "top",
+            generation: 61,
+            alive: true,
+            keyboard_focused: true,
+            rect,
+        };
+        for facts in [
+            None,
+            Some(PopupImeSurfaceFacts {
+                generation: 60,
+                ..base
+            }),
+            Some(PopupImeSurfaceFacts {
+                alive: false,
+                ..base
+            }),
+            Some(PopupImeSurfaceFacts {
+                keyboard_focused: false,
+                ..base
+            }),
+            Some(PopupImeSurfaceFacts {
+                id: "other",
+                ..base
+            }),
+        ] {
+            assert_eq!(
+                plan_tsf_source_route(&plan, Some(&PopupFocusOwner::Popup("top".into())), facts),
+                TsfSourceRoute::Deactivate
+            );
+        }
+    }
+
+    #[test]
+    fn tsf_fails_closed_for_overlay_and_invalid_native_stacks() {
+        let mut modal = test_stack(71, true, &["dialog"]);
+        modal.focus_owner = PopupFocusOwner::Popup("dialog".into());
+        assert_eq!(
+            plan_tsf_source_route(
+                &plan_native_popup_stack(Some(&modal), &[]),
+                Some(&PopupFocusOwner::Popup("dialog".into())),
+                None
+            ),
+            TsfSourceRoute::Deactivate,
+            "Overlay popup 没有独立 HWND，不能把 owner-local 文档挂到主窗口"
+        );
+        assert_eq!(
+            plan_tsf_source_route(
+                &NativePopupSyncPlan::FailClosed("injected"),
+                Some(&PopupFocusOwner::Main),
+                None
+            ),
+            TsfSourceRoute::Deactivate
         );
     }
 }

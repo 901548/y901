@@ -22,6 +22,8 @@ nightly libFuzzer targets and the stable smoke tests.
 | `layout_constraints` | `layout_constraints` | flex measure/arrange with hostile constraints, grid tracks and placement errors |
 | `event_sequences` | `event_sequences` | `UiTree` dispatch across keyboard, pointer, scroll, focus, IME and action events |
 | `reconcile_widget` | `reconcile_widget` | `insert_node` / `remove_node` / root replacement / state migration / duplicate-id rejection |
+| `png_decode` | `png_decode` | `Image::from_png` decoding limits, normalized color formats, semantics and measured geometry |
+| `vt_paste` | `vt_paste` | incremental VT parsing, UTF-8 chunking, grid reflow/row invariants, paste sanitization and bracketed-paste detection |
 
 No system fonts are used. Shaping and parsing consume the checked-in fixtures in
 `crates/y901-render/testdata/fonts/` via `include_bytes!`.
@@ -46,8 +48,9 @@ build output stays outside the worktree without hard-coding a local drive
 letter. Set `Y901_FUZZ_TARGET_DIR` to use a different cache location.
 
 `tests/smoke.rs` replays a fixed corpus (valid and invalid UTF-8, emoji ZWJ
-sequences, RTL/Indic text, pseudo-random blobs) through all six entry points. A
-panic fails the test exactly like a libFuzzer crash would.
+sequences, RTL/Indic text, pseudo-random blobs, valid/truncated PNGs and terminal
+control sequences) through all eight entry points. A panic fails the test
+exactly like a libFuzzer crash would.
 
 ## Running the real fuzzers (nightly + libFuzzer)
 
@@ -63,6 +66,8 @@ cargo +nightly fuzz run font_parse --features fuzzing
 cargo +nightly fuzz run layout_constraints --features fuzzing
 cargo +nightly fuzz run event_sequences --features fuzzing
 cargo +nightly fuzz run reconcile_widget --features fuzzing
+cargo +nightly fuzz run png_decode --features fuzzing
+cargo +nightly fuzz run vt_paste --features fuzzing
 ```
 
 `libfuzzer-sys` is optional and gated behind the `fuzzing` feature, which is
@@ -94,6 +99,12 @@ Artifacts (`corpus/`, `artifacts/`, `coverage/`) are git-ignored.
   return `Err` instead of panicking;
 - event dispatch never drops nodes or creates duplicate ids;
 - tree mutation keeps the root mounted, keeps ids unique and keeps rects finite.
+- decoded PNGs stay within side/byte limits, expose matching dimensions in
+  semantics and produce finite measured geometry; malformed PNGs return `Err`;
+- incremental VT parsing keeps cursor, scroll, style indices and visible rows
+  in bounds across chunk boundaries, `reflow` and `set_rows`; paste sanitization
+  is idempotent and removes unsafe controls; bracketed-paste detection produces
+  the same state for whole-buffer and chunked feeds.
 
 `shaping_cluster` and `font_parse` run the production `shaping` feature of
 `y901-render`; no runtime code or Cargo manifest of the main workspace is

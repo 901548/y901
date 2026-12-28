@@ -1,10 +1,18 @@
 # 依赖决策记录
 
 > 只记录**需要解释**的依赖。普通依赖见各 `Cargo.toml`。
-> 审计方式：CI 使用 `cargo deny --all-features check`（由 `deny.toml` 汇总
+> 审计方式：CI 使用 `cargo deny --locked --all-features check`（由 `deny.toml` 汇总
 > advisories、licenses、bans 与 sources）；有网络时辅以 `cargo audit`。两者
-> 都不只是“没有告警”：`deny.toml` 对已知的 6 条维护性公告逐条记录 ignore
+> 都不只是“没有告警”：`deny.toml` 对已知的 3 条维护性公告逐条记录 ignore
 > 理由与重新评估条件。
+>
+> **2026-12-27 依赖安全恢复**：在线刷新 RustSec 数据库曾检出
+> `RUSTSEC-2026-0724`（`zbus 5.19.0`，修复版本仅 `>= 6.9.0`）。现已通过
+> Cargo 包别名改用 API 兼容、基于 `zbus 6.9.0` 的固定端口
+> `nexaccess-unix 0.3.11`；旧 `zbus 5.19.0` 与 `zvariant` / `zbus_names` /
+> `zvariant_derive` 已从锁文件清除，同时移除 `RUSTSEC-2026-0370` / `-0371` /
+> `-0372` 三条旧 ignore。当前 `cargo deny` / `cargo audit` 均通过，剩余 3 条
+> 维护性 ignore；替代依赖的供应链边界见下文。
 >
 > **2026-12-10 锁文件卫生**：根锁文件与 Workbench 锁文件已把已 yank 的
 > `serde 1.0.229` / `serde_core` / `serde_derive` 升到 `1.0.230`，
@@ -13,23 +21,25 @@
 > `cargo deny --offline check` 输出 `advisories ok, bans ok, licenses ok,
 > sources ok`。在线 advisory DB 刷新仍受 GitHub 网络影响，发布前需重跑在线检查。
 
-## `fontdb 0.24.0` —— Linux 系统字体发现（仅 `y901-backend-x11`）
+## `fontdb 0.24.0` —— Linux 系统字体发现（`y901-backend-x11` / `y901-backend-wayland`）
 
 **状态**：纯 Rust，MIT/Apache-2.0 兼容，当前在允许许可证集合内；不是 C/C++
 依赖。仅作为 `x86_64-unknown-linux-gnu` 目标的 `y901-backend-x11` 传递依赖
-出现，默认构建的 Windows/WASM 依赖图不包含它。
+与 `target_os = "linux"` 的 `y901-backend-wayland` 直接依赖出现，默认构建的
+Windows/WASM 依赖图不包含它。
 
 **为什么引入**：P2.3 Linux FontLocator 需要枚举字形目录、解析 face collection
 与读取字体元数据。`fontdb` 使用 `ttf-parser` 而不是 FreeType/Fontconfig，并且
 在 manifest 中关闭默认 feature、只启用 `std` 与 `fs`，避免额外系统探测或
 `memmap` 路径。它还引入纯 Rust 的 `slotmap` 与 `tinyvec` 传递依赖。
 
-**当前边界**：`LinuxFontLocator` 是 `y901-backend-x11` 的私有模块，已接入
-X11 生产软后端的启动扫描与弹层/DPI 重建缓存路径，只构建请求字族与
-`FontPolicy` 回退字族的 catalog；目录构建失败时回退旧的
-`resolve_font_path` / `platform_fallback_paths` 路径。系统字体热刷新与运行期
-`set_font` 已接线；真实 Linux 桌面运行时验收与跨平台 fallback 验收仍未完成
-（**NOT VERIFIED**）。
+**当前边界**：`LinuxFontLocator` 是 `y901-backend-x11` 的私有模块，
+`WaylandFontLocator` 是 `y901-backend-wayland` 的私有模块；两者都已接入各自
+生产软后端的启动扫描、DPI 变化与弹层/系统字体新鲜度缓存路径，只构建请求字族
+与 `FontPolicy` 回退字族的 catalog；目录构建失败时回退旧的
+`resolve_font_path` / `platform_fallback_paths` 路径。X11 系统字体热刷新与运行期
+`set_font` 已接线；真实 Linux 桌面运行时验收、Wayland 非 Latin 布局与跨平台
+fallback 验收仍未完成（**NOT VERIFIED**）。
 
 **重新评估条件**：升级 Rust MSRV、引入默认 feature（尤其是 fontconfig/C 绑定）、
 需要支持不可信远程字体文件，或 `fontdb` 出现实际安全公告时重新审计。
@@ -42,15 +52,18 @@ X11 生产软后端的启动扫描与弹层/DPI 重建缓存路径，只构建�
 
 - `y901-render` 的自研字形引擎用它解析 TTF 轮廓（`crates/y901-render/src/font_engine/`）；
   这是"零 C 依赖"承诺的关键一环 —— 换成 FreeType 就破了承诺。
-- **攻击面是"本机字体文件"**（`C:\Windows\Fonts\` 下的系统字体），不是"远程恶意输入"。
-- 当前**没有**接入远程字体预览或 SFTP 字体上传；字体路径来自 `Options.font` 或平台默认。
+- **攻击面**包括本机字体文件（平台 locator 发现的系统字体、`Options.font`）以及调用方
+  显式传入的字节：`FontResourceSnapshot::from_bytes`、`FaceSlot::from_bytes` 与 Web
+  `ExplicitFontRegistry` 都直接进入解析器。Y901 自身不会联网下载字体，也没有接入远程
+  字体预览或 SFTP 字体上传；显式 bytes 调用方必须把输入视为**不可信数据**并自行限制
+  大小、来源与滥用预算。
 
 **重新评估的条件**（任一条成立就该重新评估，而不是继续"接受风险"）：
 
 1. 接入**远程字体预览**（从网络拉字体字节）；
 2. 接入**SFTP 字体上传**（用户上传任意字体文件）；
 3. `ttf-parser` 出现**实际 CVE**（不只是 unmaintained）；
-4. 需要解析不可信来源的字体（例如插件市场分发的字体包）。
+4. 要求在框架内对任意不可信字体字节提供强隔离解析沙箱（例如插件市场字体包）。
 
 **退路（B 方案，按成本递增）**：
 
@@ -59,38 +72,22 @@ X11 生产软后端的启动扫描与弹层/DPI 重建缓存路径，只构建�
    （恶意字体最常利用的是"点数爆炸"导致的 CPU/内存耗尽，而不是内存越界）；
 3. 迁移到另一个纯 Rust 解析器（工作量约 1–2 天，需要重跑全部字形像素测试）。
 
-**当前结论：选 A（接受风险）**。理由：攻击面是本机系统字体；且 B 有明确退路，随时可切换。
+**当前结论：当前版本选 A（接受风险）**，显式 bytes API 由调用方承担输入可信边界；
+若要在框架内承诺解析任意不可信字体，必须先执行 B 方案（vendored 加固或替换解析器）。
 
-## `serial 0.4.0` —— unmaintained（**已清除**，见本节末）
+## `serial 0.4.0` —— **已清除**（历史记录）
 
-**状态**：`RUSTSEC-2017-0008`，2017 年起无人维护。
+**历史状态**：`RUSTSEC-2017-0008`，2017 年起无人维护。早期记录曾误判它是
+`Cargo.lock` 中的不可达残留；后续核实它是 `portable-pty 0.8` 的必选依赖。
 
-**为什么出现在审计里**：`cargo audit` 扫描整个 `Cargo.lock`，而 `serial` 是**历史解析残留**
-（可能是早期接串口相关功能时引入的传递依赖），但 `cargo tree -i serial` 报告
-`package ID specification 'serial' did not match any packages` —— **它不属于任何可达的 crate**。
+**处理结果**：`portable-pty` 从 `0.8.1` 升到 `0.9.0` 后，`serial` / `serial-core` /
+`serial-unix` / `serial-windows`、`termios`、`ioctl-rs` 与 `memoffset 0.6.5` 全部移出，
+改由 `serial2 0.2.39` 提供串口支持；`nix` 从 `0.25.1` 升到 `0.28.0`。
 
-**处理（实测，未成功清除）**：`cargo update` 之后 `Cargo.lock` 里**仍然有** `serial` 条目
-（`grep 'name = "serial"'` = 1 处），`cargo tree -i serial` 依旧报告"不在依赖图里"。
-
-也就是说：它是一条**不可达但被 lock 保留**的条目，`cargo update` 并不会清理它
-（lock 会保留已解析过的包，除非它们不再被任何 manifest 需要且触发了重解析）。
-
-**要真正清掉，需要**（未执行）：
-
-1. 允许网络，用 `cargo update --precise` 重新解析整图；或
-2. 找到引入它的 manifest（可能来自本仓库之外的工程），移除该依赖后再 update；或
-3. 手动删除 lock 条目并 `cargo build` 让 cargo 重新生成（需网络校验）。
-
-> **当前决策**：接受 lock 里的残留（不可达，不参与编译）。有网络环境时可用 `cargo update --workspace`
-> 或手工删条目后重建锁文件。**不阻塞发布。**
-
-**当前结论**：`serial` 只是审计输出里的噪声，**不属于任何会被编译的 crate**；
-本轮**不强行清除**，因为 `cargo update` 会顺带升级 3 个依赖且需要联网下载，与"离线可复现"冲突。
-
-> **2026-11-22 更新：已清除**。上面的"不可达残留"判断后来被证伪（它是 `portable-pty 0.8` 的必选依赖），
-> 本轮把 `portable-pty` 升到 `0.9.0`：`serial*` / `termios` / `ioctl-rs` / `memoffset 0.6.5` 全部移出，
-> 换成 `serial2`，`nix` 0.25 → 0.28。`cargo audit` 的 allowed warning 从 7 条降到 6 条。
-> 详见文末「`serial 0.4.0` —— 已清除」一节。
+**当前状态**：当前 `Cargo.lock` 不含旧 `serial*` crate，只含维护中的
+`serial2 0.2.39`；`RUSTSEC-2017-0008` 已从 `cargo audit` 输出消失，allowed warning
+从 7 条降到 6 条。`portable-pty 0.9` 的 API 与本仓库用量兼容，当时 `y901-extras`
+33 条单测与 8 条集成测试在 Windows/Linux 均通过。
 
 ## `rustybuzz 0.20.1` —— unmaintained（shaping feature 才引入）
 
@@ -115,61 +112,98 @@ shaping 只做字形映射，不执行字体里的 hinting 程序（`ttf-parser`
 
 1. `rustybuzz` 出现实际 CVE（不只是 unmaintained）；
 2. 出现维护中的纯 Rust 替代（例如上游恢复维护或社区接手的新 fork）；
-3. 我们接入远程字体下载 / 用户上传字体（攻击面从"本机"变成"不可信输入"）。
+3. 我们新增远程字体下载，或要求框架承担不可信字体字节的解析承诺。
 
-**当前结论：接受**（与 `serial` / `ttf-parser` / `pin-utils` 同口径），
+**当前结论：接受**（与 `ttf-parser` / `pin-utils` 同口径），
 在 `deny.toml` 里显式 ignore 并在本节留痕。
 
-## `zvariant` / `zbus_names` / `zvariant_derive` —— unmaintained（仅 `unix-atspi` feature）
+## `zvariant` / `zbus_names` / `zvariant_derive` —— **已清除**（历史记录）
 
-**状态**：`RUSTSEC-2026-0370` / `-0371` / `-0372`（均 2026-10-16，上游停止维护）。
-**都不是漏洞**，只是维护性警告。
+**历史状态**：`RUSTSEC-2026-0370` / `-0371` / `-0372`（均 2026-10-16，
+上游停止维护）；当时只是维护性警告，只在启用 `unix-atspi` 的 Linux 构建中出现。
 
-**为什么在依赖树里**：无障碍桥的 Linux 实现走 AT-SPI，而 `accesskit_unix` 用 `zbus`
-（纯 Rust D-Bus）。这三个 crate 是 `zbus` 的**类型/名字编解码层**，属于必然传递依赖。
+**处理结果**：`zbus` 升级到 `6.9.0` 后不再依赖这三个归档 crate，改由其
+`zbus_macros` / `zbus_utils`、`zcheapstr`、`zocket`、`zruntime` 等纯 Rust
+组件承担；`Cargo.lock` 已不含旧 `zvariant 5`、`zvariant_derive 5` 与
+`zbus_names 4`。三条 advisory 从锁文件消失，`deny.toml` 与两处 workflow
+的对应 ignore 一并移除。
 
-**为什么接受**（而不是自己写 AT-SPI）：
+**当前状态**：依赖迁移已完成，无需继续接受这三个 crate 的维护性风险。
 
-1. AT-SPI 是一整套 D-Bus 接口（数十个接口、事件签名、对象树约定），
-   手写等于重做一个 `accesskit_unix`；
-2. 三者都是纯 Rust、无 C 依赖，不破零 C 守卫；
-3. 它们只在**启用 `unix-atspi`** 的 Linux 构建里出现，默认构建的 `Cargo.lock` 与二进制不受影响。
+## `zbus 5.19.0` —— RUSTSEC-2026-0724 **已解除**（历史记录）
 
-**攻击面**：D-Bus 会话总线（本机），不是网络。
+**历史状态**：真实安全漏洞（2026-12-26，`RUSTSEC-2026-0724` /
+`GHSA-pw6x-mf6v-82h4`，CVSS 5.5，DoS）。受影响版本收到携带未知 header field
+的 D-Bus 消息后停止读取连接；规范要求忽略未知字段，因此任何能向同一连接发送
+消息的本地对端都能让服务端不再响应。**修复版本为 `zbus >= 6.9.0`**，没有
+5.x 修补版本。
 
-**重新评估的条件**：
+**当时为什么不能直接升级**：最新官方 `accesskit_unix 0.24.2` 与 `atspi 0.30.0`
+仍声明 `zbus ^5.19` / `^5.5`，无法解析到 `zbus 6.9.0`；强升 `zbus 6` 会破坏
+公开 API。当时可行路线只有 vendored 5.x 回补、自行重写 AT-SPI 桥，或采用
+已迁移到 `zbus 6` 的 API 兼容端口。
 
-1. `zbus` 迁到不再依赖被归档 `zvariant` 的版本（升级后顺手删 ignore）；
-2. 任一 crate 出现实际 CVE；
-3. 需要接远程/系统级 D-Bus（攻击面从会话总线扩大）。
+**当前处理（固定版本端口）**：`crates/y901-a11y/Cargo.toml` 通过 Cargo 包别名
+保持源码导入路径 `accesskit_unix` 不变：
 
-**当前结论：接受**，已在 `deny.toml` 显式 ignore 并在本节留痕。
+```toml
+accesskit_unix = { package = "nexaccess-unix", version = "=0.3.11", optional = true }
+```
+
+实际依赖为 crates.io 上的 `nexaccess-unix 0.3.11` 及其 AT-SPI 协议栈
+`nexaccess-atspi 0.5.3` / `nexaccess-atspi-adapter 0.6.2` /
+`nexaccess-atspi-common 0.4.2` / `nexaccess-atspi-proxies 0.5.1`，底层使用
+`zbus 6.9.0`；`accesskit_consumer` 同时更新到 `0.39.3`。该路径只在 Linux 且
+启用 `unix-atspi` 时编译，默认/Windows/WASM 依赖图不包含它。
+
+**已执行的验证与审查**：
+
+- `cargo deny --locked --all-features check` 四类检查通过；在线
+  `cargo audit` 扫描 172 个依赖、1695 条公告，0 vulnerability。
+- 对照官方 API 审查确认 `Adapter::new`、`update_if_active`、
+  `set_root_window_bounds`、`update_window_focus_state` 与 Drop 生命周期可兼容；
+  该端口无 `unsafe` 初始化逻辑、无 `build.rs`、无进程执行或遥测写入，许可证
+  通过 `cargo deny` 检查。
+- WSL Ubuntu 22.04 私有 D-Bus 的真实 AT-SPI 冒烟通过：树、按钮/复选框动作、
+  文本编辑、滑块值与密码脱敏；X11 `a11y,shaping` 单测与 workspace
+  `--all-features --lib` 通过。Orca 真人读屏器、真实 GNOME/KDE 会话仍未验收。
+
+**剩余供应链边界与回切条件**：
+
+1. `nexaccess-unix` 是第三方社区维护端口而非 AccessKit 官方发布；必须保持精确
+   版本 `=0.3.11`，禁止无审计地跟随更新。
+2. 端口相对旧适配器增加了更多 AT-SPI action/interface，Drop 时会注销全部节点
+   接口；自动化冒烟覆盖了当前主路径，但真实桌面读屏器行为仍需后续验收。
+3. 官方 `accesskit_unix` / `atspi` 支持 `zbus >= 6.9` 后，优先切回官方实现并重跑
+   `cargo deny`、`cargo audit`、WSL X11/AT-SPI 测试与真实桌面验收。
+4. 若 `nexaccess-*` 出现安全公告、来源变化或维护停滞，立即重新审计，不得以
+   “当前门禁通过”替代供应链复核。
 
 ## 审计基线
 
-### 当前门禁（2026-12-26）
+### 当前门禁（2026-12-27，在线 RustSec 刷新）
 
 ```text
-cargo deny --offline --locked --all-features check
+cargo deny --locked --all-features check
   → advisories ok, bans ok, licenses ok, sources ok
   → exit code 0
 
-cargo audit --no-fetch --stale --file Cargo.lock -D warnings
-  （仅 ignore deny.toml 已记录的 6 条维护性公告）
-  → loaded 1662 security advisories
-  → scanning 203 crate dependencies
+cargo audit --file Cargo.lock \
+  --ignore RUSTSEC-2026-0192 \
+  --ignore RUSTSEC-2026-0206 \
+  --ignore RUSTSEC-2026-0441 \
+  -D warnings
+  → fetched advisory database from RustSec
+  → loaded 1695 security advisories
+  → scanning 172 crate dependencies
   → 0 vulnerabilities, exit code 0
 ```
 
-本轮离线 advisory 数据库日期为 2026-12-19（commit
-`5b2b7853b76ff541d8c5af72de0f8b919abed179`）。在线刷新尝试
-`cargo deny --all-features check` 在拉取 RustSec 数据库时因
-`Connection was reset` 失败（exit 1），因此本轮结果不能外推为“没有未来公告”；
-发布前仍应在可联网环境刷新数据库并重跑。
-
 `deny.toml` 的 `[graph] all-features = true` 强制把 `shaping`、`unix-atspi`、
-`windows-uia` 等可选依赖也纳入检查；6 条 ignore 与 §`ttf-parser`/`rustybuzz`/
-`zvariant` 的说明一一对应。
+`windows-uia` 等可选依赖也纳入检查；现有 3 条 ignore 与 §`ttf-parser`/
+`rustybuzz`/`pin-utils` 的维护性公告一一对应。`RUSTSEC-2026-0724` 与三条
+`zvariant` 家族公告均已不在依赖树中，也没有被 ignore。主机环境未实际执行托管
+CI；本地 `cargo deny` / `cargo audit` 通过不等于 GitHub runner 已复核。
 
 ### 历史快照（2026-11-22，`cargo audit`）
 
@@ -181,14 +215,16 @@ cargo audit            # 2026-11-22，portable-pty 升到 0.9.0 之后
 ```
 
 此前是 7 条：`serial`（`RUSTSEC-2017-0008`）已随 `portable-pty` 0.9 清除。
-剩下 6 条全部**阻塞在上游**，逐条结论见下：
+当时剩余 6 条的结论见下（其中 `zvariant` / `zbus_names` / `zvariant_derive`
+与 `zbus 5.19` 已于 2026-12-27 随固定 `zbus 6.9` 端口移除；当前仅保留前 3 条
+维护性 ignore）：
 
 | 告警 | 引入方 | 能否本仓消除 |
 |---|---|---|
 | `ttf-parser` | `y901-render` 自研字形引擎（直接依赖） | 否 —— 换成 FreeType 会破"零 C 依赖"承诺 |
 | `rustybuzz` | `y901-render` 的 `shaping` feature | 否 —— 纯 Rust shaping 没有等价替代 |
 | `pin-utils` | `rustbus → nix 0.26` | 否 —— `rustbus` 最新版仍是 0.19.3，其 nix 约束上不去 |
-| `zvariant` / `zvariant_derive` / `zbus_names` | `accesskit_unix → zbus` | 否 —— 由 AccessKit 的 Linux 后端决定 |
+| `zvariant` / `zvariant_derive` / `zbus_names` | `accesskit_unix → zbus` | 已清除 —— `zbus 6.9` 不再依赖这三个归档 crate |
 
 `cargo audit` 未安装时不能把审计当作通过；发布前必须显式安装并运行 ——
 "没审计"不等于"审计通过"。该快照只记录当天的 `cargo audit` 输出；当前门禁以
@@ -211,7 +247,7 @@ miniz_oxide v0.9.1 <- flate2 v1.1.10 <- png v0.18.1 (*)
 - **当前决策**：接受（只增二进制体积与编译时间，无行为差异）；
 - 换回 `png 0.17` 也不解决问题，只把版本号写回旧的 —— 所以保留 0.18。
 
-## `serial 0.4.0` —— **已清除**（2026-11-22，`portable-pty` 升到 0.9.0）
+## `serial` 清除记录（2026-11-22，`portable-pty` 升到 0.9.0）
 
 之前记为“lock 残留（不可达）”，**那个判断是错的**；后来更正为“`portable-pty` 0.8 的必选依赖”，
 并留了三条出路。本轮走了第 1 条：
@@ -252,4 +288,4 @@ pin-utils v0.1.1
 2. `pin-utils` 出现实际 CVE（不只是 unmaintained）；
 3. 我们开始直接使用 `pin_utils` 的宏。
 
-**当前结论：接受**（与 `serial` / `ttf-parser` 同口径），在 `deny.toml` 里显式 ignore 并在本节留痕。
+**当前结论：接受**（与 `ttf-parser` 同口径），在 `deny.toml` 里显式 ignore 并在本节留痕。

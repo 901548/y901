@@ -1,5 +1,7 @@
 # 文本编辑指南（TEXT EDITING）
 
+> 版本基线 / Version baseline: `0.16.0`
+
 > 事实基线：crates.io 最新已发布版本为 `0.16.0`（上一版 `0.15.0`）。本文描述当前源码的文本编辑、光标、选区、撤销与 IME 契约；
 > 文本 shaping 与字体见 [TEXT_PIPELINE.md](TEXT_PIPELINE.md)，国际化见
 > [I18N.md](I18N.md)，平台验收边界见 [PLATFORMS.md](PLATFORMS.md)。
@@ -154,6 +156,7 @@ TextMetrics / shaped layout（y901-ui + y901-render）
 ```rust
 RawEvent::Ime { text, composition, epoch }
 RawEvent::ImePreedit { preedit: Composition, epoch }
+RawEvent::ImeDelete { request: TextStoreDeleteRequest }
 ```
 
 - `composition = true` → 运行时转成 `UiEvent::Compose(text)`：**预编辑**，控件
@@ -163,8 +166,13 @@ RawEvent::ImePreedit { preedit: Composition, epoch }
 - `ImePreedit` → 运行时转成 `UiEvent::ComposeSnapshot(preedit)`：**完整预编辑
   快照**，同时携带文本、可选 UTF-8 选区/光标以及可选的属性/子句区间；空快照表示结束并清除覆盖层与
   待处理候选窗请求。旧后端可继续使用只带文本的 `Ime { composition: true }`；
+- `ImeDelete` → 运行时转成 `UiEvent::DeleteSurroundingText(request)`：平台侧基于
+  最近一次只读快照构造的**受控删除事务**。请求携带完整文档中的 UTF-8 半开区间、
+  修订号、折叠光标与平台世代；运行时在分发前丢弃过期世代，控件执行前再次核对
+  修订号、正文长度、光标、UTF-8 与 UAX #29 字素边界，任一不匹配即 fail closed；
 - `epoch` 是平台 IME 事实源的世代；运行时在分发前丢弃与当前世代不匹配的迟到
-  事件（`Ime` 与 `ImePreedit` 都检查），避免旧组合串落到刚获得焦点的新控件。
+  事件（`Ime`、`ImePreedit` 与 `ImeDelete` 都检查），避免旧组合串或删除请求落到
+  刚获得焦点的新控件。
 
 ### 4.2 控件行为
 
@@ -180,6 +188,10 @@ RawEvent::ImePreedit { preedit: Composition, epoch }
   写入，显式 `None` 会清空旧偏移），`TextInput` 在 CRLF/段落分隔符归一化成单行
   空格时把光标/选区/属性/子句都重映射到新串；状态快照会保留整个
   `Composition`。旧 `Compose(text)` 路径保持文本兼容，并把偏移置为 `None`。
+- `NumberInput` 同样使用 `Composition` 保存 IME 预编辑：`ComposeSnapshot` 经
+  `single_line_text` / `single_line_offset` 归一化单行并重映射选区、光标、属性
+  与子句；活动 preedit 不写入数值缓冲、已提交值或撤销历史，提交后按数值规则
+  过滤，状态快照保留完整 `Composition`。
 - 空 `Compose` 字符串或空 `ComposeSnapshot` 结束组合并清除候选窗请求；提交时
   清空 `preedit` 再写入 buffer；
 - 组合期间忽略导航、选区编辑与鼠标操作，防止在未提交字符串上移动光标；
@@ -190,7 +202,8 @@ RawEvent::ImePreedit { preedit: Composition, epoch }
   shaping/重排），`InputError`/`UnderlineError` 画主题错误色 2px 下划线，
   `TargetConverted`/`TargetNotConverted` 画 2px，`Converted`/`FixedConverted`
   画 1px。RTL 段按视觉 X 定位；密码模式先把属性端点重映射到等长 `*` 显示串，
-  非法或越过字符边界的区间保守丢弃；
+  非法或越过字符边界的区间保守丢弃。`TextInput`、`TextArea` 与 `NumberInput`
+  复用同一按属性分段绘制路径（`NumberInput` 不做密码重映射）；
 - 候选窗锚点与绘制的 caret 跟随 preedit 可选光标；未提供光标时保持历史行为
   （落在完整 preedit 的视觉末端）。真实 shaped caret 不可用时退回同一份
   bidi/字宽近似几何，而不是跳到串尾；
@@ -202,32 +215,52 @@ RawEvent::ImePreedit { preedit: Composition, epoch }
   宽度、高度为当前行高），未聚焦、未布局或几何无效时返回 `None`；滚动、换行、
   横向滚动与活动 preedit 光标变化都会更新矩形，且其底部与 `ime_anchor()` 的 y
   坐标一致。
-- `TextInput` / `TextArea` 提供控制级只读 `TextStoreRevision` 与
+- `TextInput` / `TextArea` / `NumberInput` 提供控制级只读 `TextStoreRevision` 与
   `text_store_snapshot(window, capabilities)`：窗口端点必须落在完整文档的 UTF-8
-  与字素边界，选区必须完整落在窗口内；密码框、禁用态、活动组合态、非完整线性
-  选区（TextArea 矩形选区）与越界请求一律返回 `None`。修订号在正文、选区、
-  组合生命周期与格式化状态变化时递增，供未来平台适配器丢弃过期异步请求。
+  与字素边界，选区必须完整落在窗口内；密码框（`TextInput`/`TextArea`）、禁用态、
+  活动组合态、非完整线性选区（TextArea 矩形选区）与越界请求一律返回 `None`。
+  修订号在已提交正文、选区或数值格式等状态变化时递增，瞬时 preedit 生命周期
+  不推进修订号，供平台适配器丢弃过期异步请求。
 - `Widget::ime_text_store_snapshot(capabilities)` 是默认 `None` 的只读钩子，
   `UiTree::focused_ime_text_store_snapshot(capabilities)` 只查询当前焦点控件。
-  `TextInput`、`TextArea`、`Table` 的编辑单元格与 `CommandPalette` 查询框均返回
-  包含完整选区（无选区时为末尾插入点）、两端吸附到字素簇边界、围绕选区截取且
-  不超过 4000 UTF-8 字节的窗口；完整选区本身超过 4000 字节、无法构成合法窗口、
-  密码/禁用态或活动组合态均返回 `None`，不裁剪、不猜测。四个控件也都在同一帧
-  发布与 `ime_anchor()` 底边一致的完整 `ime_caret_rect()`；单元格或查询内容、
-  光标与组合生命周期变化会推进修订号并使旧几何失效。
+  `TextInput`、`TextArea`、`NumberInput`、`RichTextEditor`、`Table` 的编辑单元格
+  与 `CommandPalette` 查询框均返回包含完整选区（无选区时为末尾插入点）、两端
+  吸附到字素簇边界、围绕选区截取且不超过 4000 UTF-8 字节的窗口；
+  `RichTextEditor` 还要求窗口落在当前连续可编辑段落组内。完整选区本身超过
+  4000 字节、无法构成合法窗口、密码/禁用态、活动组合态、只读代码块或越界请求
+  均返回 `None`，不裁剪、不猜测。六类控件也都在同一帧发布与 `ime_anchor()` 底边
+  一致的完整 `ime_caret_rect()`；编辑内容、选区、光标与活动 preedit 光标变化
+  会刷新或失效对应几何，已提交内容/选区变化推进修订号（瞬时 preedit 生命周期
+  不推进）。
+- 删除/替换事务只在当前焦点控件仍匹配请求时执行。成功删除或替换会清空
+  `preedit` 与待处理候选窗、写回已提交区间并推进修订号；preedit 本身不推进
+  修订号，因此“组合开始前捕获、组合中执行”的请求只要正文与选区未变仍可按设计
+  成功。`TextInput`/`TextArea`/`NumberInput`/`RichTextEditor` 将成功写回纳入
+  撤销历史；`RichTextEditor` 只允许当前连续可编辑段落组内的区间，代码块、跨组
+  与陈旧请求 fail closed。`CommandPalette` 删除/替换后重建过滤并要求 `Relayout`；
+  `Table` 只更新当前编辑单元格缓冲、清除错误态且没有与独立文本控件相同的撤销
+  历史。`NumberInput` 拒绝含行分隔符的替换，写回前按数值规则过滤候选文本，
+  过滤后没有有效文本变化时整体拒绝，不静默删除原区间。所有请求在修订号/正文/
+  选区/字素边界不匹配、控件未聚焦、密码/不可编辑或越界时拒绝；`TextArea` 还拒绝
+  矩形选区状态。
 
 ### 4.3 平台接线与边界
 
 平台元数据支持并不完整，边界如下：
 
-- **Windows**：手写 IMM 绑定，覆盖组合/提交、候选窗定位、失焦取消与来源
-  世代隔离；`WM_IME_COMPOSITION` / `GCS_CURSORPOS` 把 UTF-16 光标位置换算为
-  UTF-8 字节偏移并通过 `ImePreedit` 发出，代理对内部/越界值会安全吸附或钳制；
-  `GCS_COMPATTR`（`Input`/转换/目标/错误等语义）与 `GCS_COMPCLAUSE`（UTF-16
-  子句边界）转换为 UTF-8 属性/子句区间，空串、新组合、提交和结束组合都会清掉
-  旧区间。控制级只读 snapshot 与完整 caret rectangle 已实现，但平台 TextStore /
-  TSF surrounding-text 协议仍未接线。真实输入法验收未在本轮重跑
-  （**NOT VERIFIED**）。
+- **Windows**：保留手写 IMM 绑定作为回退，并接入受限 TSF 适配层
+  （`crates/y901-backend-win32/src/ime/tsf.rs` 与 `tsf_state.rs`）。
+  IMM 路径覆盖 `WM_IME_*` 组合/提交、候选窗定位、失焦取消与来源世代隔离；
+  `GCS_CURSORPOS` 把 UTF-16 光标位置换算为 UTF-8 字节偏移，`GCS_COMPATTR`/
+  `GCS_COMPCLAUSE` 转换为 UTF-8 属性/子句区间。TSF 路径以
+  `ITextStoreACP`/`ITfContextOwnerCompositionSink` 同步焦点控件的只读
+  `TextStoreSnapshot`、caret rectangle、`screen_ext` 与商定会话，按
+  owner/source/epoch 隔离主窗口和原生弹层，并把组合/提交转换为
+  `ImePreedit` 与受控 `ImeReplace`；TSF 接管来源时抑制重复的 IMM 消息，初始化
+  失败则回退 IMM32。`TsfDocument` 对锁、选区、revision、UTF-16/UTF-8 边界、
+  帧过期与在途替换 fail closed；当前 TSF 预编辑只投影文本/光标/选区，属性/子句
+  仍由 IMM/IBus/Web 路径提供。真实 Microsoft Pinyin/日韩输入法、候选窗、高 DPI
+  与多显示器验收仍未执行（**NOT VERIFIED**）。
 - **Linux/X11**：`ime` 模块基于 D-Bus 的 IBus 客户端（独立线程 + 非阻塞
   `try_recv`），失焦/切换 owner 时 reset；`UpdatePreeditText` 的字符光标位置
   换算为 UTF-8 字节偏移后通过 `ImePreedit` 发出，`HidePreeditText` 发出空快照；
@@ -240,7 +273,9 @@ RawEvent::ImePreedit { preedit: Composition, epoch }
   旧上下文、焦点切换/FocusIn/FocusOut 清缓存后重发，非组合态失去快照时清空旧
   上下文。候选窗 `SetCursorLocation` 在锚点与焦点控件完整 caret 矩形底边一致
   且主窗口为 owner 时提交完整矩形（取整至少 1×1），宿主改写或几何非法时退回
-  1×1 锚点。真实中文输入法运行验收为 **NOT VERIFIED**；X11 已支持死键/Compose
+  1×1 锚点。IBus `DeleteSurroundingText(offset, n_chars)` 按 Unicode 标量换算为
+  UTF-8 字素边界请求并经 `RawEvent::ImeDelete` 发出，绑定当前世代与快照修订号。
+  真实中文输入法运行验收为 **NOT VERIFIED**；X11 已支持死键/Compose
   （系统 Compose 表 + 内置西欧后备，IME 仍优先）与私有 XKB 多 group 布局切换
   （Xvfb 测试通过），真实桌面布局验收仍未完成。
 - **Linux/Wayland（实验性）**：`zwp_text_input_v3` 在 `enable` 的同一批
@@ -251,7 +286,10 @@ RawEvent::ImePreedit { preedit: Composition, epoch }
   按窗口 scale 换算为 surface-local 逻辑坐标，宽高至少 1；锚点不匹配或几何
   非法时保留 1×1 锚点。活动组合态保留组合前上下文，组合完成后再发送新正文；焦点
   移到密码/禁用/非文本控件且无活动组合时清除旧上下文，`disable`/`Enter`/`Leave`
-  丢弃缓存。真实 compositor 与输入法运行验收为 **NOT VERIFIED**。
+  丢弃缓存。`delete_surrounding_text(before_bytes, after_bytes)` 以 UTF-8 字节
+  构造请求，只有可用快照、能力位允许且区间位于当前只读窗口与字素边界内才发出；
+  callback 时绑定 `done` 的世代，同一 pending 请求被后续删除覆盖。真实
+  compositor 与输入法运行验收为 **NOT VERIFIED**。
 - **Web**：隐藏 `input`/`textarea` 承接浏览器 IME，支持 `composition` 与
   `web-editable-mirror` 下的可编辑镜像；`compositionupdate` 在组合串于当前
   代理值中唯一可定位且 DOM 选区端点有效时，把 UTF-16 选区换算为 preedit 相对
@@ -278,8 +316,13 @@ RawEvent::ImePreedit { preedit: Composition, epoch }
 |---|---|
 | 缓冲区不变量、字素删除、撤销/事务 | `crates/y901-ui/src/text.rs` `tests` |
 | IME `Composition` 吸附、更新与清零 | `crates/y901-ui/src/text.rs` `tests` |
+| `TextStoreSnapshot` fail-closed、Wayland/IBus 删除请求与过期校验 | `crates/y901-ui/src/text_store.rs` `tests` |
+| IME 世代过滤与删除事件路由 | `crates/y901-runtime/src/runtime.rs` `ime_*epoch*` |
 | Win32 IMM 属性/子句转换 | `crates/y901-backend-win32/src/ime.rs` `ime_source_tests` |
-| IBus 属性列表解析 | `crates/y901-backend-x11/src/ime/ibus.rs` `tests` |
+| Win32 TSF 状态机与 IME 来源生命周期 | `crates/y901-backend-win32/src/ime/tsf_state.rs` `tests`、`window.rs` `ime_focus_cycle_tests` |
+| IBus 属性列表与 surrounding/delete 解析 | `crates/y901-backend-x11/src/ime/ibus.rs` `tests` |
+| Wayland surrounding/delete/caret 投影 | `crates/y901-backend-wayland/src/window.rs` `ime_*` / `surrounding_*` |
+| 六类控件删除/替换事务、撤销与旧请求拒绝 | `text_input.rs`、`text_area.rs`、`command_palette.rs`、`table.rs`、`rich_text_editor.rs`、`number_input.rs` 的 `ime_delete_surrounding_text_*` / `ime_replace_text_range_*`（`number_input.rs` 另含 `ime_*` preedit/几何/状态回归） |
 | preedit 属性分段绘制、RTL 视觉顺序与密码重映射 | `text_input.rs` `ime_preedit_attributes_*`、`masked_preedit_remaps_*`；`text_area.rs` `ime_preedit_attributes_*` |
 | 折行、kinsoku、软换行几何 | `crates/y901-ui/src/wrap.rs`、`crates/y901-widgets/src/text_area.rs` `tests` |
 | shaping/Bidi 光标、命中、选区 | `text_input.rs` / `text_area.rs` 的 `shaped_*`、`mixed_bidi_*`、`ime_*` 测试 |
@@ -292,6 +335,7 @@ RawEvent::ImePreedit { preedit: Composition, epoch }
 cargo test -p y901-ui --lib text
 cargo test -p y901-widgets --lib text_input
 cargo test -p y901-widgets --lib text_area
+cargo test -p y901-widgets --lib number_input
 cargo test -p y901-ui --test robustness
 ```
 
@@ -305,9 +349,11 @@ cargo test -p y901-ui --test robustness
 - Win32/X11 已产生 `Composition` 的光标/选区以及属性/子句区间，Web 仅在 DOM
   组合数据一致时投影文本/光标/选区；控制级只读 `TextStoreSnapshot` 与完整
   `ime_caret_rect()` 已实现；X11 IBus 与实验性 Wayland 已接入有界只读
-  surrounding-text，并在锚点与 caret 底边匹配时投影完整 caret 矩形（Win32 IMM
-  仍只提交锚点）；Win32 TSF 文本服务/平台 TextStore 仍未接入，仍缺真实平台
-  运行时验收。详见
+  surrounding-text 与受控删除事务，并在锚点与 caret 底边匹配时投影完整 caret
+  矩形（Win32 IMM 仍只提交锚点；TSF 适配通过 `GetTextExt`/`GetScreenExt` 投影
+  当前 caret 窗口与屏幕矩形）；Win32 TSF `ITextStoreACP` 适配已实现并带单测，
+  但 TSF 属性/子句、reconversion、完整文本服务语义与真实输入法运行时验收仍未
+  完成。详见
   [design/ime-composition-metadata.md](design/ime-composition-metadata.md)。
 - Web 只读 ARIA 镜像不提供字符级选区几何；真实平台读屏器验收未完成。
 

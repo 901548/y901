@@ -21,6 +21,11 @@
 //! - [`ToastQueue`]：带超时、动作与 live region 语义的通知队列
 //! - [`StyledText`]：富文本（段落 + 代码块）
 //! - [`DockLayout`]：左/中/右/底四区停靠容器（可拖拽分隔条）
+//! - [`CodeEditor`]：多行代码编辑预设（无语法高亮/补全）
+//! - [`RichTextEditor`]：[`Block`] 模型上的可编辑富文本（IME/视觉导航仍有限制）
+//! - [`MarkdownViewer`]：受限 Markdown 子集展示
+//! - [`LineChart`]/[`BarChart`]/[`ChartSeries`]：轻量语义图表
+//! - [`FileExplorer`]/[`FileEntry`]：纯内存文件树浏览（不做文件 I/O）
 //! - [`Flex`]/[`Stack`]：布局（在 `y901_ui` 里）
 //! - [`Menu`]/[`Dialog`]：浮层内容（挂载交 `UiTree::popups`）
 //!
@@ -32,8 +37,10 @@ pub mod accordion;
 pub mod alert;
 pub mod badge;
 pub mod button;
+pub mod chart;
 pub mod checkbox;
 mod clipboard;
+pub mod code_editor;
 pub mod combo_box;
 pub mod command_palette;
 pub mod context_menu;
@@ -41,12 +48,14 @@ pub mod date_picker;
 pub mod dock;
 pub mod empty_state;
 pub mod error_state;
+pub mod file_explorer;
 pub mod form;
 pub mod form_field;
 pub mod image;
 pub mod label;
 pub mod list;
 pub mod list_view;
+pub mod markdown_viewer;
 pub mod menu_bar;
 pub mod number_input;
 pub mod overlay;
@@ -54,6 +63,7 @@ pub mod popover;
 pub mod progress;
 pub mod radio;
 pub mod rich_text;
+pub mod rich_text_editor;
 pub mod scroll;
 pub mod skeleton;
 pub mod slider;
@@ -82,22 +92,27 @@ mod a11y_tests;
 pub use accordion::{Accordion, AccordionMode, AccordionSection};
 pub use badge::{Badge, BadgeKind};
 pub use button::Button;
+pub use chart::{BarChart, ChartSeries, LineChart};
 pub use checkbox::Checkbox;
 pub use clipboard::{Clipboard, MemoryClipboard, NullClipboard};
+pub use code_editor::CodeEditor;
 pub use combo_box::{ComboBox, Select};
 pub use command_palette::{CommandPalette, PaletteCommand};
 pub use context_menu::ContextMenu;
 pub use date_picker::{Date, DatePicker, DatePickerText};
 pub use dock::{DockLayout, DockSide, DockState};
+pub use file_explorer::{FileEntry, FileEntryKind, FileExplorer};
 pub use image::Image;
 pub use label::{parse_color, TextLabel};
 pub use list::VerticalList;
-pub use list_view::{ListView, RowPainter, VirtualizedList};
+pub use list_view::{ListView, RowPainter, VirtualList, VirtualizedList};
+pub use markdown_viewer::{parse_markdown, MarkdownViewer};
 pub use overlay::{Dialog, Menu};
 pub use popover::Popover;
 pub use progress::ProgressBar;
 pub use radio::RadioGroup;
 pub use rich_text::{Block, InlineStyle, RichText, Span, StyledText};
+pub use rich_text_editor::{RichTextEditor, RichTextPosition};
 pub use scroll::{ScrollView, Scrollbar};
 pub use skeleton::{Skeleton, SkeletonShape};
 pub use slider::Slider;
@@ -149,6 +164,30 @@ pub(crate) fn action_arg_integer(args: &y901_ui::json::Json, key: &str) -> Optio
 
 pub(crate) fn action_arg_index(args: &y901_ui::json::Json, len: usize) -> Option<usize> {
     action_arg_integer(args, "index").filter(|index| *index < len)
+}
+
+/// 从动作参数里取一个严格有限的数值并安全转换为 f32。
+///
+/// 缺失、非数值、NaN 与正负无穷返回 None；有限 f64 超出 f32 范围时夹到
+/// f32 的有限边界，避免转换为无穷后污染滚动偏移或几何状态。
+pub(crate) fn action_arg_finite_f32(args: &y901_ui::json::Json, key: &str) -> Option<f32> {
+    let value = args.get(key)?.as_f64()?;
+    if !value.is_finite() {
+        return None;
+    }
+    Some(value.clamp(f32::MIN as f64, f32::MAX as f64) as f32)
+}
+
+/// 将布局/渲染度量中的 DPI scale 归一化为正有限值。
+///
+/// 非有限值与非正值不能进入几何乘法，否则会把控件矩形、命中范围与缓存键污染为
+/// `NaN`/负尺寸。统一回退到 1.0，保持逻辑像素口径。
+pub(crate) fn normalized_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
 }
 
 /// 单行控件还要拦住的强制断行：VT/FF 不属于 Bidi 段落分隔符，但排版引擎会把
@@ -205,11 +244,12 @@ pub use toast::{
 /// 也塞进作用域，容易与业务自己的同名类型撞车。这里只放"画界面几乎必用"的那批。
 pub mod prelude {
     pub use crate::{
-        Accordion, Badge, Button, Checkbox, ComboBox, CommandPalette, DataGrid, Date, DatePicker,
-        DockLayout, DockSide, DockState, Form, FormField, Image, ListView, ProgressBar, RadioGroup,
-        ScrollView, SearchField, Select, Slider, Spinner, StatusBar, Switch, Table, Tabs,
-        TextInput, TextLabel, Toast, ToastAction, ToastKind, ToastQueue, Tooltip, VerticalList,
-        VirtualizedList, VirtualizedTable,
+        Accordion, Badge, BarChart, Button, ChartSeries, Checkbox, CodeEditor, ComboBox,
+        CommandPalette, DataGrid, Date, DatePicker, DockLayout, DockSide, DockState, FileEntry,
+        FileExplorer, Form, FormField, Image, LineChart, ListView, MarkdownViewer, ProgressBar,
+        RadioGroup, RichTextEditor, ScrollView, SearchField, Select, Slider, Spinner, StatusBar,
+        Switch, Table, Tabs, TextInput, TextLabel, Toast, ToastAction, ToastKind, ToastQueue,
+        Tooltip, VerticalList, VirtualList, VirtualizedList, VirtualizedTable,
     };
 }
 
@@ -441,10 +481,17 @@ mod contract_conformance_tests {
             "{} 的 is_disabled 与语义 disabled 不一致",
             widget.id()
         );
+        assert!(!widget.focusable(), "{} 禁用时不得声明可聚焦", widget.id());
         assert!(
             !semantics.label.trim().is_empty(),
             "{} 缺少可读标签",
             widget.id()
+        );
+        assert!(
+            semantics.actions.is_empty(),
+            "{} 禁用时不得暴露可执行语义动作：{:?}",
+            widget.id(),
+            semantics.actions
         );
     }
 
@@ -458,6 +505,11 @@ mod contract_conformance_tests {
                 .disabled(true),
         );
         assert_disabled_contract(&Slider::new("cfg.slider", 0.5).label("音量").disabled(true));
+        assert_disabled_contract(
+            &NumberInput::new("cfg.number", 1.0)
+                .label("数量")
+                .disabled(true),
+        );
         assert_disabled_contract(&TextInput::new("cfg.input").label("名称").disabled(true));
         assert_disabled_contract(&TextArea::new("cfg.area").label("备注").disabled(true));
         assert_disabled_contract(
@@ -479,5 +531,213 @@ mod contract_conformance_tests {
         assert!(field.focusable());
         assert_eq!(field.semantics().label, "搜索");
         assert!(!field.is_disabled());
+    }
+
+    #[test]
+    fn composite_controls_report_disabled_state_through_one_contract() {
+        assert_disabled_contract(
+            &RadioGroup::new("cfg.radio", vec!["甲".into(), "乙".into()], Some(0))
+                .label("模式")
+                .disabled(true),
+        );
+        assert_disabled_contract(
+            &Tabs::new(
+                "cfg.tabs",
+                vec!["一".into(), "二".into()],
+                Box::new(|_, _, _, _| {}),
+            )
+            .label("页签")
+            .disabled(true),
+        );
+        assert_disabled_contract(&DatePicker::new("cfg.date").label("日期").disabled(true));
+        assert_disabled_contract(&ListView::new("cfg.list", 24.0).label("列表").disabled(true));
+        assert_disabled_contract(&Table::new("cfg.table").label("表格").disabled(true));
+        assert_disabled_contract(
+            &Accordion::new(
+                "cfg.accordion",
+                vec![AccordionSection::new("分组").content("内容")],
+            )
+            .label("设置")
+            .disabled(true),
+        );
+        assert_disabled_contract(
+            &SplitView::horizontal(
+                "cfg.split",
+                Box::new(Button::new("cfg.split.a", "左")),
+                Box::new(Button::new("cfg.split.b", "右")),
+            )
+            .label("分栏")
+            .disabled(true),
+        );
+        assert_disabled_contract(
+            &DockLayout::new("cfg.dock", Box::new(Button::new("cfg.dock.center", "中心")))
+                .label("停靠")
+                .disabled(true),
+        );
+        assert_disabled_contract(
+            &crate::alert::Alert::new("cfg.alert", crate::alert::AlertKind::Warning, "注意")
+                .disabled(true),
+        );
+        assert_disabled_contract(
+            &crate::empty_state::EmptyState::new("cfg.empty", "暂无数据").disabled(true),
+        );
+        assert_disabled_contract(
+            &crate::error_state::ErrorState::new("cfg.error", "加载失败").disabled(true),
+        );
+        assert_disabled_contract(&CodeEditor::new("cfg.code").label("代码").disabled(true));
+        assert_disabled_contract(&RichTextEditor::new("cfg.rich").label("正文").disabled(true));
+        assert_disabled_contract(
+            &ScrollView::new(
+                "cfg.scroll",
+                Box::new(Button::new("cfg.scroll.button", "内容")),
+            )
+            .label("滚动区")
+            .disabled(true),
+        );
+        assert_disabled_contract(
+            &FileExplorer::new("cfg.files", vec![FileEntry::file("main.rs")])
+                .label("文件")
+                .disabled(true),
+        );
+        assert_disabled_contract(
+            &ContextMenu::new("cfg.context", vec!["复制".into()])
+                .label("上下文菜单")
+                .disabled(true),
+        );
+        assert_disabled_contract(
+            &StatusBar::new("cfg.status")
+                .label("状态栏")
+                .left(StatusBarItem::new("就绪"))
+                .disabled(true),
+        );
+        assert_disabled_contract(&LineChart::new("cfg.line").label("趋势").disabled(true));
+        assert_disabled_contract(&BarChart::new("cfg.bar").label("销量").disabled(true));
+    }
+
+    #[test]
+    fn popover_disabled_state_omits_open_action_without_inventing_a_label() {
+        let popover = Popover::new(
+            "cfg.popover",
+            y901_ui::Rect::new(0.0, 0.0, 24.0, 24.0),
+            || Box::new(Button::new("cfg.popover.button", "打开")),
+        )
+        .disabled(true);
+        let semantics = popover.semantics();
+        assert!(semantics.exposed_to_ai);
+        assert!(semantics.disabled);
+        assert!(!popover.focusable());
+        assert!(semantics.actions.is_empty());
+        assert!(
+            semantics.label.is_empty(),
+            "浮层锚点不应编造可读名称，由使用方内容自行提供语义"
+        );
+    }
+
+    #[test]
+    fn runtime_setters_are_reachable_through_tree_mutation_entry() {
+        let mut alert_tree = y901_ui::UiTree::new(Box::new(crate::alert::Alert::new(
+            "cfg.alert",
+            crate::alert::AlertKind::Warning,
+            "注意",
+        )));
+        assert!(alert_tree.with_node_mut("cfg.alert", &mut |widget| {
+            let alert = widget
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<crate::alert::Alert>())
+                .expect("Alert downcast");
+            assert!(alert.set_disabled(true));
+        }));
+
+        let mut empty_tree = y901_ui::UiTree::new(Box::new(crate::empty_state::EmptyState::new(
+            "cfg.empty",
+            "暂无数据",
+        )));
+        assert!(empty_tree.with_node_mut("cfg.empty", &mut |widget| {
+            let state = widget
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<crate::empty_state::EmptyState>())
+                .expect("EmptyState downcast");
+            assert!(state.set_disabled(true));
+        }));
+
+        let mut error_tree = y901_ui::UiTree::new(Box::new(crate::error_state::ErrorState::new(
+            "cfg.error",
+            "加载失败",
+        )));
+        assert!(error_tree.with_node_mut("cfg.error", &mut |widget| {
+            let state = widget
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<crate::error_state::ErrorState>())
+                .expect("ErrorState downcast");
+            assert!(state.set_disabled(true));
+        }));
+
+        let mut popover_tree = y901_ui::UiTree::new(Box::new(Popover::new(
+            "cfg.popover",
+            y901_ui::Rect::new(0.0, 0.0, 24.0, 24.0),
+            || Box::new(Button::new("cfg.popover.button", "打开")),
+        )));
+        assert!(popover_tree.with_node_mut("cfg.popover", &mut |widget| {
+            let popover = widget
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<Popover>())
+                .expect("Popover downcast");
+            assert!(popover.set_disabled(true));
+        }));
+
+        let mut progress_tree =
+            y901_ui::UiTree::new(Box::new(ProgressBar::new("cfg.progress", 0.2)));
+        assert!(progress_tree.with_node_mut("cfg.progress", &mut |widget| {
+            let progress = widget
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<ProgressBar>())
+                .expect("ProgressBar downcast");
+            progress.set_value(0.75);
+        }));
+
+        let mut slider_tree = y901_ui::UiTree::new(Box::new(Slider::new("cfg.slider", 0.5)));
+        assert!(slider_tree.with_node_mut("cfg.slider", &mut |widget| {
+            let slider = widget
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<Slider>())
+                .expect("Slider downcast");
+            slider.set_value(0.8);
+        }));
+
+        let mut split_tree = y901_ui::UiTree::new(Box::new(SplitView::horizontal(
+            "cfg.split",
+            Box::new(Button::new("cfg.split.a", "左")),
+            Box::new(Button::new("cfg.split.b", "右")),
+        )));
+        assert!(split_tree.with_node_mut("cfg.split", &mut |widget| {
+            let split = widget
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<SplitView>())
+                .expect("SplitView downcast");
+            assert!(split.set_disabled(true));
+        }));
+    }
+
+    #[test]
+    fn informational_and_overlay_controls_expose_readable_labels() {
+        let progress = ProgressBar::new("cfg.progress", 0.5).label("下载进度");
+        let semantics = progress.semantics();
+        assert!(semantics.exposed_to_ai);
+        assert_eq!(semantics.label, "下载进度");
+        assert!(!progress.is_disabled());
+
+        let list = VerticalList::new("cfg.vertical").label("消息列表");
+        let semantics = list.semantics();
+        assert!(semantics.exposed_to_ai);
+        assert_eq!(semantics.label, "消息列表");
+
+        let mut palette = CommandPalette::new("cfg.palette")
+            .label("命令查找")
+            .placeholder("输入命令");
+        palette.open();
+        let semantics = palette.semantics();
+        assert!(semantics.exposed_to_ai);
+        assert_eq!(semantics.label, "命令查找");
+        assert_eq!(semantics.modal, Some(true));
     }
 }

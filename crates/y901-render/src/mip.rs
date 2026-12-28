@@ -359,9 +359,156 @@ pub fn level_for_image(scale: f32, max_level: usize) -> usize {
     (lvl as usize).min(max_level)
 }
 
+/// 一级交错 RGBA8 图片 mipmap。
+///
+/// 与字形覆盖率链不同，图片是四通道交错数据；降采样时四个通道分别求平均，
+/// 不能把通道字节混在一起。`rgba` 长度始终等于 `width * height * 4`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RgbaMipLevel {
+    /// 位图宽度（像素）。
+    pub width: u32,
+    /// 位图高度（像素）。
+    pub height: u32,
+    /// RGBA8 像素，行优先。
+    pub rgba: Vec<u8>,
+}
+
+/// 一张图片在完整 mipmap 链中最多额外生成多少级（不含 L0）。
+///
+/// 与 [`full_rgba_mip_levels`] 的停止条件一致：每一级宽高分别向下取整除以 2，
+/// 最小为 1，直到 1×1 停止。
+pub fn max_image_mip_level(width: u32, height: u32) -> usize {
+    let max_dim = width.max(height);
+    if max_dim <= 1 {
+        0
+    } else {
+        max_dim.ilog2() as usize
+    }
+}
+
+/// 把一级 RGBA8 图片按面积加权盒式滤波降到下一级。
+///
+/// 目标尺寸按 GPU 常见 mip 规则向下取整（例如 5×3 → 2×1），每级宽高至少为 1。
+/// 与"只采目标像素左上角 2×2"不同，这里计算每个目标像素覆盖的完整源面积：
+/// 奇数尺寸的最后一行/列会按真实覆盖比例参与平均，因此不会在连续降采样中
+/// 被静默丢弃，整张图的通道能量也在舍入误差内保持守恒。
+///
+/// 输入为空、尺寸为 0 或 `rgba` 长度不足时返回 `None`，保证调用方 fail closed。
+pub fn downsample_rgba_2x2(width: u32, height: u32, rgba: &[u8]) -> Option<RgbaMipLevel> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let need = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if rgba.len() < need {
+        return None;
+    }
+    let nw = (width / 2).max(1);
+    let nh = (height / 2).max(1);
+    let out_len = (nw as usize).checked_mul(nh as usize)?.checked_mul(4)?;
+    let mut out = vec![0u8; out_len];
+    downsample_rgba_into(width, height, nw, nh, &rgba[..need], &mut out);
+    Some(RgbaMipLevel {
+        width: nw,
+        height: nh,
+        rgba: out,
+    })
+}
+
+/// 返回一个目标轴像素覆盖的源像素及整数重叠权重。
+///
+/// 所有坐标都按目标轴长度放大，因而重叠量是整数，不需要浮点梯度。单个目标
+/// 像素覆盖的源像素总重叠恰好等于 `src_len`；二维权重相乘后再除以
+/// `src_w * src_h` 即得到面积加权平均。
+#[inline]
+fn axis_overlap(src_len: u32, dst_len: u32, dst_index: u32) -> (u32, u32) {
+    let start = dst_index.saturating_mul(src_len);
+    let end = (dst_index + 1).saturating_mul(src_len);
+    let first = start / dst_len;
+    let last = end.saturating_sub(1) / dst_len;
+    (first, last)
+}
+
+#[inline]
+fn axis_weight(src_len: u32, dst_len: u32, dst_index: u32, src_index: u32) -> u32 {
+    let dst_start = dst_index.saturating_mul(src_len);
+    let dst_end = (dst_index + 1).saturating_mul(src_len);
+    let src_start = src_index.saturating_mul(dst_len);
+    let src_end = (src_index + 1).saturating_mul(dst_len);
+    dst_end
+        .min(src_end)
+        .saturating_sub(dst_start.max(src_start))
+}
+
+fn downsample_rgba_into(width: u32, height: u32, nw: u32, nh: u32, src: &[u8], out: &mut [u8]) {
+    let denominator = width as u64 * height as u64;
+    for y in 0..nh {
+        let (first_y, last_y) = axis_overlap(height, nh, y);
+        for x in 0..nw {
+            let (first_x, last_x) = axis_overlap(width, nw, x);
+            let mut acc = [0u64; 4];
+            for sy in first_y..=last_y {
+                let wy = axis_weight(height, nh, y, sy) as u64;
+                for sx in first_x..=last_x {
+                    let wx = axis_weight(width, nw, x, sx) as u64;
+                    let weight = wx * wy;
+                    let si = ((sy * width + sx) * 4) as usize;
+                    for (channel, total) in acc.iter_mut().enumerate() {
+                        *total += src[si + channel] as u64 * weight;
+                    }
+                }
+            }
+            let di = ((y * nw + x) * 4) as usize;
+            for (channel, total) in acc.into_iter().enumerate() {
+                out[di + channel] = ((total + denominator / 2) / denominator) as u8;
+            }
+        }
+    }
+}
+
+/// 生成一张 RGBA8 图片的完整 mip 链（**不含 L0**，返回 L1.. 直到 1×1）。
+///
+/// 这是 Soft oracle、D3D11、WebGL2 与 GLES3 共用的一份确定性 CPU 降采样逻辑，
+/// 避免不同后端在奇数尺寸或 8 位舍入上产生不同 mip 内容。无效输入返回空链。
+pub fn full_rgba_mip_levels(width: u32, height: u32, rgba: &[u8]) -> Vec<RgbaMipLevel> {
+    let mut levels = Vec::new();
+    if width == 0 || height == 0 {
+        return levels;
+    }
+    let Some(need) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+    else {
+        return levels;
+    };
+    if rgba.len() < need {
+        return levels;
+    }
+
+    let (mut cw, mut ch) = (width, height);
+    while cw > 1 || ch > 1 {
+        let (nw, nh) = ((cw / 2).max(1), (ch / 2).max(1));
+        let src = match levels.last() {
+            Some(level) => level.rgba.as_slice(),
+            None => &rgba[..need],
+        };
+        let mut next = vec![0u8; (nw as usize) * (nh as usize) * 4];
+        downsample_rgba_into(cw, ch, nw, nh, src, &mut next);
+        levels.push(RgbaMipLevel {
+            width: nw,
+            height: nh,
+            rgba: next,
+        });
+        cw = nw;
+        ch = nh;
+    }
+    levels
+}
+
 #[cfg(test)]
 mod image_lod_tests {
-    use super::level_for_image;
+    use super::{downsample_rgba_2x2, full_rgba_mip_levels, level_for_image, max_image_mip_level};
 
     #[test]
     fn image_scale_one_uses_l0() {
@@ -396,6 +543,100 @@ mod image_lod_tests {
     fn image_lod_is_clamped_to_available_levels() {
         // 1/16 会算出 level 4，但链只有 0..=2
         assert_eq!(level_for_image(1.0 / 16.0, 2), 2);
+    }
+
+    #[test]
+    fn rgba_box_downsample_averages_each_channel_independently() {
+        let base = [
+            0, 100, 200, 255, 40, 140, 240, 255, 80, 180, 20, 255, 120, 220, 60, 255,
+        ];
+        let level = downsample_rgba_2x2(2, 2, &base).expect("2×2 可以降采样");
+        assert_eq!((level.width, level.height), (1, 1));
+        assert_eq!(level.rgba, vec![60, 160, 130, 255]);
+
+        let from_l1 = downsample_rgba_2x2(1, 1, &level.rgba).expect("1×1 保持 1×1");
+        assert_eq!((from_l1.width, from_l1.height), (1, 1));
+        assert_eq!(from_l1.rgba, level.rgba);
+        assert_eq!(full_rgba_mip_levels(1, 1, &[7, 8, 9, 10]), Vec::new());
+    }
+
+    #[test]
+    fn rgba_full_chain_handles_odd_dimensions_and_reaches_one_pixel() {
+        let base = vec![9u8; 7 * 5 * 4];
+        let levels = full_rgba_mip_levels(7, 5, &base);
+        assert_eq!(
+            levels
+                .iter()
+                .map(|level| (level.width, level.height))
+                .collect::<Vec<_>>(),
+            vec![(3, 2), (1, 1)]
+        );
+        assert_eq!(max_image_mip_level(7, 5), levels.len());
+        assert!(levels
+            .iter()
+            .all(|level| level.rgba.iter().all(|&v| v == 9)));
+    }
+
+    #[test]
+    fn rgba_mip_level_count_matches_max_image_mip_level() {
+        for width in 1u32..=33 {
+            for height in 1u32..=33 {
+                let base = vec![0u8; (width * height * 4) as usize];
+                let levels = full_rgba_mip_levels(width, height, &base);
+                assert_eq!(
+                    levels.len(),
+                    max_image_mip_level(width, height),
+                    "{width}×{height}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rgba_odd_width_box_filter_includes_last_column_with_area_weight() {
+        // 5×1，每个像素的 R 通道依次为 0/40/80/120/255。5→2 时目标覆盖
+        // [0,2.5) 与 [2.5,5)：权重分别为 (1,1,0.5) 与 (0.5,1,1)。
+        let mut base = vec![0u8; 5 * 4];
+        for (x, value) in [0u8, 40, 80, 120, 255].into_iter().enumerate() {
+            base[x * 4] = value;
+        }
+        let level = downsample_rgba_2x2(5, 1, &base).expect("5×1 可以降采样");
+        assert_eq!((level.width, level.height), (2, 1));
+        assert_eq!(level.rgba[0], 32, "第一列覆盖 0/40/80，面积加权为 32");
+        assert_eq!(level.rgba[4], 166, "最后一列必须包含 255，面积加权为 166");
+    }
+
+    #[test]
+    fn rgba_box_filter_conserves_total_channel_energy() {
+        // 每个源像素 R 值均为 255；每级总面积只允许来自 8 位四舍五入的误差。
+        let (width, height) = (7u32, 5u32);
+        let mut base = vec![0u8; (width * height * 4) as usize];
+        for pixel in 0..(width * height) as usize {
+            base[pixel * 4] = 255;
+        }
+        let levels = full_rgba_mip_levels(width, height, &base);
+        for level in &levels {
+            let area: u64 = (0..(level.width * level.height) as usize)
+                .map(|pixel| level.rgba[pixel * 4] as u64)
+                .sum();
+            let expected = level.width as u64 * level.height as u64 * 255;
+            assert!(
+                area.abs_diff(expected) <= level.width as u64 * level.height as u64,
+                "{}×{}: area {area}, expected {expected} ± rounding",
+                level.width,
+                level.height
+            );
+        }
+    }
+
+    #[test]
+    fn rgba_mip_generation_rejects_invalid_inputs() {
+        assert!(downsample_rgba_2x2(0, 2, &[]).is_none());
+        assert!(downsample_rgba_2x2(2, 0, &[]).is_none());
+        assert!(downsample_rgba_2x2(2, 2, &[0; 15]).is_none());
+        assert!(full_rgba_mip_levels(0, 2, &[]).is_empty());
+        assert!(full_rgba_mip_levels(2, 2, &[0; 15]).is_empty());
+        assert!(full_rgba_mip_levels(u32::MAX, u32::MAX, &[]).is_empty());
     }
 }
 

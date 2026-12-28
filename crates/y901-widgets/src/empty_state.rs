@@ -120,6 +120,10 @@ impl EmptyState {
 }
 
 impl Widget for EmptyState {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -150,17 +154,18 @@ impl Widget for EmptyState {
         c: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        self.scale = m.scale();
+        self.scale = crate::normalized_scale(m.scale());
         c.constrain(Size::new(c.max.w, self.content_height()))
     }
 
     fn arrange(
         &mut self,
         rect: Rect,
-        _m: &dyn TextMetrics,
+        m: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
+        self.scale = crate::normalized_scale(m.scale());
         self.action_rect = super::state_layout::action_rect(rect, self.scale);
     }
 
@@ -184,6 +189,9 @@ impl Widget for EmptyState {
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         if let UiEvent::Focus(focused) = event {
+            if self.disabled && *focused {
+                return EventResult::Ignored;
+            }
             let visible = *focused && ctx.is_focus_visible();
             if self.focused == *focused && self.focus_visible == visible {
                 return EventResult::Ignored;
@@ -304,20 +312,21 @@ impl Widget for EmptyState {
             ctx.push_opacity(tokens.disabled_alpha());
         }
 
-        let mut y = self.rect.y + 8.0;
+        let scale = crate::normalized_scale(self.scale);
+        let mut y = self.rect.y + 8.0 * scale;
         // 图标占位：一个圆
         let cx = self.rect.x + self.rect.w * 0.5;
         ctx.fill_round_rect(
             Rect::new(
-                cx - super::state_layout::ICON_D * self.scale * 0.5,
+                cx - super::state_layout::ICON_D * scale * 0.5,
                 y,
-                super::state_layout::ICON_D * self.scale,
-                super::state_layout::ICON_D * self.scale,
+                super::state_layout::ICON_D * scale,
+                super::state_layout::ICON_D * scale,
             ),
             icon_bg,
-            (super::state_layout::ICON_D * self.scale) * 0.5,
+            (super::state_layout::ICON_D * scale) * 0.5,
         );
-        y += (super::state_layout::ICON_D + 16.0) * self.scale;
+        y += (super::state_layout::ICON_D + 16.0) * scale;
 
         // 标题（居中）
         super::state_layout::paint_centered_line(
@@ -328,11 +337,11 @@ impl Widget for EmptyState {
             text_fg,
             self.typography.as_ref(),
         );
-        y += 24.0 * self.scale;
+        y += 24.0 * scale;
 
         // 说明（居中）
         if let Some(desc) = self.description.as_ref() {
-            y += 8.0 * self.scale;
+            y += 8.0 * scale;
             super::state_layout::paint_centered_line(
                 ctx,
                 cx,
@@ -345,13 +354,13 @@ impl Widget for EmptyState {
 
         // 操作按钮（一个居中的圆角矩形 + 文字）
         if let Some((label, _)) = self.action.as_ref() {
-            let radius = 6.0 * self.scale.max(0.0);
+            let radius = 6.0 * scale;
             ctx.fill_round_rect(self.action_rect, button.bg, radius);
             if button.border.a > 0.0 {
                 ctx.stroke_round_rect(
                     self.action_rect,
                     button.border,
-                    tokens.border.width.max(0.0) * self.scale.max(0.0),
+                    tokens.border.width.max(0.0) * scale,
                     radius,
                 );
             }
@@ -361,7 +370,7 @@ impl Widget for EmptyState {
             super::state_layout::paint_action_label(
                 ctx,
                 self.action_rect,
-                self.scale,
+                scale,
                 label,
                 button.fg,
                 self.typography.as_ref(),
@@ -419,6 +428,36 @@ mod tests {
         fn scale(&self) -> f32 {
             1.0
         }
+    }
+
+    struct ScaledMetrics(f32);
+    impl TextMetrics for ScaledMetrics {
+        fn measure_text(&self, t: &str, _s: &TextStyle) -> Size {
+            Size::new(t.chars().count() as f32 * 7.0 * self.0, 14.0 * self.0)
+        }
+        fn line_height(&self, _s: &TextStyle) -> f32 {
+            14.0 * self.0
+        }
+        fn scale(&self) -> f32 {
+            self.0
+        }
+    }
+
+    #[test]
+    fn arrange_only_recomputes_dpi_action_geometry() {
+        let mut e = EmptyState::new("e", "title").action(
+            "retry",
+            y901_ui::Command::app("empty_state:activate", y901_ui::json::Json::Null),
+        );
+        let mut cache = LayoutCache::new();
+        let rect = Rect::new(0.0, 0.0, 400.0, 300.0);
+        e.arrange(rect, &Metrics, &mut cache);
+        e.arrange(rect, &ScaledMetrics(2.0), &mut cache);
+        let action = e.action_rect;
+        assert_eq!(action.w, 240.0);
+        assert_eq!(action.h, 64.0);
+        assert_eq!(action.bottom(), 284.0);
+        assert_eq!(action.x, 80.0);
     }
 
     #[test]
@@ -653,6 +692,15 @@ mod tests {
         assert!(semantics.disabled);
         assert!(semantics.actions.is_empty(), "禁用时不得暴露 action 动作");
 
+        let mut focus_ctx = EventCtx::new(None, Size::new(400.0, 200.0));
+        focus_ctx.focus_visible = true;
+        assert_eq!(
+            e.event(&mut focus_ctx, &UiEvent::Focus(true)),
+            EventResult::Ignored,
+            "禁用空状态不得接受直接 Focus(true)"
+        );
+        assert!(!e.focused && !e.focus_visible);
+
         let pos = center(e.action_rect);
         let mut ctx = EventCtx::new(None, Size::new(400.0, 200.0));
         assert_eq!(e.event(&mut ctx, &left_down(pos)), EventResult::Ignored);
@@ -704,7 +752,7 @@ mod tests {
             &mut cache,
         );
         assert_eq!(size.w, 300.0);
-        assert_eq!(size.h, 162.0, "垂直步距保持共享 state 几何");
+        assert_eq!(size.h, 178.0, "垂直步距保持共享 state 几何");
         assert_eq!(state.ink_overflow(&probe), Some(6.0));
 
         state.arrange(Rect::new(0.0, 0.0, size.w, size.h), &probe, &mut cache);
@@ -728,7 +776,7 @@ mod tests {
         assert_eq!(calls[1].origin, Pos::new(150.0 - 8.0 * 7.0 * 0.5, 104.0));
         assert_eq!(
             calls[2].origin,
-            Pos::new(132.5, 122.0 + (32.0 - STYLED_HEIGHT) * 0.5)
+            Pos::new(132.5, 138.0 + (32.0 - STYLED_HEIGHT) * 0.5)
         );
     }
 
@@ -750,7 +798,7 @@ mod tests {
             Constraints::loose(Size::new(300.0, 300.0)),
             &mut cache,
         );
-        assert_eq!(size.h, 162.0);
+        assert_eq!(size.h, 178.0);
         assert_eq!(probe.measure_styled_calls.get(), 0);
         assert_eq!(probe.line_height_styled_calls.get(), 0);
         assert_eq!(state.ink_overflow(&probe), None);

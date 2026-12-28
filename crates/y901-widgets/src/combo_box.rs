@@ -336,7 +336,7 @@ impl ComboBox {
             bar_grab: 0.0,
             bar_hovered: false,
         };
-        ctx.request_popup(Box::new(move || Box::new(list)), anchor);
+        ctx.request_popup_following(Box::new(move || Box::new(list)), self.id.clone(), anchor);
     }
 
     /// 关闭下拉列表；返回是否确实有打开的浮层需要关闭。
@@ -1045,23 +1045,17 @@ impl ComboList {
             .find(|index| self.item_rect(*index).contains(pos))
     }
 
-    fn action_index(&self, args: &y901_ui::Json) -> Option<usize> {
-        let value = args.get("index")?.as_f64()?;
-        if !value.is_finite() || value.fract() != 0.0 || value < 0.0 {
-            return None;
-        }
-        let index = value as usize;
-        (index < self.items.len()).then_some(index)
-    }
-
     fn close(&mut self, ctx: &mut EventCtx) -> EventResult {
+        if !self.open.get() {
+            return EventResult::Ignored;
+        }
         self.open.set(false);
         ctx.request_close_popup(self.id.clone());
-        EventResult::Redraw
+        EventResult::Relayout
     }
 
     fn commit(&mut self, ctx: &mut EventCtx, index: usize) -> EventResult {
-        if index >= self.items.len() {
+        if !self.open.get() || index >= self.items.len() {
             return EventResult::Ignored;
         }
         self.shared.set(Some(index));
@@ -1100,7 +1094,11 @@ impl Widget for ComboList {
     }
 
     fn focusable(&self) -> bool {
-        !self.items.is_empty()
+        self.open.get() && !self.items.is_empty()
+    }
+
+    fn is_open(&self) -> bool {
+        self.open.get()
     }
 
     fn measure(
@@ -1135,6 +1133,10 @@ impl Widget for ComboList {
         self.rect
     }
 
+    fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        crate::style::popup_ink_overflow(metrics, self.typography.as_ref())
+    }
+
     fn cursor_at(&self, pos: Pos) -> y901_ui::Cursor {
         if self.scrollbar_rect().is_some_and(|bar| bar.contains(pos)) {
             if self.bar_dragging {
@@ -1156,6 +1158,9 @@ impl Widget for ComboList {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        if !self.open.get() {
+            return EventResult::Ignored;
+        }
         if ctx.scale().is_finite() && ctx.scale() > 0.0 {
             let scale = normalized_scale(ctx.scale());
             if self.scale != scale {
@@ -1168,7 +1173,7 @@ impl Widget for ComboList {
 
         if let UiEvent::Action { name, args } = event {
             if name == "select" {
-                let Some(index) = self.action_index(args) else {
+                let Some(index) = crate::action_arg_index(args, self.items.len()) else {
                     return EventResult::Ignored;
                 };
                 return self.commit(ctx, index);
@@ -1433,6 +1438,7 @@ impl Widget for ComboList {
         };
         let radius = tokens.radius.lg.max(0.0) * scale;
         let border_width = tokens.border.width.max(0.0) * scale;
+        crate::style::paint_popup_shadow(ctx, self.rect, radius);
         ctx.fill_round_rect(self.rect, bg, radius);
         let inner = self.inner_rect();
         let text_right = inner.right() - self.reserved_bar_width();
@@ -1505,11 +1511,14 @@ impl Widget for ComboList {
     }
 
     fn semantics(&self) -> Semantics {
+        let open = self.open.get();
         let mut semantics = Semantics::default()
             .exposed(true)
             .label(self.label.clone())
-            .prop("items", self.items.len().to_string())
-            .action_spec_named("select", y901_ui::InputKind::Number, "index");
+            .prop("items", self.items.len().to_string());
+        if open && !self.items.is_empty() {
+            semantics = semantics.action_spec_named("select", y901_ui::InputKind::Number, "index");
+        }
         if self.visible_range().contains(&self.highlight) {
             semantics = semantics.active_descendant(format!("{}#opt{}", self.id, self.highlight));
         }
@@ -1522,14 +1531,17 @@ impl Widget for ComboList {
     /// `items=N` —— 读屏器用户打开下拉框后**念不出任何选项**，
     /// 而键盘 `↑↓` 高亮的变化更是完全无反馈。
     fn a11y_virtual_children(&self) -> Vec<y901_ui::NodeInfo> {
+        if !self.open.get() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for i in self.visible_range() {
             let text = &self.items[i];
             let mut sem = Semantics::default()
                 .exposed(true)
                 .label(text.clone())
-                .action("select")
                 .selected(self.selected == Some(i));
+            sem = sem.action("select");
             // `highlight` 是键盘焦点在弹层里的位置；`selected` 是已经确认的选中项。
             if i == self.highlight {
                 sem = sem.state("highlighted", true);
@@ -1548,16 +1560,24 @@ impl Widget for ComboList {
     }
 
     fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
+        if !self.open.get() {
+            return None;
+        }
         self.virtual_option(target).map(|_| self.id.clone())
     }
 
     fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
+        if !self.open.get() {
+            return None;
+        }
         let index = self.virtual_option(target)?;
         match event {
-            UiEvent::Action { name, .. } if name == "click" => Some(UiEvent::Action {
-                name: "select".to_string(),
-                args: y901_ui::Json::obj().set("index", index as i32),
-            }),
+            UiEvent::Action { name, .. } if name == "click" || name == "select" => {
+                Some(UiEvent::Action {
+                    name: "select".to_string(),
+                    args: y901_ui::Json::obj().set("index", index as i32),
+                })
+            }
             _ => None,
         }
     }
@@ -1584,6 +1604,7 @@ impl ComboList {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::typography_test_support::{expected_popup_shadow_overflow, GaussianShadowCall};
     use std::cell::{Cell, RefCell};
     use y901_ui::layout::LayoutCache;
 
@@ -1612,6 +1633,7 @@ mod tests {
         fills: RefCell<Vec<(Rect, y901_ui::Color)>>,
         round_fills: RefCell<Vec<(Rect, y901_ui::Color, f32)>>,
         gradients: RefCell<Vec<RecordedGradient>>,
+        gaussian_shadows: RefCell<Vec<GaussianShadowCall>>,
         strokes: RefCell<Vec<(Rect, y901_ui::Color, f32)>>,
         round_strokes: RefCell<Vec<(Rect, y901_ui::Color, f32, f32)>>,
         texts: RefCell<Vec<(String, y901_ui::Color)>>,
@@ -1631,6 +1653,7 @@ mod tests {
                 fills: RefCell::new(Vec::new()),
                 round_fills: RefCell::new(Vec::new()),
                 gradients: RefCell::new(Vec::new()),
+                gaussian_shadows: RefCell::new(Vec::new()),
                 strokes: RefCell::new(Vec::new()),
                 round_strokes: RefCell::new(Vec::new()),
                 texts: RefCell::new(Vec::new()),
@@ -1682,6 +1705,19 @@ mod tests {
 
         fn fill_round_rect(&mut self, rect: Rect, color: y901_ui::Color, radius: f32) {
             self.round_fills.borrow_mut().push((rect, color, radius));
+        }
+
+        fn fill_gaussian_shadow(
+            &mut self,
+            rect: Rect,
+            color: y901_ui::Color,
+            radius: f32,
+            offset: (f32, f32),
+            sigma: f32,
+        ) {
+            self.gaussian_shadows
+                .borrow_mut()
+                .push((rect, color, radius, offset, sigma));
         }
 
         fn fill_gradient_round_rect(
@@ -1939,7 +1975,7 @@ mod tests {
         let mut ctx = EventCtx::new(None, Size::new(400.0, 400.0));
         assert_eq!(
             list.event(&mut ctx, &key(y901_ui::Key::Escape)),
-            EventResult::Redraw
+            EventResult::Relayout
         );
         assert_eq!(ctx.close_popup_requests.len(), 1, "Esc 应请求关闭浮层");
         assert_eq!(list.shared.get(), None, "Esc 不应改变选中");
@@ -2042,7 +2078,7 @@ mod tests {
         let _ = list.event(&mut ctx, &key(y901_ui::Key::Down));
         assert_eq!(
             list.event(&mut ctx, &key(y901_ui::Key::Enter)),
-            EventResult::Redraw
+            EventResult::Relayout
         );
         assert_eq!(list.shared.get(), Some(2), "应提交高亮项");
         assert_eq!(ctx.close_popup_requests.len(), 1);
@@ -2136,7 +2172,7 @@ mod tests {
         assert_eq!(tree.dispatch(&key(y901_ui::Key::Down)), EventResult::Redraw);
         assert_eq!(
             tree.dispatch(&key(y901_ui::Key::Enter)),
-            EventResult::Redraw
+            EventResult::Relayout
         );
         assert!(!tree.has_popup(), "Enter 确认后列表应关闭");
         assert_eq!(tree.focus(), Some("c"), "关闭后焦点应还给 ComboBox");
@@ -2159,6 +2195,52 @@ mod tests {
             matches!(&commands[0], Command::App { name, args }
                 if name == "priority" && args.to_string().contains("\"index\":2")),
             "命令应携带最终选中项：{commands:?}"
+        );
+    }
+
+    #[test]
+    fn popup_follows_combo_box_when_scroll_view_moves_it() {
+        use crate::scroll::ScrollView;
+        use y901_ui::{Flex, ScrollSource, UiTree};
+
+        let content = Flex::column("content")
+            .push(Box::new(ComboBox::new("c", vec!["低", "中", "高"])))
+            .push(Box::new(
+                Flex::column("filler").flex_item(FlexItem::height(600.0)),
+            ));
+        let mut tree = UiTree::new(Box::new(ScrollView::new("scroll", Box::new(content))));
+        tree.layout(Size::new(400.0, 200.0), &Metrics);
+        assert!(tree.set_focus(Some("c".to_string())).is_ok());
+        assert_eq!(
+            tree.dispatch(&key(y901_ui::Key::Enter)),
+            EventResult::Redraw
+        );
+        assert!(tree.has_popup());
+        tree.layout(Size::new(400.0, 200.0), &Metrics);
+
+        let owner_before = tree.rect_of("c").expect("ComboBox 已布局");
+        let popup_before = tree.popup_rect("c-list").expect("列表应已布局");
+        assert!(tree.with_node_mut("scroll", &mut |node| {
+            let scroll = node
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<ScrollView>())
+                .expect("scroll node");
+            assert!(scroll.scroll_to_offset(24.0, ScrollSource::Programmatic));
+        }));
+        tree.mark_layout_dirty("scroll");
+        tree.clear_layout_cache();
+        tree.request_layout();
+        tree.layout(Size::new(400.0, 200.0), &Metrics);
+
+        let owner_after = tree.rect_of("c").expect("ComboBox 布局后仍在");
+        let popup_after = tree.popup_rect("c-list").expect("列表应跟随重排");
+        assert!(
+            owner_after.y < owner_before.y - 20.0,
+            "前提：ScrollView 应把 ComboBox 上移；before={owner_before:?}, after={owner_after:?}"
+        );
+        assert!(
+            popup_after.y < popup_before.y - 20.0,
+            "ComboBox 的 popup 应随 owner 一起上移；before={popup_before:?}, after={popup_after:?}"
         );
     }
 
@@ -2300,6 +2382,81 @@ mod tests {
             "禁用打开中的 ComboBox 必须请求关闭浮层"
         );
         assert!(!cb.wants_tick());
+    }
+
+    #[test]
+    fn disabling_parent_immediately_blocks_stale_popup_events_and_actions() {
+        let mut cb = ComboBox::new("c", vec!["a", "b", "c"]).selected(Some(0));
+        let mut cache = LayoutCache::new();
+        cb.arrange(Rect::new(0.0, 0.0, 200.0, BOX_H), &Metrics, &mut cache);
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 300.0));
+        cb.open_list(&mut ctx);
+        let request = ctx.popup_requests.pop().expect("popup request");
+        let mut boxed = (request.factory)();
+        let list = boxed
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<ComboList>())
+            .expect("ComboList popup");
+        let size = list.measure(
+            &Metrics,
+            Constraints::loose(Size::new(300.0, 220.0)),
+            &mut cache,
+        );
+        list.arrange(Rect::from_size(size), &Metrics, &mut cache);
+        assert!(list.is_open());
+        assert!(list
+            .semantics()
+            .actions
+            .iter()
+            .any(|action| action.name == "select"));
+        let canonical = list
+            .a11y_virtual_event(
+                "c-list#opt1",
+                &UiEvent::Action {
+                    name: "select".to_string(),
+                    args: y901_ui::Json::Null,
+                },
+            )
+            .expect("canonical select must map through visible option");
+        assert!(matches!(
+            canonical,
+            UiEvent::Action { ref name, .. } if name == "select"
+        ));
+
+        assert!(cb.set_disabled(true));
+        assert!(!list.is_open(), "父级禁用必须立即关闭共享 open 状态");
+        assert!(!list.focusable());
+        assert!(list.a11y_virtual_children().is_empty());
+        assert!(list.semantics().actions.is_empty());
+        assert!(list
+            .a11y_virtual_event(
+                "c-list#opt1",
+                &UiEvent::Action {
+                    name: "select".to_string(),
+                    args: y901_ui::Json::Null,
+                }
+            )
+            .is_none());
+
+        let before = list.shared.get();
+        let mut stale_ctx = EventCtx::new(None, Size::new(400.0, 300.0));
+        for event in [
+            UiEvent::Action {
+                name: "select".to_string(),
+                args: y901_ui::Json::obj().set("index", 1),
+            },
+            key(y901_ui::Key::Down),
+            key(y901_ui::Key::Enter),
+        ] {
+            assert_eq!(
+                list.event(&mut stale_ctx, &event),
+                EventResult::Ignored,
+                "关闭后的列表不得继续消费输入：{event:?}"
+            );
+            assert_eq!(list.shared.get(), before);
+        }
+        assert!(stale_ctx.commands.is_empty());
+        assert!(stale_ctx.close_popup_requests.is_empty());
     }
 
     #[test]
@@ -2587,7 +2744,26 @@ mod tests {
         assert_eq!(list.item_rect(0), Rect::new(0.0, 6.0, 200.0, 80.0));
         let mut popup_rec = PaintRec::with_tokens(2.0, tokens);
         list.render(&mut popup_rec);
-        assert_eq!(popup_rec.round_fills.borrow()[0].2, 18.0);
+        let round_fills = popup_rec.round_fills.borrow();
+        assert_eq!(round_fills[0].0, list.rect);
+        assert_eq!(round_fills[0].2, 18.0);
+        drop(round_fills);
+        let shadows = popup_rec.gaussian_shadows.borrow();
+        assert_eq!(
+            shadows.as_slice(),
+            &[(
+                list.rect,
+                y901_ui::Color::rgba(0.0, 0.0, 0.0, tokens.shadow.alpha),
+                18.0,
+                (0.0, tokens.shadow.offset_y * 2.0),
+                tokens.shadow.blur,
+            )]
+        );
+        drop(shadows);
+        assert_eq!(
+            list.ink_overflow(&metrics),
+            Some(expected_popup_shadow_overflow(&metrics))
+        );
     }
 
     #[test]
@@ -2636,7 +2812,18 @@ mod tests {
         assert_eq!(list.visible_count(), 3);
         assert_eq!(list.visible_range(), 0..3);
         assert_eq!(list.a11y_virtual_children().len(), 3);
+        assert_eq!(
+            list.a11y_virtual_parent("c-list#opt1").as_deref(),
+            Some("c-list")
+        );
         assert_eq!(list.a11y_virtual_parent("c-list#opt5"), None);
+        list.open.set(false);
+        assert_eq!(
+            list.a11y_virtual_parent("c-list#opt1"),
+            None,
+            "关闭后不得继续把已消失的选项映射回弹层"
+        );
+        list.open.set(true);
         assert_eq!(
             list.a11y_virtual_event(
                 "c-list#opt5",
@@ -2935,7 +3122,7 @@ mod tests {
         );
         assert_eq!(
             list.event(&mut ctx, &mouse_up(row(1), y901_ui::MouseButton::Left)),
-            EventResult::Redraw
+            EventResult::Relayout
         );
         assert_eq!(list.shared.get(), Some(1));
         assert!(!list.open.get());
@@ -3133,6 +3320,11 @@ mod tests {
             Rect::new(0.0, 0.0, list_size.w, list_size.h),
             &list_probe,
             &mut cache,
+        );
+        assert_eq!(
+            list.ink_overflow(&list_probe),
+            Some(expected_popup_shadow_overflow(&list_probe)),
+            "仅 Typography 生效时，Popup 仍必须保留主题投影 halo"
         );
 
         let mut render_probe = StyledProbe::default();
@@ -3392,6 +3584,11 @@ mod tests {
             Rect::new(0.0, 0.0, list_size.w, list_size.h),
             &probe,
             &mut cache,
+        );
+        assert_eq!(
+            list.ink_overflow(&probe),
+            Some(expected_popup_shadow_overflow(&probe)),
+            "未启用 Typography 的 Popup 仍随主题投影报告 halo"
         );
         let mut list_probe = StyledProbe::default();
         list.render(&mut list_probe);

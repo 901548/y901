@@ -87,9 +87,13 @@ jobs:
 
           $required = @(
             'CHANGELOG.md',
+            'SECURITY.md',
             $releaseNotes,
             $migration,
             'docs/RELEASE_CHECKLIST.md',
+            'docs/RELEASE/1.0_CHECKLIST.md',
+            'docs/performance/BENCHMARKS.md',
+            'docs/audit/PROJECT_AUDIT.md',
             'docs/STATUS.md',
             'docs/PLATFORMS.md',
             'docs/API_STABILITY.md',
@@ -102,16 +106,37 @@ jobs:
           }
 
           pwsh -NoProfile -File scripts/check-version-consistency.ps1
+          pwsh -NoProfile -File scripts/check-release-governance.ps1 -SelfTest
+          pwsh -NoProfile -File scripts/check-release-governance.ps1
           # Clean runners have no populated registry index; allow the API
           # diff tool to resolve dependencies online (same reason as the
           # feature-graph gate below).
-          pwsh -NoProfile -File scripts/check-semver-bump.ps1 -RequireApiDiff -Online
+          pwsh -NoProfile -File scripts/check-semver-bump.ps1 `
+            -RequireApiDiff -StrictSignoff `
+            -AllowNewCrate y901-backend-wayland `
+            -Online `
+            -ReportPath "${{ runner.temp }}/semver-signoff.json"
           pwsh -NoProfile -File scripts/check-architecture.ps1
           pwsh -NoProfile -File scripts/check-doc-consistency.ps1
+          pwsh -NoProfile -File scripts/check-component-catalog.ps1 -SelfTest
+          pwsh -NoProfile -File scripts/check-component-catalog.ps1
+          pwsh -NoProfile -File scripts/check-api-stability.ps1 -SelfTest
+          pwsh -NoProfile -File scripts/check-api-stability.ps1
           # A clean runner has no populated registry index, so the offline
           # `cargo tree` in this gate cannot resolve. Fetch metadata online.
+          pwsh -NoProfile -File scripts/check-feature-graph.ps1 -SelfTest
           pwsh -NoProfile -File scripts/check-feature-graph.ps1 -Online -RequireWasm
           pwsh -NoProfile -File scripts/check-doc-links.ps1
+          pwsh -NoProfile -File scripts/check-font-fixtures.ps1
+          pwsh -NoProfile -File scripts/check-repo-hygiene.ps1 -SelfTest
+          pwsh -NoProfile -File scripts/check-repo-hygiene.ps1
+      - name: Upload SemVer signoff manifest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semver-signoff
+          path: ${{ runner.temp }}/semver-signoff.json
+          if-no-files-found: warn
 
   deny:
     name: Dependencies and licenses
@@ -125,7 +150,23 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
-          arguments: --all-features
+          arguments: --all-features --locked
+
+  audit:
+    name: RustSec advisory audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Audit Cargo.lock
+        run: |
+          cargo audit \
+            --ignore RUSTSEC-2026-0192 \
+            --ignore RUSTSEC-2026-0206 \
+            --ignore RUSTSEC-2026-0441 \
+            -D warnings
 
   windows:
     name: Windows release checks
@@ -295,7 +336,7 @@ jobs:
   packaging:
     name: Crate packaging readiness
     runs-on: ubuntu-latest
-    needs: preflight
+    needs: [preflight, audit, deny]
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust 1.92

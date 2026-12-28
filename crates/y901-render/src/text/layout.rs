@@ -2,8 +2,9 @@
 //!
 //! ## 什么时候走这里
 //!
-//! 只在这段文字**真的需要 shaping**时：[`needs_shaping`] 判定含阿拉伯/希伯来/印度语系
-//! 或组合记号。纯 ASCII、纯 CJK 继续走原来的逐字符 cell 路径 ——
+//! 只在这段文字**真的需要 shaping**时：[`needs_shaping`] 判定含复杂脚本
+//! （连接型、Brahmic/东南亚、希伯来等）、RTL 脚本或组合记号。纯 ASCII、纯 CJK
+//! 继续走原来的逐字符 cell 路径 ——
 //! 这样"加 shaping"不会一次性改动所有应用的排版结果（避免整站重排和基线全红）。
 //!
 //! ## 与 cell 契约的关系
@@ -21,7 +22,9 @@
 use std::collections::BTreeMap;
 #[cfg(feature = "shaping")]
 use std::sync::Arc;
-use unicode_script::{Script, UnicodeScript};
+#[cfg(feature = "shaping")]
+use unicode_script::Script;
+use unicode_script::UnicodeScript;
 #[cfg(feature = "shaping")]
 use y901_ui::TextDirection;
 
@@ -173,6 +176,25 @@ fn project_association_completeness(
 }
 
 impl ShapedLayout {
+    /// 估算本布局及其字形、光标容器保留的字节数。
+    ///
+    /// 计入 `Vec::capacity()`，不包含分配器元数据；该值用于有界缓存预算，
+    /// 不是进程 RSS 的精确测量。
+    #[doc(hidden)]
+    pub fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.glyphs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<LaidGlyph>()),
+            )
+            .saturating_add(
+                self.carets
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<CaretStop>()),
+            )
+    }
+
     /// 逻辑字节偏移对应的光标 X。
     ///
     /// 偏移落在 cluster 内部时取前一个停靠点（与 `TextBuffer` 的向下吸附一致）；
@@ -250,7 +272,7 @@ pub struct LaidGlyph {
 
 /// 这一行是否需要 shaping。
 ///
-/// 判定规则：出现**复杂脚本**（阿拉伯、希伯来、印度语系、泰文等）、**组合记号**
+/// 判定规则：出现**复杂或 RTL 脚本**（阿拉伯、希伯来、叙利亚、印度语系、泰文等）、**组合记号**
 /// （含 Combining Diacritical Marks Supplement 与 Variation Selectors Supplement）、
 /// **Hangul conjoining Jamo 邻接**，或必须按 grapheme cluster 整体处理的 emoji 序列
 /// 即为真。区域指示符、肤色修饰符和 emoji tag 即使没有 ZWJ/VS，也会组成一个多码点簇；
@@ -275,29 +297,7 @@ pub fn needs_shaping(text: &str) -> bool {
         ) {
             return true;
         }
-        matches!(
-            ch.script(),
-            Script::Arabic
-                | Script::Hebrew
-                | Script::Syriac
-                | Script::Thaana
-                | Script::Nko
-                | Script::Devanagari
-                | Script::Bengali
-                | Script::Gurmukhi
-                | Script::Gujarati
-                | Script::Oriya
-                | Script::Tamil
-                | Script::Telugu
-                | Script::Kannada
-                | Script::Malayalam
-                | Script::Sinhala
-                | Script::Thai
-                | Script::Lao
-                | Script::Tibetan
-                | Script::Myanmar
-                | Script::Khmer
-        )
+        super::script::requires_shaping_script(ch.script())
     })
 }
 
@@ -385,11 +385,6 @@ struct ShapingItem {
     clusters: Vec<PlannedCluster>,
 }
 
-#[cfg(feature = "shaping")]
-fn is_specific_script(script: Script) -> bool {
-    !matches!(script, Script::Common | Script::Inherited | Script::Unknown)
-}
-
 #[cfg(all(test, feature = "shaping"))]
 fn shaping_items(
     text: &str,
@@ -428,7 +423,7 @@ fn shaping_items_with_choice_range_result(
     let mut next_strong = vec![None; chars.len()];
     let mut next = None;
     for (i, (_, _, raw)) in chars.iter().enumerate().rev() {
-        if is_specific_script(*raw) {
+        if super::script::is_strong_script(*raw) {
             next = Some(*raw);
         }
         next_strong[i] = next;
@@ -439,7 +434,7 @@ fn shaping_items_with_choice_range_result(
     let mut resolved = Vec::with_capacity(chars.len());
     let mut previous_strong = None;
     for (i, (_, _, raw)) in chars.iter().enumerate() {
-        let script = if is_specific_script(*raw) {
+        let script = if super::script::is_strong_script(*raw) {
             previous_strong = Some(*raw);
             *raw
         } else {
@@ -468,12 +463,12 @@ fn shaping_items_with_choice_range_result(
         let end = base + range.end;
         let choice = choose_cluster(start..end, &text[range.clone()]).ok_or_else(|| start..end)?;
         let face = choice.face;
-        let script = if is_specific_script(chars[first_char].2) {
+        let script = if super::script::is_strong_script(chars[first_char].2) {
             chars[first_char].2
         } else {
             (first_char..=last_char)
                 .map(|i| chars[i].2)
-                .find(|script| is_specific_script(*script))
+                .find(|script| super::script::is_strong_script(*script))
                 .unwrap_or(resolved[first_char])
         };
         let planned = PlannedCluster {
@@ -1578,11 +1573,15 @@ fn try_shape_text_with_cluster_choice_and_runs_range<'a>(
                 diagnostics.push(diagnostic);
                 return Err(diagnostics);
             };
-            let face_mismatch = item.clusters.iter().any(|cluster| {
-                cluster.resolution.as_ref().is_some_and(|resolution| {
-                    face.resolved_face() != Some(resolution.render_face())
-                })
-            });
+            let resolved_index_mismatch = face
+                .resolved_face()
+                .is_some_and(|resolved| resolved.face_index() != face.face_index());
+            let face_mismatch = resolved_index_mismatch
+                || item.clusters.iter().any(|cluster| {
+                    cluster.resolution.as_ref().is_some_and(|resolution| {
+                        face.resolved_face() != Some(resolution.render_face())
+                    })
+                });
             if face_mismatch {
                 let mut diagnostic = item_diagnostic(
                     text,
@@ -2469,6 +2468,7 @@ mod tests {
     fn ascii_does_not_need_shaping() {
         assert!(!needs_shaping("hello world"));
         assert!(!needs_shaping("中文字符")); // CJK 走 cell 契约
+        assert!(!needs_shaping("\u{2D30}")); // Tifinagh 仍是简单 LTR
         assert!(!needs_shaping(""));
     }
 
@@ -2481,6 +2481,41 @@ mod tests {
             needs_shaping("abc مرحبا"),
             "混排里只要有一段复杂脚本就整体走 shaping"
         );
+    }
+
+    #[test]
+    fn extended_joining_and_brahmic_scripts_need_shaping() {
+        for (label, text) in [
+            ("Mongolian", "\u{1820}"),
+            ("Phags-Pa", "\u{A840}"),
+            ("Syriac", "\u{0710}"),
+            ("NKo", "\u{07CA}"),
+            ("Adlam", "\u{1E900}"),
+            ("Hanifi Rohingya", "\u{10D00}"),
+            ("Mandaic", "\u{0840}"),
+            ("Manichaean", "\u{10AC0}"),
+            ("Chorasmian", "\u{10FB0}"),
+            ("Old Uyghur", "\u{10F70}"),
+            ("Psalter Pahlavi", "\u{10B80}"),
+            ("Sogdian", "\u{10F30}"),
+            ("Thaana", "\u{0780}"),
+            ("Cypriot", "\u{10800}"),
+            ("Meroitic Cursive", "\u{109A0}"),
+            ("Meroitic Hieroglyphs", "\u{10980}"),
+            ("Old Turkic", "\u{10C00}"),
+            ("Sidetic", "\u{10940}"),
+            ("Kawi", "\u{11F04}"),
+            ("Nag Mundari", "\u{1E4D0}"),
+            ("Tulu Tigalari", "\u{11380}"),
+            ("Gurung Khema", "\u{16100}"),
+            ("Ol Onal", "\u{1E5D0}"),
+            ("Tagalog", "\u{1700}"),
+            ("Tagbanwa", "\u{1760}"),
+            ("Kharoshthi", "\u{10A00}"),
+            ("Zanabazar Square", "\u{11A00}"),
+        ] {
+            assert!(needs_shaping(text), "{label} must enter the shaped path");
+        }
     }
 
     #[test]
@@ -2998,6 +3033,63 @@ mod tests {
 
     #[cfg(feature = "shaping")]
     #[test]
+    fn production_mapping_reports_fragment_local_glyph_index() {
+        let text = "abc";
+        let first_glyphs = [ShapedGlyphEvidence {
+            glyph_id: 1,
+            local_cluster: 0,
+        }];
+        let second_glyphs = [ShapedGlyphEvidence {
+            glyph_id: 2,
+            local_cluster: 1,
+        }];
+        let no_glyphs: [ShapedGlyphEvidence; 0] = [];
+        let first_items = [ShapedItemEvidence {
+            item_index: 0,
+            range: 0..1,
+            glyphs: &first_glyphs,
+        }];
+        let second_items = [
+            ShapedItemEvidence {
+                item_index: 0,
+                range: 1..2,
+                glyphs: &second_glyphs,
+            },
+            ShapedItemEvidence {
+                item_index: 1,
+                range: 2..3,
+                glyphs: &no_glyphs,
+            },
+        ];
+        let fragments = [
+            ShapedFragmentEvidence {
+                range: 0..1,
+                rtl: false,
+                items: &first_items,
+            },
+            ShapedFragmentEvidence {
+                range: 1..3,
+                rtl: false,
+                items: &second_items,
+            },
+        ];
+        let failure = validate_shaped_layout(text, &fragments)
+            .expect_err("第二个 fragment 的 anchor 位于 fragment 内但在 item 外，必须失败");
+        assert_eq!(
+            failure.reason,
+            MappedLayoutFailureReason::InvalidClusterAnchor
+        );
+        assert_eq!(failure.fragment_id, Some(FragmentId(1)));
+        assert_eq!(
+            failure.glyph_index,
+            Some(0),
+            "GlyphEvidenceId.glyph_index 是 fragment-local，不得跨 fragment 累加"
+        );
+        assert_eq!(failure.source_range, Some(1..2));
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
     fn production_mapping_preserves_no_glyph_item_accounting() {
         let text = "ab";
         let glyphs = [ShapedGlyphEvidence {
@@ -3283,7 +3375,6 @@ mod tests {
             ("سلام", TextDirection::Auto),
             ("👍🏽", TextDirection::Auto),
             ("🇨🇳", TextDirection::Auto),
-            ("❤️", TextDirection::Auto),
         ] {
             let report = shape_with_resolution(&engine, text, direction);
             assert!(
@@ -3304,6 +3395,29 @@ mod tests {
                 "{text:?} 当前 fixture 路径下不应产生 glyph 0"
             );
         }
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn unsupported_variation_sequence_reports_partial_sequence_without_notdef() {
+        let engine = fixture_engine();
+        let text = "❤️";
+        let report = shape_with_resolution(&engine, text, TextDirection::Auto);
+        assert_eq!(report.diagnostics.len(), 1);
+        let diagnostic = &report.diagnostics[0];
+        assert_eq!(diagnostic.source_range.as_range(), 0..text.len());
+        assert_eq!(diagnostic.codepoints, vec![0x2764, 0xFE0F]);
+        assert_eq!(diagnostic.reason, MissingGlyphReason::PartialSequence);
+        assert_eq!(diagnostic.notdef_count, 0);
+        assert_eq!(
+            report.ownership_completeness,
+            OwnershipCompleteness::Complete
+        );
+        assert_eq!(
+            report.association_completeness,
+            AssociationCompleteness::Complete
+        );
+        assert!(report.layout.glyphs.iter().all(|glyph| glyph.glyph != 0));
     }
 
     #[cfg(feature = "shaping")]
@@ -4139,6 +4253,31 @@ mod tests {
         assert_eq!(diagnostic.reason, MissingGlyphReason::InvalidFace);
         assert_eq!(diagnostic.primary_face.as_ref(), Some(&primary));
         assert_eq!(diagnostic.selected_face.as_ref(), Some(&secondary));
+        assert_eq!(diagnostic.source_range.as_range(), 0..text.len());
+
+        // 即使 `ResolvedFaceId` 与覆盖决策一致，ShapingFace 自带的 collection
+        // face index 也必须一致；否则 shaping 会用 face 1 而 rasterization
+        // 仍按 face 0 缓存/绘制同一资源。
+        let collection = crate::test_fonts::collection();
+        let wrong_index = failed_layout(try_shape_text_with_cluster_choice_and_runs(
+            text,
+            16.0,
+            &runs,
+            true,
+            &|cluster| {
+                let resolution = engine.resolve_cluster(cluster)?;
+                Some(ClusterFaceChoice {
+                    face: resolution.render_slot(),
+                    resolution: Some(resolution),
+                })
+            },
+            |_| Some(ShapingFace::with_resolved_face(&collection, 1, &primary)),
+        ));
+        assert_eq!(wrong_index.diagnostics.len(), 1);
+        let diagnostic = &wrong_index.diagnostics[0];
+        assert_eq!(diagnostic.reason, MissingGlyphReason::InvalidFace);
+        assert_eq!(diagnostic.primary_face.as_ref(), Some(&primary));
+        assert_eq!(diagnostic.selected_face.as_ref(), Some(&primary));
         assert_eq!(diagnostic.source_range.as_range(), 0..text.len());
     }
 

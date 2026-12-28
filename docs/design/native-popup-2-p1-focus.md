@@ -18,8 +18,9 @@ owner-local IME、P1b 的有序多原生表面，以及每个表面的独立 UIA
 - X11 为每个原生 `override-redirect` 表面创建独立
   `NativePopupA11y + UnixAtspi + NodeIdMap`；主窗口 AT-SPI 树同样剔除原生表面，
   每个表面推送自己的快照子树。表面关闭或整栈回退时先释放 adapter，再销毁 XID。
-- 两个后端共用 `y901_a11y::rebase_subtree_to_surface`，把弹层子树从主窗口坐标
-  统一重基准到表面局部坐标；不各自复制一套坐标平移规则。
+- 两个后端共用 `y901_a11y::rebase_subtree_to_surface_with_size`，把弹层子树从
+  主窗口坐标平移到表面局部坐标，并按该表面实际物理尺寸缩放；不同弹层拥有
+  独立整数或分数 scale 时，bounds 与目标缓冲保持一致，不各自复制坐标规则。
 - Win32 UIA 的平台补偿是弹层客户区屏幕原点；X11 AT-SPI adapter 的根窗口 bounds
   使用表面实际屏幕矩形（主窗口原点 + 弹层矩形），子树保持 surface-local。
 - 无障碍是 best-effort：Win32 UIA 挂载失败只写诊断并保留原生表面；X11 adapter
@@ -208,6 +209,26 @@ P1a 只在树要求当前原生表面拥有焦点时这么做。`POPUP_VALUES` �
 | popup `Focus` 事件 | `FocusChangeMask` 只报告 `FocusOut`，再由主连接复核 | 不能凭弹层事件直接推断 owner 或关闭 |
 | 弹出窗口销毁/连接错误 | 回退 Overlay 或报告失败 | 清理不泄漏 XID、GC、grab |
 
+### 3.4 XDND 文件拖放目标
+
+X11 文件拖放的接收状态机仍只有主连接一份。原生弹层需要作为直接目标参与
+XDND，而不是把落在弹层上的指针事件绕回主窗口再依赖坐标猜测：
+
+- 弹层在 `MapWindow` 之前写入 `XdndAware`（type `ATOM`、format 32、值为
+  `XDND_VERSION`），与主窗口使用同一协议版本；
+- 弹层独立连接在 `poll` 中收集 `ClientMessage`，交回主连接
+  `X11Window::handle_xdnd`；只有主窗口或仍在表面表中的 XID 可以成为目标，
+  已销毁/未知弹层的迟到消息 fail closed；
+- `XdndStatus` / `XdndFinished` 的 target 字段保留源端最初发送 `Enter` 的 XID；
+  `Position` 的根坐标只换算一次到主窗口客户区，弹层目标保留负值或越界值，
+  主窗口目标继续使用历史边界夹取；
+- pending drop 等待 `SelectionNotify` 时若目标弹层关闭或被外部销毁，主连接销毁
+  临时 requestor 并向源回 `XdndFinished(false)`；hover 阶段清理不伪造 drop 回执。
+
+Xvfb 合成源测试覆盖 `XdndAware` 属性、`Enter -> Position -> Drop ->
+SelectionNotify -> FileDrop` 全链路、弹层负坐标保留以及 pending drop 期间的外部
+销毁取消。真实 GTK/Qt/Chromium 拖放源与真实桌面 E2E 仍为 **NOT VERIFIED**。
+
 ## 4. IME 候选点
 
 ### 4.1 owner-local 坐标
@@ -248,7 +269,7 @@ screen = host.origin + owner_layer.rect.origin + anchor.rect.origin
 `clear_pending_ime_for_popup` 是树侧已有保护；后端仍需自己保存并校验 owner/
 generation，不能只看坐标。
 
-### 4.3 Win32 IMM 当前实现
+### 4.3 Win32 IMM/TSF 当前实现
 
 Win32 在 `after_frame` 消费 pending 之前读取 `NativePopupStack`，用
 `native_popup_ime_snapshot` 保存 owner、surface id 和 applied generation。
@@ -261,6 +282,12 @@ Win32 在 `after_frame` 消费 pending 之前读取 `NativePopupStack`，用
 - `submit_ime_target` 在调用 `ImmSetCompositionWindow` 前再次检查 HWND 存活，
   并记录最近一次目标供测试诊断；
 - owner、表面 id/generation 或窗口状态不匹配时丢弃旧 anchor，不能复活旧候选点。
+
+TSF 适配层复用同一 owner-local 定位规则：`sync_tsf_for_tree` 在解析主窗口或已
+应用原生弹层的 focus source 后，将树焦点控件的 `TextStoreSnapshot`、弹层本地
+caret rect 与 `screen_ext` 同步到对应 `ITfContext`；OS `GetFocus()` 与解析结果
+不一致时解除 owner 的 TSF 焦点。主窗口与弹层 source 的创建、切换和销毁都通过
+owner/source/epoch 身份校验，避免迟到消息命中旧表面。
 
 真实窗口测试 `native_popup_ime_anchor_uses_popup_hwnd_and_defers_until_surface_ready`
 覆盖 popup HWND、延迟一帧和关闭后失效；`WM_IME_SETCONTEXT` / `WM_IME_NOTIFY`
@@ -328,7 +355,10 @@ P1b 已在 P1a 的唯一 owner 语义之上落地：
 - `pointer_owner`、owner-local IME anchor 和 applied generation 一起校验；
 - Win32 每个原生 HWND、X11 每个原生 XID 各自拥有独立 UIA/AT-SPI 根；
 - 主窗口与各表面使用同一份 `UiTree` 语义快照和动作回派路径；
-- `y901_a11y::rebase_subtree_to_surface` 是两端共享的 surface-local 坐标层。
+- 弹层渲染在独立表面上按自身物理尺寸与 DPI 重新测量、排版，返回前恢复主窗口
+  度量布局与全局矩形，避免不同表面 scale 污染下一帧命中或布局缓存；
+- `y901_a11y::rebase_subtree_to_surface_with_size` 是两端共享的 surface-local
+  物理像素坐标层；输入仍按主树矩形投回，不混用无障碍输出坐标。
 
 已明确保留或未验收的边界：
 

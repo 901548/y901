@@ -29,6 +29,8 @@ pub struct RadioGroup {
     item_height: f32,
     /// 相邻两项的垂直步距（内容高度 + 行间距，物理像素）。
     row_height: f32,
+    /// 最近一次测量/布局使用的归一化 DPI 缩放。
+    scale: f32,
     flex: FlexItem,
     /// 可选的完整 Typography 样式；`None` 保持旧的 `TextStyle` 路径。
     typography: Option<TypographyStyle>,
@@ -57,6 +59,7 @@ impl RadioGroup {
             pressed: None,
             item_height: default_item,
             row_height: default_row,
+            scale: 1.0,
             flex: FlexItem::default(),
             typography: None,
         }
@@ -156,7 +159,7 @@ impl RadioGroup {
 
     /// 由主题 token、DPI 与实际行高推导出的（圆框尺寸、内容高度、行步距）。
     fn layout_metrics(tokens: ThemeTokens, scale: f32, line_height: f32) -> (f32, f32, f32) {
-        let scale = scale.max(0.0);
+        let scale = crate::normalized_scale(scale);
         let icon = tokens.control.icon_size.max(0.0) * scale;
         let line = if line_height.is_finite() {
             line_height.max(0.0)
@@ -230,7 +233,9 @@ impl Widget for RadioGroup {
     }
 
     fn focusable(&self) -> bool {
-        true
+        // 空组没有任何可选择的单选项目，不应进入 Tab 顺序或暴露合成 focus 动作；
+        // 禁用组同样不从组件侧声明可聚焦（树级仍有 disabled 兜底门控）。
+        !self.disabled && !self.options.is_empty()
     }
 
     fn is_disabled(&self) -> bool {
@@ -248,10 +253,11 @@ impl Widget for RadioGroup {
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
         let tokens = m.theme_tokens();
-        let scale = m.scale();
+        let scale = crate::normalized_scale(m.scale());
         let (icon, item_height, row_height) =
             Self::layout_metrics(tokens, scale, self.line_height_with(m));
-        let gap = tokens.control.gap.max(0.0) * scale.max(0.0);
+        let gap = tokens.control.gap.max(0.0) * scale;
+        self.scale = scale;
         self.item_height = item_height;
         self.row_height = row_height;
         let mut w: f32 = 0.0;
@@ -280,8 +286,10 @@ impl Widget for RadioGroup {
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
+        let scale = crate::normalized_scale(m.scale());
         let (_, item_height, row_height) =
-            Self::layout_metrics(m.theme_tokens(), m.scale(), self.line_height_with(m));
+            Self::layout_metrics(m.theme_tokens(), scale, self.line_height_with(m));
+        self.scale = scale;
         self.item_height = item_height;
         self.row_height = row_height;
     }
@@ -392,15 +400,14 @@ impl Widget for RadioGroup {
             // 读屏器把虚拟单选项的 Click 翻译成带 index 的 `select`。
             // 直接给组本身发 `click` 时没有目标项，不猜用户想选哪个。
             UiEvent::Action { name, args } if name == "select" => {
-                let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
-                if index < 0.0 || index as usize >= self.options.len() {
+                let Some(index) = crate::action_arg_index(args, self.options.len()) else {
                     return EventResult::Ignored;
-                }
+                };
                 // 虚拟单选项本身不可聚焦；读屏器选中某一项后把焦点交给
                 // 组。组语义里的 active_descendant 会指向选中项，焦点代理
                 // 因而能播报"当前单选按钮：<选项>"。
                 ctx.request_focus(self.id.clone());
-                if self.select_from_input(ctx, index as usize) {
+                if self.select_from_input(ctx, index) {
                     EventResult::Handled
                 } else {
                     EventResult::Ignored
@@ -412,7 +419,7 @@ impl Widget for RadioGroup {
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
         let tokens = *ctx.theme().tokens();
-        let scale = ctx.scale().max(0.0);
+        let scale = crate::normalized_scale(self.scale);
         let radius = tokens.radius.sm.max(0.0) * scale;
         let border_width = tokens.border.emphasis.max(0.0) * scale;
         let gap = tokens.control.gap.max(0.0) * scale;
@@ -444,7 +451,17 @@ impl Widget for RadioGroup {
                 (style, line_height)
             }
         };
-        let (icon, item_height, row_height) = Self::layout_metrics(tokens, scale, line_height);
+        let fallback = Self::layout_metrics(tokens, scale, line_height);
+        let icon = tokens.control.icon_size.max(0.0) * scale;
+        let (item_height, row_height) = if self.item_height.is_finite()
+            && self.item_height > 0.0
+            && self.row_height.is_finite()
+            && self.row_height >= self.item_height
+        {
+            (self.item_height, self.row_height)
+        } else {
+            (fallback.1, fallback.2)
+        };
 
         if self.disabled {
             ctx.push_opacity(tokens.disabled_alpha());
@@ -494,6 +511,9 @@ impl Widget for RadioGroup {
         if let Some(i) = self.selected {
             sem = sem.active_descendant(format!("{}#opt{i}", self.id));
         }
+        if !self.disabled && !self.options.is_empty() {
+            sem = sem.action_spec_named("select", y901_ui::InputKind::Number, "index");
+        }
         sem
     }
 
@@ -501,6 +521,18 @@ impl Widget for RadioGroup {
         (0..self.options.len())
             .map(|i| {
                 let selected = self.selected == Some(i);
+                let mut sem = Semantics::default()
+                    .exposed(true)
+                    .label(self.options[i].clone())
+                    .checked(selected)
+                    .selected(selected)
+                    .prop("index", i.to_string())
+                    .prop("posinset", (i + 1).to_string())
+                    .prop("setsize", self.options.len().to_string())
+                    .disabled(self.disabled);
+                if !self.disabled {
+                    sem = sem.action("select");
+                }
                 NodeInfo {
                     id: format!("{}#opt{i}", self.id),
                     role: Role::RADIO,
@@ -508,16 +540,7 @@ impl Widget for RadioGroup {
                     focused: false,
                     children: Vec::new(),
                     active_descendant: None,
-                    semantics: Semantics::default()
-                        .exposed(true)
-                        .label(self.options[i].clone())
-                        .checked(selected)
-                        .selected(selected)
-                        .action("select")
-                        .prop("index", i.to_string())
-                        .prop("posinset", (i + 1).to_string())
-                        .prop("setsize", self.options.len().to_string())
-                        .disabled(self.disabled),
+                    semantics: sem,
                 }
             })
             .collect()
@@ -528,12 +551,17 @@ impl Widget for RadioGroup {
     }
 
     fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
+        if self.disabled {
+            return None;
+        }
         let index = self.virtual_option(target)?;
         match event {
-            UiEvent::Action { name, .. } if name == "click" => Some(UiEvent::Action {
-                name: "select".to_string(),
-                args: y901_ui::Json::obj().set("index", index as i32),
-            }),
+            UiEvent::Action { name, .. } if name == "click" || name == "select" => {
+                Some(UiEvent::Action {
+                    name: "select".to_string(),
+                    args: y901_ui::Json::obj().set("index", index as i32),
+                })
+            }
             _ => None,
         }
     }
@@ -542,11 +570,12 @@ impl Widget for RadioGroup {
 impl RadioGroup {
     /// 解析虚拟单选项 id（`<id>#opt<index>`）。
     fn virtual_option(&self, target: &str) -> Option<usize> {
-        target
+        let index: usize = target
             .strip_prefix(self.id.as_str())?
             .strip_prefix("#opt")?
             .parse()
-            .ok()
+            .ok()?;
+        (index < self.options.len()).then_some(index)
     }
 }
 
@@ -741,6 +770,49 @@ mod tests {
     }
 
     #[test]
+    fn empty_radio_group_is_not_focusable_or_exposed_as_focus_action() {
+        let metrics = soft();
+        let viewport = Size::new(320.0, 200.0);
+        let empty = RadioGroup::new("empty", Vec::new(), None);
+        assert!(!empty.focusable());
+        let mut tree =
+            y901_ui::UiTree::new(Box::new(RadioGroup::new("empty-tree", Vec::new(), None)));
+        tree.layout(viewport, &metrics);
+        assert_eq!(tree.focus_order_len(), 0);
+        assert!(
+            tree.snapshot()
+                .semantics
+                .actions
+                .iter()
+                .all(|action| action.name != "focus"),
+            "空 RadioGroup 不得暴露合成 focus 动作"
+        );
+
+        let mut tree =
+            y901_ui::UiTree::new(Box::new(RadioGroup::new("one", vec!["a".into()], Some(0))));
+        tree.layout(viewport, &metrics);
+        assert_eq!(tree.focus_order_len(), 1);
+        assert!(tree
+            .snapshot()
+            .semantics
+            .actions
+            .iter()
+            .any(|action| action.name == "focus"));
+
+        let mut tree = y901_ui::UiTree::new(Box::new(
+            RadioGroup::new("disabled", vec!["a".into()], Some(0)).disabled(true),
+        ));
+        tree.layout(viewport, &metrics);
+        assert_eq!(tree.focus_order_len(), 0);
+        assert!(!tree
+            .snapshot()
+            .semantics
+            .actions
+            .iter()
+            .any(|action| action.name == "focus"));
+    }
+
+    #[test]
     fn change_command_covers_mouse_keyboard_and_a11y_once() {
         use std::cell::RefCell;
         use std::rc::Rc;
@@ -869,6 +941,106 @@ mod tests {
             assert!(ctx.commands.is_empty());
         }
         assert_eq!(*changes.borrow(), vec![1, 2, 0]);
+    }
+
+    #[test]
+    fn virtual_actions_and_strict_indices_match_root_semantics() {
+        let mut g = RadioGroup::new("r", vec!["a".into(), "b".into(), "c".into()], Some(0));
+        assert!(g
+            .semantics()
+            .actions
+            .iter()
+            .any(|action| action.name == "select"));
+        assert!(g.a11y_virtual_children()[0]
+            .semantics
+            .actions
+            .iter()
+            .any(|action| action.name == "select"));
+
+        let click = g
+            .a11y_virtual_event(
+                "r#opt1",
+                &UiEvent::Action {
+                    name: "click".to_string(),
+                    args: y901_ui::Json::Null,
+                },
+            )
+            .expect("click must map to select");
+        assert!(matches!(
+            &click,
+            UiEvent::Action { name, .. } if name == "select"
+        ));
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(g.event(&mut ctx, &click), EventResult::Handled);
+        assert_eq!(g.selected(), Some(1));
+
+        let select = g
+            .a11y_virtual_event(
+                "r#opt2",
+                &UiEvent::Action {
+                    name: "select".to_string(),
+                    args: y901_ui::Json::Null,
+                },
+            )
+            .expect("canonical select must map to parent index");
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(g.event(&mut ctx, &select), EventResult::Handled);
+        assert_eq!(g.selected(), Some(2));
+
+        assert_eq!(g.a11y_virtual_parent("r#opt2").as_deref(), Some("r"));
+        for target in ["r#opt3", "r#opt99", "radio2#opt0"] {
+            assert_eq!(
+                g.a11y_virtual_parent(target),
+                None,
+                "{target} 不在当前虚拟子节点集合中"
+            );
+            assert!(g
+                .a11y_virtual_event(
+                    target,
+                    &UiEvent::Action {
+                        name: "select".to_string(),
+                        args: y901_ui::Json::Null,
+                    },
+                )
+                .is_none());
+        }
+
+        for value in [
+            y901_ui::Json::from(1.5),
+            y901_ui::Json::from(f64::NAN),
+            y901_ui::Json::from(f64::INFINITY),
+            y901_ui::Json::from(-1.0),
+            y901_ui::Json::from("1"),
+            y901_ui::Json::from(3.0),
+        ] {
+            let mut invalid_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+            assert_eq!(
+                g.event(
+                    &mut invalid_ctx,
+                    &UiEvent::Action {
+                        name: "select".to_string(),
+                        args: y901_ui::Json::obj().set("index", value),
+                    }
+                ),
+                EventResult::Ignored
+            );
+            assert!(invalid_ctx.focus_request.is_none());
+            assert!(invalid_ctx.commands.is_empty());
+            assert_eq!(g.selected(), Some(2));
+        }
+
+        g.disabled = true;
+        assert!(g.semantics().actions.is_empty());
+        assert!(g.a11y_virtual_children()[0].semantics.actions.is_empty());
+        assert!(g
+            .a11y_virtual_event(
+                "r#opt0",
+                &UiEvent::Action {
+                    name: "click".to_string(),
+                    args: y901_ui::Json::Null,
+                }
+            )
+            .is_none());
     }
 
     #[test]
@@ -1298,6 +1470,97 @@ mod tests {
             assert!(call.style.italic);
             assert!(!call.style.bold);
         }
+    }
+
+    #[test]
+    fn render_hover_geometry_follows_arranged_dpi_row_height() {
+        struct ScaledMetrics(f32);
+        impl TextMetrics for ScaledMetrics {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 7.0 * self.0, 14.0 * self.0)
+            }
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                14.0 * self.0
+            }
+            fn scale(&self) -> f32 {
+                self.0
+            }
+        }
+
+        struct HoverRecorder {
+            theme: Theme,
+            round_fills: Vec<(Rect, f32)>,
+        }
+        impl TextMetrics for HoverRecorder {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 7.0, 14.0)
+            }
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                14.0
+            }
+            fn scale(&self) -> f32 {
+                1.0
+            }
+        }
+        impl RenderCtx for HoverRecorder {
+            fn size(&self) -> Size {
+                Size::new(200.0, 120.0)
+            }
+            fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+            fn fill_round_rect(&mut self, rect: Rect, _color: Color, radius: f32) {
+                self.round_fills.push((rect, radius));
+            }
+            fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+            fn draw_text(&mut self, _origin: Pos, _text: &str, _style: &TextStyle) -> f32 {
+                0.0
+            }
+            fn push_clip(&mut self, _rect: Rect) {}
+            fn pop_clip(&mut self) {}
+            fn theme(&self) -> &Theme {
+                &self.theme
+            }
+        }
+
+        let mut group = RadioGroup::new(
+            "scaled.radio",
+            vec!["One".into(), "Two".into(), "Three".into()],
+            Some(0),
+        );
+        let mut cache = LayoutCache::new();
+        group.arrange(
+            Rect::new(0.0, 0.0, 200.0, 120.0),
+            &ScaledMetrics(2.0),
+            &mut cache,
+        );
+        let row_height = group.row_height;
+        let item_height = group.item_height;
+        assert!(row_height > 0.0 && item_height > 0.0);
+        assert_eq!(
+            group.row_at(Pos::new(5.0, row_height + 1.0)),
+            Some(1),
+            "行命中必须与 arrange 的 2x 几何一致"
+        );
+
+        group.hovered = Some(1);
+        let mut recorder = HoverRecorder {
+            theme: Theme::DARK,
+            round_fills: Vec::new(),
+        };
+        group.render(&mut recorder);
+        let (hover, radius) = recorder
+            .round_fills
+            .iter()
+            .copied()
+            .find(|(rect, _)| (rect.w - 200.0).abs() < 0.01)
+            .expect("hover row background");
+        assert!(
+            (hover.y - row_height).abs() < 0.01 && (hover.h - item_height).abs() < 0.01,
+            "render 必须沿用 arrange 的缓存行矩形，不得按旧 scale 重算：{hover:?}"
+        );
+        assert!(
+            (radius - 4.0).abs() < 0.01,
+            "圆角也必须按排列时的 2x scale 缩放，实际 {radius}"
+        );
     }
 
     #[test]

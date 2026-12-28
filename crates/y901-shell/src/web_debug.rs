@@ -5,12 +5,15 @@
 //! 本模块只做 JSON 合并，不执行布局、渲染或事件派发，因此可在主机测试中验证。
 
 use y901_runtime::diagnostic::{bundle_from_snapshot_json, DiagnosticMeta};
-use y901_ui::{Command, Json, Key, Modifiers, UiEvent, UiTree};
+use y901_ui::{Command, Json, UiTree};
+#[cfg(any(feature = "devtools", test))]
+use y901_ui::{Key, Modifiers, UiEvent};
 
 /// Legacy host trace 的事件元数据。
 ///
 /// 这里只允许产生可公开诊断的元数据；`Action::args` 只取顶层形状/数量，
 /// `Text`/`Compose` 只取字符数，`Key::Char` 与 `Key::Unknown` 不保留载荷。
+#[cfg(any(feature = "devtools", test))]
 pub(crate) fn event_trace_metadata(ev: &UiEvent) -> Option<(String, String)> {
     match ev {
         UiEvent::Key { key, modifiers } => Some(("key".into(), key_trace_detail(*key, *modifiers))),
@@ -27,6 +30,19 @@ pub(crate) fn event_trace_metadata(ev: &UiEvent) -> Option<(String, String)> {
         UiEvent::ComposeSnapshot(preedit) => Some((
             "compose".into(),
             format!("chars={}", preedit.text().chars().count()),
+        )),
+        UiEvent::DeleteSurroundingText(request) => Some((
+            "delete_surrounding_text".into(),
+            format!("bytes={}", request.range().len()),
+        )),
+        UiEvent::ReplaceTextRange(request) => Some((
+            "replace_text_range".into(),
+            format!(
+                "range={}..{} bytes={}",
+                request.start(),
+                request.end(),
+                request.replacement_len()
+            ),
         )),
         UiEvent::FileDrop { paths, files, pos } => Some((
             "file_drop".into(),
@@ -148,6 +164,7 @@ pub(crate) fn command_trace_metadata(cmd: &Command) -> (String, String) {
 }
 
 /// 将可打印字符键降级为固定类别，避免诊断 trace 记录输入内容。
+#[cfg(any(feature = "devtools", test))]
 pub(crate) fn trace_key_label(key: Key) -> &'static str {
     match key {
         Key::Char(_) => "char",
@@ -169,6 +186,7 @@ pub(crate) fn trace_key_label(key: Key) -> &'static str {
     }
 }
 
+#[cfg(any(feature = "devtools", test))]
 fn key_trace_detail(key: Key, modifiers: Modifiers) -> String {
     match key {
         Key::Char(_) | Key::Unknown => format!("key={}", trace_key_label(key)),
@@ -180,6 +198,7 @@ fn key_trace_detail(key: Key, modifiers: Modifiers) -> String {
     }
 }
 
+#[cfg(any(feature = "devtools", test))]
 fn trace_modifiers(modifiers: Modifiers) -> String {
     let mut names = Vec::new();
     if modifiers.shift {
@@ -198,6 +217,7 @@ fn trace_modifiers(modifiers: Modifiers) -> String {
     }
 }
 
+#[cfg(any(feature = "devtools", test))]
 fn args_shape(args: &Json) -> String {
     let shape = match args {
         Json::Null => "null".to_string(),

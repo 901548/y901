@@ -778,13 +778,12 @@ impl TreeView {
                 EventResult::Ignored
             }
             UiEvent::Action { name, args } if name == "select_index" => {
-                let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
-                if index < 0.0 || index as usize >= self.visible.len() {
+                let Some(index) = crate::action_arg_index(args, self.visible.len()) else {
                     return EventResult::Ignored;
-                }
+                };
                 // 虚拟树项与鼠标点击同路径：读屏器选择后焦点归树。
                 ctx.request_focus(self.id.clone());
-                let path = self.visible[index as usize].0.clone();
+                let path = self.visible[index].0.clone();
                 if self.selected.as_ref() == Some(&path) {
                     return EventResult::Handled;
                 }
@@ -793,17 +792,16 @@ impl TreeView {
                 EventResult::Redraw
             }
             UiEvent::Action { name, args } if name == "set_expanded" => {
-                let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                let Some(index) = crate::action_arg_index(args, self.visible.len()) else {
+                    return EventResult::Ignored;
+                };
                 let expanded = args
                     .get("expanded")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                if index < 0.0 || index as usize >= self.visible.len() {
-                    return EventResult::Ignored;
-                }
                 // 展开/折叠同样是用户激活；即使当前已是目标状态也要归焦。
                 ctx.request_focus(self.id.clone());
-                let path = self.visible[index as usize].0.clone();
+                let path = self.visible[index].0.clone();
                 let Some(item) = self.item_at(&path) else {
                     return EventResult::Ignored;
                 };
@@ -1563,6 +1561,70 @@ mod tests {
         );
         assert_eq!(tree.selected(), Some(&vec![0, 1]));
         assert_path_command(&ctx, &[0, 1]);
+    }
+
+    #[test]
+    fn tree_actions_reject_non_integer_non_finite_and_out_of_range_indices() {
+        let mut tree = TreeView::new("t", two_level());
+        tree.rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+        assert!(tree.select_path(&[0, 0]));
+        assert_eq!(tree.visible_len(), 3);
+
+        let invalid = [
+            y901_ui::Json::from(0.5_f64),
+            y901_ui::Json::from(1.5_f64),
+            y901_ui::Json::from(f64::NAN),
+            y901_ui::Json::from(f64::INFINITY),
+            y901_ui::Json::from(-1.0_f64),
+            y901_ui::Json::from(3.0_f64),
+            y901_ui::Json::from("0"),
+        ];
+        for value in invalid {
+            let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+            assert_eq!(
+                tree.event(
+                    &mut ctx,
+                    &UiEvent::Action {
+                        name: "select_index".to_string(),
+                        args: y901_ui::Json::obj().set("index", value.clone()),
+                    }
+                ),
+                EventResult::Ignored
+            );
+            assert!(ctx.focus_request.is_none(), "非法索引不得把焦点交给树");
+            assert_eq!(tree.selected(), Some(&vec![0, 0]));
+
+            let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+            assert_eq!(
+                tree.event(
+                    &mut ctx,
+                    &UiEvent::Action {
+                        name: "set_expanded".to_string(),
+                        args: y901_ui::Json::obj()
+                            .set("index", value)
+                            .set("expanded", false),
+                    }
+                ),
+                EventResult::Ignored
+            );
+            assert!(ctx.focus_request.is_none());
+            assert_eq!(tree.visible_len(), 3, "非法索引不得折叠树");
+        }
+
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            tree.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "set_expanded".to_string(),
+                    args: y901_ui::Json::obj()
+                        .set("index", 0_i32)
+                        .set("expanded", false),
+                }
+            ),
+            EventResult::Relayout
+        );
+        assert_eq!(tree.visible_len(), 1);
     }
 
     #[test]

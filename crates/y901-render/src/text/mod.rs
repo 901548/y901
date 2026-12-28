@@ -49,12 +49,27 @@
 //! 下面 `#[doc(hidden)]` 的 runs-aware 函数与类型是 renderer/backend 之间的
 //! 实现桥接，不是稳定公共 API；mapping 类型本身仍保持 private。
 
+/// Soft 与 Win32 shaped-layout 缓存共用的总保留字节预算。
+///
+/// 预算按被缓存条目的结构体、容器容量与嵌套报告估算，用于限制长期内存；
+/// 不包含分配器元数据、共享字体资源字节或 GPU/驱动内存。
+#[doc(hidden)]
+pub const SHAPED_LAYOUT_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// 单个 shaped-layout 条目允许进入缓存的最大估算字节数。
+///
+/// 更大的布局仍正常返回给当前调用，但不会被缓存，避免单条超长文本冲刷
+/// 整个热缓存。
+#[doc(hidden)]
+pub const SHAPED_LAYOUT_CACHE_ENTRY_MAX_BYTES: usize = 1024 * 1024;
+
 mod bidi;
 mod cluster;
 mod diagnostics;
 pub mod layout;
 #[allow(dead_code)]
 mod mapping;
+pub(crate) mod script;
 #[cfg(feature = "shaping")]
 mod shape;
 
@@ -202,11 +217,13 @@ impl GlyphKey {
         Self { face, glyph }
     }
 
-    /// **cell 路径的兼容键**：把字符本身当作 glyph id（face 固定 0）。
+    /// **legacy cell 路径的兼容键**：把字符码点当作 glyph 字段（face 固定 0）。
     ///
-    /// 现有引擎按字符取位图，这个构造让老路径可以继续用同一套图集类型，
-    /// 而新路径用真实 glyph id —— 两者不会互相覆盖（face=0 与 face>0 不冲突，
-    /// 且真正接入时会统一成 glyph id）。
+    /// 这**不是**与 shaped glyph 隔离的命名空间：真实的主 face 也使用
+    /// `face == 0`，因此当 shaped glyph id 恰好等于 Unicode 标量值时，
+    /// `from_char(ch)` 与 `GlyphKey::new(0, glyph_id)` 会产生相同的键。
+    /// 同一张图集（或任何共享 `GlyphKey` 的缓存）不得混用 legacy 字符键与
+    /// shaped glyph 键；需要 shaped 身份时请始终传真实 `(fallback_slot, glyph_id)`。
     pub const fn from_char(ch: char) -> Self {
         Self {
             face: 0,
@@ -280,11 +297,13 @@ mod tests {
     }
 
     #[test]
-    fn char_key_uses_face_zero_so_it_never_collides_with_real_glyph_ids() {
+    fn char_key_documents_shared_face_zero_legacy_namespace() {
         let key = GlyphKey::from_char('中');
         assert_eq!(key.face, 0);
         assert_eq!(key.glyph, '中' as u32);
-        // 真实字形 id 走 face>0 或不同 glyph，不会与字符码点混淆。
+        // legacy 键与主 face 的真实 glyph 键共享 face 0；调用方不得在同一图集混用。
+        assert_eq!(key, GlyphKey::new(0, '中' as u32));
+        assert_ne!(GlyphKey::from_char('A'), GlyphKey::new(1, u32::from('A')));
         assert_ne!(GlyphKey::from_char('a'), GlyphKey::new(0, 0));
     }
 

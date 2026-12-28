@@ -423,9 +423,23 @@ impl ToastQueue {
         &self.items[range]
     }
 
-    /// 当前可见通知数。
+    /// 当前可见切片中的通知数（由 `max_visible` 与队列长度决定）。
+    ///
+    /// 视口过矮时实际排入视口的卡片可能更少；布局后语义里的 `visible`
+    /// 状态与虚拟无障碍子节点数使用实际排入数。
     pub fn visible_count(&self) -> usize {
         self.visible_range().len()
+    }
+
+    /// 当前视口内实际排入布局的可见卡片数。
+    fn laid_out_visible_count(&self) -> usize {
+        self.visible_range()
+            .filter(|index| {
+                self.layouts
+                    .get(*index)
+                    .is_some_and(|layout| !layout.card.is_empty())
+            })
+            .count()
     }
 
     /// 确定性到期检查；测试可传任意时间点，不依赖 sleep。
@@ -675,14 +689,22 @@ impl ToastQueue {
 
     fn virtual_parts(&self, target: &str) -> Option<(usize, VirtualPart)> {
         for index in self.visible_range() {
-            let alert = format!("{}#toast-{}", self.id, self.items[index].id);
+            let toast = self.items.get(index)?;
+            let layout = self.layouts.get(index)?;
+            if layout.card.is_empty() {
+                continue;
+            }
+            let alert = format!("{}#toast-{}", self.id, toast.id);
             if target == alert {
                 return Some((index, VirtualPart::Alert));
             }
-            if target == format!("{alert}#dismiss") {
+            if layout.dismiss.is_some() && target == format!("{alert}#dismiss") {
                 return Some((index, VirtualPart::Dismiss));
             }
-            if target == format!("{alert}#action") {
+            if toast.action.is_some()
+                && layout.action.is_some()
+                && target == format!("{alert}#action")
+            {
                 return Some((index, VirtualPart::Action));
             }
         }
@@ -1345,7 +1367,7 @@ impl Widget for ToastQueue {
             .exposed(true)
             .label("通知")
             .state("count", self.len() as u32)
-            .state("visible", self.visible_count() as u32);
+            .state("visible", self.laid_out_visible_count() as u32);
         if let Some(id) = self.selected_virtual_button_id() {
             semantics = semantics.active_descendant(id);
         }
@@ -2317,6 +2339,32 @@ mod tests {
     }
 
     #[test]
+    fn semantics_visible_count_matches_laid_out_cards_in_short_viewport() {
+        let mut queue = ToastQueue::new("toast");
+        queue.push(Toast::new("a").message("first").no_timeout());
+        queue.push(Toast::new("b").message("second").no_timeout());
+        let mut cache = LayoutCache::new();
+        let constraints = Constraints::loose(Size::new(640.0, 100.0));
+        queue.measure(&Metrics, constraints, &mut cache);
+        queue.arrange(Rect::new(0.0, 0.0, 640.0, 100.0), &Metrics, &mut cache);
+
+        assert_eq!(queue.visible_count(), 2, "可见切片仍包含两条通知");
+        let nodes = queue.a11y_virtual_children();
+        assert_eq!(nodes.len(), 1, "矮视口只能排入一张卡片");
+        let visible = queue
+            .semantics()
+            .state
+            .get("visible")
+            .and_then(Json::as_f64)
+            .expect("visible 语义状态");
+        assert_eq!(
+            visible,
+            nodes.len() as f64,
+            "语义 visible 必须等于实际排入的卡片数"
+        );
+    }
+
+    #[test]
     fn virtual_button_action_routes_to_parent_and_removes() {
         let mut queue = ToastQueue::new("toast");
         queue.push(Toast::new("a").message("hello").no_timeout());
@@ -2374,6 +2422,22 @@ mod tests {
         arrange(&mut queue);
         assert!(queue.layouts[0].dismiss.is_none());
         assert!(queue.a11y_virtual_children()[0].children.is_empty());
+        assert_eq!(
+            queue.a11y_virtual_parent("toast#toast-a").as_deref(),
+            Some("toast")
+        );
+        assert_eq!(queue.a11y_virtual_parent("toast#toast-a#dismiss"), None);
+        assert_eq!(queue.a11y_virtual_parent("toast#toast-a#action"), None);
+        let click = UiEvent::Action {
+            name: "click".to_string(),
+            args: Json::obj(),
+        };
+        assert!(queue
+            .a11y_virtual_event("toast#toast-a#dismiss", &click)
+            .is_none());
+        assert!(queue
+            .a11y_virtual_event("toast#toast-a#action", &click)
+            .is_none());
     }
 
     #[test]

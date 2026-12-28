@@ -17,8 +17,8 @@ use windows_sys::Win32::Foundation::HWND;
 
 use y901_runtime::render_stats::{BackendKind, RenderStats, StageId, StageTimes};
 use y901_ui::{
-    Color, FontGeneration, FontMetrics, Pos, Rect, RenderCtx, Size, TextDirection, TextMetrics,
-    TextRun, TextStyle, TypographyStyle,
+    BlendMode, Color, FontGeneration, FontMetrics, LayerSpec, Pos, Rect, RenderCtx, Size,
+    TextDirection, TextMetrics, TextRun, TextStyle, TypographyStyle,
 };
 // 字形顶部公式只有一份实现（软/硬后端共用，防止两边漂移）
 use y901_render::backend_font::FontContext;
@@ -26,7 +26,8 @@ use y901_render::backend_font::FontContext;
 use y901_render::backend_font::FontSelectionRequest;
 use y901_render::font::glyph_top;
 use y901_render::gpu::{
-    plan_gpu_render_ops, AtlasDelta, AtlasUpdate, GpuBatch, GpuLayer, GpuRenderOp,
+    plan_gpu_render_ops_with_composites, AtlasDelta, AtlasUpdate, GpuBatch, GpuLayer,
+    GpuLayerComposite, GpuRenderOp,
 };
 
 use d3d11::{Batch, Gfx, Instance};
@@ -200,6 +201,13 @@ const GPU_TIMER_UNAVAILABLE: &[(StageId, &str)] = &[(
 const SHAPED_LAYOUT_SLOTS: usize = 64;
 
 #[cfg(feature = "shaping")]
+const SHAPED_LAYOUT_CACHE_MAX_BYTES: usize = y901_render::text::SHAPED_LAYOUT_CACHE_MAX_BYTES;
+
+#[cfg(feature = "shaping")]
+const SHAPED_LAYOUT_CACHE_ENTRY_MAX_BYTES: usize =
+    y901_render::text::SHAPED_LAYOUT_CACHE_ENTRY_MAX_BYTES;
+
+#[cfg(feature = "shaping")]
 struct CachedShapedLayout {
     text: String,
     px_key: u32,
@@ -219,11 +227,59 @@ struct CachedShapedLayout {
     #[allow(dead_code)]
     association_completeness: y901_render::text::AssociationCompleteness,
     report: Option<std::sync::Arc<y901_ui::TextLayoutReport>>,
+    last_used: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(feature = "shaping")]
+impl CachedShapedLayout {
+    fn touch(&self, tick: u64) {
+        self.last_used
+            .store(tick, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn last_used(&self) -> u64 {
+        self.last_used.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn retained_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>().saturating_add(self.text.capacity());
+        if let Some(runs) = &self.runs {
+            bytes = bytes.saturating_add(
+                runs.capacity()
+                    .saturating_mul(std::mem::size_of::<y901_render::text::ShapingRun>()),
+            );
+        }
+        if let Some(request) = &self.request {
+            bytes = bytes.saturating_add(request.retained_bytes());
+        }
+        bytes = bytes
+            .saturating_add(self.layout.retained_bytes())
+            .saturating_add(
+                self.visual_carets
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<y901_ui::VisualCaretStop>()),
+            )
+            .saturating_add(
+                self.diagnostics
+                    .capacity()
+                    .saturating_mul(
+                        std::mem::size_of::<y901_render::text::MissingGlyphDiagnostic>(),
+                    ),
+            );
+        for diagnostic in &self.diagnostics {
+            bytes = bytes.saturating_add(diagnostic.retained_payload_bytes());
+        }
+        if let Some(report) = &self.report {
+            bytes = bytes.saturating_add(report.retained_bytes());
+        }
+        bytes
+    }
 }
 
 #[cfg(feature = "shaping")]
 struct ShapedLayoutCache {
     slots: std::sync::Mutex<Vec<Option<std::sync::Arc<CachedShapedLayout>>>>,
+    clock: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(feature = "shaping")]
@@ -231,6 +287,7 @@ impl ShapedLayoutCache {
     fn new() -> Self {
         Self {
             slots: std::sync::Mutex::new((0..SHAPED_LAYOUT_SLOTS).map(|_| None).collect()),
+            clock: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -239,19 +296,97 @@ impl ShapedLayoutCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .fill(None);
+        self.clock.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn next_tick(&self) -> u64 {
+        self.clock
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1)
     }
 
     fn insert_shaped_layout(
         cache: &mut [Option<std::sync::Arc<CachedShapedLayout>>],
         slot: usize,
         entry: std::sync::Arc<CachedShapedLayout>,
-    ) {
+    ) -> bool {
+        Self::insert_shaped_layout_with_budget(
+            cache,
+            slot,
+            entry,
+            SHAPED_LAYOUT_CACHE_ENTRY_MAX_BYTES,
+            SHAPED_LAYOUT_CACHE_MAX_BYTES,
+        )
+    }
+
+    fn insert_shaped_layout_with_budget(
+        cache: &mut [Option<std::sync::Arc<CachedShapedLayout>>],
+        slot: usize,
+        entry: std::sync::Arc<CachedShapedLayout>,
+        max_entry_bytes: usize,
+        max_total_bytes: usize,
+    ) -> bool {
+        let entry_bytes = entry.retained_bytes();
+        if entry_bytes > max_entry_bytes || entry_bytes > max_total_bytes {
+            return false;
+        }
+        loop {
+            let total_bytes = cache.iter().flatten().fold(0usize, |total, entry| {
+                total.saturating_add(entry.retained_bytes())
+            });
+            if total_bytes.saturating_add(entry_bytes) <= max_total_bytes {
+                break;
+            }
+            let oldest = cache
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| entry.as_ref().map(|entry| (index, entry.last_used())))
+                .min_by_key(|(_, last_used)| *last_used)
+                .map(|(index, _)| index);
+            let Some(index) = oldest else {
+                break;
+            };
+            cache[index] = None;
+        }
         let target = if cache[slot].is_none() {
             slot
         } else {
             cache.iter().position(Option::is_none).unwrap_or(slot)
         };
         cache[target] = Some(entry);
+        true
+    }
+
+    fn find(
+        &self,
+        matches: &impl Fn(&CachedShapedLayout) -> bool,
+    ) -> Option<std::sync::Arc<CachedShapedLayout>> {
+        let cache = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = cache.iter().flatten().find(|entry| matches(entry))?;
+        entry.touch(self.next_tick());
+        Some(std::sync::Arc::clone(entry))
+    }
+
+    fn commit(
+        &self,
+        slot: usize,
+        matches: &impl Fn(&CachedShapedLayout) -> bool,
+        entry: std::sync::Arc<CachedShapedLayout>,
+    ) -> std::sync::Arc<CachedShapedLayout> {
+        let mut cache = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = cache.iter().flatten().find(|entry| matches(entry)) {
+            existing.touch(self.next_tick());
+            return std::sync::Arc::clone(existing);
+        }
+        entry.touch(self.next_tick());
+        Self::insert_shaped_layout(&mut cache, slot, std::sync::Arc::clone(&entry));
+        entry
     }
 
     fn get_or_build(
@@ -304,14 +439,8 @@ impl ShapedLayoutCache {
                 && entry.request.is_none()
                 && entry.text == text
         };
-        {
-            let cache = self
-                .slots
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(entry) = cache.iter().flatten().find(|entry| matches(entry)) {
-                return Some(std::sync::Arc::clone(entry));
-            }
+        if let Some(entry) = self.find(&matches) {
+            return Some(entry);
         }
 
         let report = build_shaped_layout_report_directional(engine, text, px, direction)?;
@@ -330,16 +459,9 @@ impl ShapedLayoutCache {
             ownership_completeness: report.ownership_completeness,
             association_completeness: report.association_completeness,
             report: report.report,
+            last_used: std::sync::atomic::AtomicU64::new(0),
         });
-        let mut cache = self
-            .slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = cache.iter().flatten().find(|entry| matches(entry)) {
-            return Some(std::sync::Arc::clone(existing));
-        }
-        Self::insert_shaped_layout(&mut cache, slot, std::sync::Arc::clone(&entry));
-        Some(entry)
+        Some(self.commit(slot, &matches, entry))
     }
 
     fn get_or_build_with_runs(
@@ -391,14 +513,8 @@ impl ShapedLayoutCache {
                 && entry.request.is_none()
                 && entry.text == text
         };
-        {
-            let cache = self
-                .slots
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(entry) = cache.iter().flatten().find(|entry| matches(entry)) {
-                return Some(std::sync::Arc::clone(entry));
-            }
+        if let Some(entry) = self.find(&matches) {
+            return Some(entry);
         }
 
         let report = build_shaped_layout_report_with_runs(engine, text, px, runs)?;
@@ -428,16 +544,9 @@ impl ShapedLayoutCache {
             ownership_completeness: report.ownership_completeness,
             association_completeness: report.association_completeness,
             report: report.report,
+            last_used: std::sync::atomic::AtomicU64::new(0),
         });
-        let mut cache = self
-            .slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = cache.iter().flatten().find(|entry| matches(entry)) {
-            return Some(std::sync::Arc::clone(existing));
-        }
-        Self::insert_shaped_layout(&mut cache, slot, std::sync::Arc::clone(&entry));
-        Some(entry)
+        Some(self.commit(slot, &matches, entry))
     }
 
     fn get_or_build_directional_styled(
@@ -484,14 +593,8 @@ impl ShapedLayoutCache {
                 && entry.request.as_ref() == Some(request)
                 && entry.text == text
         };
-        {
-            let cache = self
-                .slots
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(entry) = cache.iter().flatten().find(|entry| matches(entry)) {
-                return Some(std::sync::Arc::clone(entry));
-            }
+        if let Some(entry) = self.find(&matches) {
+            return Some(entry);
         }
 
         let report =
@@ -511,16 +614,9 @@ impl ShapedLayoutCache {
             ownership_completeness: report.ownership_completeness,
             association_completeness: report.association_completeness,
             report: report.report,
+            last_used: std::sync::atomic::AtomicU64::new(0),
         });
-        let mut cache = self
-            .slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = cache.iter().flatten().find(|entry| matches(entry)) {
-            return Some(std::sync::Arc::clone(existing));
-        }
-        Self::insert_shaped_layout(&mut cache, slot, std::sync::Arc::clone(&entry));
-        Some(entry)
+        Some(self.commit(slot, &matches, entry))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -555,14 +651,8 @@ impl ShapedLayoutCache {
                 && entry.request.as_ref() == Some(request)
                 && entry.text == text
         };
-        {
-            let cache = self
-                .slots
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(entry) = cache.iter().flatten().find(|entry| matches(entry)) {
-                return Some(std::sync::Arc::clone(entry));
-            }
+        if let Some(entry) = self.find(&matches) {
+            return Some(entry);
         }
 
         let report = build_shaped_layout_report_with_runs_styled(engine, text, px, runs, request)?;
@@ -592,16 +682,9 @@ impl ShapedLayoutCache {
             ownership_completeness: report.ownership_completeness,
             association_completeness: report.association_completeness,
             report: report.report,
+            last_used: std::sync::atomic::AtomicU64::new(0),
         });
-        let mut cache = self
-            .slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = cache.iter().flatten().find(|entry| matches(entry)) {
-            return Some(std::sync::Arc::clone(existing));
-        }
-        Self::insert_shaped_layout(&mut cache, slot, std::sync::Arc::clone(&entry));
-        Some(entry)
+        Some(self.commit(slot, &matches, entry))
     }
 }
 
@@ -894,6 +977,7 @@ fn styled_legacy_render_style(style: &TextStyle, typography: &TypographyStyle) -
 #[cfg(feature = "shaping")]
 fn styled_font_request(style: &TypographyStyle) -> FontSelectionRequest {
     FontSelectionRequest::new(style.family().clone(), style.weight(), style.style())
+        .with_stretch(style.stretch())
         .with_fallback(style.fallback().clone())
         .with_language(style.language().cloned())
 }
@@ -1100,8 +1184,6 @@ enum ShapingEngineStatus {
     SelfEngine,
     /// 调用方显式选择 `Y901_FONT=legacy`，属于预期内的兼容路径。
     LegacyExplicit,
-    /// 自研引擎创建失败后自动降级到 DirectWrite；启动期可查询，运行期拒绝安装。
-    LegacyAutoFallback,
 }
 
 #[cfg(feature = "shaping")]
@@ -1114,8 +1196,23 @@ impl ShapingEngineStatus {
         match self {
             Self::SelfEngine => "self",
             Self::LegacyExplicit => "legacy",
-            Self::LegacyAutoFallback => "legacy(fallback)",
         }
+    }
+}
+
+#[cfg(feature = "shaping")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShapingEngineRoute {
+    SelfEngine,
+    ExplicitLegacy,
+}
+
+#[cfg(feature = "shaping")]
+fn shaping_engine_route(requested: Option<&str>) -> ShapingEngineRoute {
+    if requested == Some("legacy") {
+        ShapingEngineRoute::ExplicitLegacy
+    } else {
+        ShapingEngineRoute::SelfEngine
     }
 }
 
@@ -1123,17 +1220,6 @@ impl ShapingEngineStatus {
 struct CreatedShapingEngine {
     engine: Box<dyn crate::backend::font::FontEngine>,
     status: ShapingEngineStatus,
-    fallback_reason: Option<String>,
-}
-
-#[cfg(feature = "shaping")]
-fn runtime_fallback_error(status: ShapingEngineStatus, reason: Option<&str>) -> Option<String> {
-    (status == ShapingEngineStatus::LegacyAutoFallback).then(|| {
-        format!(
-            "shaping 自研引擎创建失败，运行期拒绝自动降级到 DirectWrite：{}（旧引擎保留）",
-            reason.unwrap_or("未知错误")
-        )
-    })
 }
 
 #[cfg(feature = "shaping")]
@@ -1145,27 +1231,28 @@ fn create_shaping_engine(
     refresh_catalog: bool,
 ) -> Result<CreatedShapingEngine, String> {
     let requested = std::env::var("Y901_FONT").ok();
-    if requested.as_deref() == Some("legacy") {
-        eprintln!(
-            "[y901] shaping feature 已启用，但 Y901_FONT=legacy 显式选择 DirectWrite；\
-             复杂文本仍走逐字符兼容路径"
-        );
-        return Ok(CreatedShapingEngine {
-            engine: Box::new(TextEngine::new(font.family(), font.size(), cell_w, cell_h)?),
-            status: ShapingEngineStatus::LegacyExplicit,
-            fallback_reason: None,
-        });
-    }
-
-    let built = crate::backend::font::build_self_font_engine(
-        font_context,
-        font.family(),
-        font.size(),
-        Size::new(cell_w, cell_h),
-        refresh_catalog,
-    );
-    match built {
-        Ok(built) => {
+    match shaping_engine_route(requested.as_deref()) {
+        ShapingEngineRoute::ExplicitLegacy => {
+            eprintln!(
+                "[y901] shaping feature 已启用，但 Y901_FONT=legacy 显式选择 DirectWrite；\
+                 复杂文本仍走逐字符兼容路径"
+            );
+            Ok(CreatedShapingEngine {
+                engine: Box::new(TextEngine::new(font.family(), font.size(), cell_w, cell_h)?),
+                status: ShapingEngineStatus::LegacyExplicit,
+            })
+        }
+        ShapingEngineRoute::SelfEngine => {
+            let built = crate::backend::font::build_self_font_engine(
+                font_context,
+                font.family(),
+                font.size(),
+                Size::new(cell_w, cell_h),
+                refresh_catalog,
+            )
+            .map_err(|error| {
+                format!("shaping 自研引擎初始化失败，拒绝自动降级到 DirectWrite：{error}")
+            })?;
             eprintln!(
                 "[y901] 字形引擎：自研 MyFontEngine（feature shaping；\
                  Y901_FONT={:?}，字体 {}，来源 {}，回退面 {}）",
@@ -1177,19 +1264,6 @@ fn create_shaping_engine(
             Ok(CreatedShapingEngine {
                 engine: Box::new(built.engine),
                 status: ShapingEngineStatus::SelfEngine,
-                fallback_reason: None,
-            })
-        }
-        Err(err) => {
-            eprintln!(
-                "[y901] shaping 自研引擎初始化失败（{err}），自动回退 DirectWrite；\
-                 engine={}，复杂文本将退回逐字符兼容路径",
-                ShapingEngineStatus::LegacyAutoFallback.name()
-            );
-            Ok(CreatedShapingEngine {
-                engine: Box::new(TextEngine::new(font.family(), font.size(), cell_w, cell_h)?),
-                status: ShapingEngineStatus::LegacyAutoFallback,
-                fallback_reason: Some(err),
             })
         }
     }
@@ -1203,8 +1277,9 @@ struct PendingLayer {
     clip_depth: usize,
     transform_depth: usize,
     opacity_depth: usize,
-    bounds: Rect,
+    local_bounds: Rect,
     opacity: f32,
+    composite: GpuLayerComposite,
     depth: u16,
     valid: bool,
 }
@@ -1244,7 +1319,7 @@ pub struct D3dBackend {
     /// 复杂文本 shaped 行布局缓存（feature `shaping`）。
     #[cfg(feature = "shaping")]
     shaped_layouts: ShapedLayoutCache,
-    /// shaped 路径实际使用的引擎状态；启动期自动降级也可查询。
+    /// shaped 路径实际使用的引擎状态；默认自研，显式 legacy opt-in 可查询。
     #[cfg(feature = "shaping")]
     shaping_status: ShapingEngineStatus,
     /// 本帧批次规划结果；跨帧复用容量，避免含图片页面每帧分配 `Vec<Batch>`。
@@ -1254,6 +1329,7 @@ pub struct D3dBackend {
     batches: Vec<Batch>,
     /// 本帧已完成录制的有效离屏图层。
     layers: Vec<GpuLayer>,
+    layer_composites: Vec<GpuLayerComposite>,
     layer_stack: Vec<PendingLayer>,
     suppressed_layers: usize,
     /// `Gfx` 提交时使用的顺序图层指令（无图层时保持为空）。
@@ -1350,6 +1426,17 @@ fn frame_atlas_delta(
             })
             .collect(),
     ))
+}
+
+#[cfg(feature = "shaping")]
+struct StyledShapedDraw<'a> {
+    origin: Pos,
+    text: &'a str,
+    style: &'a TextStyle,
+    typography: &'a TypographyStyle,
+    direction: TextDirection,
+    runs: Option<&'a [TextRun]>,
+    baseline_offset: Option<f32>,
 }
 
 impl D3dBackend {
@@ -1450,6 +1537,7 @@ impl D3dBackend {
             shaping_status,
             batches: Vec::new(),
             layers: Vec::new(),
+            layer_composites: Vec::new(),
             layer_stack: Vec::new(),
             suppressed_layers: 0,
             layer_ops: Vec::new(),
@@ -1499,20 +1587,6 @@ impl D3dBackend {
         self.instances.push(inst);
     }
 
-    fn layer_device_bounds(&self, bounds: Rect) -> Option<Rect> {
-        let bounds = finite_rect(bounds)?;
-        if bounds.is_empty() {
-            return None;
-        }
-        let viewport = Rect::new(0.0, 0.0, self.viewport.w, self.viewport.h);
-        let mut effective = bounds.intersect(viewport);
-        if let Some(clip) = self.state.current_clip() {
-            effective = effective.intersect(clip);
-        }
-        let effective = finite_rect(effective)?;
-        (!effective.is_empty()).then_some(effective)
-    }
-
     fn restore_layer_state(
         &mut self,
         clip_depth: usize,
@@ -1533,42 +1607,61 @@ impl D3dBackend {
         }
     }
 
-    fn push_layer_impl(&mut self, bounds: Rect, opacity: f32) -> bool {
+    fn push_layer_spec_impl(&mut self, spec: LayerSpec) -> bool {
         let clip_depth = self.state.clips().len();
         let transform_depth = self.state.transforms().len();
         let opacity_depth = self.state.opacity_depth();
         let depth = self.layer_stack.len().min(u16::MAX as usize) as u16;
-        let effective = (self.layer_stack.len() < MAX_LAYER_DEPTH)
-            .then(|| self.layer_device_bounds(bounds))
-            .flatten();
-        let Some(effective) = effective else {
+        let mask_ready = match spec.mask {
+            Some(mask) => self
+                .gfx
+                .image(mask.texture.0)
+                .is_some_and(|(_, width, height)| width > 0 && height > 0),
+            None => true,
+        };
+        let viewport = Rect::new(0.0, 0.0, self.viewport.w, self.viewport.h);
+        let geometry = if mask_ready && self.layer_stack.len() < MAX_LAYER_DEPTH {
+            y901_render::composite::layer_geometry(&spec, viewport, self.state.current_clip())
+        } else {
+            None
+        };
+        let Some(geometry) = geometry else {
             self.state.push_clip(Rect::ZERO);
             self.layer_stack.push(PendingLayer {
                 start: self.instances.len(),
                 clip_depth,
                 transform_depth,
                 opacity_depth,
-                bounds: Rect::ZERO,
+                local_bounds: Rect::ZERO,
                 opacity: 0.0,
+                composite: GpuLayerComposite {
+                    blend: BlendMode::Normal,
+                    mask: None,
+                    transform: None,
+                    output_bounds: Rect::ZERO,
+                    blur: 0.0,
+                },
                 depth,
                 valid: false,
             });
             self.suppressed_layers = self.suppressed_layers.saturating_add(1);
             return false;
         };
-        let opacity = if opacity.is_finite() {
-            opacity.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        self.state.push_clip(effective);
+        self.state.push_clip(geometry.local_bounds);
         self.layer_stack.push(PendingLayer {
             start: self.instances.len(),
             clip_depth,
             transform_depth,
             opacity_depth,
-            bounds: effective,
-            opacity,
+            local_bounds: geometry.local_bounds,
+            opacity: geometry.opacity,
+            composite: GpuLayerComposite {
+                blend: spec.blend,
+                mask: spec.mask,
+                transform: spec.transform,
+                output_bounds: geometry.output_bounds,
+                blur: spec.gaussian_blur,
+            },
             depth,
             valid: true,
         });
@@ -1588,10 +1681,11 @@ impl D3dBackend {
             self.layers.push(GpuLayer {
                 start: frame.start as u32,
                 end: end as u32,
-                bounds: frame.bounds,
+                bounds: frame.local_bounds,
                 opacity: frame.opacity,
                 depth: frame.depth,
             });
+            self.layer_composites.push(frame.composite);
         }
     }
 
@@ -1614,6 +1708,7 @@ impl D3dBackend {
             *count > 0
         });
         self.layers.retain(|layer| (layer.end as usize) <= cutoff);
+        self.layer_composites.truncate(self.layers.len());
         while let Some(frame) = self.layer_stack.pop() {
             if !frame.valid {
                 self.suppressed_layers = self.suppressed_layers.saturating_sub(1);
@@ -1698,7 +1793,7 @@ impl D3dBackend {
     /// 运行时切换字体（feature `shaping`）。
     ///
     /// 与默认路径一样先建新引擎、成功后再替换。显式 `Y901_FONT=legacy` 可以切换；
-    /// 若自研引擎创建失败并只能自动降级到 DirectWrite，本方法返回 `Err` 并保留旧引擎。
+    /// 自研引擎创建失败时返回 `Err` 并保留旧引擎，不自动降级到 DirectWrite。
     /// 替换成功后清空 shaped 布局缓存，防止旧字体的光标/推进继续命中。
     #[cfg(feature = "shaping")]
     pub fn set_font(&mut self, font: &y901_runtime::FontConfig) -> Result<(), String> {
@@ -1724,11 +1819,6 @@ impl D3dBackend {
         let revision_before = self.font_context.revision();
         let created =
             create_shaping_engine(font, cell_w, cell_h, &self.font_context, context_changed)?;
-        if let Some(err) =
-            runtime_fallback_error(created.status, created.fallback_reason.as_deref())
-        {
-            return Err(err);
-        }
         let mut engine = created.engine;
         engine
             .rebind_font_context(self.font_context.identity())
@@ -1764,14 +1854,14 @@ impl D3dBackend {
 
     /// 当前 D3D11 直通路径是否真正启用 shaped 文本。
     ///
-    /// 显式 `Y901_FONT=legacy` 和启动期自动降级都返回 `false`；区别可通过
+    /// 显式 `Y901_FONT=legacy` 返回 `false`；当前引擎可通过
     /// [`Self::shaping_engine_name`] 查看。
     #[cfg(feature = "shaping")]
     pub fn shaping_active(&self) -> bool {
         self.shaping_status.is_active()
     }
 
-    /// 当前 shaped 路径选择的引擎名：`self` / `legacy` / `legacy(fallback)`。
+    /// 当前 shaped 路径选择的引擎名：`self` / `legacy`。
     #[cfg(feature = "shaping")]
     pub fn shaping_engine_name(&self) -> &'static str {
         self.shaping_status.name()
@@ -1782,6 +1872,7 @@ impl D3dBackend {
         self.instances.clear();
         self.image_marks.clear();
         self.layers.clear();
+        self.layer_composites.clear();
         self.layer_stack.clear();
         self.layer_ops.clear();
         self.suppressed_layers = 0;
@@ -2247,6 +2338,41 @@ impl D3dBackend {
         Gfx::live_objects()
     }
 
+    fn clip_device_rect(&self, rect: Rect) -> Option<Rect> {
+        let rect = finite_rect(rect)?;
+        let viewport = Rect::new(0.0, 0.0, self.viewport.w, self.viewport.h);
+        let mut effective = rect.intersect(viewport);
+        if let Some(clip) = self.state.current_clip() {
+            effective = effective.intersect(clip);
+        }
+        (!effective.is_empty()).then_some(effective)
+    }
+
+    fn push_round_rect_device(&mut self, rect: Rect, color: Color, radius: f32) {
+        let rect = finite_rect(rect).unwrap_or(Rect::ZERO);
+        let Some(r) = self.clip_device_rect(rect) else {
+            return;
+        };
+        let radius = radius.clamp(0.0, rect.w.min(rect.h) * 0.5);
+        if radius <= 0.5 {
+            self.push_instance(Instance::solid(
+                [r.x, r.y],
+                [r.w, r.h],
+                [0.0, 0.0, 0.0, 0.0],
+                [color.r, color.g, color.b, color.a],
+            ));
+            return;
+        }
+        self.push_instance(Instance::round_rect_with_bounds(
+            [r.x, r.y],
+            [r.w, r.h],
+            [rect.x, rect.y],
+            [rect.w, rect.h],
+            [color.r, color.g, color.b, color.a],
+            radius,
+        ));
+    }
+
     fn clip_of(&self, rect: Rect) -> Option<Rect> {
         let rect = finite_rect(rect)?;
         match self.state.current_clip() {
@@ -2455,16 +2581,16 @@ impl D3dBackend {
     }
 
     #[cfg(feature = "shaping")]
-    fn draw_shaped_text_styled(
-        &mut self,
-        origin: Pos,
-        text: &str,
-        style: &TextStyle,
-        typography: &TypographyStyle,
-        direction: TextDirection,
-        runs: Option<&[TextRun]>,
-        baseline_offset: Option<f32>,
-    ) -> Option<f32> {
+    fn draw_shaped_text_styled(&mut self, draw: StyledShapedDraw<'_>) -> Option<f32> {
+        let StyledShapedDraw {
+            origin,
+            text,
+            style,
+            typography,
+            direction,
+            runs,
+            baseline_offset,
+        } = draw;
         if !self.text.styled_font_selection_supported() {
             return None;
         }
@@ -2932,6 +3058,7 @@ impl D3dBackend {
             shaping_status: ShapingEngineStatus::SelfEngine,
             batches: Vec::new(),
             layers: Vec::new(),
+            layer_composites: Vec::new(),
             layer_stack: Vec::new(),
             suppressed_layers: 0,
             layer_ops: Vec::new(),
@@ -3004,6 +3131,7 @@ impl y901_runtime::gfx::RenderBackend for D3dBackend {
         self.instances.clear();
         self.image_marks.clear();
         self.layers.clear();
+        self.layer_composites.clear();
         self.layer_stack.clear();
         self.layer_ops.clear();
         self.suppressed_layers = 0;
@@ -3743,7 +3871,12 @@ impl D3dBackend {
                     image: batch.image,
                 })
                 .collect();
-            self.layer_ops = plan_gpu_render_ops(self.instances.len(), &gpu_batches, &self.layers);
+            self.layer_ops = plan_gpu_render_ops_with_composites(
+                self.instances.len(),
+                &gpu_batches,
+                &self.layers,
+                &self.layer_composites,
+            );
         }
         batch_count
     }
@@ -3806,15 +3939,15 @@ impl RenderCtx for D3dBackend {
         typography: &TypographyStyle,
     ) -> f32 {
         #[cfg(feature = "shaping")]
-        if let Some(width) = self.draw_shaped_text_styled(
+        if let Some(width) = self.draw_shaped_text_styled(StyledShapedDraw {
             origin,
             text,
             style,
             typography,
-            TextDirection::Auto,
-            None,
-            None,
-        ) {
+            direction: TextDirection::Auto,
+            runs: None,
+            baseline_offset: None,
+        }) {
             return width;
         }
         let legacy = styled_legacy_render_style(style, typography);
@@ -3830,9 +3963,15 @@ impl RenderCtx for D3dBackend {
         direction: TextDirection,
     ) -> f32 {
         #[cfg(feature = "shaping")]
-        if let Some(width) =
-            self.draw_shaped_text_styled(origin, text, style, typography, direction, None, None)
-        {
+        if let Some(width) = self.draw_shaped_text_styled(StyledShapedDraw {
+            origin,
+            text,
+            style,
+            typography,
+            direction,
+            runs: None,
+            baseline_offset: None,
+        }) {
             return width;
         }
         let legacy = styled_legacy_render_style(style, typography);
@@ -3853,15 +3992,15 @@ impl RenderCtx for D3dBackend {
         #[cfg(not(feature = "shaping"))]
         let _ = baseline_offset;
         #[cfg(feature = "shaping")]
-        if let Some(width) = self.draw_shaped_text_styled(
+        if let Some(width) = self.draw_shaped_text_styled(StyledShapedDraw {
             origin,
             text,
             style,
             typography,
             direction,
-            (!runs.is_empty()).then_some(runs),
-            Some(baseline_offset),
-        ) {
+            runs: (!runs.is_empty()).then_some(runs),
+            baseline_offset: Some(baseline_offset),
+        }) {
             return width;
         }
         let legacy = styled_legacy_render_style(style, typography);
@@ -3948,17 +4087,20 @@ impl RenderCtx for D3dBackend {
         let Some(clip) = finite_rect(clip) else {
             return;
         };
+        let lod = image_lod(dst, src, tw, th);
         let Some((area, uv)) = clip_image_quad(dst, src, clip, tw, th) else {
             return;
         };
         let tint = style.tint.unwrap_or(Color::WHITE);
         let start = self.instances.len();
-        self.push_instance(Instance::solid(
+        let mut instance = Instance::solid(
             [area.x, area.y],
             [area.w, area.h],
             uv,
             [tint.r, tint.g, tint.b, tint.a],
-        ));
+        );
+        instance.gradient[0] = lod;
+        self.push_instance(instance);
         self.image_marks.push((start, 1, texture.0));
     }
 
@@ -4216,13 +4358,14 @@ impl RenderCtx for D3dBackend {
         self.push_instance(inst);
     }
 
-    fn fill_shadow(
+    fn fill_shadow_with_spread(
         &mut self,
         rect: Rect,
         color: Color,
         radius: f32,
         offset: (f32, f32),
         blur: f32,
+        spread: f32,
     ) {
         if !rect.x.is_finite()
             || !rect.y.is_finite()
@@ -4240,6 +4383,7 @@ impl RenderCtx for D3dBackend {
             || !offset.1.is_finite()
             || !blur.is_finite()
             || blur < 0.0
+            || !spread.is_finite()
         {
             return;
         }
@@ -4254,12 +4398,23 @@ impl RenderCtx for D3dBackend {
         let shape_size = [rect.w, rect.h];
         let radius = radius.max(0.0) * scale;
         let blur = blur * scale;
+        let spread = spread * scale;
         let expansion = blur + 1.0;
+        let half = [shape_size[0] * 0.5, shape_size[1] * 0.5];
+        let expanded_half = [half[0] + spread, half[1] + spread];
+        if !expanded_half[0].is_finite()
+            || !expanded_half[1].is_finite()
+            || expanded_half[0] <= 0.0
+            || expanded_half[1] <= 0.0
+        {
+            return;
+        }
+        let center = [shape_pos[0] + half[0], shape_pos[1] + half[1]];
         let visible = Rect::new(
-            shape_pos[0] - expansion,
-            shape_pos[1] - expansion,
-            shape_size[0] + 2.0 * expansion,
-            shape_size[1] + 2.0 * expansion,
+            center[0] - expanded_half[0] - expansion,
+            center[1] - expanded_half[1] - expansion,
+            2.0 * (expanded_half[0] + expansion),
+            2.0 * (expanded_half[1] + expansion),
         );
         let softness = (2.0 * blur).max(1.0);
         if !visible.x.is_finite()
@@ -4282,16 +4437,99 @@ impl RenderCtx for D3dBackend {
             [color.r, color.g, color.b, color.a],
             radius,
             softness,
+            spread,
         ));
     }
 
-    fn fill_inner_shadow(
+    fn fill_gaussian_shadow_with_spread(
+        &mut self,
+        rect: Rect,
+        color: Color,
+        radius: f32,
+        offset: (f32, f32),
+        sigma: f32,
+        spread: f32,
+    ) {
+        if finite_rect(rect).is_none_or(|rect| rect.is_empty())
+            || !finite_color(color)
+            || color.a <= 0.0
+            || !radius.is_finite()
+            || !offset.0.is_finite()
+            || !offset.1.is_finite()
+            || !sigma.is_finite()
+            || sigma < 0.0
+            || !spread.is_finite()
+        {
+            return;
+        }
+
+        let rect = self.map_rect(rect);
+        let scale = if self.state.transforms_empty() {
+            1.0
+        } else {
+            self.current_scale()
+        };
+        let sigma = sigma * scale;
+        let spread = spread * scale;
+        if !scale.is_finite()
+            || !sigma.is_finite()
+            || sigma < 0.0
+            || !spread.is_finite()
+            || !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.w.is_finite()
+            || !rect.h.is_finite()
+        {
+            return;
+        }
+        let shape = Rect::new(
+            rect.x + offset.0 * scale - spread,
+            rect.y + offset.1 * scale - spread,
+            rect.w + 2.0 * spread,
+            rect.h + 2.0 * spread,
+        );
+        if !shape.x.is_finite()
+            || !shape.y.is_finite()
+            || !shape.w.is_finite()
+            || !shape.h.is_finite()
+            || shape.is_empty()
+        {
+            return;
+        }
+        let base_radius = (radius.max(0.0) * scale).clamp(0.0, rect.w.min(rect.h) * 0.5);
+        let shape_radius = (base_radius + spread).clamp(0.0, shape.w.min(shape.h) * 0.5);
+        if sigma <= 0.0 {
+            self.push_round_rect_device(shape, color, shape_radius);
+            return;
+        }
+        let Some(kernel) = y901_render::gaussian::gaussian_kernel(sigma) else {
+            return;
+        };
+        let blur_radius = kernel.step * y901_render::gaussian::GAUSSIAN_SAMPLES_PER_SIDE as f32;
+        let pad = blur_radius.ceil() + 1.0;
+        let layer_bounds = Rect::new(
+            shape.x - pad,
+            shape.y - pad,
+            shape.w + 2.0 * pad,
+            shape.h + 2.0 * pad,
+        );
+        let spec = LayerSpec::new(layer_bounds, 1.0).with_gaussian_blur(sigma);
+        if !self.push_layer_spec_impl(spec) {
+            self.pop_layer_impl();
+            return;
+        }
+        self.push_round_rect_device(shape, color, shape_radius);
+        self.pop_layer_impl();
+    }
+
+    fn fill_inner_shadow_with_spread(
         &mut self,
         rect: Rect,
         color: Color,
         radius: f32,
         offset: (f32, f32),
         blur: f32,
+        spread: f32,
     ) {
         if !rect.x.is_finite()
             || !rect.y.is_finite()
@@ -4309,6 +4547,7 @@ impl RenderCtx for D3dBackend {
             || !offset.1.is_finite()
             || !blur.is_finite()
             || blur < 0.0
+            || !spread.is_finite()
         {
             return;
         }
@@ -4322,6 +4561,7 @@ impl RenderCtx for D3dBackend {
         let radius = radius.max(0.0) * scale;
         let blur = blur * scale;
         let offset = [offset.0 * scale, offset.1 * scale];
+        let spread = spread * scale;
         let softness = (2.0 * blur).max(1.0);
         if !rect.x.is_finite()
             || !rect.y.is_finite()
@@ -4331,6 +4571,7 @@ impl RenderCtx for D3dBackend {
             || rect.h <= 0.0
             || !radius.is_finite()
             || !softness.is_finite()
+            || !spread.is_finite()
             || !offset[0].is_finite()
             || !offset[1].is_finite()
         {
@@ -4348,6 +4589,7 @@ impl RenderCtx for D3dBackend {
             radius,
             offset,
             softness,
+            spread,
         ));
     }
 
@@ -4392,17 +4634,17 @@ impl RenderCtx for D3dBackend {
         if !width.is_finite() || width <= 0.0 || rect.is_empty() {
             return;
         }
-        let width = width.max(1.0);
-        self.fill_rect(Rect::new(rect.x, rect.y, rect.w, width), color);
-        self.fill_rect(
-            Rect::new(rect.x, rect.bottom() - width, rect.w, width),
-            color,
-        );
-        self.fill_rect(Rect::new(rect.x, rect.y, width, rect.h), color);
-        self.fill_rect(
-            Rect::new(rect.right() - width, rect.y, width, rect.h),
-            color,
-        );
+        let band = width.max(1.0).min(rect.w * 0.5).min(rect.h * 0.5);
+        let inner_h = (rect.h - band * 2.0).max(0.0);
+        self.fill_rect(Rect::new(rect.x, rect.y, rect.w, band), color);
+        if inner_h > 0.0 {
+            self.fill_rect(Rect::new(rect.x, rect.y + band, band, inner_h), color);
+            self.fill_rect(
+                Rect::new(rect.right() - band, rect.y + band, band, inner_h),
+                color,
+            );
+        }
+        self.fill_rect(Rect::new(rect.x, rect.bottom() - band, rect.w, band), color);
     }
 
     fn draw_text(&mut self, origin: Pos, text: &str, style: &TextStyle) -> f32 {
@@ -4523,7 +4765,15 @@ impl RenderCtx for D3dBackend {
     }
 
     fn push_layer(&mut self, bounds: Rect, opacity: f32) -> bool {
-        self.push_layer_impl(bounds, opacity)
+        self.push_layer_spec_impl(LayerSpec::new(bounds, opacity))
+    }
+
+    fn push_layer_with_blend(&mut self, bounds: Rect, opacity: f32, mode: BlendMode) -> bool {
+        self.push_layer_spec_impl(LayerSpec::new(bounds, opacity).with_blend(mode))
+    }
+
+    fn push_layer_spec(&mut self, spec: LayerSpec) -> bool {
+        self.push_layer_spec_impl(spec)
     }
 
     fn pop_layer(&mut self) {
@@ -4647,6 +4897,13 @@ fn clip_image_quad(
     ))
 }
 
+/// 图片离散 mip LOD，与 SoftBackend / GpuScene 共用同一公式。
+fn image_lod(dst: Rect, src: Rect, texture_w: u32, texture_h: u32) -> f32 {
+    let draw_scale = (dst.w / src.w).min(dst.h / src.h);
+    let max_level = y901_render::mip::max_image_mip_level(texture_w, texture_h);
+    y901_render::mip::level_for_image(draw_scale, max_level) as f32
+}
+
 /// 把已映射到屏幕坐标的字形四边形左上角**吸附到整像素**。
 ///
 /// 与 [`glyph_top`] 同一个理由：位图 1:1、采样器线性，分数位置即糊。
@@ -4670,7 +4927,7 @@ pub(crate) fn glyph_offset(span: f32, cell_w: f32, advance: f32) -> f32 {
 
 #[cfg(test)]
 mod glyph_geometry_tests {
-    use super::{clip_quad, glyph_offset, glyph_top, snap_glyph_pos, ClippedQuad};
+    use super::{clip_quad, glyph_offset, glyph_top, image_lod, snap_glyph_pos, ClippedQuad};
     use y901_ui::{Pos, Rect};
 
     /// 优化前的参考实现：保留旧的“先交叠、再除法重映射 UV”路径。
@@ -4776,6 +5033,20 @@ mod glyph_geometry_tests {
     fn exact_2to1_has_zero_offset() {
         assert_eq!(glyph_offset(2.0, 8.0, 16.0), 0.0);
         assert_eq!(glyph_offset(1.0, 8.0, 8.0), 0.0);
+    }
+
+    #[test]
+    fn image_lod_matches_soft_discrete_rules_and_clamps_to_chain_end() {
+        let src = Rect::new(0.0, 0.0, 4.0, 4.0);
+        assert_eq!(image_lod(Rect::new(0.0, 0.0, 8.0, 8.0), src, 4, 4), 0.0);
+        assert_eq!(image_lod(Rect::new(0.0, 0.0, 4.0, 4.0), src, 4, 4), 0.0);
+        assert_eq!(image_lod(Rect::new(0.0, 0.0, 2.0, 2.0), src, 4, 4), 1.0);
+        assert_eq!(image_lod(Rect::new(0.0, 0.0, 1.0, 1.0), src, 4, 4), 2.0);
+        assert_eq!(
+            image_lod(Rect::new(0.0, 0.0, 0.25, 0.25), src, 4, 4),
+            2.0,
+            "极小目标必须钳制到 1×1 末级"
+        );
     }
 
     /// advance 偏小 10%（14.4 vs 16）：offset 为正，且字形居中在 2 格内。
@@ -5063,6 +5334,29 @@ mod shadow_backend_tests {
     }
 
     #[test]
+    fn fill_shadow_with_spread_records_device_scale_and_expanded_bounds() {
+        let mut backend = backend();
+        backend.begin();
+        backend.push_transform(Pos::new(10.0, 10.0), 2.0);
+        backend.push_opacity(0.5);
+        backend.fill_shadow_with_spread(
+            Rect::new(15.0, 15.0, 10.0, 10.0),
+            Color::WHITE,
+            5.0,
+            (3.0, 4.0),
+            4.0,
+            2.0,
+        );
+        assert_eq!(backend.instances.len(), 1);
+        let inst = backend.instances[0];
+        assert_eq!(inst.pos, [13.0, 15.0]);
+        assert_eq!(inst.size, [46.0, 46.0]);
+        assert_eq!(inst.uv_rect, [-13.0, -13.0, 20.0, 20.0]);
+        assert_eq!(inst.gradient, [0.0, 0.0, 2.0, 4.0]);
+        assert_eq!(inst.params, [10.0, 16.0, 0.0, 0.5]);
+    }
+
+    #[test]
     fn fill_shadow_rejects_invalid_or_invisible_inputs() {
         let mut backend = backend();
         backend.begin();
@@ -5115,6 +5409,22 @@ mod shadow_backend_tests {
             (0.0, 0.0),
             f32::NAN,
         );
+        backend.fill_shadow_with_spread(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Color::WHITE,
+            2.0,
+            (0.0, 0.0),
+            4.0,
+            f32::NAN,
+        );
+        backend.fill_shadow_with_spread(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::WHITE,
+            2.0,
+            (0.0, 0.0),
+            4.0,
+            -4.0,
+        );
         assert!(backend.instances.is_empty());
     }
 
@@ -5159,6 +5469,29 @@ mod shadow_backend_tests {
         assert_eq!(inst.size, [20.0, 20.0]);
         assert_eq!(inst.uv_rect, [0.0, 0.0, 20.0, 20.0]);
         assert_eq!(inst.gradient, [6.0, 8.0, 5.0, 0.0]);
+        assert_eq!(inst.params, [10.0, 16.0, 0.0, 0.5]);
+    }
+
+    #[test]
+    fn fill_inner_shadow_with_spread_records_device_scale_and_mode() {
+        let mut backend = backend();
+        backend.begin();
+        backend.push_transform(Pos::new(10.0, 10.0), 2.0);
+        backend.push_opacity(0.5);
+        backend.fill_inner_shadow_with_spread(
+            Rect::new(15.0, 15.0, 10.0, 10.0),
+            Color::WHITE,
+            5.0,
+            (3.0, 4.0),
+            4.0,
+            2.0,
+        );
+        assert_eq!(backend.instances.len(), 1);
+        let inst = backend.instances[0];
+        assert_eq!(inst.pos, [20.0, 20.0]);
+        assert_eq!(inst.size, [20.0, 20.0]);
+        assert_eq!(inst.uv_rect, [0.0, 0.0, 20.0, 20.0]);
+        assert_eq!(inst.gradient, [6.0, 8.0, 5.0, 4.0]);
         assert_eq!(inst.params, [10.0, 16.0, 0.0, 0.5]);
     }
 
@@ -5214,6 +5547,14 @@ mod shadow_backend_tests {
             2.0,
             (0.0, 0.0),
             f32::NAN,
+        );
+        backend.fill_inner_shadow_with_spread(
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Color::WHITE,
+            2.0,
+            (0.0, 0.0),
+            4.0,
+            f32::INFINITY,
         );
         assert!(backend.instances.is_empty());
     }
@@ -5372,9 +5713,13 @@ mod gradient_backend_tests {
 mod layer_contract_tests {
     use super::D3dBackend;
     use y901_render::{
-        cell_metrics_for, FontEngine, GpuBatch, GpuLayer, GpuRenderOp, MyFontEngine,
+        cell_metrics_for, FontEngine, GpuBatch, GpuLayer, GpuLayerComposite, GpuRenderOp,
+        MyFontEngine,
     };
-    use y901_ui::{Color, Pos, Rect, RenderCtx, Size};
+    use y901_ui::image::TextureId;
+    use y901_ui::{
+        Affine2D, BlendMode, Color, LayerMask, LayerSpec, MaskMode, Pos, Rect, RenderCtx, Size,
+    };
 
     fn backend() -> D3dBackend {
         let (cell_w, cell_h) = cell_metrics_for(16.0);
@@ -5427,6 +5772,16 @@ mod layer_contract_tests {
                 bounds: Rect::new(5.0, 6.0, 200.0, 100.0),
                 opacity: 0.5,
                 depth: 0,
+            }]
+        );
+        assert_eq!(
+            backend.layer_composites,
+            vec![GpuLayerComposite {
+                blend: BlendMode::Normal,
+                mask: None,
+                transform: None,
+                output_bounds: Rect::new(5.0, 6.0, 200.0, 100.0),
+                blur: 0.0,
             }]
         );
     }
@@ -5499,6 +5854,158 @@ mod layer_contract_tests {
     }
 
     #[test]
+    fn d3d_layer_with_add_records_and_plans_end_with_blend() {
+        let mut backend = backend();
+        backend.begin();
+        assert!(backend.push_layer(Rect::new(0.0, 0.0, 100.0, 100.0), 1.0));
+        assert!(backend.push_layer_with_blend(
+            Rect::new(10.0, 10.0, 80.0, 80.0),
+            0.5,
+            BlendMode::Add,
+        ));
+        backend.fill_rect(Rect::new(10.0, 10.0, 5.0, 5.0), Color::WHITE);
+        backend.pop_layer();
+        backend.pop_layer();
+
+        assert_eq!(
+            backend.layer_composites,
+            vec![
+                GpuLayerComposite {
+                    blend: BlendMode::Add,
+                    mask: None,
+                    transform: None,
+                    output_bounds: Rect::new(10.0, 10.0, 80.0, 80.0),
+                    blur: 0.0,
+                },
+                GpuLayerComposite {
+                    blend: BlendMode::Normal,
+                    mask: None,
+                    transform: None,
+                    output_bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
+                    blur: 0.0,
+                },
+            ],
+            "layer_composites 与有效 layers 的完成顺序一一对应"
+        );
+        assert_eq!(backend.build_batches(), 1);
+
+        let inner = GpuLayer {
+            start: 0,
+            end: 1,
+            bounds: Rect::new(10.0, 10.0, 80.0, 80.0),
+            opacity: 0.5,
+            depth: 1,
+        };
+        let outer = GpuLayer {
+            start: 0,
+            end: 1,
+            bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
+            opacity: 1.0,
+            depth: 0,
+        };
+        assert_eq!(
+            backend.layer_ops,
+            vec![
+                GpuRenderOp::BeginLayer(outer),
+                GpuRenderOp::BeginLayer(inner),
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 0,
+                    count: 1,
+                    image: None,
+                }),
+                GpuRenderOp::EndLayerWithBlend(inner, BlendMode::Add),
+                GpuRenderOp::EndLayer(outer),
+            ]
+        );
+    }
+
+    #[test]
+    fn d3d_layer_spec_defers_clip_and_plans_general_composite() {
+        let mut backend = backend();
+        backend.begin();
+        backend.push_clip(Rect::new(0.0, 0.0, 50.0, 50.0));
+        let transform = Affine2D::translation(5.0, 0.0);
+        assert!(backend.push_layer_spec(
+            LayerSpec::new(Rect::new(10.0, 10.0, 80.0, 80.0), 0.75)
+                .with_transform(transform)
+                .with_gaussian_blur(4.0)
+        ));
+        backend.fill_rect(Rect::new(10.0, 10.0, 100.0, 100.0), Color::WHITE);
+        backend.pop_layer();
+        backend.pop_clip();
+
+        assert_eq!(backend.layers.len(), 1);
+        assert_eq!(backend.layers[0].bounds, Rect::new(10.0, 10.0, 80.0, 80.0));
+        assert_eq!(backend.layers[0].opacity, 0.75);
+        assert_eq!(
+            backend.layer_composites,
+            vec![GpuLayerComposite {
+                blend: BlendMode::Normal,
+                mask: None,
+                transform: Some(transform),
+                output_bounds: Rect::new(3.0, 0.0, 47.0, 50.0),
+                blur: 4.0,
+            }]
+        );
+        assert_eq!(backend.build_batches(), 1);
+        assert!(matches!(
+            backend.layer_ops.as_slice(),
+            [
+                GpuRenderOp::BeginLayer(_),
+                GpuRenderOp::Draw(_),
+                GpuRenderOp::EndLayerWithComposite(_, _),
+            ]
+        ));
+    }
+
+    #[test]
+    fn d3d_missing_mask_and_gaussian_shadow_fail_closed_or_record_layer() {
+        let mut backend = backend();
+        backend.begin();
+        let mask = LayerMask::new(
+            TextureId(99_999),
+            MaskMode::Alpha,
+            false,
+            Rect::new(0.0, 0.0, 20.0, 20.0),
+        );
+        assert!(!backend
+            .push_layer_spec(LayerSpec::new(Rect::new(0.0, 0.0, 40.0, 40.0), 1.0).with_mask(mask)));
+        backend.fill_rect(Rect::new(0.0, 0.0, 8.0, 8.0), Color::WHITE);
+        backend.pop_layer();
+        assert!(backend.instances.is_empty());
+        assert!(backend.layers.is_empty());
+        assert!(backend.layer_composites.is_empty());
+
+        backend.begin();
+        backend.fill_gaussian_shadow_with_spread(
+            Rect::new(20.0, 20.0, 40.0, 20.0),
+            Color::rgba(0.0, 0.0, 0.0, 0.5),
+            4.0,
+            (2.0, 3.0),
+            2.0,
+            1.0,
+        );
+        assert_eq!(backend.instances.len(), 1);
+        assert_eq!(backend.layers.len(), 1);
+        assert_eq!(backend.layer_composites.len(), 1);
+        assert_eq!(backend.layer_composites[0].blur, 2.0);
+        assert!(backend.instances[0].params[0] > 0.0);
+        assert_eq!(backend.instances[0].gradient[2], 0.0);
+
+        backend.begin();
+        backend.fill_gaussian_shadow_with_spread(
+            Rect::new(20.0, 20.0, 40.0, 20.0),
+            Color::rgba(0.0, 0.0, 0.0, 0.5),
+            4.0,
+            (0.0, 0.0),
+            0.0,
+            0.0,
+        );
+        assert_eq!(backend.instances.len(), 1);
+        assert!(backend.layers.is_empty());
+    }
+
+    #[test]
     fn d3d_invalid_and_too_deep_layers_fail_closed_and_stay_paired() {
         let mut backend = backend();
         backend.begin();
@@ -5556,6 +6063,31 @@ mod layer_contract_tests {
         assert!(
             body.contains("if self.suppressed_layers > 0"),
             "无效图层内不得给被丢弃图片留下 image_marks"
+        );
+    }
+
+    #[test]
+    fn d3d_stroke_rect_records_non_overlapping_bands() {
+        let mut backend = backend();
+        backend.begin();
+        backend.stroke_rect(
+            Rect::new(2.0, 2.0, 10.0, 10.0),
+            Color::rgba(1.0, 1.0, 1.0, 0.5),
+            2.0,
+        );
+        let geometry = backend
+            .instances
+            .iter()
+            .map(|instance| (instance.pos, instance.size))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            geometry,
+            vec![
+                ([2.0, 2.0], [10.0, 2.0]),
+                ([2.0, 4.0], [2.0, 6.0]),
+                ([10.0, 4.0], [2.0, 6.0]),
+                ([2.0, 10.0], [10.0, 2.0]),
+            ]
         );
     }
 }
@@ -6475,16 +7007,18 @@ mod shaped_text_tests {
     use super::{
         build_shaped_layout, build_shaped_layout_report_directional,
         build_shaped_layout_report_with_runs, line_font_metrics_directional_for,
-        line_font_metrics_with_runs_for, runtime_fallback_error, shaped_caret_offset_for,
-        shaped_caret_x_for, shaped_layout_report_for_directional, shaped_layout_slot,
-        shaped_line_full_for_directional, shaped_line_metrics_for, shaped_line_size, shaped_px,
-        shaping_metrics_must_fail_closed, ui_runs_to_shaping_runs, D3dBackend, ShapedLayoutCache,
-        ShapingEngineStatus, SHAPED_LAYOUT_SLOTS,
+        line_font_metrics_with_runs_for, shaped_caret_offset_for, shaped_caret_x_for,
+        shaped_layout_report_for_directional, shaped_layout_slot, shaped_line_full_for_directional,
+        shaped_line_metrics_for, shaped_line_size, shaped_px, shaping_engine_route,
+        shaping_metrics_must_fail_closed, styled_font_request, styled_request_or_legacy,
+        typography_legacy_text_style, ui_runs_to_shaping_runs, CachedShapedLayout, D3dBackend,
+        ShapedLayoutCache, ShapingEngineRoute, ShapingEngineStatus, SHAPED_LAYOUT_SLOTS,
     };
     use y901_render::{FontEngine, MyFontEngine};
     use y901_ui::{
-        Color, FontGeneration, Pos, RenderCtx, Size, TextDirection, TextLayoutReportLookup,
-        TextMetrics, TextRun, TextStyle, TypographyStyle,
+        Color, FontFallback, FontFamily, FontGeneration, FontLanguage, FontStretch, FontStyle,
+        FontWeight, Pos, RenderCtx, Size, TextDirection, TextLayoutReportLookup, TextMetrics,
+        TextRun, TextStyle, TypographyStyle,
     };
 
     fn engine() -> MyFontEngine {
@@ -6541,6 +7075,66 @@ mod shaped_text_tests {
         );
         backend.font_context = context;
         backend
+    }
+
+    #[test]
+    fn styled_recovery_request_preserves_every_typography_axis() {
+        let fallback = FontFallback::new([
+            FontFamily::new("Explicit Fallback"),
+            FontFamily::new("Second Fallback"),
+        ]);
+        let style = TypographyStyle::new("Recovery Family")
+            .with_size(21.0)
+            .with_weight(FontWeight::new(650).expect("valid weight"))
+            .with_style(FontStyle::Oblique)
+            .with_stretch(FontStretch::CONDENSED)
+            .with_fallback(fallback.clone())
+            .with_language(FontLanguage::parse("tr").expect("valid language tag"));
+
+        let request = styled_font_request(&style);
+        assert_eq!(request.family(), style.family());
+        assert_eq!(request.weight(), style.weight());
+        assert_eq!(request.style(), style.style());
+        assert_eq!(request.stretch(), style.stretch());
+        assert_eq!(request.fallback(), &fallback);
+        assert_eq!(request.language(), style.language());
+    }
+
+    #[test]
+    fn styled_recovery_keeps_full_request_across_rebind_and_legacy_fails_closed() {
+        let style = TypographyStyle::new("Recovery Family")
+            .with_size(18.0)
+            .with_weight(FontWeight::BOLD)
+            .with_style(FontStyle::Italic)
+            .with_stretch(FontStretch::EXPANDED)
+            .with_language(FontLanguage::parse("tr").expect("valid language tag"));
+
+        let mut catalog_backend = locale_backend();
+        let request = styled_request_or_legacy(catalog_backend.text.as_ref(), &style)
+            .expect("catalog-backed engine must keep the complete styled request");
+        assert_eq!(request, styled_font_request(&style));
+
+        let recovered_context =
+            y901_render::backend_font::FontContext::new().expect("recovery font context");
+        catalog_backend
+            .text
+            .rebind_font_context(recovered_context.identity())
+            .expect("rebind catalog-backed engine");
+        let rebound_request = styled_request_or_legacy(catalog_backend.text.as_ref(), &style)
+            .expect("context rebind must preserve complete styled selection");
+        assert_eq!(rebound_request, styled_font_request(&style));
+
+        let legacy = engine();
+        assert!(
+            styled_request_or_legacy(&legacy, &style).is_none(),
+            "legacy recovery must fail closed instead of presenting a partial styled request"
+        );
+        let projected = typography_legacy_text_style(&style);
+        assert_eq!(projected.size, Some(18.0));
+        assert!(projected.bold);
+        assert!(projected.italic);
+        assert!(!projected.underline);
+        assert!(!projected.strike_through);
     }
 
     #[test]
@@ -7448,6 +8042,84 @@ mod shaped_text_tests {
         assert_eq!(rebuilt.diagnostics, first.diagnostics);
     }
 
+    fn take_cached_shaped_entry(
+        cache: &ShapedLayoutCache,
+        returned: &std::sync::Arc<CachedShapedLayout>,
+    ) -> std::sync::Arc<CachedShapedLayout> {
+        let mut slots = cache
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for slot in slots.iter_mut() {
+            if slot
+                .as_ref()
+                .is_some_and(|entry| std::sync::Arc::ptr_eq(entry, returned))
+            {
+                return slot.take().expect("entry present");
+            }
+        }
+        panic!("shaped cache entry not found");
+    }
+
+    #[test]
+    fn shaped_layout_cache_budget_rejects_oversized_entry_and_evicts_oldest() {
+        let engine = engine();
+        let cache = ShapedLayoutCache::new();
+        let gen = generation();
+        let first_arc = cache
+            .get_or_build(&engine, "e\u{301}", 16.0, gen)
+            .expect("first shaped layout");
+        let second_arc = cache
+            .get_or_build(&engine, "o\u{0308}", 16.0, gen)
+            .expect("second shaped layout");
+        let third_arc = cache
+            .get_or_build(&engine, "a\u{0301}\u{0323}", 16.0, gen)
+            .expect("third shaped layout");
+        let first = take_cached_shaped_entry(&cache, &first_arc);
+        let second = take_cached_shaped_entry(&cache, &second_arc);
+        let third = take_cached_shaped_entry(&cache, &third_arc);
+
+        let first_bytes = first.retained_bytes();
+        let second_bytes = second.retained_bytes();
+        let third_bytes = third.retained_bytes();
+        assert!(first_bytes > std::mem::size_of::<CachedShapedLayout>());
+
+        let mut slots: Vec<Option<std::sync::Arc<CachedShapedLayout>>> =
+            (0..SHAPED_LAYOUT_SLOTS).map(|_| None).collect();
+        assert!(
+            !ShapedLayoutCache::insert_shaped_layout_with_budget(
+                &mut slots,
+                2,
+                std::sync::Arc::clone(&first),
+                first_bytes - 1,
+                y901_render::text::SHAPED_LAYOUT_CACHE_MAX_BYTES,
+            ),
+            "单条超过 max_entry_bytes 必须拒绝缓存"
+        );
+        assert!(slots.iter().all(Option::is_none));
+
+        first.touch(10);
+        second.touch(20);
+        slots[1] = Some(std::sync::Arc::clone(&first));
+        slots[4] = Some(std::sync::Arc::clone(&second));
+        let max_entry = first_bytes.max(second_bytes).max(third_bytes);
+        let total_budget = first_bytes + second_bytes + third_bytes - 1;
+        assert!(ShapedLayoutCache::insert_shaped_layout_with_budget(
+            &mut slots,
+            7,
+            std::sync::Arc::clone(&third),
+            max_entry,
+            total_budget,
+        ));
+        assert!(slots[1].is_none(), "应淘汰 last_used 最旧的条目");
+        assert!(slots[4]
+            .as_ref()
+            .is_some_and(|entry| std::sync::Arc::ptr_eq(entry, &second)));
+        assert!(slots[7]
+            .as_ref()
+            .is_some_and(|entry| std::sync::Arc::ptr_eq(entry, &third)));
+    }
+
     #[test]
     fn win32_shaped_cache_exposes_structured_layout_reports_through_text_metrics() {
         let mut engine = engine();
@@ -7475,7 +8147,7 @@ mod shaped_text_tests {
         );
         assert_eq!(report.fragments.len(), 1);
         assert_eq!(report.fragments[0].source_range, 0..text.len());
-        assert_eq!(report.fragments[0].rtl, false);
+        assert!(!report.fragments[0].rtl);
         assert!(!report.associations.is_empty());
         assert!(report.diagnostics.is_empty());
         assert!(entry.diagnostics.is_empty());
@@ -7557,31 +8229,28 @@ mod shaped_text_tests {
         assert!(!std::sync::Arc::ptr_eq(&rtl_report, &ltr_report));
     }
 
-    /// 显式 legacy 与自动降级都不可 shaping，但只有后者会在运行期拒绝安装。
+    /// 默认走自研引擎，只有显式 `Y901_FONT=legacy` 才允许走兼容引擎。
     #[test]
-    fn auto_fallback_is_visible_and_rejected_at_runtime() {
+    fn shaping_engine_route_requires_explicit_legacy_opt_in() {
+        assert_eq!(shaping_engine_route(None), ShapingEngineRoute::SelfEngine);
+        assert_eq!(
+            shaping_engine_route(Some("self")),
+            ShapingEngineRoute::SelfEngine
+        );
+        assert_eq!(
+            shaping_engine_route(Some("anything-else")),
+            ShapingEngineRoute::SelfEngine
+        );
+        assert_eq!(
+            shaping_engine_route(Some("legacy")),
+            ShapingEngineRoute::ExplicitLegacy
+        );
+
         assert!(ShapingEngineStatus::SelfEngine.is_active());
         assert_eq!(ShapingEngineStatus::SelfEngine.name(), "self");
 
         assert!(!ShapingEngineStatus::LegacyExplicit.is_active());
         assert_eq!(ShapingEngineStatus::LegacyExplicit.name(), "legacy");
-        assert_eq!(
-            runtime_fallback_error(ShapingEngineStatus::LegacyExplicit, None),
-            None
-        );
-
-        assert!(!ShapingEngineStatus::LegacyAutoFallback.is_active());
-        assert_eq!(
-            ShapingEngineStatus::LegacyAutoFallback.name(),
-            "legacy(fallback)"
-        );
-        let error = runtime_fallback_error(
-            ShapingEngineStatus::LegacyAutoFallback,
-            Some("test failure"),
-        )
-        .expect("自动降级必须在运行期返回错误");
-        assert!(error.contains("test failure"));
-        assert!(error.contains("旧引擎保留"));
     }
 
     /// 显式方向与视觉 run 必须和 shaping 选到同一 fallback face；

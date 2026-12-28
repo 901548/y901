@@ -71,7 +71,7 @@ struct ResourceKey(Vec<u8>);
 
 struct CachedResource {
     size: u64,
-    last_write_time: u64,
+    last_write_time: Option<u64>,
     snapshot: Arc<FontResourceSnapshot>,
 }
 
@@ -79,8 +79,10 @@ struct CachedResource {
 ///
 /// 定位器只保存不可变字体资源快照与 DirectWrite 对象；每次刷新先完整构建并
 /// 验证新 catalog，成功后才通过 [`FontContext::replace_catalog`] 原子发布。
-/// 未变化的字体文件按 reference key + size + last-write-time 复用同一个
-/// [`FontResourceSnapshot`]，从而保持 `FontResourceId` 稳定。
+/// 生产刷新在独立暂存缓存中重新读取每个命中的字体文件；即使 size 与
+/// last-write-time 未变化，也不会据此复用旧字节。新字节与旧快照完全一致时继续
+/// 复用同一个 [`FontResourceSnapshot`]，只有内容变化才分配新的
+/// `FontResourceId`。
 pub(crate) struct DirectWriteFontLocator {
     factory: Factory,
     collection: FontCollection,
@@ -120,13 +122,25 @@ impl DirectWriteFontLocator {
     ) -> Result<FontContextRevision, FontLocatorError> {
         let collection = unsafe { self.factory.system_font_collection_with_updates(true) }
             .map_err(FontLocatorError::Com)?;
+        self.refresh_collection(collection, families, context)
+    }
+
+    fn refresh_collection(
+        &mut self,
+        collection: FontCollection,
+        families: Option<&[FontFamily]>,
+        context: &FontContext,
+    ) -> Result<FontContextRevision, FontLocatorError> {
+        let mut refreshed_resources = HashMap::new();
         let catalog = Self::build_catalog_filtered(
-            &mut self.resources,
+            &mut refreshed_resources,
+            Some(&self.resources),
             &collection,
             context.identity(),
             families,
         )?;
-        let revision = self.publish_catalog(catalog, context)?;
+        let revision = Self::publish_catalog_into(catalog, context, &mut refreshed_resources)?;
+        self.resources = refreshed_resources;
         self.collection = collection;
         Ok(revision)
     }
@@ -151,10 +165,19 @@ impl DirectWriteFontLocator {
         Self::build_catalog_from(&mut self.resources, &self.collection, context)
     }
 
+    #[cfg(test)]
     fn publish_catalog(
         &mut self,
         catalog: FontCatalog,
         context: &FontContext,
+    ) -> Result<FontContextRevision, FontLocatorError> {
+        Self::publish_catalog_into(catalog, context, &mut self.resources)
+    }
+
+    fn publish_catalog_into(
+        catalog: FontCatalog,
+        context: &FontContext,
+        resources: &mut HashMap<ResourceKey, CachedResource>,
     ) -> Result<FontContextRevision, FontLocatorError> {
         if catalog.is_empty() {
             return Err(FontLocatorError::NoUsableFaces);
@@ -164,8 +187,7 @@ impl DirectWriteFontLocator {
         let revision = context
             .replace_catalog(catalog)
             .map_err(FontLocatorError::Context)?;
-        self.resources
-            .retain(|_, cached| used_resources.contains(&cached.snapshot.id()));
+        resources.retain(|_, cached| used_resources.contains(&cached.snapshot.id()));
         Ok(revision)
     }
 
@@ -175,16 +197,18 @@ impl DirectWriteFontLocator {
         collection: &FontCollection,
         context: FontContextIdentity,
     ) -> Result<FontCatalog, FontLocatorError> {
-        Self::build_catalog_filtered(resources, collection, context, None)
+        Self::build_catalog_filtered(resources, None, collection, context, None)
     }
 
     fn build_catalog_filtered(
         resources: &mut HashMap<ResourceKey, CachedResource>,
+        previous_resources: Option<&HashMap<ResourceKey, CachedResource>>,
         collection: &FontCollection,
         context: FontContextIdentity,
         selected_families: Option<&[FontFamily]>,
     ) -> Result<FontCatalog, FontLocatorError> {
-        type FaceExpansionMap = HashMap<(FontResourceId, u32), Arc<[(FontWeight, Arc<FaceSlot>)]>>;
+        type FaceExpansionMap =
+            HashMap<(FontResourceId, u32), Arc<[(FontWeight, FontStyle, Arc<FaceSlot>)]>>;
 
         let mut builder = FontCatalog::builder(context);
         let mut seen = HashSet::new();
@@ -237,7 +261,7 @@ impl DirectWriteFontLocator {
                     Ok(stretch) => stretch,
                     Err(_) => continue,
                 };
-                let slot = match face_slot_for_font(resources, &font, context) {
+                let slot = match face_slot_for_font(resources, previous_resources, &font, context) {
                     Ok(Some(slot)) => slot,
                     Ok(None) => continue,
                     Err(FontLocatorError::Context(error)) => {
@@ -255,8 +279,9 @@ impl DirectWriteFontLocator {
                     // 展开一次；默认槽的字重取自 fvar 默认轴，而不是平台对
                     // 某个命名实例报告的 weight。
                     let base_weight = slot.default_variation_weight().unwrap_or(weight);
-                    let mut entries: Vec<(FontWeight, Arc<FaceSlot>)> =
-                        vec![(base_weight, Arc::clone(&slot))];
+                    let base_style = catalog_face_style(&slot, style);
+                    let mut entries: Vec<(FontWeight, FontStyle, Arc<FaceSlot>)> =
+                        vec![(base_weight, base_style, Arc::clone(&slot))];
                     // 命名实例元数据损坏时只保留已经验证的默认 face；不让单个
                     // 系统字体的可选实例表错误污染整个目录，也不提交任何载荷实例。
                     let named_slots = slot.named_instance_slots().unwrap_or_default();
@@ -273,18 +298,18 @@ impl DirectWriteFontLocator {
                             }
                             None => base_weight,
                         };
-                        entries.push((instance_weight, Arc::new(instance)));
+                        let instance_style = catalog_face_style(&instance, base_style);
+                        entries.push((instance_weight, instance_style, Arc::new(instance)));
                     }
-                    let candidates: Arc<[(FontWeight, Arc<FaceSlot>)]> = entries.into();
+                    let candidates: Arc<[(FontWeight, FontStyle, Arc<FaceSlot>)]> = entries.into();
                     expansions.insert(key, Arc::clone(&candidates));
                     candidates
                 };
-                for (slot_weight, slot) in candidates.iter() {
-                    let slot_style = slot.variation_style().unwrap_or(style);
+                for (slot_weight, slot_style, slot) in candidates.iter() {
                     if !seen.insert((
                         ui_family.clone(),
                         *slot_weight,
-                        slot_style,
+                        *slot_style,
                         slot.id().clone(),
                     )) {
                         continue;
@@ -292,7 +317,7 @@ impl DirectWriteFontLocator {
                     builder.add_face_with_metadata(
                         ui_family.clone(),
                         *slot_weight,
-                        slot_style,
+                        *slot_style,
                         FontSource::System,
                         Arc::clone(slot),
                     )?;
@@ -305,6 +330,7 @@ impl DirectWriteFontLocator {
 
     fn resource_for_file(
         resources: &mut HashMap<ResourceKey, CachedResource>,
+        previous_resources: Option<&HashMap<ResourceKey, CachedResource>>,
         file: &FontFile,
     ) -> Result<Option<Arc<FontResourceSnapshot>>, FontLocatorError> {
         let key = ResourceKey(unsafe { file.reference_key() }.map_err(FontLocatorError::Com)?);
@@ -314,20 +340,29 @@ impl DirectWriteFontLocator {
         let size = unsafe { stream.size() }.map_err(FontLocatorError::Com)?;
         let last_write_time = unsafe { stream.last_write_time() };
 
-        if let (Some(cached), Some(last_write_time)) = (resources.get(&key), last_write_time) {
+        if let Some(cached) = resources.get(&key) {
             if cached.size == size && cached.last_write_time == last_write_time {
                 return Ok(Some(Arc::clone(&cached.snapshot)));
             }
         }
 
         let bytes = unsafe { stream.read_all() }.map_err(FontLocatorError::Com)?;
-        let snapshot =
-            Arc::new(FontResourceSnapshot::from_bytes(bytes).map_err(FontLocatorError::Context)?);
+        let snapshot = if let Some(previous) = previous_resources.and_then(|map| map.get(&key)) {
+            if previous.snapshot.data().as_ref() == bytes.as_slice() {
+                Arc::clone(&previous.snapshot)
+            } else {
+                Arc::new(
+                    FontResourceSnapshot::from_bytes(bytes).map_err(FontLocatorError::Context)?,
+                )
+            }
+        } else {
+            Arc::new(FontResourceSnapshot::from_bytes(bytes).map_err(FontLocatorError::Context)?)
+        };
         resources.insert(
             key,
             CachedResource {
                 size,
-                last_write_time: last_write_time.unwrap_or(0),
+                last_write_time,
                 snapshot: Arc::clone(&snapshot),
             },
         );
@@ -364,24 +399,6 @@ impl DirectWriteFontLocator {
         self.collection = collection;
         Ok(revision)
     }
-
-    #[cfg(test)]
-    fn install_collection_for_test_selected(
-        &mut self,
-        collection: FontCollection,
-        families: &[FontFamily],
-        context: &FontContext,
-    ) -> Result<FontContextRevision, FontLocatorError> {
-        let catalog = Self::build_catalog_filtered(
-            &mut self.resources,
-            &collection,
-            context.identity(),
-            Some(families),
-        )?;
-        let revision = self.publish_catalog(catalog, context)?;
-        self.collection = collection;
-        Ok(revision)
-    }
 }
 
 fn family_matches(candidate: &str, requested: &str) -> bool {
@@ -413,6 +430,7 @@ pub(crate) fn refresh_production_catalog(
 
 fn face_slot_for_font(
     resources: &mut HashMap<ResourceKey, CachedResource>,
+    previous_resources: Option<&HashMap<ResourceKey, CachedResource>>,
     font: &Font,
     context: FontContextIdentity,
 ) -> Result<Option<Arc<FaceSlot>>, FontLocatorError> {
@@ -427,7 +445,7 @@ fn face_slot_for_font(
     };
 
     for file in &files {
-        match DirectWriteFontLocator::resource_for_file(resources, file) {
+        match DirectWriteFontLocator::resource_for_file(resources, previous_resources, file) {
             Ok(Some(snapshot)) => {
                 match FaceSlot::from_resource(context, snapshot, face_index, VariationKey::empty())
                 {
@@ -443,6 +461,12 @@ fn face_slot_for_font(
         }
     }
     Ok(None)
+}
+
+fn catalog_face_style(slot: &FaceSlot, platform_style: FontStyle) -> FontStyle {
+    slot.variation_style()
+        .or_else(|| slot.default_variation_style())
+        .unwrap_or(platform_style)
 }
 
 unsafe fn preferred_string(names: &LocalizedStrings) -> Option<String> {
@@ -575,6 +599,54 @@ mod tests {
     }
 
     #[test]
+    fn catalog_style_projects_fvar_defaults_instead_of_directwrite_named_instance_style() {
+        let context = FontContext::new().expect("context").identity();
+        let slnt = crate::test_fonts::variable_with_style_axis(*b"slnt", -12.0, 0.0, 0.0, -12.0);
+        let default_slot = FaceSlot::from_bytes(context, slnt.clone(), 0, VariationKey::empty())
+            .expect("default slnt face");
+        assert_eq!(
+            catalog_face_style(&default_slot, FontStyle::Italic),
+            FontStyle::Normal,
+            "DirectWrite's per-named-instance style must not override the fvar default"
+        );
+        let named_slot =
+            FaceSlot::from_bytes(context, slnt, 0, VariationKey::new([(*b"slnt", -12.0)]))
+                .expect("oblique named face");
+        assert_eq!(
+            catalog_face_style(&named_slot, FontStyle::Normal),
+            FontStyle::Oblique
+        );
+
+        let ital = crate::test_fonts::variable_with_style_axis(*b"ital", 0.0, 0.0, 1.0, 1.0);
+        let default_slot = FaceSlot::from_bytes(context, ital.clone(), 0, VariationKey::empty())
+            .expect("default ital face");
+        assert_eq!(
+            catalog_face_style(&default_slot, FontStyle::Oblique),
+            FontStyle::Normal
+        );
+        let named_slot =
+            FaceSlot::from_bytes(context, ital, 0, VariationKey::new([(*b"ital", 1.0)]))
+                .expect("italic named face");
+        assert_eq!(
+            catalog_face_style(&named_slot, FontStyle::Normal),
+            FontStyle::Italic
+        );
+
+        let static_slot = FaceSlot::from_bytes(
+            context,
+            crate::test_fonts::latin(),
+            0,
+            VariationKey::empty(),
+        )
+        .expect("static face");
+        assert_eq!(
+            catalog_face_style(&static_slot, FontStyle::Italic),
+            FontStyle::Italic,
+            "fonts without style axes keep the platform-discovered style"
+        );
+    }
+
+    #[test]
     fn fixture_catalog_exposes_family_weight_style_stretch_and_system_source() {
         let mut locator = locator_from_fixture(&[
             FixtureFace::Latin,
@@ -652,6 +724,67 @@ mod tests {
                 FontStyle::Normal
             )
             .is_none());
+    }
+
+    #[test]
+    fn fixture_collection_preserves_nonzero_face_index_and_shared_resource() {
+        let mut locator = locator_from_fixture(&[FixtureFace::Collection]);
+        let context = FontContext::new().expect("context");
+        locator.rebuild(&context).expect("collection catalog");
+        let catalog = context.catalog();
+        assert_eq!(
+            catalog.face_table().len(),
+            2,
+            "one TTC fixture must catalog exactly its two physical faces"
+        );
+
+        let policy = FontPolicy::new();
+        let resolver = FontResolver::new(catalog.as_ref(), &policy);
+        let (sans, sans_source) = resolver
+            .resolve_with_metadata(
+                &FontFamily::new("DejaVu Sans"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                FontStretch::NORMAL,
+            )
+            .expect("resolve DejaVu Sans");
+        let (mono, mono_source) = resolver
+            .resolve_with_metadata(
+                &FontFamily::new("DejaVu Sans Mono"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                FontStretch::NORMAL,
+            )
+            .expect("resolve DejaVu Sans Mono");
+        assert_eq!(sans_source, FontSource::System);
+        assert_eq!(mono_source, FontSource::System);
+
+        let sans_slot = sans.face_slot().expect("Sans slot");
+        let mono_slot = mono.face_slot().expect("Mono slot");
+        assert_eq!(sans_slot.face_index(), 0);
+        assert_eq!(mono_slot.face_index(), 1);
+        assert_eq!(
+            sans_slot.id().resource(),
+            mono_slot.id().resource(),
+            "both DirectWrite families must share the TTC file resource identity"
+        );
+        assert_ne!(sans_slot.id(), mono_slot.id());
+
+        let (cell_w, cell_h) = y901_render::cell_metrics_for(16.0);
+        let engine = MyFontEngine::from_font_context(
+            &context,
+            &FontFamily::new("DejaVu Sans Mono"),
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+            16.0,
+            y901_ui::Size::new(cell_w, cell_h),
+        )
+        .expect("engine from TTC catalog face");
+        assert_eq!(
+            engine.font_face_index_for(0),
+            Some(1),
+            "production catalog construction must select the non-zero collection face"
+        );
     }
 
     #[test]
@@ -805,14 +938,20 @@ mod tests {
         assert_eq!(first_key, second_key);
         let context = FontContextIdentity::from_nonzero(701).expect("context");
 
-        let first =
-            DirectWriteFontLocator::resource_for_file(&mut locator.resources, &first_files[0])
-                .expect("first load")
-                .expect("resource");
-        let second =
-            DirectWriteFontLocator::resource_for_file(&mut locator.resources, &second_files[0])
-                .expect("second load")
-                .expect("resource");
+        let first = DirectWriteFontLocator::resource_for_file(
+            &mut locator.resources,
+            None,
+            &first_files[0],
+        )
+        .expect("first load")
+        .expect("resource");
+        let second = DirectWriteFontLocator::resource_for_file(
+            &mut locator.resources,
+            None,
+            &second_files[0],
+        )
+        .expect("second load")
+        .expect("resource");
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(first.id(), second.id());
         assert_eq!(
@@ -842,12 +981,12 @@ mod tests {
             key.clone(),
             CachedResource {
                 size: u64::MAX,
-                last_write_time: 0,
+                last_write_time: Some(0),
                 snapshot: Arc::clone(&stale),
             },
         );
 
-        let loaded = DirectWriteFontLocator::resource_for_file(&mut locator.resources, &file)
+        let loaded = DirectWriteFontLocator::resource_for_file(&mut locator.resources, None, &file)
             .expect("reload")
             .expect("resource");
         assert_ne!(
@@ -857,6 +996,145 @@ mod tests {
         );
         assert_eq!(loaded.data().as_ref(), crate::test_fonts::LATIN);
         assert_eq!(locator.resources[&key].snapshot.id(), loaded.id());
+    }
+
+    #[test]
+    fn fresh_resource_build_rereads_matching_metadata_cache() {
+        let locator = locator_from_fixture(&[FixtureFace::Latin]);
+        let file = fixture_font_file(&locator);
+        let key = ResourceKey(unsafe { file.reference_key() }.expect("reference key"));
+        let loader = unsafe { file.loader() }.expect("loader");
+        let stream = unsafe { loader.create_stream_from_key(&key.0) }.expect("stream");
+        let size = unsafe { stream.size() }.expect("size");
+        let last_write_time = unsafe { stream.last_write_time() };
+        let stale = Arc::new(
+            FontResourceSnapshot::from_bytes(crate::test_fonts::cjk()).expect("stale snapshot"),
+        );
+        let mut previous_resources = HashMap::new();
+        previous_resources.insert(
+            key.clone(),
+            CachedResource {
+                size,
+                last_write_time,
+                snapshot: Arc::clone(&stale),
+            },
+        );
+        let mut refreshed_resources = HashMap::new();
+
+        let loaded = DirectWriteFontLocator::resource_for_file(
+            &mut refreshed_resources,
+            Some(&previous_resources),
+            &file,
+        )
+        .expect("fresh load")
+        .expect("resource");
+
+        assert_ne!(
+            loaded.id(),
+            stale.id(),
+            "a fresh catalog build must re-read bytes even when metadata matches"
+        );
+        assert_eq!(loaded.data().as_ref(), crate::test_fonts::LATIN);
+        assert_eq!(refreshed_resources[&key].snapshot.id(), loaded.id());
+    }
+
+    #[test]
+    fn fresh_resource_build_preserves_identity_for_unchanged_bytes() {
+        let locator = locator_from_fixture(&[FixtureFace::Latin]);
+        let file = fixture_font_file(&locator);
+        let key = ResourceKey(unsafe { file.reference_key() }.expect("reference key"));
+        let mut previous_resources = HashMap::new();
+        let previous =
+            DirectWriteFontLocator::resource_for_file(&mut previous_resources, None, &file)
+                .expect("initial load")
+                .expect("resource");
+        let mut refreshed_resources = HashMap::new();
+
+        let loaded = DirectWriteFontLocator::resource_for_file(
+            &mut refreshed_resources,
+            Some(&previous_resources),
+            &file,
+        )
+        .expect("fresh load")
+        .expect("resource");
+
+        assert!(
+            Arc::ptr_eq(&loaded, &previous),
+            "byte-identical refresh must reuse the existing snapshot"
+        );
+        assert_eq!(loaded.id(), previous.id());
+        assert_eq!(refreshed_resources[&key].snapshot.id(), previous.id());
+    }
+
+    #[test]
+    fn fresh_collection_refresh_preserves_unchanged_snapshot_identity() {
+        let context = FontContext::new().expect("context");
+        let mut locator = locator_from_fixture(&[FixtureFace::Latin]);
+        locator.rebuild(&context).expect("initial catalog");
+        let (key, previous) = locator
+            .resources
+            .iter()
+            .next()
+            .map(|(key, cached)| (key.clone(), Arc::clone(&cached.snapshot)))
+            .expect("initial resource");
+        let fixture = fixture_collection(&[FixtureFace::Latin]).expect("fixture collection");
+        let (_factory, collection) = fixture.into_parts();
+        let collection = wrap_collection(collection);
+
+        locator
+            .refresh_collection(collection, None, &context)
+            .expect("fresh collection refresh");
+
+        let refreshed = &locator.resources[&key].snapshot;
+        assert!(
+            Arc::ptr_eq(refreshed, &previous),
+            "refreshing an unchanged collection must preserve the resource snapshot"
+        );
+        assert_eq!(refreshed.id(), previous.id());
+    }
+
+    #[test]
+    fn fresh_collection_refresh_rereads_matching_metadata_cache() {
+        let context = FontContext::new().expect("context");
+        let mut locator = locator_from_fixture(&[FixtureFace::Latin]);
+        locator.rebuild(&context).expect("initial catalog");
+        assert_eq!(locator.resources.len(), 1);
+        let (key, size, last_write_time) = locator
+            .resources
+            .iter()
+            .next()
+            .map(|(key, cached)| (key.clone(), cached.size, cached.last_write_time))
+            .expect("initial resource");
+        let stale = Arc::new(
+            FontResourceSnapshot::from_bytes(crate::test_fonts::cjk()).expect("stale snapshot"),
+        );
+        locator
+            .resources
+            .get_mut(&key)
+            .expect("cached resource")
+            .snapshot = Arc::clone(&stale);
+        assert_eq!(locator.resources[&key].size, size);
+        assert_eq!(locator.resources[&key].last_write_time, last_write_time);
+
+        let fixture = fixture_collection(&[FixtureFace::Latin]).expect("fixture collection");
+        let (_factory, collection) = fixture.into_parts();
+        let revision_before = context.revision();
+
+        locator
+            .refresh_collection(wrap_collection(collection), None, &context)
+            .expect("fresh collection refresh");
+
+        let refreshed = &locator.resources[&key].snapshot;
+        assert_ne!(
+            refreshed.id(),
+            stale.id(),
+            "matching metadata must not bypass byte verification"
+        );
+        assert_eq!(refreshed.data().as_ref(), crate::test_fonts::LATIN);
+        assert!(
+            context.revision() > revision_before,
+            "changed resource bytes must publish a new catalog revision"
+        );
     }
 
     #[test]
@@ -972,9 +1250,9 @@ mod tests {
                 .expect("fixture collection");
         let (fixture_factory, fixture_collection) = fixture.into_parts();
         let revision = locator
-            .install_collection_for_test_selected(
+            .refresh_collection(
                 wrap_collection(fixture_collection),
-                &selected,
+                Some(&selected),
                 &context,
             )
             .expect("selected catalog");
@@ -1095,9 +1373,9 @@ mod tests {
 
         let fixture = fixture_collection(&[FixtureFace::Latin]).expect("empty selection fixture");
         let (fixture_factory, fixture_collection) = fixture.into_parts();
-        let error = locator.install_collection_for_test_selected(
+        let error = locator.refresh_collection(
             wrap_collection(fixture_collection),
-            &[FontFamily::new("Missing Family")],
+            Some(&[FontFamily::new("Missing Family")]),
             &context,
         );
 

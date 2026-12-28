@@ -110,7 +110,7 @@ PlatformRuntime
   `FontContext` catalog，再构造 `MyFontEngine`；目录失败时回退旧的
   `resolve_font_path` / `platform_fallback_paths` 路径。`Y901_FONT=legacy` 与
   未启用 `shaping` 的默认 D3D 路径继续使用 DirectWrite `TextEngine`；启动期
-  shaped 自研引擎失败才允许回退 DirectWrite，运行期不自动降级。
+  shaped 自研引擎失败会直接报错，启动期与运行期都不自动降级到 DirectWrite。
 - 原生弹层：`Options::native_popups` 在 Win32 设置 `PopupHosting::NativeWhenClipped`，
   支持原生表面、IME 与 UIA 根；这是实验性能力。
 
@@ -139,8 +139,12 @@ PlatformRuntime
   raw D-Bus 连接，连接失败降级为 `NoIme` 且不吞普通按键；弹层使用独立 IME 上下文。
 - 剪贴板走 X11 selection；文件拖放仅实现 XDND v5 接收端 copy（修正 Enter
   版本/类型列表位、Position 打包坐标/action、Status 矩形与 action 字段、
-  Finished 版本字段，并校验活动源窗口与 copy action；真实 GTK/Qt/Chromium
-  拖放源兼容性仍为 **NOT VERIFIED**）。
+  Finished 版本字段，并校验活动源窗口与 copy action）。主窗口与仍存活的原生弹层
+  都在 `MapWindow` 前写入 `XdndAware`；弹层独立连接收到的 ClientMessage 回主连接
+  统一处理，Status/Finished 的 target 字段保持源最初进入的 XID，drop 坐标换算回
+  主树客户区且不被主窗口边界夹取；弹层销毁会取消 pending drop 并回
+  `XdndFinished(false)`。Xvfb 合成源握手与销毁取消测试通过，真实 GTK/Qt/Chromium
+  拖放源兼容性仍为 **NOT VERIFIED**。
 - 无障碍走 AT-SPI；主窗口与原生弹层的 root bounds/focus 已接入，弹层 adapter
   未激活或提交失败时 fail-open，保留在窗内/主树，不阻断弹层托管。
 - 运行期 `WindowBackend::set_font` 已实现：校验非空字族与有限正字号，使用共享
@@ -150,10 +154,11 @@ PlatformRuntime
   旧字体路径；系统字体变化通过节流轮询与结构化签名触发热刷新。真实 Linux/X11
   运行时验收仍为 **NOT VERIFIED**。`shaping` 路径使用项目文本引擎与平台 fallback
   资源。
-- 原生弹层：当前源码在 `native_popups(true)` 时也设置 `PopupHosting::NativeWhenClipped`，
-  并存在独立表面与 AT-SPI 根路径；但 `Options::native_popups` 的注释仍写“当前只有
-  Win32 实现”。这是当前文档与实现的表述差异，不能据此宣称 X11 原生弹层已经通过真实
-  X11 验收（**NOT VERIFIED**）。
+- 原生弹层：`native_popups(true)` 会为 Win32、X11（实验性）与 Wayland（实验性）
+  设置 `PopupHosting::NativeWhenClipped` 并建立独立表面；Win32 使用独立 UIA 根，
+  X11 与 Wayland 在 `a11y` feature 下使用独立 AT-SPI 根。Xvfb 与 Weston 已覆盖
+  建面、定位/重建、焦点/取消、DnD 目标与失败回退，真实桌面交互、窗口管理器组合与
+  读屏器整体验收仍为 **NOT VERIFIED**。
 
 ### 3.3 Web / wasm32
 
@@ -211,7 +216,7 @@ SoftBackend 是确定性几何/绘制参考实现；GPU 后端必须保持同一
 | IME | per-window 状态、`WM_IME_*`、epoch 过滤 | IBus raw D-Bus；失败降级 `NoIme`；弹层独立上下文 | 隐藏原生 input/textarea；实验可编辑镜像 |
 | DPI | `WM_DPICHANGED`、DIP→物理、pending 重试 | 启动多源探测 + 约 1 秒轮询缩放 | `devicePixelRatio` 调整 backing store |
 | 剪贴板 | 桌面剪贴板接口 | X11 selection | 浏览器剪贴板权限模型 |
-| 文件 DnD | `WM_DROPFILES`（路径） | XDND 接收端 copy | DOM drop；仅 name/size/MIME，无绝对路径 |
+| 文件 DnD | `WM_DROPFILES`（路径） | XDND 接收端 copy（主窗口与原生弹层目标） | DOM drop；仅 name/size/MIME，无绝对路径 |
 | 文件对话框 | Common Item Dialog（打开/保存/目录） | 暂不支持 | 暂不支持 |
 | 系统通知 | WinRT Toast（需注册 AUMID） | 暂不支持 | 暂不支持 |
 | 无障碍 | UIA（`ShowWindow` 前挂载、弹层独立根） | AT-SPI（主窗/弹层 root bounds 与 focus） | 隐藏 ARIA 镜像；可选实验可编辑镜像 |
@@ -238,14 +243,22 @@ German QWERTZ/AltGr/CapsLock/dead_acute 已有真实 Weston 冒烟，但不覆�
 与系统主题仍没有原生 Wayland 路径。`wp_presentation` v1..=2 已用于记录
 `clock_id`、presented/discarded 计数、刷新周期与提交到呈现延迟，但这些只属于
 crate-private 诊断，不改变 frame callback 节流，也不构成自适应帧调度。同时启用
-`wayland,a11y` 时，主窗口接入共享的 AccessKit Unix AT-SPI adapter；根 bounds
-使用 surface-local 物理像素，焦点来自 `wl_keyboard`，动作经最近一次 `NodeIdMap`
-回派，失败时 fail-open；AT-SPI 没有 `xdg_popup` 独立根，真实 GNOME/KDE/Orca
-未验收。原生 `xdg_popup` 已提供基础链路：连续原生后缀的 `xdg_positioner` 锚定、
-configure 尺寸校验与 ack、双缓冲 `wl_shm` 上屏、`popup_done`、多弹层按栈顺序
-复用/逆序销毁与失败闭合回退 `InWindow`，输入原点固定为树内自然摆放矩形；但
-`xdg_popup.grab`、真实桌面多弹层交互、外部点击/键盘焦点转移自动 dismiss 与
-每弹层独立分数缩放/IME 尚未验收。
+`wayland,a11y` 时，主窗口与每个原生 `xdg_popup` 各接入共享的 AccessKit Unix
+AT-SPI adapter 和独立根；根 bounds 使用 surface-local 物理像素，焦点来自
+`wl_keyboard` 并按 `keyboard_surface` 归属，各 adapter 用局部 `NodeIdMap` 回派
+动作，独立根失败或未激活时主树 fail-open；真实 GNOME/KDE/Orca 未验收。
+`xdg_toplevel.configure` 的 `activated`/`suspended` 独立两轴已去重并映射
+到 `RawEvent::Lifecycle`，但真实 GNOME/KDE 的激活/遮挡/锁屏时序尚未验收。原生
+`xdg_popup` 已提供基础链路：连续原生后缀的 `xdg_positioner` 锚定、configure
+尺寸校验与 ack、双缓冲 `wl_shm` 上屏、`popup_done`、多弹层按栈顺序复用/逆序
+销毁与失败闭合回退 `InWindow`，输入原点固定为树内自然摆放矩形，并实现主表面
+兄弟层与“父层已显式 grabbing 且为最顶层”的嵌套层 `xdg_popup.grab` 安全策略
+（Weston 9 两层嵌套 grab 冒烟通过）；已映射/重定位后补发 grab 属协议错误
+（`invalid_grab`），当前只在首次映射前评估；真实桌面多弹层交互、外部点击/键盘
+焦点转移自动 dismiss 与独立 IME 尚未验收。主表面与每个原生弹层
+已各自创建 `wp_fractional_scale_v1` 对象并跟踪所在输出整数 scale；弹层 scale
+变化时原地重建软渲染目标/物理缓冲（不重建表面），但真实 fractional compositor
+与多输出迁移仍未验收。
 
 ## 7. 扩展新后端的步骤
 
@@ -288,10 +301,12 @@ pwsh -NoProfile -File scripts/check-packaging.ps1
   指针光标回退与 German keymap/dead-key 已冒烟，剪贴板仅支持 UTF-8 文本；
   `wp_cursor_shape_v1` 已接入并有 v1 枚举单测但真实 compositor 路径未验收；
   真实桌面 Xcursor 主题视觉、高 DPI/fractional 光标渲染、完整 IME、
-  非 Latin 布局与真实桌面多布局切换、分数缩放、`xdg_popup.grab` 与真实桌面
-  多弹层交互未实现或未验证（基础 `xdg_popup` 已接入并有 Weston 单/双弹层栈与
-  失败回退冒烟）；GPU/dmabuf 未实现；
-  实验性主窗口 AT-SPI 已接入但真实 GNOME/KDE/Orca 未验收（**NOT VERIFIED**）；
+  非 Latin 布局与真实桌面多布局切换、真实 fractional compositor 验收、
+  真实桌面激活/挂起时序、真实桌面多弹层交互/自动 dismiss 未验收；嵌套 grab
+  已实现并有 Weston 9 两层嵌套冒烟；已映射/重定位后补发 grab 被协议禁止
+  （`invalid_grab`）；每弹层 fractional/output 跟踪已实现并有单测；
+  GPU/dmabuf 未实现；
+  实验性主窗口与原生弹层独立 AT-SPI 根已接入但真实 GNOME/KDE/Orca 未验收（**NOT VERIFIED**）；
   `wp_presentation` 反馈只做诊断，自适应帧调度与
   presentation queue 未实现。见
   [design/wayland-backend.md](design/wayland-backend.md)。

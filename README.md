@@ -1,5 +1,7 @@
 # Y901
 
+> 版本基线 / Version baseline: `0.16.0`
+
 [![crates.io](https://img.shields.io/crates/v/y901.svg)](https://crates.io/crates/y901)
 [![docs.rs](https://img.shields.io/docsrs/y901)](https://docs.rs/y901)
 [![license](https://img.shields.io/crates/l/y901.svg)](#license)

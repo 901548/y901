@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main]
@@ -105,11 +108,20 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           pwsh -NoProfile -File scripts/check-version-consistency.ps1
+          pwsh -NoProfile -File scripts/check-release-governance.ps1 -SelfTest
+          pwsh -NoProfile -File scripts/check-release-governance.ps1
           pwsh -NoProfile -File scripts/check-doc-consistency.ps1
+          pwsh -NoProfile -File scripts/check-component-catalog.ps1 -SelfTest
+          pwsh -NoProfile -File scripts/check-component-catalog.ps1
+          pwsh -NoProfile -File scripts/check-api-stability.ps1 -SelfTest
+          pwsh -NoProfile -File scripts/check-api-stability.ps1
           pwsh -NoProfile -File scripts/check-architecture.ps1
+          pwsh -NoProfile -File scripts/check-feature-graph.ps1 -SelfTest
           pwsh -NoProfile -File scripts/check-feature-graph.ps1 -RequireWasm
           pwsh -NoProfile -File scripts/check-doc-links.ps1
           pwsh -NoProfile -File scripts/check-font-fixtures.ps1
+          pwsh -NoProfile -File scripts/check-repo-hygiene.ps1 -SelfTest
+          pwsh -NoProfile -File scripts/check-repo-hygiene.ps1
           pwsh -NoProfile -File scripts/check-semver-bump.ps1
           pwsh -NoProfile -File scripts/check-packaging.ps1 -Online
       - name: App template
@@ -192,9 +204,18 @@ jobs:
       - name: Repository quality gates
         run: |
           pwsh -NoProfile -File scripts/check-version-consistency.ps1
+          pwsh -NoProfile -File scripts/check-release-governance.ps1 -SelfTest
+          pwsh -NoProfile -File scripts/check-release-governance.ps1
           pwsh -NoProfile -File scripts/check-architecture.ps1
+          pwsh -NoProfile -File scripts/check-feature-graph.ps1 -SelfTest
           pwsh -NoProfile -File scripts/check-feature-graph.ps1 -RequireWasm
           pwsh -NoProfile -File scripts/check-doc-links.ps1
+          pwsh -NoProfile -File scripts/check-component-catalog.ps1 -SelfTest
+          pwsh -NoProfile -File scripts/check-component-catalog.ps1
+          pwsh -NoProfile -File scripts/check-api-stability.ps1 -SelfTest
+          pwsh -NoProfile -File scripts/check-api-stability.ps1
+          pwsh -NoProfile -File scripts/check-repo-hygiene.ps1 -SelfTest
+          pwsh -NoProfile -File scripts/check-repo-hygiene.ps1
       - name: App template
         run: cargo check --locked --manifest-path templates/y901-app/Cargo.toml
 
@@ -217,7 +238,9 @@ jobs:
           cargo check --locked -p y901-shell --lib --target wasm32-unknown-unknown --features shaping,a11y,webgl,web-editable-mirror
           cargo check --locked -p y901 --lib --target wasm32-unknown-unknown --features shaping,a11y,webgl,web-editable-mirror,devtools
       - name: Feature graph
-        run: pwsh -NoProfile -File scripts/check-feature-graph.ps1 -RequireWasm
+        run: |
+          pwsh -NoProfile -File scripts/check-feature-graph.ps1 -SelfTest
+          pwsh -NoProfile -File scripts/check-feature-graph.ps1 -RequireWasm
       - name: Install wasm-bindgen CLI 0.2.129
         run: cargo install --locked wasm-bindgen-cli --version 0.2.129
       - name: Release web bundles and size budgets
@@ -237,4 +260,20 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
-          arguments: --all-features
+          arguments: --all-features --locked
+
+  audit:
+    name: RustSec advisory audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Audit Cargo.lock
+        run: |
+          cargo audit \
+            --ignore RUSTSEC-2026-0192 \
+            --ignore RUSTSEC-2026-0206 \
+            --ignore RUSTSEC-2026-0441 \
+            -D warnings

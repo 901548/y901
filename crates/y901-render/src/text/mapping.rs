@@ -1592,7 +1592,6 @@ pub(super) fn validate_shaped_layout(
     }) {
         Ok(mapping) => mapping,
         Err(MappingContractError::GlyphAnchorOutsideShapingItem) => {
-            let mut glyph_index = 0u32;
             for (fragment_index, fragment) in owned_fragments.iter().enumerate() {
                 let fragment_id = FragmentId::from_index(fragment_index);
                 for item in &fragment.items {
@@ -1607,11 +1606,10 @@ pub(super) fn validate_shaped_layout(
                         if inside_fragment && outside_item {
                             return Err(MappedLayoutFailure::invalid_cluster_anchor(
                                 fragment_id,
-                                Some(glyph_index),
+                                Some(glyph.glyph_index),
                                 Some(item.range.clone()),
                             ));
                         }
-                        glyph_index = glyph_index.saturating_add(1);
                     }
                 }
             }

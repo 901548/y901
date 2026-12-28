@@ -33,6 +33,8 @@ mod test_fonts;
 pub mod atlas;
 /// 图集压力回归的共享阈值与 JSON 字段契约。
 pub mod atlas_pressure;
+/// 跨后端共享的 W3C 混合、遮罩与预乘合成本源实现。
+pub mod composite;
 // 模块自带 `//!` 文档；不要额外加 `///`，否则 intra-doc 链接会按 crate 根作用域解析。
 #[doc(hidden)]
 pub mod backend_font;
@@ -40,6 +42,8 @@ pub mod backend_font;
 pub mod font;
 /// 自研 TrueType 光栅器（不依赖 DirectWrite）。
 pub mod font_engine;
+/// 可分离高斯模糊的跨后端采样契约。
+pub mod gaussian;
 /// 平台无关的 GPU 场景记录层（WebGL2 / GLES3 共用）。
 pub mod gpu;
 /// 圆角矩形 SDF（与 D3D 着色器逐字对应）。
@@ -66,13 +70,14 @@ pub use font::{
 };
 pub use font_engine::{
     debug_ascii, default_test_font_path, glyph_geometry, load_font, platform_fallback_paths,
-    polygon_area, rasterize_glyph, rasterize_glyph_phased, resolve_font_path, GlyphBitmap,
-    GlyphGeometry, Line, MyFontEngine,
+    polygon_area, rasterize_glyph, rasterize_glyph_phased, register_platform_fallback_faces,
+    resolve_font_face, resolve_font_path, GlyphBitmap, GlyphGeometry, Line, MyFontEngine,
 };
 pub use gpu::{
-    instances_as_bytes, plan_gpu_render_ops, AtlasDelta, AtlasUpdate, GpuBatch, GpuCanvas,
-    GpuFrameMeta, GpuInstance, GpuLayer, GpuRenderOp, GpuScene, ImageUpload, GLSL_SCENE_FRAGMENT,
-    GLSL_SCENE_VERTEX,
+    instances_as_bytes, plan_gpu_render_ops, plan_gpu_render_ops_with_blends,
+    plan_gpu_render_ops_with_composites, AtlasDelta, AtlasUpdate, GpuBatch, GpuCanvas,
+    GpuFrameMeta, GpuInstance, GpuLayer, GpuLayerComposite, GpuRenderOp, GpuScene, ImageUpload,
+    GLSL_SCENE_FRAGMENT, GLSL_SCENE_VERTEX,
 };
 pub use soft::SoftBackend;
 pub use text::{GlyphKey, ShapedGlyph, ShapedRun};

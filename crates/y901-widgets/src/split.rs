@@ -10,7 +10,7 @@ use y901_ui::{
     Semantics, Size, State, TextMetrics, UiEvent, Widget,
 };
 
-/// 分隔条命中宽度（视觉 1px，热区 ±HIT_SLOP）。
+/// 分隔条逻辑宽度（视觉与命中区均按 DPI 缩放）。
 const DIVIDER: f32 = 1.0;
 const HIT_SLOP: f32 = 4.0;
 const RATIO_STEP: f64 = 0.02;
@@ -177,6 +177,10 @@ impl SplitView {
         }
     }
 
+    fn divider_width(&self) -> f32 {
+        DIVIDER * self.scale.max(0.0)
+    }
+
     /// 分隔条自身沿哪个方向延伸：左右分栏是竖条，上下分栏是横条。
     fn divider_orientation(&self) -> Axis {
         match self.axis {
@@ -202,7 +206,9 @@ impl SplitView {
         let want = total * self.ratio;
         let min_first = (self.min_first * self.scale).min(total);
         let min_second = (self.min_second * self.scale).min(total);
-        let upper = (total - DIVIDER - min_second).max(min_first).min(total);
+        let upper = (total - self.divider_width() - min_second)
+            .max(min_first)
+            .min(total);
         want.max(min_first).min(upper).max(0.0)
     }
 
@@ -261,6 +267,10 @@ impl SplitView {
 }
 
 impl Widget for SplitView {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -324,16 +334,17 @@ impl Widget for SplitView {
         self.scale = m.scale();
         let first_len = self.first_len();
         let total = self.along();
-        let second_len = (total - first_len - DIVIDER).max(0.0);
+        let divider = self.divider_width();
+        let second_len = (total - first_len - divider).max(0.0);
 
         let (a, b) = match self.axis {
             Axis::Horizontal => (
                 Rect::new(rect.x, rect.y, first_len, rect.h),
-                Rect::new(rect.x + first_len + DIVIDER, rect.y, second_len, rect.h),
+                Rect::new(rect.x + first_len + divider, rect.y, second_len, rect.h),
             ),
             Axis::Vertical => (
                 Rect::new(rect.x, rect.y, rect.w, first_len),
-                Rect::new(rect.x, rect.y + first_len + DIVIDER, rect.w, second_len),
+                Rect::new(rect.x, rect.y + first_len + divider, rect.w, second_len),
             ),
         };
 
@@ -386,6 +397,9 @@ impl Widget for SplitView {
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         if let UiEvent::Focus(focused) = event {
+            if self.disabled && *focused {
+                return EventResult::Ignored;
+            }
             let visible = *focused && ctx.is_focus_visible();
             if self.focused == *focused && self.focus_visible == visible {
                 return EventResult::Ignored;
@@ -476,9 +490,9 @@ impl Widget for SplitView {
                     return EventResult::Ignored;
                 }
                 ctx.request_focus(self.id.clone());
-                let before = self.ratio;
+                let before = self.current_ratio();
                 self.set_ratio(ratio as f32);
-                if (self.ratio - before).abs() < 1e-6 {
+                if (self.current_ratio() - before).abs() < 1e-6 {
                     EventResult::Ignored
                 } else {
                     EventResult::Relayout
@@ -492,9 +506,9 @@ impl Widget for SplitView {
                     return EventResult::Ignored;
                 }
                 ctx.request_focus(self.id.clone());
-                let before = self.ratio;
-                self.set_ratio(self.ratio + delta as f32 * RATIO_STEP as f32);
-                if (self.ratio - before).abs() < 1e-6 {
+                let before = self.current_ratio();
+                self.set_ratio(before + delta as f32 * RATIO_STEP as f32);
+                if (self.current_ratio() - before).abs() < 1e-6 {
                     EventResult::Ignored
                 } else {
                     EventResult::Relayout
@@ -541,9 +555,10 @@ impl Widget for SplitView {
                 *theme.tokens(),
             )
         };
+        let divider = self.divider_width();
         let bar = match self.axis {
-            Axis::Horizontal => Rect::new(self.divider_pos(), self.rect.y, DIVIDER, self.rect.h),
-            Axis::Vertical => Rect::new(self.rect.x, self.divider_pos(), self.rect.w, DIVIDER),
+            Axis::Horizontal => Rect::new(self.divider_pos(), self.rect.y, divider, self.rect.h),
+            Axis::Vertical => Rect::new(self.rect.x, self.divider_pos(), self.rect.w, divider),
         };
         if self.disabled {
             ctx.push_opacity(tokens.disabled_alpha());
@@ -565,16 +580,17 @@ impl Widget for SplitView {
     }
 
     fn semantics(&self) -> Semantics {
+        let ratio = self.current_ratio();
         let mut sem = Semantics::default()
             .exposed(true)
             // 名字不再硬编码英文 “split”：没设就留空（与其它组件同规矩）。
             .label(self.label.clone())
             .disabled(self.disabled)
-            .value(format!("{:.2}", self.ratio))
+            .value(format!("{:.2}", ratio))
             .value_range(0.0, 1.0)
             .value_step(RATIO_STEP)
             .orientation(self.divider_orientation())
-            .state("ratio", self.ratio)
+            .state("ratio", ratio)
             .state("dragging", self.dragging);
         if !self.disabled {
             sem = sem
@@ -722,7 +738,7 @@ mod tests {
         let first = view.kids[0].rect();
         let second = view.kids[1].rect();
         assert_eq!(first, Rect::new(10.0, 20.0, 300.0, 180.0));
-        assert_eq!(second, Rect::new(10.0, 201.0, 300.0, 419.0));
+        assert_eq!(second, Rect::new(10.0, 201.5, 300.0, 418.5));
         assert_eq!(view.divider_orientation(), Axis::Horizontal);
     }
 
@@ -941,9 +957,68 @@ mod tests {
     }
 
     #[test]
+    fn semantics_and_actions_use_arranged_ratio_not_requested_ratio() {
+        let set_ratio = |ratio: f64| UiEvent::Action {
+            name: "set_ratio".to_string(),
+            args: y901_ui::Json::obj().set("ratio", ratio),
+        };
+        let step = |delta: f64| UiEvent::Action {
+            name: "step".to_string(),
+            args: y901_ui::Json::obj().set("delta", delta),
+        };
+
+        // 400px 宽时请求比例 0.28 会被 min_first=120 抬成实际 0.30。
+        let mut view = split(Axis::Horizontal);
+        arrange(&mut view, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0);
+        assert!(view.kids[0].rect().w == 120.0);
+        assert!((view.current_ratio() - 0.30).abs() < 1e-6);
+        let semantics = view.semantics();
+        assert_eq!(semantics.value, "0.30");
+        assert!(
+            (semantics
+                .state
+                .get("ratio")
+                .and_then(y901_ui::Json::as_f64)
+                .expect("ratio state")
+                - 0.30)
+                .abs()
+                < 1e-5
+        );
+
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 300.0));
+        assert_eq!(
+            view.event(&mut ctx, &set_ratio(0.30)),
+            EventResult::Ignored,
+            "set_ratio 与当前实际比例相同，不得触发无效果的重排"
+        );
+        assert!((view.current_ratio() - 0.30).abs() < 1e-6);
+
+        let mut at_min = split(Axis::Horizontal);
+        arrange(&mut at_min, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0);
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 300.0));
+        assert_eq!(
+            at_min.event(&mut ctx, &step(-1.0)),
+            EventResult::Ignored,
+            "实际比例已经顶到 min_first 时，向下步进不得发出虚假重排"
+        );
+        assert!((at_min.current_ratio() - 0.30).abs() < 1e-6);
+
+        let mut stepping = split(Axis::Horizontal);
+        arrange(&mut stepping, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0);
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 300.0));
+        assert_eq!(
+            stepping.event(&mut ctx, &step(1.0)),
+            EventResult::Relayout,
+            "步进必须从实际 0.30 出发，而不是从过期请求 0.28 出发"
+        );
+        assert!((stepping.current_ratio() - 0.32).abs() < 1e-5);
+    }
+
+    #[test]
     fn divider_is_drawn_with_theme_color() {
         struct Rec {
             fills: Vec<(Rect, Color)>,
+            scale: f32,
         }
         impl TextMetrics for Rec {
             fn measure_text(&self, _: &str, _: &y901_ui::TextStyle) -> Size {
@@ -953,7 +1028,7 @@ mod tests {
                 0.0
             }
             fn scale(&self) -> f32 {
-                1.0
+                self.scale
             }
         }
         impl RenderCtx for Rec {
@@ -973,7 +1048,10 @@ mod tests {
 
         let mut view = split(Axis::Horizontal);
         arrange(&mut view, Rect::new(0.0, 0.0, 1000.0, 300.0), 1.0);
-        let mut rec = Rec { fills: Vec::new() };
+        let mut rec = Rec {
+            fills: Vec::new(),
+            scale: 1.0,
+        };
         view.render(&mut rec);
         assert_eq!(rec.fills.len(), 1);
         let (rect, color) = rec.fills[0];
@@ -984,6 +1062,16 @@ mod tests {
                 .style(y901_ui::Role("split_view"), State::Normal)
                 .bg
         );
+
+        arrange(&mut view, Rect::new(0.0, 0.0, 1000.0, 300.0), 2.0);
+        let mut high_dpi = Rec {
+            fills: Vec::new(),
+            scale: 2.0,
+        };
+        view.render(&mut high_dpi);
+        assert_eq!(high_dpi.fills.len(), 1);
+        assert_eq!(high_dpi.fills[0].0, Rect::new(280.0, 0.0, 2.0, 300.0));
+        assert_eq!(view.kids[1].rect(), Rect::new(282.0, 0.0, 718.0, 300.0));
     }
 
     #[test]
@@ -1187,6 +1275,15 @@ mod tests {
         let semantics = view.semantics();
         assert!(semantics.disabled);
         assert!(semantics.actions.is_empty(), "禁用分隔条不得暴露动作");
+
+        let mut focus_ctx = EventCtx::new(None, Size::new(1000.0, 300.0));
+        focus_ctx.focus_visible = true;
+        assert_eq!(
+            view.event(&mut focus_ctx, &UiEvent::Focus(true)),
+            EventResult::Ignored,
+            "禁用分隔条不得接受直接 Focus(true)"
+        );
+        assert!(!view.focused && !view.focus_visible);
 
         let before = view.current_ratio();
         let mut ctx = EventCtx::new(None, Size::new(1000.0, 300.0));

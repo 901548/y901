@@ -240,6 +240,7 @@ trait TaskObject: Send + Sync {
     fn request_cancel(self: Arc<Self>, reason: CancelReason) -> bool;
     fn is_cancelled(&self) -> bool;
     fn wake(self: Arc<Self>);
+    fn finish_unexpected_panic(self: Arc<Self>);
 }
 
 struct TaskWaker {
@@ -293,16 +294,28 @@ where
             }
         };
         if let Some(waker) = waker {
-            waker.wake();
+            let _ = catch_unwind(AssertUnwindSafe(|| waker.wake()));
         }
     }
 
-    fn finish_with_cancel(&self, reason: CancelReason) {
+    fn finish_with_result(&self, result: Result<F::Output, JoinError>) {
         if let Some(runtime) = self.runtime.upgrade() {
             runtime.remove_task(self.id);
         }
-        self.resolve(Err(reason.into_error(self.id)));
+        self.resolve(result);
     }
+
+    fn finish_with_cancel(&self, reason: CancelReason) {
+        self.finish_with_result(Err(reason.into_error(self.id)));
+    }
+}
+
+fn drop_with_catch<T>(value: T) -> bool {
+    catch_unwind(AssertUnwindSafe(move || drop(value))).is_err()
+}
+
+fn drop_future_with_catch<F: Future>(future: Option<Pin<Box<F>>>) -> bool {
+    future.is_some_and(drop_with_catch)
 }
 
 impl<F> TaskObject for TaskCell<F>
@@ -331,9 +344,12 @@ where
                 inner.future.take()
             }
         };
-        if drop_future.is_some() {
-            drop(drop_future);
-            self.finish_with_cancel(reason);
+        if let Some(future) = drop_future {
+            if drop_future_with_catch(Some(future)) {
+                self.finish_with_result(Err(JoinError::Panicked(self.id)));
+            } else {
+                self.finish_with_cancel(reason);
+            }
         }
         true
     }
@@ -363,28 +379,55 @@ where
     }
 
     fn run_once(self: Arc<Self>) {
-        let waker = self.waker.get().expect("TaskCell waker 必须在入队前初始化");
+        let Some(waker) = self.waker.get() else {
+            self.finish_unexpected_panic();
+            return;
+        };
         let mut cx = Context::from_waker(waker);
 
-        let mut future = {
+        enum Begin<F: Future> {
+            Finished,
+            Cancelled {
+                reason: CancelReason,
+                future: Option<Pin<Box<F>>>,
+            },
+            Poll(Pin<Box<F>>),
+        }
+
+        let begin = {
             let mut inner = lock(&self.inner);
             if inner.finished {
+                Begin::Finished
+            } else {
+                inner.queued = false;
+                if let Some(reason) = inner.cancel_reason {
+                    inner.finished = true;
+                    inner.woken_during_poll = false;
+                    Begin::Cancelled {
+                        reason,
+                        future: inner.future.take(),
+                    }
+                } else if let Some(future) = inner.future.take() {
+                    inner.polling = true;
+                    Begin::Poll(future)
+                } else {
+                    inner.finished = true;
+                    Begin::Finished
+                }
+            }
+        };
+
+        let mut future = match begin {
+            Begin::Finished => return,
+            Begin::Cancelled { reason, future } => {
+                if drop_future_with_catch(future) {
+                    self.finish_with_result(Err(JoinError::Panicked(self.id)));
+                } else {
+                    self.finish_with_cancel(reason);
+                }
                 return;
             }
-            inner.queued = false;
-            if let Some(reason) = inner.cancel_reason {
-                inner.finished = true;
-                let dropped = inner.future.take();
-                drop(inner);
-                drop(dropped);
-                self.finish_with_cancel(reason);
-                return;
-            }
-            let Some(future) = inner.future.take() else {
-                return;
-            };
-            inner.polling = true;
-            future
+            Begin::Poll(future) => future,
         };
 
         let polled = catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(&mut cx)));
@@ -396,11 +439,12 @@ where
                     inner.finished = true;
                     inner.woken_during_poll = false;
                 }
-                drop(future);
-                if let Some(runtime) = self.runtime.upgrade() {
-                    runtime.remove_task(self.id);
+                if drop_future_with_catch(Some(future)) {
+                    let _ = drop_with_catch(output);
+                    self.finish_with_result(Err(JoinError::Panicked(self.id)));
+                } else {
+                    self.finish_with_result(Ok(output));
                 }
-                self.resolve(Ok(output));
             }
             Err(_payload) => {
                 {
@@ -409,11 +453,8 @@ where
                     inner.finished = true;
                     inner.woken_during_poll = false;
                 }
-                drop(future);
-                if let Some(runtime) = self.runtime.upgrade() {
-                    runtime.remove_task(self.id);
-                }
-                self.resolve(Err(JoinError::Panicked(self.id)));
+                let _ = drop_future_with_catch(Some(future));
+                self.finish_with_result(Err(JoinError::Panicked(self.id)));
             }
             Ok(Poll::Pending) => {
                 enum Next<F: Future> {
@@ -447,13 +488,29 @@ where
                         }
                     }
                     Next::Cancelled(reason, future) => {
-                        drop(future);
-                        self.finish_with_cancel(reason);
+                        if drop_future_with_catch(Some(future)) {
+                            self.finish_with_result(Err(JoinError::Panicked(self.id)));
+                        } else {
+                            self.finish_with_cancel(reason);
+                        }
                     }
                     Next::Parked => {}
                 }
             }
         }
+    }
+
+    fn finish_unexpected_panic(self: Arc<Self>) {
+        let future = {
+            let mut inner = lock(&self.inner);
+            inner.polling = false;
+            inner.queued = false;
+            inner.woken_during_poll = false;
+            inner.finished = true;
+            inner.future.take()
+        };
+        let _ = drop_future_with_catch(future);
+        self.finish_with_result(Err(JoinError::Panicked(self.id)));
     }
 }
 
@@ -743,7 +800,27 @@ impl RuntimeInner {
     }
 }
 
+struct WorkerSlot {
+    runtime: Arc<RuntimeInner>,
+}
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        let should_replace = {
+            let mut state = lock(&self.runtime.state);
+            state.workers_started = state.workers_started.saturating_sub(1);
+            !state.closed && self.runtime.max_workers > 0 && !state.ready.is_empty()
+        };
+        if should_replace {
+            self.runtime.ensure_workers();
+        }
+    }
+}
+
 fn worker_loop(runtime: Arc<RuntimeInner>) {
+    let _slot = WorkerSlot {
+        runtime: Arc::clone(&runtime),
+    };
     loop {
         let task = {
             let mut state = lock(&runtime.state);
@@ -760,7 +837,10 @@ fn worker_loop(runtime: Arc<RuntimeInner>) {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
         };
-        task.run_once();
+        let task_for_run = Arc::clone(&task);
+        if catch_unwind(AssertUnwindSafe(move || task_for_run.run_once())).is_err() {
+            task.finish_unexpected_panic();
+        }
     }
 }
 
@@ -904,7 +984,10 @@ impl TaskRuntime {
             let Some(task) = task else {
                 return false;
             };
-            task.run_once();
+            let task_for_run = Arc::clone(&task);
+            if catch_unwind(AssertUnwindSafe(move || task_for_run.run_once())).is_err() {
+                task.finish_unexpected_panic();
+            }
         }
         let has_more = {
             let state = lock(&self.inner.state);
@@ -1018,6 +1101,74 @@ mod tests {
         }
     }
 
+    enum PanicDropMode {
+        Ready(u32),
+        Pending,
+        PollPanic,
+        BlockingPending(Arc<(Mutex<bool>, Condvar)>),
+    }
+
+    struct PanicDropFuture {
+        mode: PanicDropMode,
+        started: Arc<AtomicUsize>,
+        dropped: Arc<AtomicUsize>,
+    }
+
+    impl Future for PanicDropFuture {
+        type Output = u32;
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let this = self.get_mut();
+            this.started.fetch_add(1, Ordering::SeqCst);
+            match &this.mode {
+                PanicDropMode::Ready(value) => Poll::Ready(*value),
+                PanicDropMode::Pending => Poll::Pending,
+                PanicDropMode::PollPanic => panic!("poll boom"),
+                PanicDropMode::BlockingPending(release) => {
+                    let (lock, condvar) = &**release;
+                    let mut released = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    while !*released {
+                        released = condvar
+                            .wait(released)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    impl Drop for PanicDropFuture {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+            panic!("future drop boom");
+        }
+    }
+
+    struct ExplodingTask {
+        panicked_calls: Arc<AtomicUsize>,
+    }
+
+    impl TaskObject for ExplodingTask {
+        fn run_once(self: Arc<Self>) {
+            panic!("worker boom");
+        }
+
+        fn request_cancel(self: Arc<Self>, _reason: CancelReason) -> bool {
+            false
+        }
+
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+
+        fn wake(self: Arc<Self>) {}
+
+        fn finish_unexpected_panic(self: Arc<Self>) {
+            self.panicked_calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     struct WakeOnce {
         woken: bool,
     }
@@ -1123,6 +1274,124 @@ mod tests {
         assert_eq!(block_on(panicking), Err(JoinError::Panicked(TaskId(1))));
         let ok = runtime.spawn(async { 11u32 });
         assert_eq!(block_on(ok), Ok(11));
+    }
+
+    #[test]
+    fn cancel_catches_future_drop_panic_and_cleans_up_task() {
+        let runtime = TaskRuntime::with_workers(0);
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let handle = runtime.spawn(PanicDropFuture {
+            mode: PanicDropMode::Pending,
+            started: Arc::clone(&started),
+            dropped: Arc::clone(&dropped),
+        });
+
+        assert!(handle.cancel());
+        assert_eq!(block_on(handle), Err(JoinError::Panicked(TaskId(1))));
+        assert_eq!(started.load(Ordering::SeqCst), 0);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(runtime.active_tasks(), 0);
+    }
+
+    #[test]
+    fn ready_task_catches_future_drop_panic_and_worker_stays_usable() {
+        let runtime = TaskRuntime::with_workers(1);
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let handle = runtime.spawn(PanicDropFuture {
+            mode: PanicDropMode::Ready(7),
+            started: Arc::clone(&started),
+            dropped: Arc::clone(&dropped),
+        });
+
+        assert_eq!(block_on(handle), Err(JoinError::Panicked(TaskId(1))));
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(runtime.active_tasks(), 0);
+        let ok = runtime.spawn(async { 5u32 });
+        assert_eq!(block_on(ok), Ok(5));
+    }
+
+    #[test]
+    fn poll_panic_with_panicking_drop_still_cleans_up_and_keeps_worker() {
+        let runtime = TaskRuntime::with_workers(1);
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let handle = runtime.spawn(PanicDropFuture {
+            mode: PanicDropMode::PollPanic,
+            started: Arc::clone(&started),
+            dropped: Arc::clone(&dropped),
+        });
+
+        assert_eq!(block_on(handle), Err(JoinError::Panicked(TaskId(1))));
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(runtime.active_tasks(), 0);
+        let ok = runtime.spawn(async { 6u32 });
+        assert_eq!(block_on(ok), Ok(6));
+    }
+
+    #[test]
+    fn cancel_during_pending_poll_catches_future_drop_panic() {
+        let runtime = TaskRuntime::with_workers(1);
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let handle = runtime.spawn(PanicDropFuture {
+            mode: PanicDropMode::BlockingPending(Arc::clone(&release)),
+            started: Arc::clone(&started),
+            dropped: Arc::clone(&dropped),
+        });
+
+        assert!(wait_until(|| started.load(Ordering::SeqCst) == 1));
+        assert!(handle.cancel());
+        {
+            let (lock, condvar) = &*release;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            condvar.notify_all();
+        }
+
+        assert_eq!(block_on(handle), Err(JoinError::Panicked(TaskId(1))));
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(runtime.active_tasks(), 0);
+        let ok = runtime.spawn(async { 8u32 });
+        assert_eq!(block_on(ok), Ok(8));
+    }
+
+    #[test]
+    fn shutdown_catches_future_drop_panic_and_clears_tasks() {
+        let runtime = TaskRuntime::with_workers(0);
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let handle = runtime.spawn(PanicDropFuture {
+            mode: PanicDropMode::Pending,
+            started: Arc::clone(&started),
+            dropped: Arc::clone(&dropped),
+        });
+
+        assert!(!runtime.drive_ready(4));
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        runtime.shutdown();
+        assert_eq!(block_on(handle), Err(JoinError::Panicked(TaskId(1))));
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(runtime.active_tasks(), 0);
+    }
+
+    #[test]
+    fn worker_loop_survives_unexpected_task_panic() {
+        let runtime = TaskRuntime::with_workers(1);
+        let panics = Arc::new(AtomicUsize::new(0));
+        lock(&runtime.inner.state)
+            .ready
+            .push_back(Arc::new(ExplodingTask {
+                panicked_calls: Arc::clone(&panics),
+            }));
+        runtime.inner.ensure_workers();
+
+        assert!(wait_until(|| panics.load(Ordering::SeqCst) == 1));
+        let ok = runtime.spawn(async { 13u32 });
+        assert_eq!(block_on(ok), Ok(13));
     }
 
     #[test]

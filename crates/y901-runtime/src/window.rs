@@ -461,13 +461,26 @@ pub trait WindowBackend {
     ///   `UiTree::invalidate_all()`、在本帧布局前请求重排，并通知
     ///   `Host::on_system_theme_changed`；
     /// - 与 `Host::take_theme_request` 同帧出现时，应用显式请求优先，自动更新
-    ///   被丢弃（后端下一轮系统变化会重新产生）。
+    ///   被丢弃；显式请求一旦成功，runtime 会调用
+    ///   [`WindowBackend::suppress_system_theme_updates`]，之后的系统更新不得
+    ///   覆盖用户选择。
     ///
     /// 后端必须自行去重（与当前主题相同则返回 `None`），并且不得在这里渲染或
     /// 访问 `UiTree`。默认实现返回 `None`，旧后端与测试替身无需修改。
     fn take_system_theme_update(&mut self) -> Option<Theme> {
         None
     }
+
+    /// 永久停用本窗口的自动系统主题跟随。
+    ///
+    /// runtime 在 [`crate::Host::take_theme_request`] 的显式主题成功应用后调用一次，
+    /// 使“先选择系统跟随、运行期再由应用设置固定/自定义主题”不会被下一次
+    /// 操作系统主题变化悄悄覆盖。实现方应清掉尚未消费的系统更新标记，并让
+    /// 后续 [`WindowBackend::take_system_theme_update`] 返回 `None`。
+    ///
+    /// 默认空实现用于保持旧后端与测试替身兼容；实现了
+    /// `take_system_theme_update` 的后端应覆盖本钩子。
+    fn suppress_system_theme_updates(&mut self) {}
 
     /// 切换字体（可选能力）。
     ///

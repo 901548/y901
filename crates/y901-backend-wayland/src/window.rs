@@ -7,12 +7,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::FileExt;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wayrs_client::global::GlobalExt;
 use wayrs_client::object::Proxy;
+use wayrs_client::protocol::wl_data_device_manager::DndAction;
 use wayrs_client::protocol::*;
 use wayrs_client::{Connection, EventCtx, IoMode};
 use wayrs_protocols::cursor_shape_v1::{WpCursorShapeDeviceV1, WpCursorShapeManagerV1};
@@ -27,23 +29,26 @@ use wayrs_protocols::text_input_unstable_v3::{
 };
 use wayrs_protocols::viewporter::{WpViewport, WpViewporter};
 use wayrs_protocols::xdg_shell::{
-    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base, XdgPopup, XdgSurface,
-    XdgToplevel, XdgWmBase,
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base, XdgPopup, XdgPositioner,
+    XdgSurface, XdgToplevel, XdgWmBase,
 };
 
 use y901_render::soft::SoftBackend;
-use y901_render::MyFontEngine;
 use y901_runtime::window::{RenderOutcome, WindowBackend};
-use y901_runtime::{Host, Options, RawEvent, Waker, WindowAttributes, WindowEvent, WindowState};
+use y901_runtime::{
+    Host, LifecycleEvent, Options, RawEvent, Waker, WindowAttributes, WindowEvent, WindowState,
+};
 use y901_ui::theme::Theme;
-use y901_ui::tree::{NativePopupLayer, NativePopupStack, MAX_NATIVE_POPUP_LAYERS};
+use y901_ui::tree::{NativePopupLayer, NativePopupStack, PopupFocusOwner, MAX_NATIVE_POPUP_LAYERS};
 use y901_ui::{
-    Composition, Cursor, Key, MouseButton, PointerId, PointerKind, PopupHosting, Pos, Rect,
-    RenderCtx, Size, TextStoreCapabilities, TextStoreSnapshot, UiTree,
+    Composition, Cursor, Json, Key, MouseButton, PointerId, PointerKind, PopupHosting, Pos, Rect,
+    RenderCtx, Role, Semantics, Size, TextStoreCapabilities, TextStoreDeleteRequest,
+    TextStoreSnapshot, UiTree, Widget,
 };
 
 use crate::compose::{ComposeFeed, ComposeState};
 use crate::cursor::{self, CursorTheme};
+use crate::font::WaylandFontSystem;
 use crate::keymap::{self, ModifierState, XkbKeymap};
 use crate::keysym;
 use crate::shm::ShmBuffer;
@@ -106,6 +111,17 @@ struct TouchPoint {
 struct TouchTarget {
     surface: wayrs_client::core::ObjectId,
     origin: PopupOrigin,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TouchDownInput {
+    surface: wayrs_client::core::ObjectId,
+    raw_id: i32,
+    x: f32,
+    y: f32,
+    scale: f32,
+    mods: y901_ui::Modifiers,
+    serial: u32,
 }
 
 /// 活动触摸点跟踪器。
@@ -232,6 +248,8 @@ enum NativePopupPlan {
     Surfaces {
         generation: u64,
         layers: Vec<NativePopupLayer>,
+        focus_owner: PopupFocusOwner,
+        has_overlay: bool,
     },
     FailClosed {
         reason: &'static str,
@@ -285,10 +303,197 @@ fn select_native_popup_plan(stack: Option<NativePopupStack>) -> NativePopupPlan 
             generation: stack.generation,
         };
     };
+    let layers = stack.layers[first_native..].to_vec();
     NativePopupPlan::Surfaces {
         generation: stack.generation,
-        layers: stack.layers[first_native..].to_vec(),
+        layers,
+        focus_owner: stack.focus_owner,
+        has_overlay: first_native > 0,
     }
+}
+
+/// 已登记原生弹层 token 的表面、计划代号与 grab 发送状态。
+///
+/// `grab_serial` 只在 `xdg_popup.grab` 实际发送后写入，确保同一 token 永远不会
+/// 被重复 grab，也能区分"没有 grab"和"已经 grab"。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PopupTokenRecord {
+    generation: u64,
+    surface: wayrs_client::core::ObjectId,
+    grab_serial: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopupGrabDeny {
+    AlreadyMapped,
+    AlreadyRequested,
+    AnotherPopupGrabbing,
+    GenerationMismatch,
+    SurfaceMismatch,
+    ModalPresent,
+    OverlayPresent,
+    EmptyLayers,
+    TargetNotNative,
+    TargetLayerMissing,
+    TargetLayerMismatch,
+    TargetModal,
+    TargetNotFocusable,
+    FocusOwnerMismatch,
+    ParentMissing,
+    ParentSurfaceMismatch,
+    ParentNotGrabbing,
+    ParentNotTopmostGrabbing,
+    SeatUnavailable,
+    SerialUnavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopupGrabDecision {
+    Request { serial: u32 },
+    Skip(PopupGrabDeny),
+}
+
+/// 待创建弹层的直接父表面。
+///
+/// 主窗口是根；嵌套弹层只允许挂到同一原生栈中更早创建且仍存活的
+/// `xdg_popup`，因此父弹层总是必须先于子弹层映射。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopupGrabParent {
+    Main,
+    Popup {
+        active: bool,
+        surface_matches: bool,
+        grabbing: bool,
+        topmost_grabbing: bool,
+    },
+}
+
+/// grab 策略的纯输入。
+///
+/// 任何一项不满足都必须 fail closed：不发送 grab，并保留既有无 grab 路径。
+/// 协议禁止对已映射弹层补发 grab（`invalid_grab`）；需要新 grab 时必须销毁并
+/// 重建弹层，再在新弹层首次映射前评估。
+#[derive(Clone, Copy)]
+struct PopupGrabPolicy<'a> {
+    plan_generation: u64,
+    token_record: Option<PopupTokenRecord>,
+    target_surface: wayrs_client::core::ObjectId,
+    layers: &'a [NativePopupLayer],
+    target_index: usize,
+    has_overlay: bool,
+    modal_present: bool,
+    focus_owner: &'a PopupFocusOwner,
+    target_layer_id: &'a str,
+    parent: PopupGrabParent,
+    another_popup_grabbing: bool,
+    seat_available: bool,
+    serial: Option<u32>,
+    mapped: bool,
+}
+
+fn decide_popup_grab(policy: PopupGrabPolicy<'_>) -> PopupGrabDecision {
+    use PopupGrabDeny::*;
+
+    if policy.mapped {
+        return PopupGrabDecision::Skip(AlreadyMapped);
+    }
+    let Some(record) = policy.token_record else {
+        return PopupGrabDecision::Skip(SurfaceMismatch);
+    };
+    if record.generation != policy.plan_generation {
+        return PopupGrabDecision::Skip(GenerationMismatch);
+    }
+    if record.surface != policy.target_surface {
+        return PopupGrabDecision::Skip(SurfaceMismatch);
+    }
+    if record.grab_serial.is_some() {
+        return PopupGrabDecision::Skip(AlreadyRequested);
+    }
+    if policy.modal_present {
+        return PopupGrabDecision::Skip(ModalPresent);
+    }
+    if policy.has_overlay {
+        return PopupGrabDecision::Skip(OverlayPresent);
+    }
+    if policy.layers.is_empty() {
+        return PopupGrabDecision::Skip(EmptyLayers);
+    }
+    let Some(layer) = policy.layers.get(policy.target_index) else {
+        return PopupGrabDecision::Skip(TargetLayerMissing);
+    };
+    if !layer.native {
+        return PopupGrabDecision::Skip(TargetNotNative);
+    }
+    if layer.id != policy.target_layer_id {
+        return PopupGrabDecision::Skip(TargetLayerMismatch);
+    }
+    if layer.modal {
+        return PopupGrabDecision::Skip(TargetModal);
+    }
+    if !layer.wants_focus {
+        return PopupGrabDecision::Skip(TargetNotFocusable);
+    }
+    if !matches!(policy.focus_owner, PopupFocusOwner::Popup(owner) if owner == &layer.id) {
+        return PopupGrabDecision::Skip(FocusOwnerMismatch);
+    }
+    match policy.parent {
+        PopupGrabParent::Main => {
+            if policy.another_popup_grabbing {
+                return PopupGrabDecision::Skip(AnotherPopupGrabbing);
+            }
+        }
+        PopupGrabParent::Popup {
+            active,
+            surface_matches,
+            grabbing,
+            topmost_grabbing,
+        } => {
+            if !active {
+                return PopupGrabDecision::Skip(ParentMissing);
+            }
+            if !surface_matches {
+                return PopupGrabDecision::Skip(ParentSurfaceMismatch);
+            }
+            if !grabbing {
+                return PopupGrabDecision::Skip(ParentNotGrabbing);
+            }
+            if !topmost_grabbing {
+                return PopupGrabDecision::Skip(ParentNotTopmostGrabbing);
+            }
+        }
+    }
+    if !policy.seat_available {
+        return PopupGrabDecision::Skip(SeatUnavailable);
+    }
+    let Some(serial) = policy.serial else {
+        return PopupGrabDecision::Skip(SerialUnavailable);
+    };
+    PopupGrabDecision::Request { serial }
+}
+
+/// 把纯策略结果落实到 token/serial 状态，返回应发送 grab 的 serial。
+///
+/// 拒绝结果不消费 serial，保留既有无 grab 路径；允许结果将窗口 serial 一次性
+/// 取出并登记到 token，之后任何重复请求都无法复用该 serial。
+fn apply_popup_grab_decision(
+    state: &mut State,
+    token: u64,
+    decision: PopupGrabDecision,
+) -> Option<u32> {
+    let PopupGrabDecision::Request { serial } = decision else {
+        return None;
+    };
+    state
+        .consume_grab_serial_for_popup(token, serial)
+        .then_some(serial)
+}
+
+#[derive(Clone, Copy)]
+struct PopupGrabPlan<'a> {
+    generation: u64,
+    layers: &'a [NativePopupLayer],
+    focus_owner: &'a PopupFocusOwner,
+    has_overlay: bool,
 }
 
 fn native_popup_plan_for(tree: &mut UiTree) -> NativePopupPlan {
@@ -305,6 +510,95 @@ fn native_popup_plan_for(tree: &mut UiTree) -> NativePopupPlan {
         };
     }
     select_native_popup_plan(stack)
+}
+
+/// 判断锚点是否完整落在更早一层的自然摆放矩形内。
+///
+/// 该几何关系是原生层唯一的父子线索：子菜单锚点来自父弹层内部控件，
+/// 而顺序打开但互不包含的独立弹层仍保持为主表面兄弟，避免错误嵌套。
+fn popup_anchor_within_parent(parent: &NativePopupLayer, child: &NativePopupLayer) -> bool {
+    let parent_rect = parent.rect;
+    let anchor = child.anchor;
+    parent_rect.x.is_finite()
+        && parent_rect.y.is_finite()
+        && parent_rect.w.is_finite()
+        && parent_rect.h.is_finite()
+        && parent_rect.w > 0.0
+        && parent_rect.h > 0.0
+        && anchor.x.is_finite()
+        && anchor.y.is_finite()
+        && anchor.w.is_finite()
+        && anchor.h.is_finite()
+        && anchor.w >= 0.0
+        && anchor.h >= 0.0
+        && anchor.x >= parent_rect.x
+        && anchor.y >= parent_rect.y
+        && anchor.x + anchor.w <= parent_rect.x + parent_rect.w
+        && anchor.y + anchor.h <= parent_rect.y + parent_rect.h
+}
+
+/// 找到每层最近的、几何上包含其锚点的更早原生层。
+fn popup_parent_indices(layers: &[NativePopupLayer]) -> Vec<Option<usize>> {
+    let mut parents = Vec::with_capacity(layers.len());
+    for index in 0..layers.len() {
+        let parent =
+            layers[..index]
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(parent_index, candidate)| {
+                    popup_anchor_within_parent(candidate, &layers[index]).then_some(parent_index)
+                });
+        parents.push(parent);
+    }
+    parents
+}
+
+/// 把栈内自然矩形换算为相对直接父表面的 positioner 几何。
+///
+/// 父弹层的逻辑尺寸来自它自己的计划结果，而不是主窗口尺寸；这样嵌套
+/// positioner 的 `parent_size`、锚点夹取和约束调整都落在正确坐标系。
+fn plan_popup_stack_geometry(
+    layers: &[NativePopupLayer],
+    main_logical: (u32, u32),
+    scale: f32,
+) -> Result<(Vec<Option<usize>>, Vec<PopupPlacement>), String> {
+    let parents = popup_parent_indices(layers);
+    let mut placements: Vec<PopupPlacement> = Vec::with_capacity(layers.len());
+    for (index, layer) in layers.iter().enumerate() {
+        let (rect, anchor, parent_logical) = match parents[index] {
+            None => (layer.rect, layer.anchor, main_logical),
+            Some(parent_index) => {
+                let parent_layer = layers
+                    .get(parent_index)
+                    .ok_or_else(|| "Wayland 弹层父索引无效".to_string())?;
+                let parent_placement = placements
+                    .get(parent_index)
+                    .ok_or_else(|| "Wayland 父弹层几何尚未计算".to_string())?;
+                let parent_rect = parent_layer.rect;
+                (
+                    Rect::new(
+                        layer.rect.x - parent_rect.x,
+                        layer.rect.y - parent_rect.y,
+                        layer.rect.w,
+                        layer.rect.h,
+                    ),
+                    Rect::new(
+                        layer.anchor.x - parent_rect.x,
+                        layer.anchor.y - parent_rect.y,
+                        layer.anchor.w,
+                        layer.anchor.h,
+                    ),
+                    (
+                        parent_placement.logical_width,
+                        parent_placement.logical_height,
+                    ),
+                )
+            }
+        };
+        placements.push(plan_popup_geometry(rect, anchor, parent_logical, scale)?);
+    }
+    Ok((parents, placements))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -497,12 +791,118 @@ fn plan_popup_geometry(
     })
 }
 
-/// 一次成功投递的文件拖放。
+fn configure_popup_positioner<D>(
+    positioner: XdgPositioner,
+    conn: &mut Connection<D>,
+    placement: &PopupPlacement,
+    parent_logical: (u32, u32),
+) {
+    positioner.set_size(
+        conn,
+        placement.logical_width as i32,
+        placement.logical_height as i32,
+    );
+    positioner.set_anchor_rect(
+        conn,
+        placement.anchor_rect.0,
+        placement.anchor_rect.1,
+        placement.anchor_rect.2,
+        placement.anchor_rect.3,
+    );
+    positioner.set_anchor(conn, placement.anchor);
+    positioner.set_gravity(conn, placement.gravity);
+    positioner.set_constraint_adjustment(conn, placement.constraint_adjustment);
+    positioner.set_offset(conn, placement.offset.0, placement.offset.1);
+    if positioner.version() >= 3 {
+        positioner.set_parent_size(conn, parent_logical.0 as i32, parent_logical.1 as i32);
+    }
+}
+
+fn can_reposition_popup_geometry(
+    popup_version: u32,
+    configured: bool,
+    presented_once: bool,
+    same_parent: bool,
+    same_id: bool,
+    same_logical_size: bool,
+    geometry_changed: bool,
+) -> bool {
+    geometry_changed
+        && popup_version >= 3
+        && configured
+        && presented_once
+        && same_parent
+        && same_id
+        && same_logical_size
+}
+
+/// 接收端只支持文件复制语义；发送端 ergonomic API 尚未提供。
+///
+/// Wayland v3 的 `wl_data_offer.set_actions` 只能用于 drag-and-drop offer，
+/// 且 `finish` 必须发生在已选择有效 action 之后。任何缺失、未知或非 Copy
+/// 的选择都保守取消，而不是冒险向 compositor 发非法请求。
+const DND_RECEIVER_ACTIONS: DndAction = DndAction::Copy;
+
+fn dnd_enter_can_accept_copy(offer_version: u32, source_actions: Option<DndAction>) -> bool {
+    offer_version < 3
+        || source_actions.is_some_and(|actions| actions.contains(DND_RECEIVER_ACTIONS))
+}
+
+fn dnd_drop_can_receive_copy(
+    offer_version: u32,
+    selected_action: Option<DndAction>,
+    has_mime: bool,
+) -> bool {
+    has_mime && (offer_version < 3 || selected_action == Some(DND_RECEIVER_ACTIONS))
+}
+
+fn dnd_drop_must_finish(offer_version: u32, selected_action: Option<DndAction>) -> bool {
+    offer_version >= 3 && selected_action == Some(DND_RECEIVER_ACTIONS)
+}
+
+/// `wl_data_device` 拖放 URI list 的字节上限与整体读取截止时间。
+const DND_MAX_BYTES: usize = 1024 * 1024;
+const DND_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 有界 pipe 读取失败；绝不把截断或错误静默当作空数据。
+#[derive(Debug, PartialEq, Eq)]
+enum FdReadError {
+    /// 截止时间前源端没有写完并关闭写端。
+    Timeout,
+    /// 数据超过上限。
+    TooLarge { limit: usize },
+    /// 底层读取失败。
+    Io(String),
+}
+
+impl std::fmt::Display for FdReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout => f.write_str("等待拖放源写入超时"),
+            Self::TooLarge { limit } => write!(f, "拖放数据超过上限 {limit} 字节"),
+            Self::Io(message) => write!(f, "读取拖放数据失败：{message}"),
+        }
+    }
+}
+
+/// 后台拖放读取线程的完成消息。
 #[derive(Debug)]
-struct FileDropResult {
-    paths: Vec<std::path::PathBuf>,
-    x: f32,
-    y: f32,
+enum DropWorkerMessage {
+    /// URI list 已完整读取并通过校验；主线程收到后才发送 v3 `finish`。
+    Ready {
+        token: u64,
+        paths: Vec<std::path::PathBuf>,
+        x: f32,
+        y: f32,
+    },
+    /// 读取（超时/超限/IO）或校验失败；主线程只销毁 offer，不发送 `finish`。
+    Failed { token: u64, reason: String },
+}
+
+/// 已调用 `receive`、等待后台读取校验结果的 offer。
+struct PendingDropOffer {
+    offer: WlDataOffer,
+    finish_on_success: bool,
 }
 
 #[derive(Debug)]
@@ -515,12 +915,171 @@ struct OwnedClipboardSource {
 /// `zwp_text_input_v3.set_surrounding_text` 的最大文本长度（协议消息上限）。
 const WAYLAND_SURROUNDING_MAX_BYTES: usize = 4000;
 
+/// 本后端显式声明 surrounding-text 与删除能力；写回仍需请求令牌复核。
+const WAYLAND_TEXT_INPUT_CAPABILITIES: TextStoreCapabilities =
+    TextStoreCapabilities::READ_ONLY_SURROUNDING.with_delete_surrounding_text(true);
+
 /// 一次提交给 compositor 的 surrounding-text；偏移是窗口内 UTF-8 字节数。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WaylandSurroundingText {
     text: String,
     cursor: i32,
     anchor: i32,
+}
+
+/// 最近一次提交给 compositor 的载荷及对应的只读快照。
+///
+/// 载荷相同但修订号变化时仍必须刷新快照，否则后续删除请求会绑定旧修订号。
+#[derive(Clone, Debug)]
+struct CachedWaylandSurrounding {
+    payload: WaylandSurroundingText,
+    snapshot: TextStoreSnapshot,
+}
+
+/// 提交给 `zwp_text_input_v3.set_content_type` 的 `(hint, purpose)` 组合。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WaylandTextInputContentType {
+    hint: zwp_text_input_v3::ContentHint,
+    purpose: zwp_text_input_v3::ContentPurpose,
+}
+
+impl WaylandTextInputContentType {
+    const NORMAL: Self = Self {
+        hint: zwp_text_input_v3::ContentHint::None,
+        purpose: zwp_text_input_v3::ContentPurpose::Normal,
+    };
+}
+
+fn semantics_is_multiline(semantics: &Semantics) -> bool {
+    semantics
+        .props
+        .iter()
+        .any(|(name, value)| name == "multiline" && value == "true")
+        || matches!(semantics.state.get("multiline"), Some(Json::Bool(true)))
+}
+
+/// 把焦点控件的角色与语义保守地映射为 Wayland content type。
+///
+/// 敏感字段优先映射为密码用途；普通文本只在显式声明多行时附带
+/// `Multiline` 提示；显式数值输入映射为 `Number`。协议没有 search
+/// purpose，因此搜索角色不伪造未知枚举值，回落到 `Normal/None`。
+fn wayland_text_input_content_type(
+    role: Role,
+    semantics: &Semantics,
+) -> WaylandTextInputContentType {
+    if semantics.sensitive {
+        return WaylandTextInputContentType {
+            hint: zwp_text_input_v3::ContentHint::SensitiveData,
+            purpose: zwp_text_input_v3::ContentPurpose::Password,
+        };
+    }
+    let purpose = if role == Role::NUMBER_INPUT {
+        zwp_text_input_v3::ContentPurpose::Number
+    } else {
+        zwp_text_input_v3::ContentPurpose::Normal
+    };
+    let hint = if role == Role::TEXT_INPUT && semantics_is_multiline(semantics) {
+        zwp_text_input_v3::ContentHint::Multiline
+    } else {
+        zwp_text_input_v3::ContentHint::None
+    };
+    WaylandTextInputContentType { hint, purpose }
+}
+
+fn find_widget<'a>(root: &'a dyn Widget, target: &str) -> Option<&'a dyn Widget> {
+    if root.id() == target {
+        return Some(root);
+    }
+    root.children()
+        .iter()
+        .find_map(|child| find_widget(child.as_ref(), target))
+}
+
+fn wayland_focused_content_type(tree: &UiTree) -> WaylandTextInputContentType {
+    let Some(id) = tree.focus() else {
+        return WaylandTextInputContentType::NORMAL;
+    };
+    let widget = tree.find(id).or_else(|| {
+        tree.popups()
+            .iter()
+            .rev()
+            .find_map(|popup| find_widget(popup.widget(), id))
+    });
+    widget
+        .map(|widget| wayland_text_input_content_type(widget.role(), &widget.semantics()))
+        .unwrap_or(WaylandTextInputContentType::NORMAL)
+}
+
+/// 仅覆盖 content type 与 enable/disable 状态机的请求出口，便于单测记录
+/// 精确的请求顺序；生产实现直接转发到 `zwp_text_input_v3`。
+trait TextInputContentRequests {
+    fn set_content_type(
+        &mut self,
+        hint: zwp_text_input_v3::ContentHint,
+        purpose: zwp_text_input_v3::ContentPurpose,
+    );
+    fn enable(&mut self);
+    fn disable(&mut self);
+}
+
+struct WaylandTextInputContentRequests<'a> {
+    input: ZwpTextInputV3,
+    conn: &'a mut Connection<State>,
+}
+
+impl TextInputContentRequests for WaylandTextInputContentRequests<'_> {
+    fn set_content_type(
+        &mut self,
+        hint: zwp_text_input_v3::ContentHint,
+        purpose: zwp_text_input_v3::ContentPurpose,
+    ) {
+        self.input.set_content_type(self.conn, hint, purpose);
+    }
+
+    fn enable(&mut self) {
+        self.input.enable(self.conn);
+    }
+
+    fn disable(&mut self) {
+        self.input.disable(self.conn);
+    }
+}
+
+/// 同步文本输入启用状态和 content type，返回调用方是否需要提交。
+///
+/// 启用时先发送 `set_content_type` 再发送 `enable`；已启用时仅在焦点控件
+/// 映射出的组合变化后才重发。禁用时清空缓存，保证下次重新启用必定先发送
+/// content type。
+fn sync_text_input_content_type<C: TextInputContentRequests>(
+    state: &mut State,
+    requests: &mut C,
+    want_enabled: bool,
+    content_type: WaylandTextInputContentType,
+) -> bool {
+    if !want_enabled {
+        state.last_text_input_content_type = None;
+        if !state.text_input_enabled {
+            return false;
+        }
+        requests.disable();
+        state.text_input_enabled = false;
+        return true;
+    }
+
+    if !state.text_input_enabled {
+        requests.set_content_type(content_type.hint, content_type.purpose);
+        state.last_text_input_content_type = Some(content_type);
+        requests.enable();
+        state.text_input_enabled = true;
+        return true;
+    }
+
+    if state.last_text_input_content_type != Some(content_type) {
+        requests.set_content_type(content_type.hint, content_type.purpose);
+        state.last_text_input_content_type = Some(content_type);
+        return true;
+    }
+    false
 }
 
 /// 把只读文本存储快照转换成 Wayland 载荷；任何契约不满足都返回 `None`。
@@ -595,11 +1154,102 @@ fn wayland_cursor_rectangle(
     )
 }
 
+/// 将窗口物理坐标中的 IME 锚点换算到指定表面的 surface-local 逻辑坐标。
+///
+/// 主表面 origin 为 `(0, 0)`；原生弹层 origin 是树内自然摆放矩形左上角。
+/// origin 或输入坐标非法时返回 `None`，调用方应跳过 cursor rectangle，而不是
+/// 把错误的窗口坐标发给当前 text-input 表面。
+fn wayland_cursor_rectangle_for_origin(
+    position: (f32, f32),
+    caret: Option<Rect>,
+    origin: PopupOrigin,
+) -> Option<(i32, i32, i32, i32)> {
+    if !origin.is_valid() || !position.0.is_finite() || !position.1.is_finite() {
+        return None;
+    }
+    let x = position.0 - origin.x;
+    let y = position.1 - origin.y;
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let caret =
+        caret.map(|caret| Rect::new(caret.x - origin.x, caret.y - origin.y, caret.w, caret.h));
+    Some(wayland_cursor_rectangle((x, y), caret, origin.scale))
+}
+
+/// `xdg_toplevel.configure` 状态位解码结果。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ToplevelStates {
+    maximized: bool,
+    fullscreen: bool,
+    activated: bool,
+    suspended: bool,
+}
+
+/// 最近一次 `xdg_toplevel.configure`（仍需等待对应 `xdg_surface.configure` 生效）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ToplevelConfigure {
+    width: i32,
+    height: i32,
+    states: ToplevelStates,
+}
+
+/// 顶层窗口的激活/挂起两轴状态机。
+///
+/// 初始基线与 `AppHost` 一致：激活且未挂起。每条轴只在真实转换时产生事件，
+/// 避免重复的 configure 污染事件队列。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlatformLifecycleState {
+    active: bool,
+    suspended: bool,
+}
+
+impl PlatformLifecycleState {
+    const fn new() -> Self {
+        Self {
+            active: true,
+            suspended: false,
+        }
+    }
+
+    fn set_active(&mut self, active: bool) -> Option<LifecycleEvent> {
+        if self.active == active {
+            return None;
+        }
+        self.active = active;
+        Some(if active {
+            LifecycleEvent::Activated
+        } else {
+            LifecycleEvent::Deactivated
+        })
+    }
+
+    fn set_suspended(&mut self, suspended: bool) -> Option<LifecycleEvent> {
+        if self.suspended == suspended {
+            return None;
+        }
+        self.suspended = suspended;
+        Some(if suspended {
+            LifecycleEvent::Suspended
+        } else {
+            LifecycleEvent::Resumed
+        })
+    }
+
+    /// 应用一次 configure 快照，返回按“激活轴、挂起轴”顺序排列的转换事件。
+    fn apply_configure(&mut self, states: ToplevelStates) -> [Option<LifecycleEvent>; 2] {
+        [
+            self.set_active(states.activated),
+            self.set_suspended(states.suspended),
+        ]
+    }
+}
+
 /// 协议事件回调与窗口线程之间的共享状态。
 struct State {
     events: Vec<RawEvent>,
     configure_serial: Option<u32>,
-    toplevel_configure: Option<(i32, i32, Vec<u8>)>,
+    toplevel_configure: Option<ToplevelConfigure>,
     close_requested: bool,
     frame_acknowledged: u64,
     released: Vec<wayrs_client::core::ObjectId>,
@@ -609,6 +1259,13 @@ struct State {
     output_scales: HashMap<wayrs_client::core::ObjectId, i32>,
     surface_outputs: HashSet<wayrs_client::core::ObjectId>,
     fractional_scale: Option<f32>,
+    /// fractional-scale-v1 对象到所属表面的映射（主表面与原生弹层共用）。
+    fractional_surfaces: HashMap<wayrs_client::core::ObjectId, wayrs_client::core::ObjectId>,
+    /// 原生弹层表面各自的 preferred fractional scale（120 分之一为单位换算后）。
+    popup_fractional_scales: HashMap<wayrs_client::core::ObjectId, f32>,
+    /// 原生弹层表面当前进入的输出集合；用于无 fractional 时回退整数 scale。
+    popup_surface_outputs:
+        HashMap<wayrs_client::core::ObjectId, HashSet<wayrs_client::core::ObjectId>>,
     scale: f32,
 
     capabilities: WaylandCapabilities,
@@ -620,6 +1277,7 @@ struct State {
     popup_configures: HashMap<u64, PopupConfigure>,
     popup_configure_serials: HashMap<u64, u32>,
     popup_done: HashSet<u64>,
+    popup_tokens: HashMap<u64, PopupTokenRecord>,
     dismiss_native_popups: bool,
     popup_event_seen: bool,
     pointer: Option<WlPointer>,
@@ -629,11 +1287,13 @@ struct State {
     touch_targets: HashMap<i32, TouchTarget>,
     pointer_focus: bool,
     pointer_enter_serial: Option<u32>,
+    grab_input_serial: Option<u32>,
     cursor_shape_manager: Option<WpCursorShapeManagerV1>,
     cursor_shape_device: Option<WpCursorShapeDeviceV1>,
     cursor_applied: Option<Cursor>,
     cursor_error_shape: Option<Cursor>,
     keyboard_focus: bool,
+    keyboard_surface: Option<wayrs_client::core::ObjectId>,
     last_pointer: Option<(f32, f32)>,
     pressed_mouse_buttons: Vec<MouseButton>,
     keyboard_mods: ModifierState,
@@ -657,7 +1317,9 @@ struct State {
 
     text_input: Option<ZwpTextInputV3>,
     text_input_enabled: bool,
-    last_surrounding: Option<WaylandSurroundingText>,
+    text_input_surface: Option<wayrs_client::core::ObjectId>,
+    last_text_input_content_type: Option<WaylandTextInputContentType>,
+    last_surrounding: Option<CachedWaylandSurrounding>,
     ime_commit_since_surrounding: bool,
     ime_epoch: u64,
     ime_composition_active: bool,
@@ -665,23 +1327,30 @@ struct State {
     /// 已观测到没有焦点控件。
     ime_focus_observed: Option<Option<String>>,
     pending_preedit: Option<PendingPreedit>,
+    pending_delete: Option<PendingDeleteSurroundingText>,
     pending_commit: Option<String>,
 
     offers: HashMap<wayrs_client::core::ObjectId, WlDataOffer>,
     offer_mimes: HashMap<wayrs_client::core::ObjectId, Vec<String>>,
+    offer_source_actions: HashMap<wayrs_client::core::ObjectId, DndAction>,
+    offer_actions: HashMap<wayrs_client::core::ObjectId, DndAction>,
     selection_offer: Option<WlDataOffer>,
     selection_mimes: Vec<String>,
     dnd_offer: Option<WlDataOffer>,
     dnd_mimes: Vec<String>,
+    dnd_surface: Option<wayrs_client::core::ObjectId>,
     dnd_position: (f32, f32),
-    drop_tx: mpsc::Sender<FileDropResult>,
+    pending_drop_offers: HashMap<u64, PendingDropOffer>,
+    next_drop_token: u64,
+    drop_tx: mpsc::Sender<DropWorkerMessage>,
+    drop_wake: Option<Arc<WakePipe>>,
 
     clipboard: Option<Arc<crate::clipboard::ClipboardBridge>>,
     clipboard_sources: HashMap<wayrs_client::core::ObjectId, OwnedClipboardSource>,
 }
 
 impl State {
-    fn new(drop_tx: mpsc::Sender<FileDropResult>) -> Self {
+    fn new(drop_tx: mpsc::Sender<DropWorkerMessage>) -> Self {
         Self {
             events: Vec::new(),
             configure_serial: None,
@@ -694,6 +1363,9 @@ impl State {
             output_scales: HashMap::new(),
             surface_outputs: HashSet::new(),
             fractional_scale: None,
+            fractional_surfaces: HashMap::new(),
+            popup_fractional_scales: HashMap::new(),
+            popup_surface_outputs: HashMap::new(),
             scale: 1.0,
             capabilities: WaylandCapabilities::default(),
             surface_id: None,
@@ -704,6 +1376,7 @@ impl State {
             popup_configures: HashMap::new(),
             popup_configure_serials: HashMap::new(),
             popup_done: HashSet::new(),
+            popup_tokens: HashMap::new(),
             dismiss_native_popups: false,
             popup_event_seen: false,
             pointer: None,
@@ -713,11 +1386,13 @@ impl State {
             touch_targets: HashMap::new(),
             pointer_focus: false,
             pointer_enter_serial: None,
+            grab_input_serial: None,
             cursor_shape_manager: None,
             cursor_shape_device: None,
             cursor_applied: None,
             cursor_error_shape: None,
             keyboard_focus: false,
+            keyboard_surface: None,
             last_pointer: None,
             pressed_mouse_buttons: Vec::new(),
             keyboard_mods: ModifierState::default(),
@@ -739,21 +1414,30 @@ impl State {
             presentation_pending: HashMap::new(),
             text_input: None,
             text_input_enabled: false,
+            text_input_surface: None,
+            last_text_input_content_type: None,
             last_surrounding: None,
             ime_commit_since_surrounding: false,
             ime_epoch: 1,
             ime_composition_active: false,
             ime_focus_observed: None,
             pending_preedit: None,
+            pending_delete: None,
             pending_commit: None,
             offers: HashMap::new(),
             offer_mimes: HashMap::new(),
+            offer_source_actions: HashMap::new(),
+            offer_actions: HashMap::new(),
             selection_offer: None,
             selection_mimes: Vec::new(),
             dnd_offer: None,
             dnd_mimes: Vec::new(),
+            dnd_surface: None,
             dnd_position: (0.0, 0.0),
+            pending_drop_offers: HashMap::new(),
+            next_drop_token: 1,
             drop_tx,
+            drop_wake: None,
             clipboard: None,
             clipboard_sources: HashMap::new(),
         }
@@ -772,6 +1456,90 @@ impl State {
 
     fn leave_output(&mut self, output: wayrs_client::core::ObjectId) {
         self.surface_outputs.remove(&output);
+    }
+
+    fn enter_popup_output(
+        &mut self,
+        surface: wayrs_client::core::ObjectId,
+        output: wayrs_client::core::ObjectId,
+    ) {
+        self.popup_surface_outputs
+            .entry(surface)
+            .or_default()
+            .insert(output);
+        self.output_scales.entry(output).or_insert(1);
+        self.popup_event_seen = true;
+    }
+
+    fn leave_popup_output(
+        &mut self,
+        surface: wayrs_client::core::ObjectId,
+        output: wayrs_client::core::ObjectId,
+    ) {
+        if let Some(outputs) = self.popup_surface_outputs.get_mut(&surface) {
+            outputs.remove(&output);
+        }
+        self.popup_event_seen = true;
+    }
+
+    /// 计算指定表面应使用的缓冲缩放。
+    ///
+    /// 主表面沿用 `effective_scale`；原生弹层优先采用 compositor 为它单独发送的
+    /// `wp_fractional_scale_v1.preferred_scale`，其次取它所在输出的最大整数 scale，
+    /// 两者都缺失时回退到主窗口当前 scale（而不是全局最大输出，避免跨输出误用）。
+    fn popup_surface_scale(&self, surface: wayrs_client::core::ObjectId, fallback: f32) -> f32 {
+        if self.surface_id == Some(surface) {
+            return self.effective_scale();
+        }
+        if let Some(scale) = self
+            .popup_fractional_scales
+            .get(&surface)
+            .copied()
+            .filter(|scale| scale.is_finite() && *scale >= 1.0)
+        {
+            return scale;
+        }
+        if let Some(scale) = self
+            .popup_surface_outputs
+            .get(&surface)
+            .and_then(|outputs| {
+                outputs
+                    .iter()
+                    .filter_map(|output| self.output_scales.get(output).copied())
+                    .filter(|scale| *scale > 0)
+                    .max()
+            })
+        {
+            return scale as f32;
+        }
+        if fallback.is_finite() && fallback >= 1.0 {
+            fallback
+        } else {
+            1.0
+        }
+    }
+
+    /// 应用 compositor 的 preferred fractional scale（120 分之一单位）。
+    ///
+    /// 返回是否接受该值；低于 1.0 或非有限值被忽略并保留既有回退。主表面立即
+    /// 重算 `effective_scale`，弹层记录 per-surface scale 并触发下一帧原地重建。
+    fn apply_surface_fractional_scale(
+        &mut self,
+        surface: wayrs_client::core::ObjectId,
+        scale_120ths: u32,
+    ) -> bool {
+        let scale = scale_120ths as f32 / 120.0;
+        if !scale.is_finite() || scale < 1.0 {
+            return false;
+        }
+        if self.surface_id == Some(surface) {
+            self.fractional_scale = Some(scale);
+            self.scale = self.effective_scale();
+        } else {
+            self.popup_fractional_scales.insert(surface, scale);
+            self.popup_event_seen = true;
+        }
+        true
     }
 
     fn integer_output_scale(&self) -> i32 {
@@ -794,6 +1562,24 @@ impl State {
         self.fractional_scale
             .filter(|scale| scale.is_finite() && *scale >= 1.0)
             .unwrap_or_else(|| self.integer_output_scale() as f32)
+    }
+
+    /// 指针所在表面的缩放：主表面取 `effective_scale`，原生弹层取该弹层自己的
+    /// preferred / output scale；尚未跟踪到指针表面时回退主窗口 `main_scale`。
+    ///
+    /// 客户端 `wl_shm` 回退光标按此缩放栅格化，避免把主窗口 scale 错用到
+    /// 不同缩放输出上的弹层。
+    fn pointer_cursor_scale(&self, main_scale: f32) -> f32 {
+        match self.pointer_surface {
+            Some(surface) => self.popup_surface_scale(surface, main_scale),
+            None => {
+                if main_scale.is_finite() && main_scale >= 1.0 {
+                    main_scale
+                } else {
+                    1.0
+                }
+            }
+        }
     }
 
     fn surface_origin(
@@ -820,9 +1606,142 @@ impl State {
         self.surface_origin(surface, main_scale)?.translate(x, y)
     }
 
+    fn record_pointer_button_serial(&mut self, serial: u32, pressed: bool) -> bool {
+        if !pressed || !self.pointer_focus {
+            return false;
+        }
+        let Some(surface) = self.pointer_surface else {
+            return false;
+        };
+        if self.surface_origin(surface, self.scale).is_none() {
+            return false;
+        }
+        if !self
+            .last_pointer
+            .is_some_and(|(x, y)| x.is_finite() && y.is_finite())
+        {
+            return false;
+        }
+        self.grab_input_serial = Some(serial);
+        true
+    }
+
+    fn record_keyboard_key_serial(&mut self, serial: u32, pressed: bool) -> bool {
+        if !pressed || !self.keyboard_focus {
+            return false;
+        }
+        let Some(surface) = self.keyboard_surface else {
+            return false;
+        };
+        if self.surface_origin(surface, self.scale).is_none() {
+            return false;
+        }
+        self.grab_input_serial = Some(serial);
+        true
+    }
+
+    fn record_touch_down_serial(
+        &mut self,
+        surface: wayrs_client::core::ObjectId,
+        serial: u32,
+        scale: f32,
+    ) -> bool {
+        if self.surface_origin(surface, scale).is_none() {
+            return false;
+        }
+        self.grab_input_serial = Some(serial);
+        true
+    }
+
+    fn clear_grab_input_serial(&mut self) {
+        self.grab_input_serial = None;
+    }
+
+    /// 原子登记弹层 grab 并消费匹配的窗口输入 serial。
+    ///
+    /// token 不存在、token 已登记过 grab 或 serial 不匹配时都不得改变现有状态；
+    /// 只有确定为即将发送 `xdg_popup.grab` 的调用才会消费 serial。
+    fn consume_grab_serial_for_popup(&mut self, token: u64, serial: u32) -> bool {
+        if self.grab_input_serial != Some(serial) {
+            return false;
+        }
+        let Some(record) = self.popup_tokens.get_mut(&token) else {
+            return false;
+        };
+        if record.grab_serial.is_some() {
+            return false;
+        }
+        record.grab_serial = Some(serial);
+        self.grab_input_serial = None;
+        true
+    }
+
+    fn has_grabbing_popup(&self) -> bool {
+        self.popup_tokens
+            .values()
+            .any(|record| record.grab_serial.is_some())
+    }
+
+    fn ime_surface_origin(&self, main_scale: f32) -> Option<PopupOrigin> {
+        if let Some(surface) = self.text_input_surface {
+            return self.surface_origin(surface, main_scale);
+        }
+        if let Some(surface) = self.keyboard_surface {
+            return self.surface_origin(surface, main_scale);
+        }
+        PopupOrigin::main(main_scale)
+    }
+
+    fn clear_window_session_state(&mut self) {
+        self.grab_input_serial = None;
+        self.keyboard_surface = None;
+        self.text_input_surface = None;
+        self.popup_tokens.clear();
+        self.fractional_surfaces.clear();
+        self.popup_fractional_scales.clear();
+        self.popup_surface_outputs.clear();
+    }
+
     fn push_event(&mut self, event: RawEvent) {
         self.events.push(event);
     }
+
+    fn forget_offer(&mut self, id: wayrs_client::core::ObjectId) {
+        self.offers.remove(&id);
+        self.offer_mimes.remove(&id);
+        self.offer_source_actions.remove(&id);
+        self.offer_actions.remove(&id);
+    }
+
+    fn translate_dnd_point(
+        &self,
+        surface: wayrs_client::core::ObjectId,
+        x: f32,
+        y: f32,
+    ) -> (f32, f32) {
+        translated_fixed_position(
+            self.translate_surface_point(surface, x, y, self.scale),
+            x,
+            y,
+            self.scale,
+        )
+    }
+}
+
+fn translated_fixed_position(
+    translated: Option<(f32, f32)>,
+    x: f32,
+    y: f32,
+    fallback_scale: f32,
+) -> (f32, f32) {
+    translated.unwrap_or_else(|| {
+        let scale = if fallback_scale.is_finite() && fallback_scale >= 1.0 {
+            fallback_scale
+        } else {
+            1.0
+        };
+        (x * scale, y * scale)
+    })
 }
 
 /// 当前线程的 Wayland 连接与所有协议对象。
@@ -912,7 +1831,9 @@ struct PopupEntry {
     surface: WlSurface,
     xdg_surface: XdgSurface,
     xdg_popup: XdgPopup,
+    parent_surface: wayrs_client::core::ObjectId,
     viewport: Option<WpViewport>,
+    fractional: Option<WpFractionalScaleV1>,
     soft: SoftBackend,
     buffers: [Option<ShmBuffer>; 2],
     retired_buffers: Vec<ShmBuffer>,
@@ -925,20 +1846,28 @@ struct PopupEntry {
     physical_height: u32,
     scale: f32,
     parent_logical: (u32, u32),
+    placement: PopupPlacement,
     configured: bool,
     presented_once: bool,
     needs_repaint: bool,
+    #[cfg(feature = "a11y")]
+    a11y: Option<crate::a11y::NativePopupA11y>,
 }
 
 impl PopupEntry {
-    fn matches_layer(&self, layer: &NativePopupLayer, placement: PopupPlacement) -> bool {
+    fn matches_layer(
+        &self,
+        layer: &NativePopupLayer,
+        placement: PopupPlacement,
+        parent_surface: wayrs_client::core::ObjectId,
+        parent_logical: (u32, u32),
+    ) -> bool {
         self.id == layer.id
             && self.rect == layer.rect
             && self.anchor == layer.anchor
-            && self.logical_width == placement.logical_width
-            && self.logical_height == placement.logical_height
-            && self.physical_width == placement.physical_width
-            && self.physical_height == placement.physical_height
+            && self.parent_surface == parent_surface
+            && self.parent_logical == parent_logical
+            && self.placement == placement
     }
 }
 
@@ -953,7 +1882,7 @@ pub(crate) struct WaylandWindow {
     state: State,
     objects: ProtocolObjects,
     wake: Arc<WakePipe>,
-    drop_rx: mpsc::Receiver<FileDropResult>,
+    drop_rx: mpsc::Receiver<DropWorkerMessage>,
 
     logical_width: u32,
     logical_height: u32,
@@ -965,6 +1894,7 @@ pub(crate) struct WaylandWindow {
     configured: bool,
     fullscreen: bool,
     maximized: bool,
+    lifecycle_state: PlatformLifecycleState,
     reported_window_state: WindowState,
     terminated: bool,
     forced_close: bool,
@@ -972,6 +1902,7 @@ pub(crate) struct WaylandWindow {
     window_attributes: WindowAttributes,
 
     soft: SoftBackend,
+    fonts: WaylandFontSystem,
     font: y901_runtime::FontConfig,
     theme: Option<Theme>,
     #[cfg(feature = "a11y")]
@@ -987,6 +1918,7 @@ pub(crate) struct WaylandWindow {
 
     popup_entries: Vec<PopupEntry>,
     popup_next_token: u64,
+    popup_next_reposition_token: u32,
     popup_repaint_hint: bool,
     main_mapped: bool,
     popups_created: u64,
@@ -1026,7 +1958,7 @@ impl WaylandWindow {
             .bind_singleton::<WlShm>(1)
             .map_err(|error| format!("Wayland 缺少 wl_shm：{error}"))?;
         let xdg_wm_base = conn
-            .bind_singleton::<XdgWmBase>(1..=5)
+            .bind_singleton::<XdgWmBase>(1..=6)
             .map_err(|error| format!("Wayland 缺少 xdg_wm_base：{error}"))?;
         conn.set_callback_for(xdg_wm_base, |ctx: EventCtx<State, XdgWmBase>| {
             if let xdg_wm_base::Event::Ping(serial) = ctx.event {
@@ -1052,8 +1984,9 @@ impl WaylandWindow {
             });
         }
 
-        let (drop_tx, drop_rx) = mpsc::channel::<FileDropResult>();
+        let (drop_tx, drop_rx) = mpsc::channel::<DropWorkerMessage>();
         let mut state = State::new(drop_tx);
+        state.drop_wake = Some(Arc::clone(&wake));
         state.capabilities.compositor_version = compositor.version();
         state.capabilities.xdg_wm_base_version = xdg_wm_base.version();
         state.capabilities.seat = seat.is_some();
@@ -1106,7 +2039,11 @@ impl WaylandWindow {
                     height,
                     states,
                 }) => {
-                    ctx.state.toplevel_configure = Some((width, height, states));
+                    ctx.state.toplevel_configure = Some(ToplevelConfigure {
+                        width,
+                        height,
+                        states: decode_toplevel_states(&states),
+                    });
                 }
                 xdg_toplevel::Event::Close => {
                     ctx.state.close_requested = true;
@@ -1148,13 +2085,8 @@ impl WaylandWindow {
         }
         let fractional = fractional_manager.map(|manager| {
             let handle = manager.get_fractional_scale(&mut conn, surface);
-            conn.set_callback_for(handle, |ctx: EventCtx<State, WpFractionalScaleV1>| {
-                if let wp_fractional_scale_v1::Event::PreferredScale(scale) = ctx.event {
-                    let scale = (scale as f32 / 120.0).max(0.5);
-                    ctx.state.fractional_scale = Some(scale);
-                    ctx.state.scale = ctx.state.effective_scale();
-                }
-            });
+            state.fractional_surfaces.insert(handle.id(), surface.id());
+            conn.set_callback_for(handle, fractional_scale_callback);
             handle
         });
 
@@ -1202,17 +2134,24 @@ impl WaylandWindow {
         let mut logical_height = requested_logical.1;
         let mut initial_maximized = false;
         let mut initial_fullscreen = options.fullscreen_enabled();
+        let mut lifecycle_state = PlatformLifecycleState::new();
         if let Some(serial) = state.configure_serial.take() {
             xdg_surface.ack_configure(&mut conn, serial);
             state.configure_ack_count += 1;
-            if let Some((w, h, states)) = state.toplevel_configure.take() {
-                if w > 0 && h > 0 {
-                    logical_width = w as u32;
-                    logical_height = h as u32;
+            if let Some(configure) = state.toplevel_configure.take() {
+                if configure.width > 0 && configure.height > 0 {
+                    logical_width = configure.width as u32;
+                    logical_height = configure.height as u32;
                 }
-                let (maximized, fullscreen) = decode_toplevel_states(&states);
-                initial_maximized = maximized;
-                initial_fullscreen = fullscreen;
+                initial_maximized = configure.states.maximized;
+                initial_fullscreen = configure.states.fullscreen;
+                for event in lifecycle_state
+                    .apply_configure(configure.states)
+                    .into_iter()
+                    .flatten()
+                {
+                    state.events.push(RawEvent::Lifecycle { event });
+                }
             }
         }
 
@@ -1228,7 +2167,8 @@ impl WaylandWindow {
 
         let font = options.font_ref().cloned().unwrap_or_default();
         let theme = options.resolved_theme(y901_ui::theme::SystemTheme::LIGHT);
-        let soft = build_soft(physical_width, physical_height, scale, &font, theme)?;
+        let mut fonts = WaylandFontSystem::new();
+        let soft = fonts.build_soft(physical_width, physical_height, scale, &font, theme, true)?;
 
         if let Some(viewport) = viewport {
             viewport.set_destination(
@@ -1288,12 +2228,14 @@ impl WaylandWindow {
             configured,
             fullscreen: initial_fullscreen,
             maximized: initial_maximized,
+            lifecycle_state,
             reported_window_state: toplevel_window_state(initial_maximized),
             terminated: false,
             forced_close: false,
             theme_mode: options.theme_mode_ref(),
             window_attributes: options.window_attributes(),
             soft,
+            fonts,
             font,
             theme,
             #[cfg(feature = "a11y")]
@@ -1306,6 +2248,7 @@ impl WaylandWindow {
             cursor_scale: cursor::cursor_scale(scale),
             popup_entries: Vec::new(),
             popup_next_token: 1,
+            popup_next_reposition_token: 1,
             popup_repaint_hint: false,
             main_mapped: false,
             popups_created: 0,
@@ -1424,12 +2367,13 @@ impl WaylandWindow {
             self.buffer_scale = scale.round().max(1.0) as i32;
         }
         if scale_changed {
-            self.soft = build_soft(
+            self.soft = self.fonts.build_soft(
                 physical_width,
                 physical_height,
                 scale,
                 &self.font,
                 self.theme,
+                false,
             )?;
         } else if size_changed {
             self.soft.resize(physical_width, physical_height);
@@ -1538,23 +2482,102 @@ impl WaylandWindow {
         }
     }
 
+    /// 在弹层表面首次 commit 前评估并发送一次 grab。
+    ///
+    /// 本方法只在 `xdg_popup` 创建后、首个 `wl_surface.commit` 前调用。策略
+    /// 拒绝时保持既有无 grab 行为且不消费 serial；允许时才整体消费窗口 serial，
+    /// 并在发送请求前登记 token 状态，确保同一 token 不会被重复 grab。
+    #[allow(clippy::too_many_arguments)]
+    fn request_popup_grab_before_map(
+        &mut self,
+        xdg_popup: XdgPopup,
+        token: u64,
+        layer: &NativePopupLayer,
+        layer_index: usize,
+        target_surface: wayrs_client::core::ObjectId,
+        plan: PopupGrabPlan<'_>,
+        parent_wl_surface: Option<wayrs_client::core::ObjectId>,
+        parent_token: Option<u64>,
+    ) {
+        let parent = match parent_token {
+            None => PopupGrabParent::Main,
+            Some(parent_token) => {
+                let record = self.state.popup_tokens.get(&parent_token).copied();
+                let grabbing = record.is_some_and(|record| record.grab_serial.is_some());
+                let topmost_grabbing = grabbing
+                    && self
+                        .popup_entries
+                        .iter()
+                        .position(|entry| entry.token == parent_token)
+                        .is_some_and(|parent_index| {
+                            self.popup_entries[parent_index + 1..].iter().all(|entry| {
+                                self.state
+                                    .popup_tokens
+                                    .get(&entry.token)
+                                    .is_none_or(|record| record.grab_serial.is_none())
+                            })
+                        });
+                PopupGrabParent::Popup {
+                    active: record.is_some() && !self.state.popup_done.contains(&parent_token),
+                    surface_matches: record
+                        .is_some_and(|record| Some(record.surface) == parent_wl_surface),
+                    grabbing,
+                    topmost_grabbing,
+                }
+            }
+        };
+        let decision = decide_popup_grab(PopupGrabPolicy {
+            plan_generation: plan.generation,
+            token_record: self.state.popup_tokens.get(&token).copied(),
+            target_surface,
+            layers: plan.layers,
+            target_index: layer_index,
+            has_overlay: plan.has_overlay,
+            modal_present: false,
+            focus_owner: plan.focus_owner,
+            target_layer_id: &layer.id,
+            parent,
+            another_popup_grabbing: parent_token.is_none() && self.state.has_grabbing_popup(),
+            seat_available: self.objects.seat.is_some() && self.state.capabilities.seat,
+            serial: self.state.grab_input_serial,
+            mapped: false,
+        });
+        let Some(seat) = self.objects.seat else {
+            return;
+        };
+        let Some(serial) = apply_popup_grab_decision(&mut self.state, token, decision) else {
+            return;
+        };
+        xdg_popup.grab(&mut self.conn, seat, serial);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn create_popup_entry(
         &mut self,
         layer: &NativePopupLayer,
+        layer_index: usize,
+        placement: PopupPlacement,
+        parent_xdg_surface: XdgSurface,
+        parent_surface: wayrs_client::core::ObjectId,
+        parent_wl_surface: Option<wayrs_client::core::ObjectId>,
+        parent_token: Option<u64>,
         parent_logical: (u32, u32),
+        grab_plan: PopupGrabPlan<'_>,
     ) -> Result<PopupEntry, String> {
-        let placement = plan_popup_geometry(layer.rect, layer.anchor, parent_logical, self.scale)?;
-        let soft = build_soft(
+        if parent_xdg_surface.id() != parent_surface {
+            return Err("Wayland 弹层父表面标识不一致".to_string());
+        }
+        let soft = self.fonts.build_soft(
             placement.physical_width,
             placement.physical_height,
             self.scale,
             &self.font,
             self.theme,
+            false,
         )?;
 
         let compositor = self.objects.compositor;
         let xdg_wm_base = self.objects.xdg_wm_base;
-        let parent_surface = self.objects.xdg_surface;
         let viewporter = self.objects.viewporter;
         let buffer_scale = if viewporter.is_some() {
             1
@@ -1567,26 +2590,8 @@ impl WaylandWindow {
         let surface = compositor.create_surface(&mut self.conn);
         let xdg_surface = xdg_wm_base.get_xdg_surface(&mut self.conn, surface);
         let positioner = xdg_wm_base.create_positioner(&mut self.conn);
-        positioner.set_size(&mut self.conn, logical_width, logical_height);
-        positioner.set_anchor_rect(
-            &mut self.conn,
-            placement.anchor_rect.0,
-            placement.anchor_rect.1,
-            placement.anchor_rect.2,
-            placement.anchor_rect.3,
-        );
-        positioner.set_anchor(&mut self.conn, placement.anchor);
-        positioner.set_gravity(&mut self.conn, placement.gravity);
-        positioner.set_constraint_adjustment(&mut self.conn, placement.constraint_adjustment);
-        positioner.set_offset(&mut self.conn, placement.offset.0, placement.offset.1);
-        if positioner.version() >= 3 {
-            positioner.set_parent_size(
-                &mut self.conn,
-                parent_logical.0 as i32,
-                parent_logical.1 as i32,
-            );
-        }
-        let xdg_popup = xdg_surface.get_popup(&mut self.conn, Some(parent_surface), positioner);
+        configure_popup_positioner(positioner, &mut self.conn, &placement, parent_logical);
+        let xdg_popup = xdg_surface.get_popup(&mut self.conn, Some(parent_xdg_surface), positioner);
         positioner.destroy(&mut self.conn);
 
         let viewport = viewporter.map(|manager| {
@@ -1595,6 +2600,15 @@ impl WaylandWindow {
             self.conn
                 .set_callback_for(viewport, |_ctx: EventCtx<State, WpViewport>| {});
             viewport
+        });
+        let fractional = self.objects.fractional_manager.map(|manager| {
+            let handle = manager.get_fractional_scale(&mut self.conn, surface);
+            self.state
+                .fractional_surfaces
+                .insert(handle.id(), surface.id());
+            self.conn
+                .set_callback_for(handle, fractional_scale_callback);
+            handle
         });
         xdg_surface.set_window_geometry(&mut self.conn, 0, 0, logical_width, logical_height);
         surface.set_buffer_scale(&mut self.conn, buffer_scale);
@@ -1617,6 +2631,24 @@ impl WaylandWindow {
                 scale: self.scale,
             },
         );
+        self.state.popup_tokens.insert(
+            token,
+            PopupTokenRecord {
+                generation: grab_plan.generation,
+                surface: surface.id(),
+                grab_serial: None,
+            },
+        );
+        self.request_popup_grab_before_map(
+            xdg_popup,
+            token,
+            layer,
+            layer_index,
+            surface.id(),
+            grab_plan,
+            parent_wl_surface,
+            parent_token,
+        );
         surface.commit(&mut self.conn);
         self.popups_created = self.popups_created.saturating_add(1);
 
@@ -1626,7 +2658,9 @@ impl WaylandWindow {
             surface,
             xdg_surface,
             xdg_popup,
+            parent_surface,
             viewport,
+            fractional,
             soft,
             buffers: [None, None],
             retired_buffers: Vec::new(),
@@ -1639,10 +2673,95 @@ impl WaylandWindow {
             physical_height: placement.physical_height,
             scale: self.scale,
             parent_logical,
+            placement,
             configured: false,
             presented_once: false,
             needs_repaint: false,
+            #[cfg(feature = "a11y")]
+            a11y: Some(crate::a11y::NativePopupA11y::new()),
         })
+    }
+
+    /// 对已映射且尺寸未变的 `xdg_popup` 发起原地重定位。
+    ///
+    /// `xdg_popup.reposition` 自 xdg-shell v3 起可用；旧 compositor 或仍在等待
+    /// 首帧的弹层由调用方回退为销毁重建，避免在未映射表面发送非法请求。
+    fn reposition_popup_entry(
+        &mut self,
+        index: usize,
+        layer: &NativePopupLayer,
+        placement: PopupPlacement,
+        parent_logical: (u32, u32),
+        parent_surface: wayrs_client::core::ObjectId,
+    ) -> Result<(), String> {
+        let (xdg_popup, surface) = {
+            let entry = self
+                .popup_entries
+                .get(index)
+                .ok_or_else(|| "Wayland 弹层索引无效".to_string())?;
+            if entry.parent_surface != parent_surface {
+                return Err("Wayland 弹层不能原地更换父表面".to_string());
+            }
+            if entry.xdg_popup.version() < 3 || !entry.configured || !entry.presented_once {
+                return Err("Wayland 弹层当前状态不可重定位".to_string());
+            }
+            (entry.xdg_popup, entry.surface.id())
+        };
+        let positioner = self.objects.xdg_wm_base.create_positioner(&mut self.conn);
+        configure_popup_positioner(positioner, &mut self.conn, &placement, parent_logical);
+        let reposition_token = self.popup_next_reposition_token.max(1);
+        self.popup_next_reposition_token = reposition_token.wrapping_add(1).max(1);
+        xdg_popup.reposition(&mut self.conn, positioner, reposition_token);
+        positioner.destroy(&mut self.conn);
+
+        let entry = &mut self.popup_entries[index];
+        entry.rect = layer.rect;
+        entry.anchor = layer.anchor;
+        entry.parent_logical = parent_logical;
+        entry.placement = placement;
+        if let Some(origin) = self.state.popup_surface_origins.get_mut(&surface) {
+            origin.x = layer.rect.x;
+            origin.y = layer.rect.y;
+        }
+        Ok(())
+    }
+
+    /// 原生弹层获得独立 fractional/output scale 后原地重建软渲染目标。
+    ///
+    /// 表面、`xdg_surface`、`xdg_popup` 与 configure 状态保持不变；只更新逻辑
+    /// 尺寸对应的物理像素缓冲、字体缩放与 `buffer_scale`（无 viewporter 时）。
+    /// 旧缓冲由 `ensure_popup_buffers` 依据尺寸变化退休或销毁。
+    fn rescale_popup_entry(&mut self, index: usize, target_scale: f32) -> Result<(), String> {
+        let scale = if target_scale.is_finite() && target_scale >= 1.0 {
+            target_scale
+        } else {
+            1.0
+        };
+        let (logical_width, logical_height) = {
+            let entry = &self.popup_entries[index];
+            (entry.logical_width, entry.logical_height)
+        };
+        let (physical_width, physical_height) =
+            physical_dimensions(logical_width, logical_height, scale)?;
+        let soft = self.fonts.build_soft(
+            physical_width,
+            physical_height,
+            scale,
+            &self.font,
+            self.theme,
+            false,
+        )?;
+        let entry = &mut self.popup_entries[index];
+        entry.soft = soft;
+        entry.scale = scale;
+        entry.physical_width = physical_width;
+        entry.physical_height = physical_height;
+        entry.needs_repaint = true;
+        if entry.viewport.is_none() {
+            let buffer_scale = scale.round().max(1.0) as i32;
+            entry.surface.set_buffer_scale(&mut self.conn, buffer_scale);
+        }
+        Ok(())
     }
 
     fn destroy_popup_entry(&mut self, mut entry: PopupEntry) {
@@ -1656,8 +2775,23 @@ impl WaylandWindow {
         self.state.popup_configures.remove(&entry.token);
         self.state.popup_configure_serials.remove(&entry.token);
         self.state.popup_done.remove(&entry.token);
+        self.state.popup_tokens.remove(&entry.token);
+        self.state
+            .popup_fractional_scales
+            .remove(&entry.surface.id());
+        self.state.popup_surface_outputs.remove(&entry.surface.id());
+        if self.state.keyboard_surface == Some(entry.surface.id()) {
+            self.state.keyboard_surface = None;
+        }
+        if self.state.text_input_surface == Some(entry.surface.id()) {
+            self.state.text_input_surface = None;
+        }
 
         entry.xdg_popup.destroy(&mut self.conn);
+        if let Some(fractional) = entry.fractional.take() {
+            self.state.fractional_surfaces.remove(&fractional.id());
+            fractional.destroy(&mut self.conn);
+        }
         if let Some(viewport) = entry.viewport.take() {
             viewport.destroy(&mut self.conn);
         }
@@ -1681,6 +2815,9 @@ impl WaylandWindow {
         self.state.popup_configures.clear();
         self.state.popup_configure_serials.clear();
         self.state.popup_done.clear();
+        self.state.popup_tokens.clear();
+        self.state.popup_fractional_scales.clear();
+        self.state.popup_surface_outputs.clear();
     }
 
     fn apply_popup_dismissals(&mut self, tree: &mut UiTree) -> usize {
@@ -1697,6 +2834,7 @@ impl WaylandWindow {
             let ids: Vec<String> = self
                 .popup_entries
                 .iter()
+                .rev()
                 .filter(|entry| done.contains(&entry.token))
                 .map(|entry| entry.id.clone())
                 .collect();
@@ -1727,7 +2865,7 @@ impl WaylandWindow {
         plan: &NativePopupPlan,
         force_repaint: bool,
     ) -> Result<PopupSyncResult, String> {
-        let layers = match plan {
+        let (generation, layers, focus_owner, has_overlay) = match plan {
             NativePopupPlan::NoStack
             | NativePopupPlan::NoSurface { .. }
             | NativePopupPlan::Modal { .. } => {
@@ -1740,38 +2878,160 @@ impl WaylandWindow {
                 });
             }
             NativePopupPlan::FailClosed { reason } => return Err((*reason).to_string()),
-            NativePopupPlan::Surfaces { layers, .. } => layers,
+            NativePopupPlan::Surfaces {
+                generation,
+                layers,
+                focus_owner,
+                has_overlay,
+            } => (*generation, layers, focus_owner, *has_overlay),
         };
 
-        let parent_logical = (self.logical_width, self.logical_height);
-        let mut placements = Vec::with_capacity(layers.len());
-        for layer in layers {
-            placements.push(plan_popup_geometry(
-                layer.rect,
-                layer.anchor,
-                parent_logical,
-                self.scale,
-            )?);
-        }
+        let main_logical = (self.logical_width, self.logical_height);
+        let (parents, placements) = plan_popup_stack_geometry(layers, main_logical, self.scale)?;
 
         let mut prefix = 0usize;
         while prefix < self.popup_entries.len() && prefix < layers.len() {
+            let layer = &layers[prefix];
+            let placement = placements[prefix];
+            let (parent_surface, parent_logical) = match parents[prefix] {
+                None => (self.objects.xdg_surface.id(), main_logical),
+                Some(parent_index) => {
+                    let parent = self
+                        .popup_entries
+                        .get(parent_index)
+                        .ok_or_else(|| "Wayland 弹层父表面缺失".to_string())?;
+                    (
+                        parent.xdg_surface.id(),
+                        (
+                            placements[parent_index].logical_width,
+                            placements[parent_index].logical_height,
+                        ),
+                    )
+                }
+            };
             let entry = &self.popup_entries[prefix];
-            if entry.scale != self.scale
-                || entry.parent_logical != parent_logical
-                || !entry.matches_layer(&layers[prefix], placements[prefix])
-            {
-                break;
+            let same_parent = entry.parent_surface == parent_surface;
+            if entry.matches_layer(layer, placement, parent_surface, parent_logical) {
+                prefix += 1;
+                continue;
             }
-            prefix += 1;
+            let same_logical_size = entry.logical_width == placement.logical_width
+                && entry.logical_height == placement.logical_height;
+            if can_reposition_popup_geometry(
+                entry.xdg_popup.version(),
+                entry.configured,
+                entry.presented_once,
+                same_parent,
+                entry.id == layer.id,
+                same_logical_size,
+                true,
+            ) {
+                prefix += 1;
+                continue;
+            }
+            break;
         }
         while self.popup_entries.len() > prefix {
             let entry = self.popup_entries.pop().expect("popup entry exists");
             self.destroy_popup_entry(entry);
         }
-        for layer in layers.iter().skip(prefix) {
-            let entry = self.create_popup_entry(layer, parent_logical)?;
+        for index in 0..prefix {
+            let parent_logical = match parents[index] {
+                None => main_logical,
+                Some(parent_index) => (
+                    placements[parent_index].logical_width,
+                    placements[parent_index].logical_height,
+                ),
+            };
+            let parent_surface = match parents[index] {
+                None => self.objects.xdg_surface.id(),
+                Some(parent_index) => self
+                    .popup_entries
+                    .get(parent_index)
+                    .ok_or_else(|| "Wayland 弹层父表面缺失".to_string())?
+                    .xdg_surface
+                    .id(),
+            };
+            if !self.popup_entries[index].matches_layer(
+                &layers[index],
+                placements[index],
+                parent_surface,
+                parent_logical,
+            ) {
+                self.reposition_popup_entry(
+                    index,
+                    &layers[index],
+                    placements[index],
+                    parent_logical,
+                    parent_surface,
+                )?;
+            }
+        }
+        let mut nested_parent_unmapped = false;
+        for index in prefix..layers.len() {
+            let layer = &layers[index];
+            let (
+                parent_xdg_surface,
+                parent_surface,
+                parent_wl_surface,
+                parent_token,
+                parent_logical,
+            ) = match parents[index] {
+                None => {
+                    if !self.main_mapped {
+                        nested_parent_unmapped = true;
+                        break;
+                    }
+                    (
+                        self.objects.xdg_surface,
+                        self.objects.xdg_surface.id(),
+                        None,
+                        None,
+                        main_logical,
+                    )
+                }
+                Some(parent_index) => {
+                    let parent = self
+                        .popup_entries
+                        .get(parent_index)
+                        .ok_or_else(|| "Wayland 弹层父表面尚未创建".to_string())?;
+                    if !parent.configured || !parent.presented_once {
+                        nested_parent_unmapped = true;
+                        break;
+                    }
+                    (
+                        parent.xdg_surface,
+                        parent.xdg_surface.id(),
+                        Some(parent.surface.id()),
+                        Some(parent.token),
+                        (parent.logical_width, parent.logical_height),
+                    )
+                }
+            };
+            let entry = self.create_popup_entry(
+                layer,
+                index,
+                placements[index],
+                parent_xdg_surface,
+                parent_surface,
+                parent_wl_surface,
+                parent_token,
+                parent_logical,
+                PopupGrabPlan {
+                    generation,
+                    layers,
+                    focus_owner,
+                    has_overlay,
+                },
+            )?;
             self.popup_entries.push(entry);
+        }
+        for index in 0..self.popup_entries.len() {
+            let surface = self.popup_entries[index].surface.id();
+            let desired_scale = self.state.popup_surface_scale(surface, self.scale);
+            if (self.popup_entries[index].scale - desired_scale).abs() > 0.001 {
+                self.rescale_popup_entry(index, desired_scale)?;
+            }
         }
 
         for index in 0..self.popup_entries.len() {
@@ -1808,7 +3068,7 @@ impl WaylandWindow {
 
         let shm = self.objects.shm;
         let mut presented = false;
-        let mut retry = false;
+        let mut retry = nested_parent_unmapped;
         for index in 0..self.popup_entries.len() {
             let should_render = {
                 let entry = &self.popup_entries[index];
@@ -1828,7 +3088,7 @@ impl WaylandWindow {
             entry.soft.begin_frame();
             entry.soft.clear();
             let id = entry.id.clone();
-            if !tree.render_native_popup(&id, &mut entry.soft) {
+            if !tree.render_native_popup_with_metrics(&id, &mut entry.soft, &self.soft) {
                 return Err(format!("Wayland 原生弹层不可渲染：{id}"));
             }
             let (physical_width, physical_height) = (entry.physical_width, entry.physical_height);
@@ -1941,13 +3201,29 @@ impl WaylandWindow {
 
         let mut raws = std::mem::take(&mut self.state.events);
 
-        while let Ok(drop) = self.drop_rx.try_recv() {
-            raws.push(RawEvent::FileDrop {
-                paths: drop.paths,
-                files: Vec::new(),
-                x: drop.x,
-                y: drop.y,
-            });
+        while let Ok(message) = self.drop_rx.try_recv() {
+            match message {
+                DropWorkerMessage::Ready { token, paths, x, y } => {
+                    if let Some(pending) = self.state.pending_drop_offers.remove(&token) {
+                        if pending.finish_on_success {
+                            pending.offer.finish(&mut self.conn);
+                        }
+                        pending.offer.destroy(&mut self.conn);
+                        raws.push(RawEvent::FileDrop {
+                            paths,
+                            files: Vec::new(),
+                            x,
+                            y,
+                        });
+                    }
+                }
+                DropWorkerMessage::Failed { token, reason } => {
+                    if let Some(pending) = self.state.pending_drop_offers.remove(&token) {
+                        pending.offer.destroy(&mut self.conn);
+                    }
+                    eprintln!("[y901] Wayland 拖放已拒绝：{reason}");
+                }
+            }
         }
 
         // 释放的 buffer 变为可复用。
@@ -2020,13 +3296,14 @@ impl WaylandWindow {
             self.configured = true;
             let toplevel = self.state.toplevel_configure.take();
             let mut logical = (self.logical_width, self.logical_height);
-            if let Some((width, height, states)) = toplevel {
-                if width > 0 && height > 0 {
-                    logical = (width as u32, height as u32);
+            let mut lifecycle_events = [None, None];
+            if let Some(configure) = toplevel {
+                if configure.width > 0 && configure.height > 0 {
+                    logical = (configure.width as u32, configure.height as u32);
                 }
-                let (maximized, fullscreen) = decode_toplevel_states(&states);
-                self.maximized = maximized;
-                self.fullscreen = fullscreen;
+                self.maximized = configure.states.maximized;
+                self.fullscreen = configure.states.fullscreen;
+                lifecycle_events = self.lifecycle_state.apply_configure(configure.states);
             }
             let reported = toplevel_window_state(self.maximized);
             let state_changed = reported != self.reported_window_state;
@@ -2057,6 +3334,9 @@ impl WaylandWindow {
                 raws.push(RawEvent::Window {
                     event: WindowEvent::StateChanged(reported),
                 });
+            }
+            for event in lifecycle_events.into_iter().flatten() {
+                raws.push(RawEvent::Lifecycle { event });
             }
         } else {
             // scale 可能在 configure 之外变化（fractional/output）。
@@ -2121,7 +3401,7 @@ impl WaylandWindow {
     }
 
     fn sync_cursor_scale(&mut self) {
-        let target_scale = cursor::cursor_scale(self.scale);
+        let target_scale = cursor::cursor_scale(self.state.pointer_cursor_scale(self.scale));
         if self.cursor_scale == target_scale {
             return;
         }
@@ -2244,9 +3524,42 @@ impl WaylandWindow {
 
     #[cfg(feature = "a11y")]
     fn pump_a11y(&mut self, tree: &mut UiTree) {
+        let snapshot = tree.snapshot();
+        let mut native_ids = HashSet::new();
+        let mut popup_requests = Vec::new();
+        for entry in &mut self.popup_entries {
+            let popup_root = crate::a11y::native_popup_snapshot(
+                &snapshot,
+                &entry.id,
+                entry.physical_width,
+                entry.physical_height,
+            );
+            let focused = self.state.keyboard_focus
+                && self.state.keyboard_surface == Some(entry.surface.id());
+            if let Some(adapter) = entry.a11y.as_mut() {
+                if adapter.synchronize(
+                    popup_root,
+                    entry.physical_width,
+                    entry.physical_height,
+                    focused,
+                ) {
+                    native_ids.insert(entry.id.clone());
+                }
+                for request in adapter.poll_actions() {
+                    popup_requests.push((adapter.y901_of(request.target_node), request));
+                }
+            }
+        }
+        let main_root = crate::a11y::main_snapshot_without_native_popups(snapshot, &native_ids);
+        let main_focused = self.state.keyboard_focus
+            && self.state.surface_id.is_some()
+            && self.state.keyboard_surface == self.state.surface_id;
         let (width, height) = self.physical_size();
-        let focused = self.state.keyboard_focus;
-        self.a11y.pump(tree, width, height, focused);
+        self.a11y
+            .pump_root(tree, main_root, width, height, main_focused);
+        for (id, request) in popup_requests {
+            crate::a11y::dispatch_one_a11y_request(tree, id, request);
+        }
     }
 
     fn render_main_surface(&mut self, tree: &mut UiTree) -> Result<RenderOutcome, String> {
@@ -2564,6 +3877,10 @@ impl WindowBackend for WaylandWindow {
         None
     }
 
+    fn suppress_system_theme_updates(&mut self) {
+        self.theme_mode = None;
+    }
+
     fn refresh_a11y(&mut self, tree: &mut UiTree) {
         #[cfg(feature = "a11y")]
         if !self.terminated {
@@ -2603,39 +3920,58 @@ impl WindowBackend for WaylandWindow {
         if let Some(input) = self.state.text_input {
             let position = host.ime_position(tree);
             let want = self.state.keyboard_focus && position.is_some();
+            let content_type = if want {
+                wayland_focused_content_type(tree)
+            } else {
+                WaylandTextInputContentType::NORMAL
+            };
+            let was_enabled = self.state.text_input_enabled;
+            let mut needs_commit = {
+                let mut requests = WaylandTextInputContentRequests {
+                    input,
+                    conn: &mut self.conn,
+                };
+                sync_text_input_content_type(&mut self.state, &mut requests, want, content_type)
+            };
             if !want {
-                if self.state.text_input_enabled {
-                    input.disable(&mut self.conn);
+                if needs_commit {
                     input.commit(&mut self.conn);
-                    self.state.text_input_enabled = false;
+                }
+                if was_enabled {
                     self.state.last_surrounding = None;
+                    self.state.pending_delete = None;
                     self.state.ime_commit_since_surrounding = false;
                     cancel_ime_composition(&mut self.state);
                 }
             } else {
-                let enabling = !self.state.text_input_enabled;
-                let mut needs_commit = enabling;
-                if enabling {
-                    input.set_content_type(
-                        &mut self.conn,
-                        zwp_text_input_v3::ContentHint::None,
-                        zwp_text_input_v3::ContentPurpose::Normal,
-                    );
-                    input.enable(&mut self.conn);
-                    self.state.text_input_enabled = true;
-                }
                 if let Some((x, y)) = position {
                     let caret = tree.focused_ime_caret_rect();
-                    let (rect_x, rect_y, width, height) =
-                        wayland_cursor_rectangle((x, y), caret, self.scale);
-                    input.set_cursor_rectangle(&mut self.conn, rect_x, rect_y, width, height);
-                    needs_commit = true;
+                    if let Some(origin) = self.state.ime_surface_origin(self.scale) {
+                        if let Some((rect_x, rect_y, width, height)) =
+                            wayland_cursor_rectangle_for_origin((x, y), caret, origin)
+                        {
+                            input.set_cursor_rectangle(
+                                &mut self.conn,
+                                rect_x,
+                                rect_y,
+                                width,
+                                height,
+                            );
+                            needs_commit = true;
+                        }
+                    }
                 }
-                let snapshot = tree
-                    .focused_ime_text_store_snapshot(TextStoreCapabilities::READ_ONLY_SURROUNDING);
+                let snapshot =
+                    tree.focused_ime_text_store_snapshot(WAYLAND_TEXT_INPUT_CAPABILITIES);
                 match snapshot.as_ref().and_then(wayland_surrounding_payload) {
                     Some(payload) => {
-                        if self.state.last_surrounding.as_ref() != Some(&payload) {
+                        let changed = self
+                            .state
+                            .last_surrounding
+                            .as_ref()
+                            .map(|cached| &cached.payload)
+                            != Some(&payload);
+                        if changed {
                             if let Ok(text) = std::ffi::CString::new(payload.text.as_str()) {
                                 let had_previous = self.state.last_surrounding.is_some();
                                 input.set_surrounding_text(
@@ -2653,9 +3989,14 @@ impl WindowBackend for WaylandWindow {
                                     input.set_text_change_cause(&mut self.conn, cause);
                                 }
                                 needs_commit = true;
-                                self.state.last_surrounding = Some(payload);
+                                self.state.last_surrounding = Some(CachedWaylandSurrounding {
+                                    payload,
+                                    snapshot: snapshot.expect("payload implies snapshot"),
+                                });
                                 self.state.ime_commit_since_surrounding = false;
                             }
+                        } else if let Some(cached) = self.state.last_surrounding.as_mut() {
+                            cached.snapshot = snapshot.expect("payload implies snapshot");
                         }
                     }
                     None => {
@@ -2663,8 +4004,10 @@ impl WindowBackend for WaylandWindow {
                         // 非组合态则说明焦点移到不支持 surrounding-text 的控件
                         // （密码/禁用/非文本），清除旧文本避免泄漏或串上下文。
                         if !self.state.ime_composition_active
-                            && self.state.last_surrounding.take().is_some()
+                            && self.state.last_surrounding.is_some()
                         {
+                            self.state.last_surrounding = None;
+                            self.state.pending_delete = None;
                             input.set_surrounding_text(
                                 &mut self.conn,
                                 std::ffi::CString::new("").expect("static empty string"),
@@ -2704,18 +4047,37 @@ fn cancel_ime_composition(state: &mut State) {
 
 /// 在 `zwp_text_input_v3.done` 时统一应用预编辑/提交的双缓冲状态。
 ///
-/// 协议允许 `done` 不带新的 `preedit_string`：这表示撤销当前预编辑，
-/// 因此客户端仍在组合态时必须主动发一次空预编辑结束组合，而不是忽略。
+/// 按协议顺序应用：移除旧预编辑 → 删除 surrounding-text → 提交文本 →
+/// 设置新预编辑。协议允许 `done` 不带新的 `preedit_string`：这表示撤销当前
+/// 预编辑，因此客户端仍在组合态时必须主动发一次空预编辑结束组合。
 fn apply_text_input_done(state: &mut State) {
-    if let Some(pending) = state.pending_preedit.take() {
-        let preedit = preedit_composition(pending.text, pending.cursor_begin, pending.cursor_end);
-        state.ime_composition_active = preedit.is_active();
-        let epoch = state.ime_epoch;
-        state.push_event(RawEvent::ImePreedit { preedit, epoch });
-    } else if state.ime_composition_active {
+    let pending_preedit = state.pending_preedit.take();
+    let pending_delete = state.pending_delete.take();
+    let pending_commit = state.pending_commit.take();
+
+    let delete_requested = pending_delete
+        .as_ref()
+        .is_some_and(|pending| pending.before_length != 0 || pending.after_length != 0);
+    let commit_requested = pending_commit.as_ref().is_some_and(|text| !text.is_empty());
+    if delete_requested || commit_requested || pending_preedit.is_none() {
         cancel_ime_composition(state);
     }
-    if let Some(text) = state.pending_commit.take() {
+
+    if let Some(pending) = pending_delete {
+        if let Some(request) = pending.surrounding.as_ref().and_then(|cached| {
+            TextStoreDeleteRequest::from_wayland(
+                &cached.snapshot,
+                state.ime_epoch,
+                pending.before_length,
+                pending.after_length,
+            )
+        }) {
+            state.ime_commit_since_surrounding = true;
+            state.push_event(RawEvent::ImeDelete { request });
+        }
+    }
+
+    if let Some(text) = pending_commit {
         if !text.is_empty() {
             state.ime_composition_active = false;
             state.ime_commit_since_surrounding = true;
@@ -2727,6 +4089,13 @@ fn apply_text_input_done(state: &mut State) {
             });
         }
     }
+
+    if let Some(pending) = pending_preedit {
+        let preedit = preedit_composition(pending.text, pending.cursor_begin, pending.cursor_end);
+        state.ime_composition_active = preedit.is_active();
+        let epoch = state.ime_epoch;
+        state.push_event(RawEvent::ImePreedit { preedit, epoch });
+    }
 }
 
 /// `zwp_text_input_v3` 在 `done` 前累积的预编辑数据。
@@ -2735,6 +4104,25 @@ struct PendingPreedit {
     text: String,
     cursor_begin: i32,
     cursor_end: i32,
+}
+
+/// 在 `done` 前捕获的删除请求及其 surrounding-text 上下文。
+///
+/// 回调到达时立即克隆缓存，防止同一 `done` 前帧边界刷新上下文导致删除落到
+/// 新正文或新修订号上；同一批内后一次删除按协议覆盖前一次。
+#[derive(Clone, Debug)]
+struct PendingDeleteSurroundingText {
+    before_length: u32,
+    after_length: u32,
+    surrounding: Option<CachedWaylandSurrounding>,
+}
+
+fn capture_pending_delete(state: &mut State, before_length: u32, after_length: u32) {
+    state.pending_delete = Some(PendingDeleteSurroundingText {
+        before_length,
+        after_length,
+        surrounding: state.last_surrounding.clone(),
+    });
 }
 
 /// 把 `preedit_string` 的文本与 cursor 字节范围转换为框架 [`Composition`]。
@@ -2777,6 +4165,7 @@ fn observe_ime_focus_id(state: &mut State, focus: Option<String>) -> bool {
             state.ime_focus_observed = Some(focus);
             state.ime_epoch = state.ime_epoch.wrapping_add(1).max(1);
             state.pending_preedit = None;
+            state.pending_delete = None;
             state.pending_commit = None;
             cancel_ime_composition(state);
             true
@@ -2801,9 +4190,8 @@ fn reset_modifiers(state: &mut State) {
 
 fn clear_selection_offer(conn: &mut Connection<State>, state: &mut State) {
     if let Some(offer) = state.selection_offer.take() {
+        state.forget_offer(offer.id());
         offer.destroy(conn);
-        state.offers.remove(&offer.id());
-        state.offer_mimes.remove(&offer.id());
     }
     state.selection_mimes.clear();
     if let Some(bridge) = &state.clipboard {
@@ -2814,14 +4202,20 @@ fn clear_selection_offer(conn: &mut Connection<State>, state: &mut State) {
 impl Drop for WaylandWindow {
     fn drop(&mut self) {
         self.destroy_all_popup_entries();
+        self.state.clear_window_session_state();
         if let Some(bridge) = self.state.clipboard.take() {
             bridge.set_focused(false);
         }
         if let Some(offer) = self.state.selection_offer.take() {
+            self.state.forget_offer(offer.id());
             offer.destroy(&mut self.conn);
         }
         if let Some(offer) = self.state.dnd_offer.take() {
+            self.state.forget_offer(offer.id());
             offer.destroy(&mut self.conn);
+        }
+        for (_, pending) in self.state.pending_drop_offers.drain() {
+            pending.offer.destroy(&mut self.conn);
         }
         self.destroy_clipboard_sources();
         let cursor_shape_device = self.state.cursor_shape_device.take();
@@ -2921,7 +4315,23 @@ fn surface_callback(ctx: EventCtx<State, WlSurface>) {
     }
 }
 
-fn popup_surface_callback(_ctx: EventCtx<State, WlSurface>) {}
+fn popup_surface_callback(ctx: EventCtx<State, WlSurface>) {
+    match ctx.event {
+        wl_surface::Event::Enter(output) => ctx.state.enter_popup_output(ctx.proxy.id(), output),
+        wl_surface::Event::Leave(output) => ctx.state.leave_popup_output(ctx.proxy.id(), output),
+        _ => {}
+    }
+}
+
+fn fractional_scale_callback(ctx: EventCtx<State, WpFractionalScaleV1>) {
+    let wp_fractional_scale_v1::Event::PreferredScale(scale) = ctx.event else {
+        return;
+    };
+    let Some(surface) = ctx.state.fractional_surfaces.get(&ctx.proxy.id()).copied() else {
+        return;
+    };
+    ctx.state.apply_surface_fractional_scale(surface, scale);
+}
 
 fn popup_xdg_surface_callback(ctx: EventCtx<State, XdgSurface>) {
     if let xdg_surface::Event::Configure(serial) = ctx.event {
@@ -2951,6 +4361,9 @@ fn popup_xdg_popup_callback(ctx: EventCtx<State, XdgPopup>) {
         }
         xdg_popup::Event::PopupDone => {
             ctx.state.popup_done.insert(token);
+            ctx.state.popup_event_seen = true;
+        }
+        xdg_popup::Event::Repositioned(_) => {
             ctx.state.popup_event_seen = true;
         }
         _ => {}
@@ -3054,12 +4467,52 @@ fn apply_size_constraints<D>(
     toplevel.set_max_size(conn, max_width, max_height);
 }
 
+fn seat_capability_removed(was_present: bool, is_present: bool) -> bool {
+    was_present && !is_present
+}
+
+fn should_dismiss_native_popups_on_keyboard_leave(
+    has_open_popup_surfaces: bool,
+    has_grabbing_popup: bool,
+) -> bool {
+    has_open_popup_surfaces && !has_grabbing_popup
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyboardLeaveDecision {
+    IgnoreStaleSurface,
+    DismissPopups,
+    KeepPopups,
+}
+
+fn keyboard_leave_decision(
+    active_keyboard_surface: Option<wayrs_client::core::ObjectId>,
+    leaving_surface: wayrs_client::core::ObjectId,
+    has_open_popup_surfaces: bool,
+    has_grabbing_popup: bool,
+) -> KeyboardLeaveDecision {
+    if active_keyboard_surface.is_some_and(|surface| surface != leaving_surface) {
+        return KeyboardLeaveDecision::IgnoreStaleSurface;
+    }
+    if should_dismiss_native_popups_on_keyboard_leave(has_open_popup_surfaces, has_grabbing_popup) {
+        KeyboardLeaveDecision::DismissPopups
+    } else {
+        KeyboardLeaveDecision::KeepPopups
+    }
+}
+
 fn seat_callback(ctx: EventCtx<State, WlSeat>) {
     if let wl_seat::Event::Capabilities(capabilities) = ctx.event {
         ctx.state.capabilities.seat = true;
         let pointer = capabilities.contains(wl_seat::Capability::Pointer);
         let keyboard = capabilities.contains(wl_seat::Capability::Keyboard);
         let touch = capabilities.contains(wl_seat::Capability::Touch);
+        let pointer_removed = seat_capability_removed(ctx.state.pointer.is_some(), pointer);
+        let keyboard_removed = seat_capability_removed(ctx.state.keyboard.is_some(), keyboard);
+        let touch_removed = seat_capability_removed(ctx.state.touch.is_some(), touch);
+        if pointer_removed || keyboard_removed || touch_removed {
+            ctx.state.clear_grab_input_serial();
+        }
 
         if pointer && ctx.state.pointer.is_none() {
             let handle = ctx.proxy.get_pointer(ctx.conn);
@@ -3099,6 +4552,8 @@ fn seat_callback(ctx: EventCtx<State, WlSeat>) {
                     handle.release(ctx.conn);
                 }
                 ctx.state.keyboard_focus = false;
+                ctx.state.keyboard_surface = None;
+                ctx.state.text_input_surface = None;
                 reset_key_state(ctx.state);
                 reset_modifiers(ctx.state);
                 ctx.state.keymap = None;
@@ -3111,13 +4566,18 @@ fn seat_callback(ctx: EventCtx<State, WlSeat>) {
                         ctx.state.text_input_enabled = false;
                     }
                 }
+                ctx.state.last_text_input_content_type = None;
                 ctx.state.last_surrounding = None;
+                ctx.state.pending_delete = None;
                 ctx.state.ime_commit_since_surrounding = false;
                 cancel_ime_composition(ctx.state);
                 ctx.state.pending_preedit = None;
                 ctx.state.pending_commit = None;
                 clear_selection_offer(ctx.conn, ctx.state);
-                if !ctx.state.popup_xdg_popups.is_empty() {
+                if should_dismiss_native_popups_on_keyboard_leave(
+                    !ctx.state.popup_xdg_popups.is_empty(),
+                    ctx.state.has_grabbing_popup(),
+                ) {
                     ctx.state.dismiss_native_popups = true;
                     ctx.state.popup_event_seen = true;
                 }
@@ -3172,6 +4632,26 @@ fn handle_touch_down(
         button: MouseButton::Left,
         mods,
     });
+    true
+}
+
+fn handle_touch_down_with_serial(state: &mut State, input: TouchDownInput) -> bool {
+    if !handle_touch_down(
+        state,
+        input.surface,
+        input.raw_id,
+        input.x,
+        input.y,
+        input.scale,
+        input.mods,
+    ) {
+        return false;
+    }
+    let recorded = state.record_touch_down_serial(input.surface, input.serial, input.scale);
+    debug_assert!(
+        recorded,
+        "validated touch down must belong to a registered window surface"
+    );
     true
 }
 
@@ -3293,7 +4773,18 @@ fn touch_callback(ctx: EventCtx<State, WlTouch>) {
             ..
         }) => {
             let mods = ctx.state.keyboard_mods.framework();
-            if handle_touch_down(ctx.state, surface, id, x.as_f32(), y.as_f32(), scale, mods) {
+            if handle_touch_down_with_serial(
+                ctx.state,
+                TouchDownInput {
+                    surface,
+                    raw_id: id,
+                    x: x.as_f32(),
+                    y: y.as_f32(),
+                    scale,
+                    mods,
+                    serial,
+                },
+            ) {
                 if let Some(bridge) = &ctx.state.clipboard {
                     bridge.update_serial(serial);
                 }
@@ -3396,6 +4887,7 @@ fn pointer_callback(ctx: EventCtx<State, WlPointer>) {
             match state {
                 wl_pointer::ButtonState::Pressed => {
                     set_mouse_button_pressed(ctx.state, mouse_button, true);
+                    ctx.state.record_pointer_button_serial(serial, true);
                     ctx.state.push_event(RawEvent::MouseDown {
                         x,
                         y,
@@ -3584,9 +5076,12 @@ fn keyboard_callback(ctx: EventCtx<State, WlKeyboard>) {
                 }
             }
         }
-        wl_keyboard::Event::Enter(wl_keyboard::EnterArgs { serial, .. }) => {
+        wl_keyboard::Event::Enter(wl_keyboard::EnterArgs {
+            serial, surface, ..
+        }) => {
             ctx.state.dismiss_native_popups = false;
             ctx.state.keyboard_focus = true;
+            ctx.state.keyboard_surface = Some(surface);
             if let Some(bridge) = &ctx.state.clipboard {
                 bridge.update_serial(serial);
                 bridge.set_focused(true);
@@ -3595,12 +5090,25 @@ fn keyboard_callback(ctx: EventCtx<State, WlKeyboard>) {
             reset_modifiers(ctx.state);
             ctx.state.ime_epoch = ctx.state.ime_epoch.wrapping_add(1).max(1);
         }
-        wl_keyboard::Event::Leave(_) => {
-            if !ctx.state.popup_xdg_popups.is_empty() {
-                ctx.state.dismiss_native_popups = true;
-                ctx.state.popup_event_seen = true;
+        wl_keyboard::Event::Leave(wl_keyboard::LeaveArgs { surface, .. }) => {
+            match keyboard_leave_decision(
+                ctx.state.keyboard_surface,
+                surface,
+                !ctx.state.popup_xdg_popups.is_empty(),
+                ctx.state.has_grabbing_popup(),
+            ) {
+                KeyboardLeaveDecision::IgnoreStaleSurface => return,
+                KeyboardLeaveDecision::DismissPopups => {
+                    ctx.state.dismiss_native_popups = true;
+                    ctx.state.popup_event_seen = true;
+                }
+                KeyboardLeaveDecision::KeepPopups => {}
             }
             ctx.state.keyboard_focus = false;
+            ctx.state.keyboard_surface = None;
+            if ctx.state.text_input_surface == Some(surface) {
+                ctx.state.text_input_surface = None;
+            }
             clear_selection_offer(ctx.conn, ctx.state);
             reset_key_state(ctx.state);
             reset_modifiers(ctx.state);
@@ -3612,7 +5120,9 @@ fn keyboard_callback(ctx: EventCtx<State, WlKeyboard>) {
                     ctx.state.text_input_enabled = false;
                 }
             }
+            ctx.state.last_text_input_content_type = None;
             ctx.state.last_surrounding = None;
+            ctx.state.pending_delete = None;
             ctx.state.ime_commit_since_surrounding = false;
             cancel_ime_composition(ctx.state);
             ctx.state.pending_preedit = None;
@@ -3625,6 +5135,7 @@ fn keyboard_callback(ctx: EventCtx<State, WlKeyboard>) {
                 bridge.update_serial(serial);
             }
             if matches!(state, wl_keyboard::KeyState::Pressed) {
+                ctx.state.record_keyboard_key_serial(serial, true);
                 handle_key_press(ctx.state, key, Instant::now());
             } else if matches!(state, wl_keyboard::KeyState::Released) {
                 handle_key_release(ctx.state, key);
@@ -3658,25 +5169,37 @@ fn keyboard_callback(ctx: EventCtx<State, WlKeyboard>) {
 fn data_device_callback(ctx: EventCtx<State, WlDataDevice>) {
     match ctx.event {
         wl_data_device::Event::DataOffer(id) => {
-            ctx.conn
-                .set_callback_for(id, |offer_ctx: EventCtx<State, WlDataOffer>| {
-                    if let wl_data_offer::Event::Offer(mime_type) = offer_ctx.event {
+            ctx.conn.set_callback_for(
+                id,
+                |offer_ctx: EventCtx<State, WlDataOffer>| match offer_ctx.event {
+                    wl_data_offer::Event::Offer(mime_type) => offer_ctx
+                        .state
+                        .offer_mimes
+                        .entry(offer_ctx.proxy.id())
+                        .or_default()
+                        .push(mime_type.to_string_lossy().into_owned()),
+                    wl_data_offer::Event::SourceActions(actions) => {
                         offer_ctx
                             .state
-                            .offer_mimes
-                            .entry(offer_ctx.proxy.id())
-                            .or_default()
-                            .push(mime_type.to_string_lossy().into_owned());
+                            .offer_source_actions
+                            .insert(offer_ctx.proxy.id(), actions);
                     }
-                });
+                    wl_data_offer::Event::Action(action) => {
+                        offer_ctx
+                            .state
+                            .offer_actions
+                            .insert(offer_ctx.proxy.id(), action);
+                    }
+                    _ => {}
+                },
+            );
             ctx.state.offers.insert(id.id(), id);
             ctx.state.offer_mimes.insert(id.id(), Vec::new());
         }
         wl_data_device::Event::Selection(id) => {
             if let Some(previous) = ctx.state.selection_offer.take() {
+                ctx.state.forget_offer(previous.id());
                 previous.destroy(ctx.conn);
-                ctx.state.offers.remove(&previous.id());
-                ctx.state.offer_mimes.remove(&previous.id());
             }
             ctx.state.selection_mimes.clear();
             if let Some(id) = id {
@@ -3697,67 +5220,119 @@ fn data_device_callback(ctx: EventCtx<State, WlDataDevice>) {
             }
         }
         wl_data_device::Event::Enter(wl_data_device::EnterArgs {
-            serial, x, y, id, ..
+            serial,
+            surface,
+            x,
+            y,
+            id,
         }) => {
             if let Some(previous) = ctx.state.dnd_offer.take() {
+                ctx.state.forget_offer(previous.id());
                 previous.destroy(ctx.conn);
-                ctx.state.offers.remove(&previous.id());
-                ctx.state.offer_mimes.remove(&previous.id());
             }
-            ctx.state.dnd_position = (x.as_f32() * ctx.state.scale, y.as_f32() * ctx.state.scale);
-            ctx.state.dnd_mimes = id
-                .and_then(|id| {
-                    ctx.state.dnd_offer = ctx.state.offers.get(&id).copied();
-                    ctx.state.offer_mimes.remove(&id)
-                })
-                .unwrap_or_default();
-            if let (Some(offer), Some(mime)) = (
-                ctx.state.dnd_offer,
-                preferred_uri_mime(&ctx.state.dnd_mimes),
-            ) {
-                offer.accept(ctx.conn, serial, Some(mime));
+            ctx.state.dnd_surface = Some(surface);
+            let position = ctx
+                .state
+                .translate_dnd_point(surface, x.as_f32(), y.as_f32());
+            ctx.state.dnd_position = position;
+            ctx.state.dnd_mimes.clear();
+            ctx.state.dnd_offer = None;
+            if let Some(id) = id {
+                if let Some(offer) = ctx.state.offers.get(&id).copied() {
+                    let mimes = ctx.state.offer_mimes.remove(&id).unwrap_or_default();
+                    let source_actions = ctx.state.offer_source_actions.get(&id).copied();
+                    ctx.state.dnd_offer = Some(offer);
+                    ctx.state.dnd_mimes = mimes;
+                    if dnd_enter_can_accept_copy(offer.version(), source_actions) {
+                        if let Some(mime) = preferred_uri_mime(&ctx.state.dnd_mimes) {
+                            if offer.version() >= 3 {
+                                offer.set_actions(
+                                    ctx.conn,
+                                    DND_RECEIVER_ACTIONS,
+                                    DND_RECEIVER_ACTIONS,
+                                );
+                            }
+                            offer.accept(ctx.conn, serial, Some(mime));
+                        }
+                    }
+                }
             }
         }
         wl_data_device::Event::Motion(wl_data_device::MotionArgs { x, y, .. }) => {
-            ctx.state.dnd_position = (x.as_f32() * ctx.state.scale, y.as_f32() * ctx.state.scale);
+            if let Some(surface) = ctx.state.dnd_surface {
+                let position = ctx
+                    .state
+                    .translate_dnd_point(surface, x.as_f32(), y.as_f32());
+                ctx.state.dnd_position = position;
+            }
         }
         wl_data_device::Event::Leave => {
             if let Some(offer) = ctx.state.dnd_offer.take() {
+                ctx.state.forget_offer(offer.id());
                 offer.destroy(ctx.conn);
-                ctx.state.offers.remove(&offer.id());
-                ctx.state.offer_mimes.remove(&offer.id());
             }
+            ctx.state.dnd_surface = None;
             ctx.state.dnd_mimes.clear();
         }
         wl_data_device::Event::Drop => {
-            if let Some(offer) = ctx.state.dnd_offer.take() {
-                ctx.state.offers.remove(&offer.id());
-                ctx.state.offer_mimes.remove(&offer.id());
-                if let Some(mime) = preferred_uri_mime(&ctx.state.dnd_mimes) {
-                    match create_pipe() {
-                        Ok((read_fd, write_fd)) => {
-                            offer.receive(ctx.conn, mime, write_fd);
-                            offer.finish(ctx.conn);
-                            offer.destroy(ctx.conn);
-                            let tx = ctx.state.drop_tx.clone();
-                            let (x, y) = ctx.state.dnd_position;
-                            let _ = std::thread::Builder::new()
-                                .name("y901-wayland-drop".to_string())
-                                .spawn(move || {
-                                    let bytes = read_all_fd(read_fd, 1024 * 1024);
-                                    let paths = crate::clipboard::uri_list_to_paths(&bytes);
-                                    if !paths.is_empty() {
-                                        let _ = tx.send(FileDropResult { paths, x, y });
-                                    }
-                                });
+            let offer = ctx.state.dnd_offer.take();
+            let mimes = std::mem::take(&mut ctx.state.dnd_mimes);
+            ctx.state.dnd_surface = None;
+            let (x, y) = ctx.state.dnd_position;
+            ctx.state.dnd_position = (0.0, 0.0);
+            let Some(offer) = offer else {
+                return;
+            };
+            let offer_id = offer.id();
+            let offer_version = offer.version();
+            let selected_action = ctx.state.offer_actions.get(&offer_id).copied();
+            ctx.state.forget_offer(offer_id);
+            let mime = preferred_uri_mime(&mimes);
+            if !dnd_drop_can_receive_copy(offer_version, selected_action, mime.is_some()) {
+                offer.destroy(ctx.conn);
+                return;
+            }
+            let mime = mime.expect("preferred MIME checked above");
+            match create_pipe() {
+                Ok((read_fd, write_fd)) => {
+                    offer.receive(ctx.conn, mime, write_fd);
+                    let token = ctx.state.next_drop_token;
+                    ctx.state.next_drop_token = ctx.state.next_drop_token.wrapping_add(1).max(1);
+                    ctx.state.pending_drop_offers.insert(
+                        token,
+                        PendingDropOffer {
+                            offer,
+                            finish_on_success: dnd_drop_must_finish(offer_version, selected_action),
+                        },
+                    );
+                    let tx = ctx.state.drop_tx.clone();
+                    let wake = ctx.state.drop_wake.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("y901-wayland-drop".to_string())
+                        .spawn(move || {
+                            let message = drop_message_from_read(
+                                token,
+                                x,
+                                y,
+                                read_all_fd(read_fd, DND_MAX_BYTES, DND_READ_TIMEOUT),
+                            );
+                            let _ = tx.send(message);
+                            if let Some(wake) = wake {
+                                wake.wake();
+                            }
+                        });
+                    if spawned.is_err() {
+                        eprintln!("[y901] Wayland 拖放读取线程创建失败");
+                        if let Some(pending) = ctx.state.pending_drop_offers.remove(&token) {
+                            pending.offer.destroy(ctx.conn);
                         }
-                        Err(error) => eprintln!("[y901] Wayland 拖放 pipe 失败：{error}"),
                     }
-                } else {
+                }
+                Err(error) => {
+                    eprintln!("[y901] Wayland 拖放 pipe 失败：{error}");
                     offer.destroy(ctx.conn);
                 }
             }
-            ctx.state.dnd_mimes.clear();
         }
         _ => {}
     }
@@ -3786,14 +5361,27 @@ fn data_source_callback(ctx: EventCtx<State, WlDataSource>) {
 
 fn text_input_callback(ctx: EventCtx<State, ZwpTextInputV3>) {
     match ctx.event {
-        zwp_text_input_v3::Event::Enter { .. } => {
+        zwp_text_input_v3::Event::Enter(surface) => {
+            ctx.state.text_input_surface = Some(surface);
             ctx.state.pending_preedit = None;
+            ctx.state.pending_delete = None;
             ctx.state.pending_commit = None;
+            ctx.state.last_text_input_content_type = None;
             ctx.state.last_surrounding = None;
         }
-        zwp_text_input_v3::Event::Leave { .. } => {
+        zwp_text_input_v3::Event::Leave(surface) => {
+            if ctx
+                .state
+                .text_input_surface
+                .is_some_and(|current| current != surface)
+            {
+                return;
+            }
+            ctx.state.text_input_surface = None;
             ctx.state.pending_preedit = None;
+            ctx.state.pending_delete = None;
             ctx.state.pending_commit = None;
+            ctx.state.last_text_input_content_type = None;
             ctx.state.last_surrounding = None;
             ctx.state.ime_commit_since_surrounding = false;
             cancel_ime_composition(ctx.state);
@@ -3816,6 +5404,14 @@ fn text_input_callback(ctx: EventCtx<State, ZwpTextInputV3>) {
                 text.map(|text| text.to_string_lossy().into_owned())
                     .unwrap_or_default(),
             );
+        }
+        zwp_text_input_v3::Event::DeleteSurroundingText(
+            zwp_text_input_v3::DeleteSurroundingTextArgs {
+                before_length,
+                after_length,
+            },
+        ) => {
+            capture_pending_delete(ctx.state, before_length, after_length);
         }
         zwp_text_input_v3::Event::Done(_) => {
             apply_text_input_done(ctx.state);
@@ -3908,19 +5504,21 @@ fn preferred_uri_mime(mimes: &[String]) -> Option<std::ffi::CString> {
 
 /// 解析 `xdg_toplevel.configure` 的 `states` 数组。
 ///
-/// Wayland 数组是小端/本机字节序的 u32 列表；当前只关心
-/// `maximized`(1) 与 `fullscreen`(2) 两个状态位。
-fn decode_toplevel_states(states: &[u8]) -> (bool, bool) {
-    let mut maximized = false;
-    let mut fullscreen = false;
+/// Wayland 数组是本机字节序的 u32 列表。这里只提取项目使用的状态位：
+/// `maximized`(1)、`fullscreen`(2)、`activated`(4) 与 `suspended`(9，v6)。
+/// 尾部不足 4 字节的畸形输入会被忽略。
+fn decode_toplevel_states(states: &[u8]) -> ToplevelStates {
+    let mut decoded = ToplevelStates::default();
     for chunk in states.chunks_exact(4) {
         match u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) {
-            1 => maximized = true,
-            2 => fullscreen = true,
+            1 => decoded.maximized = true,
+            2 => decoded.fullscreen = true,
+            4 => decoded.activated = true,
+            9 => decoded.suspended = true,
             _ => {}
         }
     }
-    (maximized, fullscreen)
+    decoded
 }
 
 /// 从 `xdg_toplevel.configure` 状态位推导需要上报的 [`WindowState`]。
@@ -3990,30 +5588,76 @@ fn create_pipe() -> Result<(OwnedFd, OwnedFd), String> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
-fn read_all_fd(fd: OwnedFd, limit: usize) -> Vec<u8> {
+fn read_all_fd(fd: OwnedFd, limit: usize, timeout: Duration) -> Result<Vec<u8>, FdReadError> {
     use std::io::Read;
+    let raw = fd.as_raw_fd();
     let mut file = std::fs::File::from(fd);
+    let deadline = Instant::now() + timeout;
     let mut bytes = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(FdReadError::Timeout);
+        }
+        let mut poll_fd = libc::pollfd {
+            fd: raw,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(FdReadError::Io(error.to_string()));
+        }
+        if ready == 0 {
+            return Err(FdReadError::Timeout);
+        }
         match file.read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => return Ok(bytes),
             Ok(n) => {
-                let remaining = limit.saturating_sub(bytes.len());
-                bytes.extend_from_slice(&buf[..n.min(remaining)]);
-                if bytes.len() >= limit {
-                    break;
+                if bytes.len().saturating_add(n) > limit {
+                    return Err(FdReadError::TooLarge { limit });
                 }
+                bytes.extend_from_slice(&buf[..n]);
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(error) => return Err(FdReadError::Io(error.to_string())),
         }
     }
-    bytes
+}
+
+fn drop_message_from_read(
+    token: u64,
+    x: f32,
+    y: f32,
+    result: Result<Vec<u8>, FdReadError>,
+) -> DropWorkerMessage {
+    let bytes = match result {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return DropWorkerMessage::Failed {
+                token,
+                reason: error.to_string(),
+            };
+        }
+    };
+    let paths = crate::clipboard::uri_list_to_paths(&bytes);
+    if paths.is_empty() {
+        DropWorkerMessage::Failed {
+            token,
+            reason: "URI list 为空或没有合法路径".to_string(),
+        }
+    } else {
+        DropWorkerMessage::Ready { token, paths, x, y }
+    }
 }
 
 fn read_keymap(fd: OwnedFd, size: usize) -> Result<Vec<u8>, String> {
-    use std::io::Read;
     if size == 0 {
         return Err("keymap 大小为 0".to_string());
     }
@@ -4023,11 +5667,11 @@ fn read_keymap(fd: OwnedFd, size: usize) -> Result<Vec<u8>, String> {
             keymap::MAX_KEYMAP_BYTES
         ));
     }
-    let mut file = std::fs::File::from(fd);
+    let file = std::fs::File::from(fd);
     let mut bytes = vec![0u8; size];
     let mut read = 0usize;
     while read < size {
-        match file.read(&mut bytes[read..]) {
+        match file.read_at(&mut bytes[read..], read as u64) {
             Ok(0) => break,
             Ok(n) => read += n,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -4040,57 +5684,18 @@ fn read_keymap(fd: OwnedFd, size: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn build_soft(
-    width: u32,
-    height: u32,
-    dpi_scale: f32,
-    font: &y901_runtime::FontConfig,
-    theme: Option<Theme>,
-) -> Result<SoftBackend, String> {
-    let physical_font = (font.size() * dpi_scale).max(1.0);
-    let (cw, ch) = y901_render::cell_metrics_for(physical_font);
-    let cell = Size::new(cw, ch);
-    let family = font.family();
-    let primary = y901_render::resolve_font_path(family);
-    let mut engine = MyFontEngine::new(y901_render::load_font(&primary)?, physical_font, cell)?
-        .with_font_selection(
-            y901_ui::FontFamily::new(family),
-            y901_ui::FontWeight::NORMAL,
-            y901_ui::FontStyle::Normal,
-        );
-    let mut registered = 0usize;
-    for path in y901_render::platform_fallback_paths() {
-        if path == primary {
-            continue;
-        }
-        if let Ok(bytes) = y901_render::load_font(&path) {
-            if engine.push_fallback(bytes) {
-                registered += 1;
-            }
-        }
-    }
-    if registered > 0 {
-        eprintln!("[y901] Wayland 已注册 {registered} 个回退字体面");
-    }
-    let engine: Box<dyn y901_render::FontEngine> = Box::new(engine);
-    let mut soft = SoftBackend::new(width, height, engine, cell, theme)?;
-    soft.set_dpi_scale(dpi_scale);
-    Ok(soft)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use std::net::Shutdown;
-    use std::os::unix::net::UnixStream;
+    use std::io::{Seek, SeekFrom, Write};
+    use std::path::PathBuf;
     use std::process::Command as ProcessCommand;
 
     use y901_ui::layout::LayoutCache;
     use y901_ui::{
-        Command, Constraints, DocumentSelection, Flex, Key, Modifiers, PopupFocusOwner,
-        PopupPointerOwner, Rect, RenderCtx, TextMetrics, TextStoreCapabilities, TextStoreRevision,
-        TextStoreSnapshot, Widget,
+        Command, Constraints, DocumentSelection, Flex, Key, Modifiers, PopupPointerOwner, Rect,
+        RenderCtx, TextMetrics, TextStoreCapabilities, TextStoreRevision, TextStoreSnapshot,
+        Widget,
     };
 
     #[test]
@@ -4230,6 +5835,282 @@ mod tests {
         );
         let tiny = wayland_cursor_rectangle((48.0, 8.5), Some(Rect::new(48.0, 8.0, 0.5, 0.5)), 4.0);
         assert!(tiny == (12, 2, 1, 1), "协议要求逻辑宽高至少为 1：{tiny:?}");
+    }
+
+    #[test]
+    fn cursor_rectangle_rebases_popup_ime_geometry_into_surface_local_coordinates() {
+        let main_origin = PopupOrigin::main(2.0).expect("合法主表面 origin");
+        let caret = Rect::new(48.0, 8.0, 4.0, 32.0);
+        assert_eq!(
+            wayland_cursor_rectangle_for_origin((48.0, 40.0), Some(caret), main_origin),
+            Some(wayland_cursor_rectangle((48.0, 40.0), Some(caret), 2.0)),
+            "主表面换算必须与既有窗口坐标行为完全一致"
+        );
+
+        let popup_origin = PopupOrigin {
+            x: 150.0,
+            y: 75.0,
+            scale: 1.5,
+        };
+        assert_eq!(
+            wayland_cursor_rectangle_for_origin(
+                (240.0, 105.0),
+                Some(Rect::new(240.0, 75.0, 6.0, 30.0)),
+                popup_origin
+            ),
+            Some((60, 0, 4, 20)),
+            "弹层物理坐标必须先减去树内原点，再按表面缩放换算"
+        );
+        assert_eq!(
+            wayland_cursor_rectangle_for_origin((150.0, 75.0), None, popup_origin),
+            Some((0, 0, 1, 1))
+        );
+        assert_eq!(
+            wayland_cursor_rectangle_for_origin((f32::NAN, 75.0), None, popup_origin),
+            None
+        );
+        assert_eq!(
+            wayland_cursor_rectangle_for_origin(
+                (10.0, 10.0),
+                None,
+                PopupOrigin {
+                    x: 0.0,
+                    y: 0.0,
+                    scale: 0.5,
+                }
+            ),
+            None,
+            "非法 origin 必须 fail closed，不能发送错误 surface-local 坐标"
+        );
+    }
+
+    #[test]
+    fn ime_surface_origin_prefers_text_input_then_keyboard_and_fails_closed_on_unknown() {
+        let main = test_object_id(1);
+        let popup = test_object_id(2);
+        let unknown = test_object_id(3);
+        let mut state = test_state(None);
+        state.surface_id = Some(main);
+        state.scale = 2.0;
+        let popup_origin = PopupOrigin {
+            x: 200.0,
+            y: 100.0,
+            scale: 2.0,
+        };
+        state.popup_surface_origins.insert(popup, popup_origin);
+
+        assert_eq!(state.ime_surface_origin(2.0), PopupOrigin::main(2.0));
+        state.keyboard_surface = Some(popup);
+        assert_eq!(state.ime_surface_origin(2.0), Some(popup_origin));
+        state.text_input_surface = Some(main);
+        assert_eq!(state.ime_surface_origin(2.0), PopupOrigin::main(2.0));
+        state.text_input_surface = Some(popup);
+        assert_eq!(state.ime_surface_origin(2.0), Some(popup_origin));
+        state.text_input_surface = Some(unknown);
+        assert_eq!(
+            state.ime_surface_origin(2.0),
+            None,
+            "未知 text-input 表面必须跳过 cursor rectangle"
+        );
+        state.text_input_surface = None;
+        state.keyboard_surface = None;
+        assert_eq!(state.ime_surface_origin(0.5), None);
+    }
+
+    #[test]
+    fn grab_input_serial_tracks_only_valid_pressed_inputs_and_is_one_shot() {
+        let main = test_object_id(1);
+        let popup = test_object_id(2);
+        let mut state = test_state(None);
+        state.surface_id = Some(main);
+        state.scale = 2.0;
+        state.popup_surface_origins.insert(
+            popup,
+            PopupOrigin {
+                x: 200.0,
+                y: 100.0,
+                scale: 2.0,
+            },
+        );
+
+        state.pointer_focus = true;
+        state.pointer_surface = Some(main);
+        state.pointer_enter_serial = Some(777);
+        state.last_pointer = Some((20.0, 30.0));
+        assert!(!state.record_pointer_button_serial(10, false));
+        assert_eq!(
+            state.grab_input_serial, None,
+            "pointer release 不得更新 serial"
+        );
+        assert!(state.record_pointer_button_serial(10, true));
+        assert_eq!(state.grab_input_serial, Some(10));
+        assert_eq!(
+            state.pointer_enter_serial,
+            Some(777),
+            "grab serial 必须与 pointer_enter_serial 隔离"
+        );
+        assert_eq!(state.grab_input_serial.take(), Some(10));
+        assert_eq!(
+            state.grab_input_serial.take(),
+            None,
+            "消费后的 serial 不可复用"
+        );
+
+        state.pointer_surface = Some(popup);
+        assert!(state.record_pointer_button_serial(11, true));
+        assert_eq!(state.grab_input_serial.take(), Some(11));
+        state.last_pointer = None;
+        assert!(!state.record_pointer_button_serial(12, true));
+        state.last_pointer = Some((20.0, 30.0));
+        state.pointer_surface = Some(test_object_id(99));
+        assert!(!state.record_pointer_button_serial(13, true));
+        state.pointer_focus = false;
+        state.pointer_surface = Some(main);
+        assert!(!state.record_pointer_button_serial(14, true));
+        assert_eq!(state.grab_input_serial, None);
+
+        state.keyboard_focus = true;
+        state.keyboard_surface = Some(main);
+        assert!(!state.record_keyboard_key_serial(20, false));
+        assert!(state.record_keyboard_key_serial(20, true));
+        assert_eq!(state.grab_input_serial, Some(20));
+        assert_eq!(state.pointer_enter_serial, Some(777));
+        assert_eq!(state.grab_input_serial.take(), Some(20));
+        state.keyboard_surface = Some(popup);
+        assert!(state.record_keyboard_key_serial(21, true));
+        assert_eq!(state.grab_input_serial.take(), Some(21));
+        state.keyboard_surface = Some(test_object_id(98));
+        assert!(!state.record_keyboard_key_serial(22, true));
+        state.keyboard_surface = Some(main);
+        state.keyboard_focus = false;
+        assert!(!state.record_keyboard_key_serial(23, true));
+        assert_eq!(state.grab_input_serial, None);
+
+        let mods = Modifiers::default();
+        assert!(handle_touch_down_with_serial(
+            &mut state,
+            TouchDownInput {
+                surface: popup,
+                raw_id: 0,
+                x: 10.0,
+                y: 20.0,
+                scale: 2.0,
+                mods,
+                serial: 30,
+            }
+        ));
+        assert_eq!(state.grab_input_serial, Some(30));
+        assert!(
+            !handle_touch_down_with_serial(
+                &mut state,
+                TouchDownInput {
+                    surface: popup,
+                    raw_id: 0,
+                    x: 10.0,
+                    y: 20.0,
+                    scale: 2.0,
+                    mods,
+                    serial: 31,
+                }
+            ),
+            "重复 touch down 必须被跟踪器拒绝且不得覆盖 serial"
+        );
+        assert_eq!(state.grab_input_serial, Some(30));
+        assert_eq!(state.grab_input_serial.take(), Some(30));
+        assert!(handle_touch_down_with_serial(
+            &mut state,
+            TouchDownInput {
+                surface: popup,
+                raw_id: 1,
+                x: 5.0,
+                y: 5.0,
+                scale: 2.0,
+                mods,
+                serial: 32,
+            }
+        ));
+        assert!(handle_touch_motion(&mut state, 1, 6.0, 6.0, 2.0));
+        assert_eq!(
+            state.grab_input_serial,
+            Some(32),
+            "touch motion 不得更新 grab serial"
+        );
+        assert!(handle_touch_up(&mut state, 1, mods));
+        assert_eq!(
+            state.grab_input_serial,
+            Some(32),
+            "touch up 不得更新 grab serial"
+        );
+        assert!(!handle_touch_down_with_serial(
+            &mut state,
+            TouchDownInput {
+                surface: test_object_id(97),
+                raw_id: 2,
+                x: 1.0,
+                y: 1.0,
+                scale: 2.0,
+                mods,
+                serial: 33,
+            }
+        ));
+        assert_eq!(state.grab_input_serial, Some(32));
+
+        assert!(seat_capability_removed(true, false));
+        assert!(!seat_capability_removed(false, false));
+        assert!(!seat_capability_removed(false, true));
+        state.clear_grab_input_serial();
+        assert_eq!(state.grab_input_serial, None);
+
+        state.grab_input_serial = Some(40);
+        state.keyboard_surface = Some(popup);
+        state.text_input_surface = Some(popup);
+        state.popup_tokens.insert(
+            1,
+            PopupTokenRecord {
+                generation: 1,
+                surface: popup,
+                grab_serial: Some(40),
+            },
+        );
+        state.clear_window_session_state();
+        assert_eq!(state.grab_input_serial, None);
+        assert_eq!(state.keyboard_surface, None);
+        assert_eq!(state.text_input_surface, None);
+        assert!(state.popup_tokens.is_empty());
+    }
+
+    #[test]
+    fn grab_input_serial_is_independent_from_clipboard_and_pointer_enter_serials() {
+        struct NoopWaker;
+        impl Waker for NoopWaker {
+            fn wake(&self) {}
+        }
+
+        let hub = crate::clipboard::ClipboardHub::new();
+        let bridge = hub.register(Arc::new(NoopWaker));
+        bridge.set_focused(true);
+        bridge.update_serial(77);
+
+        let main = test_object_id(1);
+        let mut state = test_state(None);
+        state.surface_id = Some(main);
+        state.clipboard = Some(Arc::clone(&bridge));
+        state.pointer_focus = true;
+        state.pointer_surface = Some(main);
+        state.pointer_enter_serial = Some(66);
+        state.last_pointer = Some((1.0, 2.0));
+
+        assert!(state.record_pointer_button_serial(88, true));
+        assert_eq!(state.pointer_enter_serial, Some(66));
+        assert_eq!(hub.set_text("independent"), Ok(()));
+        let pending = bridge
+            .take_pending_set()
+            .expect("clipboard 写入必须携带自己的最近输入 serial");
+        assert_eq!(
+            pending.serial, 77,
+            "grab serial 更新不得覆盖 clipboard serial"
+        );
+        assert_eq!(state.grab_input_serial, Some(88));
     }
 
     #[test]
@@ -4510,6 +6391,8 @@ mod tests {
             NativePopupPlan::Surfaces {
                 generation: 6,
                 layers: layers[1..].to_vec(),
+                focus_owner: PopupFocusOwner::Main,
+                has_overlay: true,
             }
         );
         assert_eq!(
@@ -4555,6 +6438,456 @@ mod tests {
             select_native_popup_plan(Some(popup_stack(4, overflow, false))),
             NativePopupPlan::FailClosed { reason } if reason.contains("上限")
         ));
+    }
+
+    fn popup_grab_layer(id: &str) -> NativePopupLayer {
+        NativePopupLayer {
+            id: id.to_string(),
+            rect: Rect::new(200.0, 200.0, 120.0, 120.0),
+            anchor: Rect::new(200.0, 180.0, 80.0, 20.0),
+            z_index: 0,
+            modal: false,
+            wants_focus: true,
+            native: true,
+        }
+    }
+
+    #[test]
+    fn grab_policy_accepts_focusable_native_popup_with_all_identity_checks() {
+        let layer = popup_grab_layer("popup");
+        let layers = [layer.clone()];
+        let focus_owner = PopupFocusOwner::Popup("popup".to_string());
+        let surface = test_object_id(90);
+        let record = PopupTokenRecord {
+            generation: 7,
+            surface,
+            grab_serial: None,
+        };
+        let base = PopupGrabPolicy {
+            plan_generation: 7,
+            token_record: Some(record),
+            target_surface: surface,
+            layers: &layers,
+            target_index: 0,
+            has_overlay: false,
+            modal_present: false,
+            focus_owner: &focus_owner,
+            target_layer_id: "popup",
+            parent: PopupGrabParent::Main,
+            another_popup_grabbing: false,
+            seat_available: true,
+            serial: Some(42),
+            mapped: false,
+        };
+        assert_eq!(
+            decide_popup_grab(base),
+            PopupGrabDecision::Request { serial: 42 }
+        );
+
+        let mut policy = base;
+        policy.mapped = true;
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::AlreadyMapped)
+        );
+
+        policy = base;
+        policy.token_record = None;
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::SurfaceMismatch)
+        );
+
+        policy = base;
+        policy.token_record = Some(PopupTokenRecord {
+            generation: 6,
+            ..record
+        });
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::GenerationMismatch)
+        );
+
+        policy = base;
+        policy.token_record = Some(PopupTokenRecord {
+            surface: test_object_id(91),
+            ..record
+        });
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::SurfaceMismatch)
+        );
+
+        policy = base;
+        policy.token_record = Some(PopupTokenRecord {
+            grab_serial: Some(9),
+            ..record
+        });
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::AlreadyRequested)
+        );
+
+        policy = base;
+        policy.modal_present = true;
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::ModalPresent)
+        );
+
+        policy = base;
+        policy.has_overlay = true;
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::OverlayPresent)
+        );
+
+        let empty_layers: [NativePopupLayer; 0] = [];
+        policy = base;
+        policy.layers = &empty_layers;
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::EmptyLayers)
+        );
+
+        policy = base;
+        policy.another_popup_grabbing = true;
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::AnotherPopupGrabbing)
+        );
+
+        policy = base;
+        policy.target_index = 9;
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::TargetLayerMissing)
+        );
+
+        let mut non_native = layer.clone();
+        non_native.native = false;
+        let non_native_layers = [non_native];
+        policy = base;
+        policy.layers = &non_native_layers;
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::TargetNotNative)
+        );
+
+        policy = base;
+        policy.target_layer_id = "other";
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::TargetLayerMismatch)
+        );
+
+        let mut modal_layer = layer.clone();
+        modal_layer.modal = true;
+        let modal_layers = [modal_layer];
+        policy = base;
+        policy.layers = &modal_layers;
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::TargetModal)
+        );
+
+        let mut non_focusable = layer.clone();
+        non_focusable.wants_focus = false;
+        let non_focusable_layers = [non_focusable];
+        policy = base;
+        policy.layers = &non_focusable_layers;
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::TargetNotFocusable)
+        );
+
+        let main_owner = PopupFocusOwner::Main;
+        policy = base;
+        policy.focus_owner = &main_owner;
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::FocusOwnerMismatch)
+        );
+
+        let other_owner = PopupFocusOwner::Popup("other".to_string());
+        policy = base;
+        policy.focus_owner = &other_owner;
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::FocusOwnerMismatch)
+        );
+
+        policy = base;
+        policy.parent = PopupGrabParent::Popup {
+            active: false,
+            surface_matches: true,
+            grabbing: true,
+            topmost_grabbing: true,
+        };
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::ParentMissing)
+        );
+
+        policy = base;
+        policy.parent = PopupGrabParent::Popup {
+            active: true,
+            surface_matches: false,
+            grabbing: true,
+            topmost_grabbing: true,
+        };
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::ParentSurfaceMismatch)
+        );
+
+        policy = base;
+        policy.parent = PopupGrabParent::Popup {
+            active: true,
+            surface_matches: true,
+            grabbing: false,
+            topmost_grabbing: false,
+        };
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::ParentNotGrabbing)
+        );
+
+        policy = base;
+        policy.parent = PopupGrabParent::Popup {
+            active: true,
+            surface_matches: true,
+            grabbing: true,
+            topmost_grabbing: false,
+        };
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::ParentNotTopmostGrabbing)
+        );
+
+        policy = base;
+        policy.seat_available = false;
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::SeatUnavailable)
+        );
+
+        policy = base;
+        policy.serial = None;
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::SerialUnavailable)
+        );
+    }
+
+    #[test]
+    fn grab_policy_allows_nested_top_popup_only_when_parent_has_explicit_grab() {
+        let mut parent = popup_grab_layer("menu");
+        parent.z_index = 0;
+        let mut child = popup_grab_layer("submenu");
+        child.z_index = 1;
+        let layers = [parent, child];
+        let focus_owner = PopupFocusOwner::Popup("submenu".to_string());
+        let surface = test_object_id(91);
+        let base = PopupGrabPolicy {
+            plan_generation: 8,
+            token_record: Some(PopupTokenRecord {
+                generation: 8,
+                surface,
+                grab_serial: None,
+            }),
+            target_surface: surface,
+            layers: &layers,
+            target_index: 1,
+            has_overlay: false,
+            modal_present: false,
+            focus_owner: &focus_owner,
+            target_layer_id: "submenu",
+            parent: PopupGrabParent::Popup {
+                active: true,
+                surface_matches: true,
+                grabbing: true,
+                topmost_grabbing: true,
+            },
+            another_popup_grabbing: true,
+            seat_available: true,
+            serial: Some(43),
+            mapped: false,
+        };
+        assert_eq!(
+            decide_popup_grab(base),
+            PopupGrabDecision::Request { serial: 43 }
+        );
+
+        let mut policy = base;
+        policy.parent = PopupGrabParent::Popup {
+            active: true,
+            surface_matches: true,
+            grabbing: false,
+            topmost_grabbing: false,
+        };
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::ParentNotGrabbing)
+        );
+
+        policy = base;
+        policy.parent = PopupGrabParent::Popup {
+            active: true,
+            surface_matches: true,
+            grabbing: true,
+            topmost_grabbing: false,
+        };
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::ParentNotTopmostGrabbing)
+        );
+
+        policy = base;
+        policy.parent = PopupGrabParent::Main;
+        policy.another_popup_grabbing = false;
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Request { serial: 43 },
+            "无其他 grabbing 弹层时，主表面兄弟层仍可独立请求 grab"
+        );
+
+        policy.another_popup_grabbing = true;
+        assert_eq!(
+            decide_popup_grab(policy),
+            PopupGrabDecision::Skip(PopupGrabDeny::AnotherPopupGrabbing)
+        );
+    }
+
+    #[test]
+    fn popup_grab_decision_consumes_serial_only_when_applied() {
+        let surface = test_object_id(90);
+        let mut state = test_state(None);
+        state.surface_id = Some(test_object_id(1));
+        state.popup_tokens.insert(
+            5,
+            PopupTokenRecord {
+                generation: 7,
+                surface,
+                grab_serial: None,
+            },
+        );
+        state.grab_input_serial = Some(42);
+
+        assert_eq!(
+            apply_popup_grab_decision(
+                &mut state,
+                5,
+                PopupGrabDecision::Skip(PopupGrabDeny::SeatUnavailable)
+            ),
+            None
+        );
+        assert_eq!(
+            state.grab_input_serial,
+            Some(42),
+            "策略拒绝时不得消费 serial，保留原有可尝试路径"
+        );
+        assert!(!state.has_grabbing_popup());
+
+        assert_eq!(
+            apply_popup_grab_decision(&mut state, 5, PopupGrabDecision::Request { serial: 41 }),
+            None
+        );
+        assert_eq!(
+            state.grab_input_serial,
+            Some(42),
+            "过期的决策 serial 不得消费当前窗口 serial"
+        );
+
+        assert_eq!(
+            apply_popup_grab_decision(&mut state, 99, PopupGrabDecision::Request { serial: 42 }),
+            None
+        );
+        assert_eq!(
+            state.grab_input_serial,
+            Some(42),
+            "token 缺失时不得消费 serial"
+        );
+
+        assert_eq!(
+            apply_popup_grab_decision(&mut state, 5, PopupGrabDecision::Request { serial: 42 }),
+            Some(42)
+        );
+        assert_eq!(state.grab_input_serial, None, "发送 grab 后必须消费 serial");
+        assert!(state.has_grabbing_popup());
+        assert!(state
+            .popup_tokens
+            .get(&5)
+            .is_some_and(|record| record.grab_serial == Some(42)));
+
+        assert_eq!(
+            apply_popup_grab_decision(&mut state, 5, PopupGrabDecision::Request { serial: 42 }),
+            None,
+            "同一 token 不得重复消费或再次 grab"
+        );
+        assert_eq!(state.grab_input_serial.take(), None);
+
+        state.grab_input_serial = Some(43);
+        assert_eq!(
+            apply_popup_grab_decision(&mut state, 5, PopupGrabDecision::Request { serial: 43 }),
+            None,
+            "已完成 grab 的 token 不得吞掉后续新 serial"
+        );
+        assert_eq!(state.grab_input_serial, Some(43));
+    }
+
+    #[test]
+    fn keyboard_leave_defers_grabbing_popups_to_popup_done() {
+        let main = test_object_id(1);
+        let popup = test_object_id(2);
+
+        assert_eq!(
+            keyboard_leave_decision(Some(main), main, true, false),
+            KeyboardLeaveDecision::DismissPopups
+        );
+        assert_eq!(
+            keyboard_leave_decision(Some(main), main, true, true),
+            KeyboardLeaveDecision::KeepPopups,
+            "有 grabbing popup 时键盘 leave 不得关闭整个弹层栈"
+        );
+        assert_eq!(
+            keyboard_leave_decision(Some(popup), main, true, true),
+            KeyboardLeaveDecision::IgnoreStaleSurface,
+            "旧表面的延迟 leave 不得覆盖当前弹层键盘焦点"
+        );
+        assert_eq!(
+            keyboard_leave_decision(None, main, true, false),
+            KeyboardLeaveDecision::DismissPopups,
+            "旧的无 grab 路径保留 leave 兜底关闭"
+        );
+        assert_eq!(
+            keyboard_leave_decision(Some(main), main, false, false),
+            KeyboardLeaveDecision::KeepPopups
+        );
+
+        let mut state = test_state(None);
+        state.popup_tokens.insert(
+            2,
+            PopupTokenRecord {
+                generation: 1,
+                surface: popup,
+                grab_serial: None,
+            },
+        );
+        assert!(!state.has_grabbing_popup());
+        state.grab_input_serial = Some(50);
+        assert!(state.consume_grab_serial_for_popup(2, 50));
+        assert_eq!(state.grab_input_serial, None);
+        assert!(!state.consume_grab_serial_for_popup(2, 50));
+        state.grab_input_serial = Some(51);
+        assert!(
+            !state.consume_grab_serial_for_popup(2, 51),
+            "token grab 只能登记一次"
+        );
+        assert_eq!(state.grab_input_serial, Some(51));
+        assert!(state.has_grabbing_popup());
+        state.popup_tokens.remove(&2);
+        assert!(!state.has_grabbing_popup());
     }
 
     #[test]
@@ -4670,6 +7003,170 @@ mod tests {
     }
 
     #[test]
+    fn popup_parent_chain_uses_nearest_earlier_layer_containing_anchor() {
+        let parent = popup_layer(
+            "menu",
+            Rect::new(200.0, 200.0, 120.0, 100.0),
+            Rect::new(200.0, 180.0, 80.0, 20.0),
+            0,
+            true,
+        );
+        let nested = popup_layer(
+            "submenu",
+            Rect::new(220.0, 240.0, 100.0, 80.0),
+            Rect::new(220.0, 220.0, 60.0, 20.0),
+            1,
+            true,
+        );
+        let sibling = popup_layer(
+            "sibling",
+            Rect::new(20.0, 40.0, 60.0, 50.0),
+            Rect::new(20.0, 20.0, 40.0, 20.0),
+            2,
+            true,
+        );
+        let nested_under_menu = popup_layer(
+            "other-submenu",
+            Rect::new(210.0, 220.0, 60.0, 40.0),
+            Rect::new(210.0, 210.0, 40.0, 10.0),
+            3,
+            true,
+        );
+        let layers = [parent, nested, sibling, nested_under_menu];
+        assert_eq!(
+            popup_parent_indices(&layers),
+            vec![None, Some(0), None, Some(0)],
+            "嵌套父链取最近几何包含层，不因中间独立兄弟层而失配"
+        );
+
+        let mut partial = layers[0].clone();
+        partial.anchor = Rect::new(310.0, 290.0, 20.0, 20.0);
+        assert!(!popup_anchor_within_parent(&layers[0], &partial));
+        let edge = popup_layer(
+            "edge",
+            Rect::new(300.0, 280.0, 20.0, 20.0),
+            Rect::new(300.0, 280.0, 20.0, 20.0),
+            1,
+            true,
+        );
+        assert!(
+            popup_anchor_within_parent(&layers[0], &edge),
+            "贴齐父弹层边界仍属于完整包含"
+        );
+        let mut invalid = layers[0].clone();
+        invalid.anchor.x = f32::NAN;
+        assert!(!popup_anchor_within_parent(&layers[0], &invalid));
+    }
+
+    #[test]
+    fn popup_stack_geometry_rebases_nested_layers_onto_parent_surface() {
+        let parent = popup_layer(
+            "menu",
+            Rect::new(300.0, 300.0, 180.0, 150.0),
+            Rect::new(300.0, 270.0, 120.0, 30.0),
+            0,
+            true,
+        );
+        let child = popup_layer(
+            "submenu",
+            Rect::new(330.0, 360.0, 150.0, 120.0),
+            Rect::new(330.0, 330.0, 90.0, 30.0),
+            1,
+            true,
+        );
+        let sibling = popup_layer(
+            "sibling",
+            Rect::new(30.0, 60.0, 90.0, 75.0),
+            Rect::new(30.0, 30.0, 60.0, 30.0),
+            2,
+            true,
+        );
+        let layers = [parent, child, sibling];
+        let (parents, placements) =
+            plan_popup_stack_geometry(&layers, (400, 300), 1.5).expect("合法嵌套弹层几何");
+        assert_eq!(parents, vec![None, Some(0), None]);
+
+        assert_eq!(placements[0].logical_width, 120);
+        assert_eq!(placements[0].logical_height, 100);
+        assert_eq!(placements[0].anchor_rect, (200, 180, 80, 20));
+        assert_eq!(placements[0].offset, (0, 0));
+
+        assert_eq!(placements[1].logical_width, 100);
+        assert_eq!(placements[1].logical_height, 80);
+        assert_eq!(placements[1].physical_width, 150);
+        assert_eq!(placements[1].physical_height, 120);
+        assert_eq!(
+            placements[1].anchor_rect,
+            (20, 20, 60, 20),
+            "子弹层锚点必须减去父弹层原点并换算到父表面逻辑坐标"
+        );
+        assert_eq!(placements[1].offset, (0, 0));
+        assert_eq!(placements[1].anchor, xdg_positioner::Anchor::BottomLeft);
+        assert_eq!(placements[1].gravity, xdg_positioner::Gravity::BottomRight);
+
+        assert_eq!(
+            placements[2].anchor_rect,
+            (20, 20, 40, 20),
+            "未嵌套的兄弟层保持主窗口坐标系"
+        );
+    }
+
+    #[test]
+    fn popup_reposition_policy_requires_v3_mapped_same_geometry_family() {
+        assert!(can_reposition_popup_geometry(
+            3, true, true, true, true, true, true
+        ));
+        assert!(can_reposition_popup_geometry(
+            6, true, true, true, true, true, true
+        ));
+        assert!(!can_reposition_popup_geometry(
+            2, true, true, true, true, true, true
+        ));
+        assert!(!can_reposition_popup_geometry(
+            3, false, true, true, true, true, true
+        ));
+        assert!(!can_reposition_popup_geometry(
+            3, true, false, true, true, true, true
+        ));
+        assert!(!can_reposition_popup_geometry(
+            3, true, true, false, true, true, true
+        ));
+        assert!(!can_reposition_popup_geometry(
+            3, true, true, true, false, true, true
+        ));
+        assert!(!can_reposition_popup_geometry(
+            3, true, true, true, true, false, true
+        ));
+        assert!(!can_reposition_popup_geometry(
+            3, true, true, true, true, true, false
+        ));
+    }
+
+    #[test]
+    fn dnd_action_negotiation_is_copy_only_and_version_safe() {
+        let copy_or_move = DndAction::Copy | DndAction::Move;
+        assert!(dnd_enter_can_accept_copy(1, None));
+        assert!(dnd_enter_can_accept_copy(2, None));
+        assert!(!dnd_enter_can_accept_copy(3, None));
+        assert!(!dnd_enter_can_accept_copy(3, Some(DndAction::Move)));
+        assert!(!dnd_enter_can_accept_copy(3, Some(DndAction::Ask)));
+        assert!(dnd_enter_can_accept_copy(3, Some(DndAction::Copy)));
+        assert!(dnd_enter_can_accept_copy(3, Some(copy_or_move)));
+
+        assert!(dnd_drop_can_receive_copy(1, None, true));
+        assert!(dnd_drop_can_receive_copy(2, Some(DndAction::Move), true));
+        assert!(!dnd_drop_can_receive_copy(1, None, false));
+        assert!(!dnd_drop_can_receive_copy(3, None, true));
+        assert!(!dnd_drop_can_receive_copy(3, Some(DndAction::Move), true));
+        assert!(!dnd_drop_can_receive_copy(3, Some(DndAction::Ask), true));
+        assert!(dnd_drop_can_receive_copy(3, Some(DndAction::Copy), true));
+        assert!(!dnd_drop_can_receive_copy(3, Some(DndAction::Copy), false));
+        assert!(!dnd_drop_must_finish(2, Some(DndAction::Copy)));
+        assert!(!dnd_drop_must_finish(3, Some(DndAction::Move)));
+        assert!(dnd_drop_must_finish(3, Some(DndAction::Copy)));
+    }
+
+    #[test]
     fn surface_point_translation_uses_main_and_popup_origins() {
         let main = test_object_id(9);
         let popup = test_object_id(11);
@@ -4701,6 +7198,15 @@ mod tests {
             None
         );
         assert_eq!(state.translate_surface_point(main, 1.0, 2.0, 0.5), None);
+
+        state.scale = 2.0;
+        assert_eq!(state.translate_dnd_point(main, 10.0, 20.0), (20.0, 40.0));
+        assert_eq!(state.translate_dnd_point(popup, 10.0, 20.0), (165.0, 110.0));
+        assert_eq!(
+            state.translate_dnd_point(unknown, 3.0, 4.0),
+            (6.0, 8.0),
+            "未知表面保守回退主窗口 scale，不猜测其他表面原点"
+        );
     }
 
     #[test]
@@ -4938,6 +7444,7 @@ mod tests {
         id: &'static str,
         size: Size,
         rect: Rect,
+        focusable: bool,
     }
 
     impl FixedPopup {
@@ -4946,6 +7453,16 @@ mod tests {
                 id,
                 size,
                 rect: Rect::ZERO,
+                focusable: false,
+            }
+        }
+
+        fn focusable(id: &'static str, size: Size) -> Self {
+            Self {
+                id,
+                size,
+                rect: Rect::ZERO,
+                focusable: true,
             }
         }
     }
@@ -4970,6 +7487,10 @@ mod tests {
 
         fn rect(&self) -> Rect {
             self.rect
+        }
+
+        fn focusable(&self) -> bool {
+            self.focusable
         }
 
         fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
@@ -5122,6 +7643,21 @@ mod tests {
             assert!(
                 Instant::now() < deadline,
                 "5 秒内原生弹层未完成 configure/ack/首帧：{:?}",
+                window.capabilities()
+            );
+        }
+    }
+
+    fn wait_for_grab_serial(window: &mut WaylandWindow, label: &str) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let _ = window.wait_events(20);
+            if let Some(serial) = window.state.grab_input_serial {
+                return serial;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "4 秒内未记录{label}的用户输入 serial：{:?}",
                 window.capabilities()
             );
         }
@@ -5290,6 +7826,77 @@ mod tests {
     }
 
     #[test]
+    fn read_all_fd_reports_eof_truncation_and_timeout_explicitly() {
+        let (read_fd, write_fd) = create_pipe().expect("pipe");
+        let mut writer = std::fs::File::from(write_fd);
+        writer.write_all(b"file:///tmp/a\n").expect("write payload");
+        drop(writer);
+        assert_eq!(
+            read_all_fd(read_fd, 1024, Duration::from_secs(1)),
+            Ok(b"file:///tmp/a\n".to_vec())
+        );
+
+        let (read_fd, write_fd) = create_pipe().expect("pipe");
+        let mut writer = std::fs::File::from(write_fd);
+        writer
+            .write_all(&[b'x'; 9])
+            .expect("write oversized payload");
+        drop(writer);
+        assert_eq!(
+            read_all_fd(read_fd, 8, Duration::from_secs(1)),
+            Err(FdReadError::TooLarge { limit: 8 }),
+            "limit+1 bytes must fail instead of silently truncating"
+        );
+
+        let (read_fd, write_fd) = create_pipe().expect("pipe");
+        let started = Instant::now();
+        assert_eq!(
+            read_all_fd(read_fd, 1024, Duration::from_millis(40)),
+            Err(FdReadError::Timeout),
+            "an open writer that never produces data must time out"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(20),
+            "timeout must respect the supplied deadline"
+        );
+        drop(write_fd);
+    }
+
+    #[test]
+    fn drop_message_validates_uri_list_before_v3_finish() {
+        let ready = drop_message_from_read(
+            7,
+            30.0,
+            40.0,
+            Ok(b"file:///tmp/one.txt\r\nfile:///tmp/two.txt\r\n".to_vec()),
+        );
+        match ready {
+            DropWorkerMessage::Ready { token, paths, x, y } => {
+                assert_eq!(token, 7);
+                assert_eq!(
+                    paths,
+                    vec![PathBuf::from("/tmp/one.txt"), PathBuf::from("/tmp/two.txt")]
+                );
+                assert_eq!((x, y), (30.0, 40.0));
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        }
+
+        let empty = drop_message_from_read(8, 0.0, 0.0, Ok(b"https://example.com\r\n".to_vec()));
+        assert!(
+            matches!(empty, DropWorkerMessage::Failed { token: 8, .. }),
+            "non-file URIs must fail validation and never emit FileDrop"
+        );
+
+        let oversized =
+            drop_message_from_read(9, 0.0, 0.0, Err(FdReadError::TooLarge { limit: 1024 }));
+        assert!(matches!(
+            oversized,
+            DropWorkerMessage::Failed { token: 9, .. }
+        ));
+    }
+
+    #[test]
     fn physical_dimensions_round_and_reject_oversized_surfaces() {
         assert_eq!(physical_dimensions(800, 600, 1.0), Ok((800, 600)));
         assert_eq!(physical_dimensions(800, 600, 1.25), Ok((1000, 750)));
@@ -5366,22 +7973,241 @@ mod tests {
     }
 
     #[test]
-    fn toplevel_states_decode_maximized_and_fullscreen() {
-        assert_eq!(decode_toplevel_states(&[]), (false, false));
+    fn popup_surface_scale_prefers_own_fractional_outputs_then_main_fallback() {
+        let (tx, _rx) = mpsc::channel();
+        let mut state = State::new(tx);
+        let main = test_object_id(1);
+        let popup = test_object_id(2);
+        let other_popup = test_object_id(3);
+        let output_one = test_object_id(10);
+        let output_two = test_object_id(11);
+        state.surface_id = Some(main);
+        state.set_output_scale(output_one, 1);
+        state.set_output_scale(output_two, 2);
+        state.enter_output(output_one);
+        state.fractional_scale = Some(1.5);
 
-        let maximized = 1u32.to_ne_bytes();
-        assert_eq!(decode_toplevel_states(&maximized), (true, false));
+        assert_eq!(state.popup_surface_scale(main, 1.0), 1.5);
+        assert_eq!(
+            state.popup_surface_scale(popup, 1.5),
+            1.5,
+            "弹层尚未收到自身 scale 时回退到主窗口当前 scale，而非全局输出最大值"
+        );
 
-        let fullscreen = 2u32.to_ne_bytes();
-        assert_eq!(decode_toplevel_states(&fullscreen), (false, true));
+        state.enter_popup_output(popup, output_one);
+        assert!(state.popup_event_seen);
+        state.popup_event_seen = false;
+        assert_eq!(state.popup_surface_scale(popup, 1.5), 1.0);
 
-        let both = [1u32.to_ne_bytes(), 2u32.to_ne_bytes(), 7u32.to_ne_bytes()].concat();
-        assert_eq!(decode_toplevel_states(&both), (true, true));
+        state.enter_popup_output(popup, output_two);
+        assert_eq!(state.popup_surface_scale(popup, 1.5), 2.0);
+
+        assert!(
+            state.apply_surface_fractional_scale(popup, 150),
+            "150/120=1.25 是合法 preferred scale"
+        );
+        assert!(state.popup_event_seen);
+        state.popup_event_seen = false;
+        assert_eq!(state.popup_surface_scale(popup, 1.5), 1.25);
+        assert_eq!(
+            state.effective_scale(),
+            1.5,
+            "弹层 preferred scale 不得改写主表面有效 scale"
+        );
+
+        assert!(
+            !state.apply_surface_fractional_scale(popup, 90),
+            "低于 1.0 的 preferred scale 必须忽略"
+        );
+        assert!(!state.popup_event_seen);
+        assert_eq!(
+            state.popup_surface_scale(popup, 1.5),
+            1.25,
+            "非法值不得覆盖已记录的合法弹层 scale"
+        );
+
+        state.popup_fractional_scales.remove(&popup);
+        assert_eq!(state.popup_surface_scale(popup, 1.5), 2.0);
+        state.leave_popup_output(popup, output_two);
+        assert!(state.popup_event_seen);
+        state.popup_event_seen = false;
+        assert_eq!(state.popup_surface_scale(popup, 1.5), 1.0);
+        assert_eq!(state.popup_surface_scale(other_popup, 1.75), 1.75);
+        assert_eq!(state.popup_surface_scale(other_popup, f32::NAN), 1.0);
+
+        assert!(state.apply_surface_fractional_scale(main, 180));
+        assert_eq!(state.fractional_scale, Some(1.5));
+        assert_eq!(state.scale, 1.5);
+        assert!(!state.apply_surface_fractional_scale(main, 60));
+        assert_eq!(
+            state.fractional_scale,
+            Some(1.5),
+            "主表面非法 preferred scale 不得清除既有值"
+        );
+        assert_eq!(state.scale, 1.5);
+    }
+
+    #[test]
+    fn pointer_cursor_scale_follows_pointer_surface_and_popup_scale() {
+        let (tx, _rx) = mpsc::channel();
+        let mut state = State::new(tx);
+        let main = test_object_id(1);
+        let popup = test_object_id(2);
+        let output = test_object_id(10);
+        state.surface_id = Some(main);
+        state.set_output_scale(output, 2);
+        state.enter_output(output);
+        state.scale = 2.0;
 
         assert_eq!(
+            state.pointer_cursor_scale(state.scale),
+            2.0,
+            "no pointer surface falls back to the main window scale"
+        );
+        state.pointer_surface = Some(main);
+        assert_eq!(state.pointer_cursor_scale(state.scale), 2.0);
+
+        state.enter_popup_output(popup, output);
+        state.popup_fractional_scales.insert(popup, 1.5);
+        state.pointer_surface = Some(popup);
+        assert_eq!(
+            state.pointer_cursor_scale(state.scale),
+            1.5,
+            "fallback cursor must follow the popup surface scale, not the main window scale"
+        );
+
+        state.pointer_surface = Some(test_object_id(99));
+        assert_eq!(
+            state.pointer_cursor_scale(state.scale),
+            2.0,
+            "untracked pointer surfaces fall back to the main window scale"
+        );
+
+        state.pointer_surface = None;
+        assert_eq!(state.pointer_cursor_scale(f32::NAN), 1.0);
+    }
+
+    fn toplevel_state_bytes(values: &[u32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn toplevel_states_decode_supported_bits_and_ignore_unknown_values() {
+        assert_eq!(decode_toplevel_states(&[]), ToplevelStates::default());
+
+        assert_eq!(
+            decode_toplevel_states(&toplevel_state_bytes(&[1])),
+            ToplevelStates {
+                maximized: true,
+                ..ToplevelStates::default()
+            }
+        );
+        assert_eq!(
+            decode_toplevel_states(&toplevel_state_bytes(&[2])),
+            ToplevelStates {
+                fullscreen: true,
+                ..ToplevelStates::default()
+            }
+        );
+        assert_eq!(
+            decode_toplevel_states(&toplevel_state_bytes(&[4])),
+            ToplevelStates {
+                activated: true,
+                ..ToplevelStates::default()
+            }
+        );
+        assert_eq!(
+            decode_toplevel_states(&toplevel_state_bytes(&[9])),
+            ToplevelStates {
+                suspended: true,
+                ..ToplevelStates::default()
+            }
+        );
+
+        let all = toplevel_state_bytes(&[1, 2, 4, 9, 3, 5, 7, 10, 13]);
+        assert_eq!(
+            decode_toplevel_states(&all),
+            ToplevelStates {
+                maximized: true,
+                fullscreen: true,
+                activated: true,
+                suspended: true,
+            }
+        );
+        assert_eq!(
             decode_toplevel_states(&[1, 0, 0]),
-            (false, false),
+            ToplevelStates::default(),
             "不完整的状态数组应被忽略，而不是越界读取"
+        );
+    }
+
+    #[test]
+    fn toplevel_lifecycle_deduplicates_transitions_on_independent_axes() {
+        let mut lifecycle = PlatformLifecycleState::new();
+        assert_eq!(
+            lifecycle.apply_configure(ToplevelStates {
+                activated: true,
+                ..ToplevelStates::default()
+            }),
+            [None, None],
+            "初始基线与 AppHost 一致：激活且未挂起"
+        );
+        assert_eq!(
+            lifecycle.apply_configure(ToplevelStates::default()),
+            [Some(LifecycleEvent::Deactivated), None]
+        );
+        assert_eq!(
+            lifecycle.apply_configure(ToplevelStates::default()),
+            [None, None],
+            "重复失活必须去重"
+        );
+        assert_eq!(
+            lifecycle.apply_configure(ToplevelStates {
+                suspended: true,
+                ..ToplevelStates::default()
+            }),
+            [None, Some(LifecycleEvent::Suspended)],
+            "失活不阻塞独立挂起轴"
+        );
+        assert_eq!(
+            lifecycle.apply_configure(ToplevelStates {
+                activated: true,
+                suspended: true,
+                ..ToplevelStates::default()
+            }),
+            [Some(LifecycleEvent::Activated), None]
+        );
+        assert_eq!(
+            lifecycle.apply_configure(ToplevelStates {
+                activated: true,
+                ..ToplevelStates::default()
+            }),
+            [None, Some(LifecycleEvent::Resumed)]
+        );
+        assert_eq!(
+            lifecycle.apply_configure(ToplevelStates {
+                activated: false,
+                suspended: true,
+                ..ToplevelStates::default()
+            }),
+            [
+                Some(LifecycleEvent::Deactivated),
+                Some(LifecycleEvent::Suspended),
+            ]
+        );
+        assert_eq!(
+            lifecycle.apply_configure(ToplevelStates {
+                activated: true,
+                ..ToplevelStates::default()
+            }),
+            [
+                Some(LifecycleEvent::Activated),
+                Some(LifecycleEvent::Resumed)
+            ],
+            "同一 configure 内的双轴转换必须按固定顺序各上报一次"
         );
     }
 
@@ -5642,6 +8468,380 @@ mod tests {
             }
             other => panic!("应先取消旧预编辑再提交，实际：{other:?}"),
         }
+    }
+
+    fn cached_surrounding(revision: u64, text: &str, cursor: usize) -> CachedWaylandSurrounding {
+        let snapshot = TextStoreSnapshot::capture(
+            TextStoreRevision::new(revision),
+            text,
+            0..text.len(),
+            DocumentSelection::new(cursor, cursor),
+            true,
+            false,
+            WAYLAND_TEXT_INPUT_CAPABILITIES,
+        )
+        .expect("测试快照必须合法");
+        let payload = wayland_surrounding_payload(&snapshot).expect("surrounding 载荷必须合法");
+        CachedWaylandSurrounding { payload, snapshot }
+    }
+
+    #[test]
+    fn ime_done_applies_delete_commit_and_new_preedit_in_protocol_order() {
+        let (tx, _rx) = mpsc::channel();
+        let mut state = State::new(tx);
+        let before = state.ime_epoch;
+        state.ime_composition_active = true;
+        state.pending_preedit = Some(PendingPreedit {
+            text: "ni".to_string(),
+            cursor_begin: 2,
+            cursor_end: 2,
+        });
+        state.last_surrounding = Some(cached_surrounding(7, "abcd", 2));
+        capture_pending_delete(&mut state, 1, 1);
+        state.pending_commit = Some("好".to_string());
+
+        apply_text_input_done(&mut state);
+
+        let fresh = before + 1;
+        assert_eq!(state.ime_epoch, fresh);
+        assert!(state.ime_composition_active);
+        assert_eq!(state.events.len(), 4);
+        match &state.events[0] {
+            RawEvent::ImePreedit { preedit, epoch } => {
+                assert!(preedit.text().is_empty());
+                assert!(!preedit.is_active());
+                assert_eq!(*epoch, fresh);
+            }
+            other => panic!("第一步必须清除旧预编辑，实际：{other:?}"),
+        }
+        match &state.events[1] {
+            RawEvent::ImeDelete { request } => {
+                assert_eq!(request.range(), 1..3);
+                assert_eq!(request.revision(), TextStoreRevision::new(7));
+                assert_eq!(request.epoch(), fresh);
+            }
+            other => panic!("第二步必须删除周围文本，实际：{other:?}"),
+        }
+        match &state.events[2] {
+            RawEvent::Ime {
+                text,
+                composition,
+                epoch,
+            } => {
+                assert_eq!(text, "好");
+                assert!(!composition);
+                assert_eq!(*epoch, fresh);
+            }
+            other => panic!("第三步必须提交文本，实际：{other:?}"),
+        }
+        match &state.events[3] {
+            RawEvent::ImePreedit { preedit, epoch } => {
+                assert_eq!(preedit.text(), "ni");
+                assert!(preedit.is_active());
+                assert_eq!(*epoch, fresh);
+            }
+            other => panic!("最后必须设置新预编辑，实际：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn ime_delete_without_cached_or_capable_snapshot_fails_closed() {
+        let (tx, _rx) = mpsc::channel();
+        let mut state = State::new(tx);
+        capture_pending_delete(&mut state, 1, 0);
+        apply_text_input_done(&mut state);
+        assert!(state.events.is_empty());
+        assert!(state.pending_delete.is_none());
+
+        let (tx, _rx) = mpsc::channel();
+        let mut state = State::new(tx);
+        let snapshot = TextStoreSnapshot::capture(
+            TextStoreRevision::new(3),
+            "abcd",
+            0..4,
+            DocumentSelection::new(2, 2),
+            true,
+            false,
+            TextStoreCapabilities::READ_ONLY_SURROUNDING,
+        )
+        .expect("只读 surrounding 快照");
+        let payload = wayland_surrounding_payload(&snapshot).expect("只读载荷");
+        state.last_surrounding = Some(CachedWaylandSurrounding { payload, snapshot });
+        capture_pending_delete(&mut state, 1, 0);
+        apply_text_input_done(&mut state);
+        assert!(
+            state.events.is_empty(),
+            "未声明删除能力的快照不得生成写回请求"
+        );
+    }
+
+    #[test]
+    fn ime_delete_captures_context_at_callback_and_latest_request_wins() {
+        let (tx, _rx) = mpsc::channel();
+        let mut state = State::new(tx);
+        state.last_surrounding = Some(cached_surrounding(1, "abcd", 2));
+        capture_pending_delete(&mut state, 1, 0);
+        state.last_surrounding = Some(cached_surrounding(2, "abcd", 2));
+        capture_pending_delete(&mut state, 0, 2);
+        state.last_surrounding = Some(cached_surrounding(3, "abcd", 2));
+
+        apply_text_input_done(&mut state);
+
+        assert_eq!(state.events.len(), 1);
+        match &state.events[0] {
+            RawEvent::ImeDelete { request } => {
+                assert_eq!(
+                    request.revision(),
+                    TextStoreRevision::new(2),
+                    "必须使用后一条回调到达时捕获的快照"
+                );
+                assert_eq!(request.range(), 2..4, "同批删除由后一条覆盖前一条");
+            }
+            other => panic!("缺少失败闭合前的删除请求，实际：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn ime_focus_change_discards_pending_delete() {
+        let (tx, _rx) = mpsc::channel();
+        let mut state = State::new(tx);
+        assert!(!observe_ime_focus_id(
+            &mut state,
+            Some("input.a".to_string())
+        ));
+        state.last_surrounding = Some(cached_surrounding(1, "abcd", 2));
+        capture_pending_delete(&mut state, 1, 0);
+        assert!(state.pending_delete.is_some());
+
+        assert!(observe_ime_focus_id(
+            &mut state,
+            Some("input.b".to_string())
+        ));
+        assert!(state.pending_delete.is_none());
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum TextInputRequest {
+        SetContentType(
+            zwp_text_input_v3::ContentHint,
+            zwp_text_input_v3::ContentPurpose,
+        ),
+        Enable,
+        Disable,
+        Commit,
+    }
+
+    #[derive(Default)]
+    struct RecordingTextInputRequests {
+        requests: Vec<TextInputRequest>,
+    }
+
+    impl RecordingTextInputRequests {
+        fn take(&mut self) -> Vec<TextInputRequest> {
+            std::mem::take(&mut self.requests)
+        }
+
+        fn commit(&mut self) {
+            self.requests.push(TextInputRequest::Commit);
+        }
+    }
+
+    impl TextInputContentRequests for RecordingTextInputRequests {
+        fn set_content_type(
+            &mut self,
+            hint: zwp_text_input_v3::ContentHint,
+            purpose: zwp_text_input_v3::ContentPurpose,
+        ) {
+            self.requests
+                .push(TextInputRequest::SetContentType(hint, purpose));
+        }
+
+        fn enable(&mut self) {
+            self.requests.push(TextInputRequest::Enable);
+        }
+
+        fn disable(&mut self) {
+            self.requests.push(TextInputRequest::Disable);
+        }
+    }
+
+    fn drive_text_input_content_type(
+        state: &mut State,
+        requests: &mut RecordingTextInputRequests,
+        want_enabled: bool,
+        role: Role,
+        semantics: &Semantics,
+    ) {
+        let content_type = wayland_text_input_content_type(role, semantics);
+        if sync_text_input_content_type(state, requests, want_enabled, content_type) {
+            requests.commit();
+        }
+    }
+
+    #[test]
+    fn text_input_content_type_maps_only_explicit_roles_and_semantics() {
+        use zwp_text_input_v3::{ContentHint, ContentPurpose};
+
+        let normal = WaylandTextInputContentType {
+            hint: ContentHint::None,
+            purpose: ContentPurpose::Normal,
+        };
+        assert_eq!(
+            wayland_text_input_content_type(Role::TEXT_INPUT, &Semantics::default()),
+            normal
+        );
+        assert_eq!(
+            wayland_text_input_content_type(Role::PANEL, &Semantics::default()),
+            normal,
+            "未知角色必须回落 Normal/None"
+        );
+        assert_eq!(
+            wayland_text_input_content_type(Role::SEARCH_INPUT, &Semantics::default()),
+            normal,
+            "zwp_text_input_v3 没有 search purpose，禁止伪造未知枚举值"
+        );
+        assert_eq!(
+            wayland_text_input_content_type(Role::NUMBER_INPUT, &Semantics::default()),
+            WaylandTextInputContentType {
+                hint: ContentHint::None,
+                purpose: ContentPurpose::Number,
+            }
+        );
+
+        let sensitive = Semantics::default()
+            .sensitive(true)
+            .prop("multiline", "true")
+            .state("multiline", true);
+        assert_eq!(
+            wayland_text_input_content_type(Role::TEXT_INPUT, &sensitive),
+            WaylandTextInputContentType {
+                hint: ContentHint::SensitiveData,
+                purpose: ContentPurpose::Password,
+            },
+            "敏感字段优先于多行语义，不能降格为普通多行输入"
+        );
+
+        let multiline_prop = Semantics::default().prop("multiline", "true");
+        assert_eq!(
+            wayland_text_input_content_type(Role::TEXT_INPUT, &multiline_prop),
+            WaylandTextInputContentType {
+                hint: ContentHint::Multiline,
+                purpose: ContentPurpose::Normal,
+            }
+        );
+        let multiline_state = Semantics::default().state("multiline", true);
+        assert_eq!(
+            wayland_text_input_content_type(Role::TEXT_INPUT, &multiline_state),
+            WaylandTextInputContentType {
+                hint: ContentHint::Multiline,
+                purpose: ContentPurpose::Normal,
+            }
+        );
+        let multiline_false = Semantics::default()
+            .prop("multiline", "false")
+            .state("multiline", false);
+        assert_eq!(
+            wayland_text_input_content_type(Role::TEXT_INPUT, &multiline_false),
+            normal
+        );
+        assert_eq!(
+            wayland_text_input_content_type(Role::PANEL, &multiline_state),
+            normal,
+            "未知角色不得凭任意语义猜测为多行"
+        );
+    }
+
+    #[test]
+    fn text_input_content_type_request_transcript_keeps_protocol_order() {
+        use zwp_text_input_v3::{ContentHint, ContentPurpose};
+
+        let mut state = test_state(None);
+        let mut requests = RecordingTextInputRequests::default();
+        let normal = Semantics::default();
+        let password = Semantics::default().sensitive(true);
+        let multiline = Semantics::default().prop("multiline", "true");
+
+        drive_text_input_content_type(&mut state, &mut requests, true, Role::TEXT_INPUT, &normal);
+        assert_eq!(
+            requests.take(),
+            vec![
+                TextInputRequest::SetContentType(ContentHint::None, ContentPurpose::Normal),
+                TextInputRequest::Enable,
+                TextInputRequest::Commit,
+            ],
+            "首次启用必须在 enable 前发送 set_content_type"
+        );
+        assert!(state.text_input_enabled);
+        assert_eq!(
+            state.last_text_input_content_type,
+            Some(WaylandTextInputContentType {
+                hint: ContentHint::None,
+                purpose: ContentPurpose::Normal,
+            })
+        );
+
+        drive_text_input_content_type(&mut state, &mut requests, true, Role::SEARCH_INPUT, &normal);
+        assert!(
+            requests.take().is_empty(),
+            "映射结果未变化时不得重复发送 set_content_type"
+        );
+
+        drive_text_input_content_type(&mut state, &mut requests, true, Role::TEXT_INPUT, &password);
+        assert_eq!(
+            requests.take(),
+            vec![
+                TextInputRequest::SetContentType(
+                    ContentHint::SensitiveData,
+                    ContentPurpose::Password,
+                ),
+                TextInputRequest::Commit,
+            ],
+            "已启用时焦点控件语义变化只重发 content type，不重发 enable"
+        );
+
+        drive_text_input_content_type(
+            &mut state,
+            &mut requests,
+            true,
+            Role::TEXT_INPUT,
+            &multiline,
+        );
+        assert_eq!(
+            requests.take(),
+            vec![
+                TextInputRequest::SetContentType(ContentHint::Multiline, ContentPurpose::Normal,),
+                TextInputRequest::Commit,
+            ]
+        );
+
+        drive_text_input_content_type(&mut state, &mut requests, true, Role::PANEL, &normal);
+        assert_eq!(
+            requests.take(),
+            vec![
+                TextInputRequest::SetContentType(ContentHint::None, ContentPurpose::Normal),
+                TextInputRequest::Commit,
+            ],
+            "焦点切到未知角色时回落普通文本"
+        );
+
+        drive_text_input_content_type(&mut state, &mut requests, false, Role::TEXT_INPUT, &normal);
+        assert_eq!(
+            requests.take(),
+            vec![TextInputRequest::Disable, TextInputRequest::Commit]
+        );
+        assert!(!state.text_input_enabled);
+        assert_eq!(state.last_text_input_content_type, None);
+
+        drive_text_input_content_type(&mut state, &mut requests, true, Role::TEXT_INPUT, &normal);
+        assert_eq!(
+            requests.take(),
+            vec![
+                TextInputRequest::SetContentType(ContentHint::None, ContentPurpose::Normal),
+                TextInputRequest::Enable,
+                TextInputRequest::Commit,
+            ],
+            "disable/re-enable 后即使组合相同也必须先重发 set_content_type 再 enable"
+        );
     }
 
     #[test]
@@ -6018,11 +9218,42 @@ mod tests {
 
     #[test]
     fn read_keymap_requires_exact_bounded_bytes() {
+        struct TempDir(PathBuf);
+
+        impl TempDir {
+            fn new(label: &str) -> Self {
+                let path = std::env::temp_dir()
+                    .join(format!("y901-wayland-{label}-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&path);
+                std::fs::create_dir_all(&path).expect("创建临时 keymap 目录");
+                Self(path)
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn keymap_fd(dir: &TempDir, name: &str, bytes: &[u8]) -> OwnedFd {
+            let path = dir.0.join(name);
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)
+                .expect("创建临时 keymap 文件");
+            file.write_all(bytes).expect("写入测试 keymap");
+            file.seek(SeekFrom::End(0))
+                .expect("把共享文件偏移移动到末尾");
+            file.into()
+        }
+
+        let dir = TempDir::new("keymap-read-test");
         let bytes = b"xkb_keymap {};\0".to_vec();
-        let (mut writer, reader) = UnixStream::pair().expect("创建测试 pipe");
-        writer.write_all(&bytes).expect("写入测试 keymap");
-        writer.shutdown(Shutdown::Write).expect("关闭写端");
-        let fd: OwnedFd = reader.into();
+        let fd = keymap_fd(&dir, "valid", &bytes);
         let read = read_keymap(fd, bytes.len()).expect("应读取完整 keymap");
         assert_eq!(read, bytes);
         assert_eq!(
@@ -6030,21 +9261,16 @@ mod tests {
             Ok("xkb_keymap {};".to_string())
         );
 
-        let (mut writer, reader) = UnixStream::pair().expect("创建截断 pipe");
-        writer.write_all(b"abc").expect("写入截断数据");
-        writer.shutdown(Shutdown::Write).expect("关闭写端");
-        let fd: OwnedFd = reader.into();
+        let fd = keymap_fd(&dir, "truncated", b"abc");
         let error = read_keymap(fd, 5).expect_err("短于 size 的 keymap 必须拒绝");
         assert!(error.contains("截断"), "{error}");
 
-        let (_writer, reader) = UnixStream::pair().expect("创建空 pipe");
-        let fd: OwnedFd = reader.into();
+        let fd = keymap_fd(&dir, "empty", b"");
         assert!(read_keymap(fd, 0)
             .expect_err("size 为 0 必须拒绝")
             .contains('0'));
 
-        let (_writer, reader) = UnixStream::pair().expect("创建超限 pipe");
-        let fd: OwnedFd = reader.into();
+        let fd = keymap_fd(&dir, "oversize", b"");
         let error =
             read_keymap(fd, keymap::MAX_KEYMAP_BYTES + 1).expect_err("超过上限的 keymap 必须拒绝");
         assert!(error.contains("上限"), "{error}");
@@ -6410,6 +9636,289 @@ mod tests {
         assert!(window.popup_entries.is_empty());
         assert_eq!(window.capabilities().native_popups_active, 0);
         assert_eq!(window.capabilities().native_popups_created, 2);
+    }
+
+    /// 真实 compositor 冒烟：锚点位于父弹层内的上层表面必须成为嵌套
+    /// `xdg_popup`，在父层映射后才创建，并按顶层优先顺序销毁与重建。
+    #[test]
+    #[ignore = "需要真实 Wayland compositor；用 scripts/wayland-smoke.sh 运行"]
+    fn wayland_smoke_nests_native_xdg_popup_under_mapped_parent() {
+        let options = Options::new("Y901 Wayland nested popup smoke", 320, 200).native_popups(true);
+        let mut window = WaylandWindow::create(&options).expect("创建 Wayland 窗口失败");
+        assert!(
+            window.capabilities().xdg_wm_base_version >= 1,
+            "原生弹层需要 xdg_wm_base：{:?}",
+            window.capabilities()
+        );
+
+        let mut tree = UiTree::new(Box::new(CursorGrid::new("root")));
+        tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
+        let (width, height) = window.viewport();
+        tree.layout(Size::new(width as f32, height as f32), window.soft_mut());
+        tree.invalidate_all();
+        assert_eq!(
+            window.render(&mut tree).expect("主窗口首帧渲染失败"),
+            RenderOutcome::Presented
+        );
+
+        let parent_anchor = Rect::new(120.0, 100.0, 80.0, 20.0);
+        assert!(tree.open_popup(
+            Box::new(FixedPopup::new("menu", Size::new(140.0, 120.0))),
+            parent_anchor,
+        ));
+        tree.layout(Size::new(width as f32, height as f32), window.soft_mut());
+        tree.invalidate_all();
+        let _ = window.render(&mut tree).expect("创建父原生弹层失败");
+        wait_for_native_popups_presented(&mut window, &mut tree, 0, 1);
+        assert_eq!(window.popup_entries.len(), 1);
+        let parent = &window.popup_entries[0];
+        let parent_surface = parent.surface.id();
+        let parent_xdg_surface = parent.xdg_surface.id();
+        let parent_token = parent.token;
+        let parent_logical = (parent.logical_width, parent.logical_height);
+        assert_eq!(
+            parent.parent_surface,
+            window.objects.xdg_surface.id(),
+            "首层原生弹层必须挂在主 xdg_surface"
+        );
+        let parent_rect = tree.popup_rect("menu").expect("父弹层矩形");
+        let child_anchor = Rect::new(parent_rect.x + 16.0, parent_rect.y + 16.0, 80.0, 20.0);
+
+        assert!(tree.open_popup(
+            Box::new(FixedPopup::new("submenu", Size::new(100.0, 80.0))),
+            child_anchor,
+        ));
+        tree.layout(Size::new(width as f32, height as f32), window.soft_mut());
+        tree.invalidate_all();
+        let stack = tree.native_popup_stack().expect("嵌套双弹层栈");
+        assert_eq!(
+            stack
+                .layers
+                .iter()
+                .map(|layer| layer.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["menu", "submenu"]
+        );
+        assert!(stack.layers.iter().all(|layer| layer.native));
+
+        let frames_before_child = window.capabilities().popup_frames_presented;
+        let _ = window.render(&mut tree).expect("创建嵌套原生弹层失败");
+        wait_for_native_popups_presented(&mut window, &mut tree, frames_before_child, 2);
+        assert_eq!(window.popup_entries.len(), 2);
+        assert_eq!(window.popup_entries[0].token, parent_token);
+        let child = &window.popup_entries[1];
+        assert_eq!(child.id, "submenu");
+        assert_eq!(
+            child.parent_surface, parent_xdg_surface,
+            "嵌套弹层必须挂在父 xdg_popup 的 xdg_surface"
+        );
+        assert_eq!(
+            child.parent_logical, parent_logical,
+            "嵌套 positioner 的 parent_size 必须取父弹层逻辑尺寸"
+        );
+        assert_eq!(
+            window
+                .state
+                .popup_surface_origins
+                .get(&child.surface.id())
+                .copied()
+                .expect("嵌套弹层输入原点")
+                .x,
+            child.rect.x,
+            "嵌套弹层输入坐标仍投影到主窗口树内绝对矩形"
+        );
+        assert_eq!(
+            window
+                .state
+                .popup_surface_origins
+                .get(&child.surface.id())
+                .copied()
+                .expect("嵌套弹层输入原点")
+                .y,
+            child.rect.y
+        );
+        let child_token = child.token;
+        assert_ne!(child_token, parent_token);
+
+        assert!(tree.close_popup("submenu"));
+        tree.invalidate_all();
+        render_until_presented(&mut window, &mut tree);
+        assert_eq!(window.popup_entries.len(), 1);
+        assert_eq!(window.popup_entries[0].token, parent_token);
+        assert_eq!(window.popup_entries[0].surface.id(), parent_surface);
+        assert_eq!(window.capabilities().native_popups_active, 1);
+
+        assert!(tree.open_popup(
+            Box::new(FixedPopup::new("submenu", Size::new(100.0, 80.0))),
+            child_anchor,
+        ));
+        tree.layout(Size::new(width as f32, height as f32), window.soft_mut());
+        tree.invalidate_all();
+        let frames_before_reopen = window.capabilities().popup_frames_presented;
+        let _ = window.render(&mut tree).expect("重建嵌套原生弹层失败");
+        wait_for_native_popups_presented(&mut window, &mut tree, frames_before_reopen, 2);
+        assert_eq!(window.popup_entries.len(), 2);
+        assert_eq!(
+            window.popup_entries[0].token, parent_token,
+            "关闭子层不得重建仍存活的父层"
+        );
+        assert_eq!(window.popup_entries[1].parent_surface, parent_xdg_surface);
+
+        assert!(tree.close_popup("submenu"));
+        assert!(tree.close_popup("menu"));
+        tree.invalidate_all();
+        render_until_presented(&mut window, &mut tree);
+        assert!(window.popup_entries.is_empty());
+        assert_eq!(window.capabilities().native_popups_active, 0);
+        assert_eq!(window.capabilities().native_popups_created, 3);
+    }
+
+    /// 真实 compositor 冒烟：主窗口用户输入 serial 驱动首层 grab，父弹层仍
+    /// grabbing 时由键盘输入 serial 驱动嵌套子弹层 grab；销毁顶层后父层 surface
+    /// 与 grab 记录保持不动。Weston 9 只安装键盘 grab 而不重发 enter，因此断言
+    /// 以实际键盘 serial 与 grab 记录为准，不要求焦点表面切换。
+    #[test]
+    #[ignore = "需要带 wl_seat 的 compositor 与 xdotool；用 scripts/wayland-smoke.sh 运行"]
+    fn wayland_smoke_forwards_popup_grabs_through_nested_chain() {
+        let options = Options::new("Y901 Wayland nested grab smoke", 800, 600)
+            .fullscreen(true)
+            .native_popups(true);
+        let mut window = WaylandWindow::create(&options).expect("创建 Wayland 窗口失败");
+        let mut tree = UiTree::new(Box::new(CursorGrid::new("root")));
+        tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
+        let (width, height) = window.viewport();
+        tree.layout(Size::new(width as f32, height as f32), window.soft_mut());
+        tree.invalidate_all();
+        assert_eq!(
+            window.render(&mut tree).expect("全屏首帧渲染失败"),
+            RenderOutcome::Presented
+        );
+        wait_for_frame_ack(&mut window);
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            let caps = window.capabilities();
+            if caps.seat && caps.pointer && caps.keyboard {
+                break;
+            }
+            let _ = window.wait_events(50);
+        }
+        assert!(
+            window.capabilities().pointer && window.capabilities().keyboard,
+            "嵌套 grab 冒烟需要 pointer 与 keyboard：{:?}",
+            window.capabilities()
+        );
+        let main_surface = window
+            .state
+            .surface_id
+            .expect("主窗口必须已登记 wl_surface");
+        let (window_id, _, _) = weston_x11_window();
+        xdotool(&["windowfocus", "--sync", &window_id]);
+        xdotool(&["mousemove", "--sync", "--window", &window_id, "400", "300"]);
+        xdotool(&["click", "1"]);
+        let parent_grab_serial = wait_for_grab_serial(&mut window, "父弹层");
+        assert_eq!(
+            window.state.pointer_surface,
+            Some(main_surface),
+            "首次点击必须落在主表面上"
+        );
+
+        let parent_anchor = Rect::new(400.0, 540.0, 120.0, 30.0);
+        assert!(tree.open_popup(
+            Box::new(FixedPopup::focusable("menu", Size::new(220.0, 160.0))),
+            parent_anchor,
+        ));
+        tree.layout(Size::new(width as f32, height as f32), window.soft_mut());
+        tree.invalidate_all();
+        let _ = window.render(&mut tree).expect("创建并 grab 父弹层失败");
+        wait_for_native_popups_presented(&mut window, &mut tree, 0, 1);
+        assert_eq!(window.popup_entries.len(), 1);
+        let parent_token = window.popup_entries[0].token;
+        let parent_surface = window.popup_entries[0].surface.id();
+        let parent_xdg_surface = window.popup_entries[0].xdg_surface.id();
+        assert_eq!(
+            window
+                .state
+                .popup_tokens
+                .get(&parent_token)
+                .and_then(|record| record.grab_serial),
+            Some(parent_grab_serial),
+            "父层 grab serial 必须来自主表面真实点击"
+        );
+
+        let focus_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < focus_deadline && !window.state.keyboard_focus {
+            let _ = window.wait_events(20);
+        }
+        assert!(
+            window.state.keyboard_focus && window.state.keyboard_surface.is_some(),
+            "嵌套 grab 前必须存在可用键盘焦点：caps={:?}",
+            window.capabilities()
+        );
+
+        xdotool(&["windowfocus", "--sync", &window_id]);
+        xdotool(&["keydown", "57"]);
+        let child_grab_serial = wait_for_grab_serial(&mut window, "嵌套子弹层");
+        assert_ne!(child_grab_serial, parent_grab_serial);
+        let parent_rect = tree.popup_rect("menu").expect("父弹层矩形");
+        let child_anchor = Rect::new(parent_rect.x + 24.0, parent_rect.y + 24.0, 100.0, 24.0);
+        assert!(tree.open_popup(
+            Box::new(FixedPopup::focusable("submenu", Size::new(160.0, 100.0),)),
+            child_anchor,
+        ));
+        tree.layout(Size::new(width as f32, height as f32), window.soft_mut());
+        tree.invalidate_all();
+        let frames_before_child = window.capabilities().popup_frames_presented;
+        let _ = window
+            .render(&mut tree)
+            .expect("创建并 grab 嵌套子弹层失败");
+        xdotool(&["keyup", "57"]);
+        wait_for_native_popups_presented(&mut window, &mut tree, frames_before_child, 2);
+        assert_eq!(window.popup_entries.len(), 2);
+        let child = &window.popup_entries[1];
+        let child_token = child.token;
+        assert_eq!(child.id, "submenu");
+        assert_eq!(child.parent_surface, parent_xdg_surface);
+        assert_eq!(
+            window
+                .state
+                .popup_tokens
+                .get(&child_token)
+                .and_then(|record| record.grab_serial),
+            Some(child_grab_serial),
+            "子弹层 grab 必须消费父层 grabbed 之后的新用户输入 serial"
+        );
+        assert_eq!(
+            window
+                .state
+                .popup_tokens
+                .get(&parent_token)
+                .and_then(|record| record.grab_serial),
+            Some(parent_grab_serial),
+            "嵌套 grab 不得清除父层 grab 记录"
+        );
+
+        assert!(tree.close_popup("submenu"));
+        tree.invalidate_all();
+        render_until_presented(&mut window, &mut tree);
+        assert_eq!(window.popup_entries.len(), 1);
+        assert_eq!(window.popup_entries[0].token, parent_token);
+        assert_eq!(window.popup_entries[0].surface.id(), parent_surface);
+        assert_eq!(
+            window
+                .state
+                .popup_tokens
+                .get(&parent_token)
+                .and_then(|record| record.grab_serial),
+            Some(parent_grab_serial),
+            "销毁顶层后父层 grab 记录必须保留"
+        );
+
+        assert!(tree.close_popup("menu"));
+        tree.invalidate_all();
+        render_until_presented(&mut window, &mut tree);
+        assert!(window.popup_entries.is_empty());
+        assert!(!window.state.has_grabbing_popup());
     }
 
     /// 需要 compositor 提供 `wl_seat`；Weston headless 后端没有 seat，

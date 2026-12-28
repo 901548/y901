@@ -13,11 +13,11 @@ use crate::event::{
     DispatchOutcome, EventPhase, FocusSource, MouseButton, PointerCapture, PointerId, PointerKind,
 };
 use crate::event::{EventResult, UiEvent};
-use crate::geometry::{Pos, Rect, Size};
+use crate::geometry::{Affine2D, Pos, Rect, Size};
 use crate::text_store::{TextStoreCapabilities, TextStoreSnapshot};
 use crate::widget::{
-    ActionSpec, Axis, EventCtx, InputKind, LiveRegion, PopupKind, RenderCtx, Role, Semantics,
-    TextMetrics, Visibility, Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
+    ActionSpec, Axis, EventCtx, InputKind, LayerSpec, LiveRegion, PopupKind, RenderCtx, Role,
+    Semantics, TextMetrics, Visibility, Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
 };
 
 /// 对外暴露的节点快照。RPC 的 `get_tree` 直接序列化它。
@@ -287,7 +287,7 @@ impl DirtyRegion {
     /// 把一个矩形并入脏区。
     ///
     /// 已在 `full` 状态或矩形为空时直接返回（无副作用）。
-    /// 脏区列表的上限。超过就退化为整窗重绘。
+    /// 脏区列表的上限。需要新增一个无法与现有块合并的矩形且已满时，退化为整窗重绘。
     ///
     /// 为什么在 `add` 里就退化（而不是等到渲染时）：
     /// `add` 是 O(n) 线性扫描，碎片时总体是 O(n²)。
@@ -308,12 +308,6 @@ impl DirtyRegion {
     /// 追加一块脏区。为什么不合并成包围盒：两块不相邻的脏区合并后，中间的空白也会被清屏——而 CPU 侧已跳过那些节点，结果就是一块黑。
     pub fn add(&mut self, rect: Rect) {
         if self.full || rect.is_empty() {
-            return;
-        }
-        // 地板保护：已经太碎就不再合并，直接整窗。
-        if self.rects.len() >= Self::MAX_RECTS {
-            self.full = true;
-            self.rects.clear();
             return;
         }
         // 合并策略（两向 + 相交取并）：
@@ -340,6 +334,12 @@ impl DirtyRegion {
                 return;
             }
             i += 1;
+        }
+        // 地板保护：只有合并后仍需新增独立矩形且已经达到上限，才退化为整窗。
+        if self.rects.len() >= Self::MAX_RECTS {
+            self.full = true;
+            self.rects.clear();
+            return;
         }
         self.rects.push(rect);
     }
@@ -448,6 +448,35 @@ mod dirty_bounds_tests {
             );
         }
     }
+
+    #[test]
+    fn max_rects_allows_contained_and_overlapping_additions_before_degrading() {
+        let mut d = DirtyRegion::default();
+        for index in 0..DirtyRegion::MAX_RECTS {
+            d.add(Rect::new(index as f32 * 10.0, 0.0, 1.0, 1.0));
+        }
+        assert_eq!(d.len(), DirtyRegion::MAX_RECTS);
+
+        // 包含在已有块内的第 17 个矩形不应触发整窗。
+        d.add(Rect::new(0.25, 0.25, 0.25, 0.25));
+        assert!(!d.is_full());
+        assert_eq!(d.len(), DirtyRegion::MAX_RECTS);
+
+        // 与已有块相交的矩形应先合并；即使数量不增，也不应因已满而退化。
+        d.add(Rect::new(0.5, 0.0, 1.0, 1.0));
+        assert!(!d.is_full());
+        assert_eq!(d.len(), DirtyRegion::MAX_RECTS);
+
+        // 第 17 个真正独立的矩形才退化为 full。
+        d.add(Rect::new(
+            DirtyRegion::MAX_RECTS as f32 * 10.0,
+            0.0,
+            1.0,
+            1.0,
+        ));
+        assert!(d.is_full());
+        assert!(d.rects().is_empty());
+    }
 }
 
 /// 在**任意子树**里取包含该点的最深节点（后序优先：后画的在上）。
@@ -456,19 +485,48 @@ mod dirty_bounds_tests {
 /// 因为浮层不在普通节点索引里。坐标是**绝对屏幕坐标**（浮层的 `arrange`
 /// 用的就是 `place_popup` 返回的屏幕矩形）。
 fn deepest_at(node: &dyn Widget, pos: Pos) -> Option<&dyn Widget> {
+    deepest_at_in(node, pos, None)
+}
+
+fn combine_clip(outer: Option<Rect>, inner: Option<Rect>) -> Option<Rect> {
+    match (outer, inner) {
+        (Some(a), Some(b)) => Some(a.intersect(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn node_effective_clip(node: &dyn Widget, inherited_clip: Option<Rect>) -> Option<Rect> {
+    combine_clip(inherited_clip, node.clip())
+}
+
+fn child_inherited_clip(
+    node: &dyn Widget,
+    node_rect: Rect,
+    effective_clip: Option<Rect>,
+    child_rect: Rect,
+) -> Option<Rect> {
+    let extra = node
+        .children_clip(child_rect)
+        .map(|clip| clip.intersect(node_rect));
+    combine_clip(effective_clip, extra)
+}
+
+fn deepest_at_in(node: &dyn Widget, pos: Pos, inherited_clip: Option<Rect>) -> Option<&dyn Widget> {
     if !node_is_visible(node) {
         return None;
     }
-    let visible = match node.clip() {
-        Some(c) => node.rect().intersect(c),
-        None => node.rect(),
-    };
+    let rect = node.rect();
+    let effective_clip = node_effective_clip(node, inherited_clip);
+    let visible = effective_clip.map_or(rect, |clip| rect.intersect(clip));
     if !visible.contains(pos) {
         return None;
     }
     // 后访问者（树序靠后 = 后画）优先。
     for child in node.children().iter().rev() {
-        if let Some(hit) = deepest_at(child.as_ref(), pos) {
+        let child_clip = child_inherited_clip(node, rect, effective_clip, child.rect());
+        if let Some(hit) = deepest_at_in(child.as_ref(), pos, child_clip) {
             return Some(hit);
         }
     }
@@ -620,8 +678,10 @@ struct NativePopupStackState {
 pub struct Popup {
     id: String,
     widget: Box<dyn Widget>,
-    /// 触发控件的屏幕矩形（弹层据此摆放，放不下会翻转）。
+    /// 最近一次解析出的触发控件屏幕矩形（弹层据此摆放，放不下会翻转）。
     anchor: Rect,
+    /// 可选的动态 owner 绑定；静态锚点浮层为 `None`。
+    anchor_binding: Option<PopupAnchorBinding>,
     /// 布局阶段算出的真实矩形（绘制与命中共用它）。
     rect: Rect,
     /// 是否模态：模态时底层控件不接收任何事件（点外部也不会关闭）。
@@ -630,6 +690,52 @@ pub struct Popup {
     native: bool,
     /// 弹出前的焦点（关闭时还回去）。
     prev_focus: Option<String>,
+}
+
+/// 动态锚点相对于 owner 控件的稳定几何关系。
+///
+/// 打开时若 `anchor` 与 owner 当前矩形完全一致，视为“跟随 owner 整体尺寸”，
+/// 之后 owner 缩放时锚点同步缩放（ComboBox/Popover/TooltipHost 的典型形态）；
+/// 否则保存相对 owner 左上角的偏移与固定尺寸（MenuBar 单个标题、DatePicker
+/// 输入框内按钮等子区域）。
+#[derive(Clone, Debug, PartialEq)]
+struct PopupAnchorBinding {
+    owner: String,
+    offset: Pos,
+    fixed_size: Size,
+    tracks_owner_size: bool,
+}
+
+impl PopupAnchorBinding {
+    fn new(owner: String, owner_rect: Rect, anchor: Rect) -> Self {
+        let tracks_owner_size = anchor == owner_rect;
+        Self {
+            owner,
+            offset: Pos::new(anchor.x - owner_rect.x, anchor.y - owner_rect.y),
+            fixed_size: Size::new(anchor.w, anchor.h),
+            tracks_owner_size,
+        }
+    }
+
+    fn resolve(&self, owner_rect: Rect) -> Rect {
+        let size = if self.tracks_owner_size {
+            owner_rect.size()
+        } else {
+            self.fixed_size
+        };
+        Rect::new(
+            owner_rect.x + self.offset.x,
+            owner_rect.y + self.offset.y,
+            size.w,
+            size.h,
+        )
+    }
+}
+
+/// 延迟到焦点事务结束后打开的浮层请求，同时携带可选动态 owner。
+struct PendingPopupOpen {
+    request: crate::widget::PopupRequest,
+    anchor_owner: Option<String>,
 }
 
 /// 焦点变更事务中延迟的浮层关闭。
@@ -728,6 +834,10 @@ impl Popup {
     }
 
     /// 浮层里装的控件（可变）。
+    ///
+    /// **逃逸警告**：绕过 `UiTree` 的缓存/索引事务。仅影响像素时仍需手动标脏；改变
+    /// 布局、子节点结构或 id 会破坏节点索引与生命周期不变量。优先使用
+    /// [`UiTree::with_popup_mut`]，它会在回调后统一标脏并请求重排。
     pub fn widget_mut(&mut self) -> &mut dyn Widget {
         self.widget.as_mut()
     }
@@ -748,6 +858,50 @@ pub struct NodeData {
     pub rect: Rect,
     /// 墨迹边距（`Widget::ink_overflow` 的结果，拿不到时退回树级常数）。
     pub ink: f32,
+}
+
+/// 浮层子树在布局索引中登记的墨迹边距最大值。
+///
+/// 浮层关闭（或移动前）用它清理旧像素：主题投影/模糊 halo 可能由根或任意
+/// 后代声明，且远大于树级默认边距。`layout` 末尾已把浮层整棵子树写入
+/// `nodes`，按节点键取最大值即可，不需要重新测量。
+fn indexed_subtree_ink_margin(root: &dyn Widget, nodes: &FastMap<u64, NodeData>) -> Option<f32> {
+    fn visit(node: &dyn Widget, nodes: &FastMap<u64, NodeData>, max_ink: &mut Option<f32>) {
+        if let Some(data) = nodes.get(&crate::layout::key_of(node)) {
+            if data.ink.is_finite() && data.ink > 0.0 {
+                *max_ink = Some(max_ink.map_or(data.ink, |ink: f32| ink.max(data.ink)));
+            }
+        }
+        for child in node.children() {
+            visit(child.as_ref(), nodes, max_ink);
+        }
+    }
+    let mut max_ink = None;
+    visit(root, nodes, &mut max_ink);
+    max_ink
+}
+
+/// 现场遍历浮层子树求最大墨迹边距（布局期“新几何”一侧）。
+///
+/// 与 [`indexed_subtree_ink_margin`] 相对：索引表记录的是上一轮布局结果，
+/// 这里按当前 widget 与 metrics 重新取，二者取较大值即可覆盖新旧位置的外溢。
+fn measured_subtree_ink_margin(
+    root: &dyn Widget,
+    metrics: &dyn TextMetrics,
+    default_ink: f32,
+) -> f32 {
+    let mut max_ink = root.ink_overflow(metrics).unwrap_or(default_ink);
+    if !max_ink.is_finite() {
+        max_ink = default_ink;
+    }
+    for child in root.children() {
+        max_ink = max_ink.max(measured_subtree_ink_margin(
+            child.as_ref(),
+            metrics,
+            default_ink,
+        ));
+    }
+    max_ink
 }
 
 /// 显式开启后的调试 trace 容量。
@@ -890,6 +1044,49 @@ impl std::fmt::Display for FocusError {
 }
 
 impl std::error::Error for FocusError {}
+
+/// [`UiTree::try_new`] / [`UiTree::try_replace_root`] 的重复 Widget id 错误。
+///
+/// `ids` 按首次发现顺序去重；正常应始终为空。错误发生时旧树、浮层和索引都保持
+/// 原状，调用方可以记录诊断并继续使用旧树，或修正新树后重试。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DuplicateWidgetIds {
+    ids: Vec<String>,
+}
+
+impl DuplicateWidgetIds {
+    fn new(ids: Vec<String>) -> Self {
+        Self { ids }
+    }
+
+    /// 重复出现的 Widget id（按首次发现顺序去重）。
+    pub fn ids(&self) -> &[String] {
+        &self.ids
+    }
+
+    /// 取出重复 id 列表。
+    pub fn into_ids(self) -> Vec<String> {
+        self.ids
+    }
+}
+
+impl std::fmt::Display for DuplicateWidgetIds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.ids.as_slice() {
+            [id] => write!(f, "duplicate widget id `{id}`"),
+            ids => write!(
+                f,
+                "duplicate widget ids: {}",
+                ids.iter()
+                    .map(|id| format!("`{id}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DuplicateWidgetIds {}
 
 /// 一次 Tab 键的框架路由结果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1126,7 +1323,7 @@ pub struct UiTree {
     /// 焦点事件里请求的浮层关闭；等焦点提交后才能安全拆树。
     deferred_popup_closes: Vec<DeferredPopupClose>,
     /// 焦点事件里请求的新浮层；等焦点提交后再构造和挂载。
-    deferred_popup_requests: Vec<crate::widget::PopupRequest>,
+    deferred_popup_requests: Vec<PendingPopupOpen>,
     /// 避免延迟浮层操作在嵌套焦点事务中递归重入。
     flushing_popup_ops: bool,
     /// Tab 遍历顺序（前序、只含 focusable，受 Modal 与显式焦点作用域限制）。
@@ -1246,8 +1443,8 @@ impl UiTree {
         // **popup 动画需要全帧重绘**：
         // popup 在 `push_popup` 里用 `node = None` 启动开启动画（它不在普通节点索引里），
         // 而标脏只能按 node id 进行 → 动画虽然在走，**却没有任何东西变脏**，
-        // 于是下一帧直接 Skip Present；弹层的"淡入膜"（alpha = 1-progress）
-        // 就永远停在第一帧的值上，把 popup 内容盖死。
+        // 于是下一帧直接 Skip Present；弹层的组透明度/缩放进度就永远停在
+        // 第一帧的值上。
         let mut popup_animating = false;
         for a in self.animations.iter_mut() {
             let running = a.anim.tick(dt);
@@ -1279,7 +1476,7 @@ impl UiTree {
         }
         // **popup 动画的尾帧**：`node == None` 的动画属于浮层，它们不在普通节点索引里，
         // 所以上面的 `invalidate(n)` 永远命中不到它们。完成时不标脏的话，最后一帧的
-        // 淡入/缩放值（alpha = 1 - progress）会停在屏幕上，形成"半透明残影"。
+        // 淡入/缩放值会停在屏幕上，形成"半透明残影"。
         let mut popup_finished = false;
         for mut a in completed {
             match a.node.as_deref() {
@@ -1495,14 +1692,32 @@ impl UiTree {
         self.animations.len()
     }
 
-    /// 用根节点建一棵树。
+    /// 用根节点建一棵树；发现重复 Widget id 时 panic。
     ///
     /// **副作用**：递归调用每个节点的 `on_mount`（Signal 的 `bind()` 靠它自动订阅），
-    /// 并为整棵树分配初始 generation、登记待检查的语义基线。
+    /// 并为整棵树分配初始 generation、登记待检查的语义基线。重复 id 校验发生在任何
+    /// `on_mount` 之前。
     ///
-    /// 失败：无。初始状态是"未布局"（`viewport == Size::ZERO`），
-    /// 调用方必须随后调 `layout(viewport, metrics)`，否则 `rect_of` 全为空。
+    /// 初始状态是"未布局"（`viewport == Size::ZERO`），调用方必须随后调
+    /// `layout(viewport, metrics)`，否则 `rect_of()` 全为空。
+    ///
+    /// # Panics
+    ///
+    /// 根子树内存在重复 Widget id 时 panic。需要可恢复诊断时使用
+    /// [`Self::try_new`]；也可先用 [`Self::duplicate_ids_in`] 预检。
     pub fn new(root: Box<dyn Widget>) -> Self {
+        Self::try_new(root).unwrap_or_else(|error| panic!("UiTree::new: {error}"))
+    }
+
+    /// 用根节点建一棵树；重复 Widget id 返回 [`DuplicateWidgetIds`]。
+    ///
+    /// 与 [`Self::new`] 相比不 panic，且校验先于 `on_mount`，失败时不会留下只挂载了
+    /// 一半的树。
+    pub fn try_new(root: Box<dyn Widget>) -> Result<Self, DuplicateWidgetIds> {
+        let duplicates = Self::duplicate_ids_in(root.as_ref());
+        if !duplicates.is_empty() {
+            return Err(DuplicateWidgetIds::new(duplicates));
+        }
         let mut this = Self {
             tick_subscribers: 0,
             animations: Vec::new(),
@@ -1588,7 +1803,7 @@ impl UiTree {
             this.generations.insert(id.clone(), gen);
             this.pending_semantic.insert(id);
         }
-        this
+        Ok(this)
     }
 
     /// 设置平台双击判定间隔。
@@ -1738,6 +1953,452 @@ impl UiTree {
         let mut out = Vec::new();
         collect_duplicate_ids(root, &mut seen, &mut out);
         out
+    }
+
+    /// 只读核对树内关键不变量，返回全部发现的违规描述。
+    ///
+    /// 检查范围：
+    /// - 主树与浮层内 Widget id 全局唯一，且 `Popup::id` 与浮层根控件 id 一致；
+    /// - 已建立布局索引时，`nodes` 的键/矩形与当前可见树一致，`paint_order` 的
+    ///   父子下标、slot、矩形、clip 与可见前序一致，且节点索引与绘制条目使用同一墨迹边距；
+    /// - `modal_root` 指向当前可见的最后一个 Modal；
+    /// - `focus` / `focus_path` 能解析到真实且可见的焦点路径，`focus_order` 条目均为
+    ///   当前作用域内可聚焦且未禁用的路径；
+    /// - 每个指针至多一条捕获，捕获路径解析到当前 owner 中的目标且仍有效。
+    ///
+    /// 本方法不修改树，诊断用途需要 O(n) 遍历，不应在每帧热路径调用。正常操作应始终
+    /// 返回 `Ok(())`；原始可变逃逸接口造成的重复 id、悬空焦点/捕获或陈旧索引会作为
+    /// `Err` 返回，便于测试和调试面板定位问题。
+    pub fn debug_verify_invariants(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        self.debug_verify_identity_invariants(&mut errors);
+        self.debug_verify_index_invariants(&mut errors);
+        self.debug_verify_focus_invariants(&mut errors, true);
+        self.debug_verify_capture_invariants(&mut errors, true);
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
+    fn debug_verify_identity_invariants(&self, errors: &mut Vec<String>) {
+        for id in self.duplicate_ids() {
+            errors.push(format!("duplicate widget id `{id}`"));
+        }
+        for popup in &self.popups {
+            if popup.id != popup.widget.id() {
+                errors.push(format!(
+                    "popup id `{}` does not match root widget id `{}`",
+                    popup.id,
+                    popup.widget.id()
+                ));
+            }
+        }
+    }
+
+    fn debug_verify_index_invariants(&self, errors: &mut Vec<String>) {
+        // 未布局或整棵树不可见时没有索引快照可核对；其余状态必须严格一致。
+        if self.nodes.is_empty() && self.paint_order.is_empty() {
+            return;
+        }
+
+        #[derive(Clone, Copy)]
+        struct ExpectedPaint {
+            parent: Option<usize>,
+            slot: usize,
+            rect: Rect,
+            clip: Option<Rect>,
+            render_clip: Option<Rect>,
+            key: u64,
+        }
+
+        fn combine_clip(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+            match (a, b) {
+                (Some(a), Some(b)) => Some(a.intersect(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
+        }
+
+        fn collect_expected_nodes(
+            node: &dyn Widget,
+            expected: &mut HashMap<u64, (String, Rect)>,
+            errors: &mut Vec<String>,
+        ) {
+            if !node_is_visible(node) {
+                return;
+            }
+            let id = node.id();
+            let key = crate::layout::id_key(id);
+            if let Some(custom) = node.cache_key() {
+                if custom != key {
+                    errors.push(format!(
+                        "widget `{id}` cache_key {custom:#x} does not match id key {key:#x}"
+                    ));
+                }
+            }
+            if let Some((other, _)) = expected.insert(key, (id.to_string(), node.rect())) {
+                errors.push(format!(
+                    "node index key collision at {key:#x} between widgets `{other}` and `{id}`"
+                ));
+            }
+            for child in node.children() {
+                collect_expected_nodes(child.as_ref(), expected, errors);
+            }
+        }
+
+        let mut expected_nodes = HashMap::new();
+        collect_expected_nodes(self.root.as_ref(), &mut expected_nodes, errors);
+        for popup in &self.popups {
+            if popup_is_visible(popup) {
+                collect_expected_nodes(popup.widget.as_ref(), &mut expected_nodes, errors);
+            }
+        }
+
+        if self.nodes.len() != expected_nodes.len() {
+            errors.push(format!(
+                "node index length mismatch: indexed {}, visible {}",
+                self.nodes.len(),
+                expected_nodes.len()
+            ));
+        }
+        let mut missing = Vec::new();
+        for (key, (id, rect)) in &expected_nodes {
+            match self.nodes.get(key) {
+                Some(data) => {
+                    if data.rect != *rect {
+                        errors.push(format!(
+                            "node index rect mismatch for `{id}`: indexed {:?}, widget {:?}",
+                            data.rect, rect
+                        ));
+                    }
+                }
+                None => missing.push(format!("`{id}` ({key:#x})")),
+            }
+        }
+        missing.sort();
+        for item in missing {
+            errors.push(format!("node index missing visible widget {item}"));
+        }
+        let mut stale_keys: Vec<u64> = self
+            .nodes
+            .keys()
+            .copied()
+            .filter(|key| !expected_nodes.contains_key(key))
+            .collect();
+        stale_keys.sort_unstable();
+        for key in stale_keys {
+            errors.push(format!("node index contains stale key {key:#x}"));
+        }
+
+        fn collect_expected_paint(
+            node: &dyn Widget,
+            parent: Option<usize>,
+            slot: usize,
+            inherited_clip: Option<Rect>,
+            path: &mut Vec<usize>,
+            out: &mut Vec<ExpectedPaint>,
+            modal_root: &mut Option<Vec<usize>>,
+        ) {
+            if !node_is_visible(node) {
+                return;
+            }
+            let rect = node.rect();
+            let clip = combine_clip(inherited_clip, node.clip());
+            let me = out.len();
+            if node.is_modal() {
+                *modal_root = Some(path.clone());
+            }
+            out.push(ExpectedPaint {
+                parent,
+                slot,
+                rect,
+                clip,
+                render_clip: inherited_clip,
+                key: crate::layout::id_key(node.id()),
+            });
+            for (index, child) in node.children().iter().enumerate() {
+                let child_rect = child.rect();
+                let extra = node
+                    .children_clip(child_rect)
+                    .map(|clip| clip.intersect(rect));
+                let child_inherited = combine_clip(clip, extra);
+                path.push(index);
+                collect_expected_paint(
+                    child.as_ref(),
+                    Some(me),
+                    index,
+                    child_inherited,
+                    path,
+                    out,
+                    modal_root,
+                );
+                path.pop();
+            }
+        }
+
+        let mut expected_paint = Vec::new();
+        let mut expected_modal_root = None;
+        let mut path = Vec::new();
+        collect_expected_paint(
+            self.root.as_ref(),
+            None,
+            0,
+            None,
+            &mut path,
+            &mut expected_paint,
+            &mut expected_modal_root,
+        );
+
+        if self.paint_order.len() != expected_paint.len() {
+            errors.push(format!(
+                "paint_order length mismatch: indexed {}, visible {}",
+                self.paint_order.len(),
+                expected_paint.len()
+            ));
+        }
+        for (index, (actual, expected)) in self
+            .paint_order
+            .iter()
+            .zip(expected_paint.iter())
+            .enumerate()
+        {
+            if actual.parent != expected.parent
+                || actual.slot != expected.slot
+                || actual.rect != expected.rect
+                || actual.clip != expected.clip
+                || actual.render_clip != expected.render_clip
+            {
+                errors.push(format!(
+                    "paint_order[{index}] diverged: indexed (parent={:?}, slot={}, rect={:?}, clip={:?}, render_clip={:?}), tree (parent={:?}, slot={}, rect={:?}, clip={:?}, render_clip={:?})",
+                    actual.parent,
+                    actual.slot,
+                    actual.rect,
+                    actual.clip,
+                    actual.render_clip,
+                    expected.parent,
+                    expected.slot,
+                    expected.rect,
+                    expected.clip,
+                    expected.render_clip,
+                ));
+                break;
+            }
+            if let Some(data) = self.nodes.get(&expected.key) {
+                if data.ink != actual.ink {
+                    errors.push(format!(
+                        "paint_order[{index}] ink {} differs from node index ink {}",
+                        actual.ink, data.ink
+                    ));
+                    break;
+                }
+            }
+        }
+        if self.modal_root != expected_modal_root {
+            errors.push(format!(
+                "modal_root {:?} does not match visible modal path {:?}",
+                self.modal_root, expected_modal_root
+            ));
+        }
+    }
+
+    fn debug_verify_focus_invariants(&self, errors: &mut Vec<String>, check_state: bool) {
+        let active_scope = self.active_focus_scope_path();
+        if check_state {
+            let mut seen_focus_paths = HashSet::new();
+            for (index, focus_path) in self.focus_order.iter().enumerate() {
+                if !seen_focus_paths.insert(focus_path.clone()) {
+                    errors.push(format!(
+                        "focus_order[{index}] duplicates path {focus_path:?}"
+                    ));
+                    continue;
+                }
+                if let Some(scope) = active_scope.as_deref() {
+                    if !focus_path.starts_with(scope) {
+                        errors.push(format!(
+                            "focus_order[{index}] path {focus_path:?} escapes active scope {scope:?}"
+                        ));
+                    }
+                }
+                if !path_is_open_in(self.root.as_ref(), focus_path)
+                    || path_has_disabled(self.root.as_ref(), focus_path)
+                {
+                    errors.push(format!(
+                        "focus_order[{index}] path {focus_path:?} is not open and enabled"
+                    ));
+                    continue;
+                }
+                if node_at_path_in(self.root.as_ref(), focus_path)
+                    .is_none_or(|node| !node.focusable())
+                {
+                    errors.push(format!(
+                        "focus_order[{index}] path {focus_path:?} does not resolve to a focusable widget"
+                    ));
+                }
+            }
+        }
+
+        let Some(focus) = self.focus.as_deref() else {
+            if self.focus_path.is_some() {
+                errors.push("focus_path is set while focus is None".to_string());
+            }
+            return;
+        };
+
+        if let Some(path) = find_path_in(self.root.as_ref(), focus) {
+            if self.focus_path.as_deref() != Some(path.as_slice()) {
+                errors.push(format!(
+                    "focus_path {:?} does not match main-tree path {:?} for `{focus}`",
+                    self.focus_path, path
+                ));
+            }
+            if check_state {
+                if let Some(scope) = active_scope.as_deref() {
+                    if !path.starts_with(scope) {
+                        errors.push(format!(
+                            "focus target `{focus}` path {path:?} escapes active scope {scope:?}"
+                        ));
+                    }
+                }
+                if !path_is_open_in(self.root.as_ref(), &path) {
+                    errors.push(format!(
+                        "focus target `{focus}` resolves to a closed or hidden main-tree path"
+                    ));
+                }
+                if path_has_disabled(self.root.as_ref(), &path) {
+                    errors.push(format!("focus target `{focus}` has a disabled ancestor"));
+                }
+                if node_at_path_in(self.root.as_ref(), &path).is_none_or(|node| !node.focusable()) {
+                    errors.push(format!(
+                        "focus target `{focus}` is not focusable in the main tree"
+                    ));
+                }
+            }
+            return;
+        }
+
+        let mut resolved = false;
+        for popup in self.popups.iter().rev() {
+            if check_state && !popup_is_visible(popup) {
+                continue;
+            }
+            let root = popup.widget.as_ref();
+            let Some(path) = find_path_in(root, focus) else {
+                continue;
+            };
+            resolved = true;
+            if self.focus_path.is_some() {
+                errors.push(format!("focus_path must be None for popup focus `{focus}`"));
+            }
+            if check_state {
+                if !path_is_open_in(root, &path) {
+                    errors.push(format!(
+                        "focus target `{focus}` resolves to a closed or hidden popup path"
+                    ));
+                }
+                if path_has_disabled(root, &path) {
+                    errors.push(format!(
+                        "popup focus target `{focus}` has a disabled ancestor"
+                    ));
+                }
+                if node_at_path_in(root, &path).is_none_or(|node| !node.focusable()) {
+                    errors.push(format!(
+                        "focus target `{focus}` is not focusable in popup `{}`",
+                        popup.id
+                    ));
+                }
+            }
+            break;
+        }
+        if !resolved {
+            errors.push(format!(
+                "focus target `{focus}` does not resolve to a main-tree or visible popup path"
+            ));
+        }
+    }
+
+    fn debug_verify_capture_invariants(&self, errors: &mut Vec<String>, check_state: bool) {
+        let mut seen_pointers = HashSet::new();
+        for cap in &self.captures {
+            if !seen_pointers.insert(cap.pointer) {
+                errors.push(format!(
+                    "duplicate pointer capture entry for {:?}",
+                    cap.pointer
+                ));
+            }
+            let resolved = match &cap.owner {
+                CaptureOwner::Main => {
+                    let expected = find_path_in(self.root.as_ref(), &cap.target);
+                    if expected.as_deref() != Some(cap.path.as_slice()) {
+                        errors.push(format!(
+                            "main-tree capture for `{}` has path {:?}, expected {:?}",
+                            cap.target, cap.path, expected
+                        ));
+                        false
+                    } else {
+                        true
+                    }
+                }
+                CaptureOwner::Popup(id) => {
+                    let Some(popup) = self.popups.iter().find(|popup| popup.id == *id) else {
+                        errors.push(format!(
+                            "popup capture owner `{id}` for `{}` does not exist",
+                            cap.target
+                        ));
+                        continue;
+                    };
+                    let expected = find_path_in(popup.widget.as_ref(), &cap.target);
+                    if expected.as_deref() != Some(cap.path.as_slice()) {
+                        errors.push(format!(
+                            "popup `{id}` capture for `{}` has path {:?}, expected {:?}",
+                            cap.target, cap.path, expected
+                        ));
+                        false
+                    } else {
+                        true
+                    }
+                }
+            };
+            if check_state && resolved && !self.capture_is_valid(cap) {
+                errors.push(format!(
+                    "pointer capture for `{}` is not valid in the current modal/popup/visibility state",
+                    cap.target
+                ));
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn debug_assert_invariants(&self, phase: &str) {
+        if let Err(errors) = self.debug_verify_invariants() {
+            panic!(
+                "UiTree invariant violation during {phase}: {}",
+                errors.join("; ")
+            );
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn debug_assert_dispatch_invariants(&self, phase: &str) {
+        let mut errors = Vec::new();
+        self.debug_verify_identity_invariants(&mut errors);
+        // 结构性改动会请求 layout；在下一次 layout 完成前，索引、焦点路径与捕获
+        // 路径允许等待统一重建，但重复 id/浮层 id 始终必须一致。
+        if !self.layout_requested {
+            self.debug_verify_index_invariants(&mut errors);
+            // dispatch 会在入口处自行校正失效捕获；这里只核对焦点/捕获能否按 id
+            // 解析，不要求目标此刻仍处于可用（可能刚被外部禁用）。
+            self.debug_verify_focus_invariants(&mut errors, false);
+            self.debug_verify_capture_invariants(&mut errors, false);
+        }
+        if !errors.is_empty() {
+            panic!(
+                "UiTree invariant violation during {phase}: {}",
+                errors.join("; ")
+            );
+        }
     }
 
     /// 当前帧的脏区快照。
@@ -2390,15 +3051,45 @@ impl UiTree {
         // 注意："打开弹层 ⇒ 整窗重绘"的契约在 **`push_popup` 里统一保证**
         // （它设 `dirty = DirtyRegion::full()`），而不是在这两个入口各自加一行。
         // 这样 `open_popup` 与 `open_modal_popup` 行为一致，也不依赖调用方顺序。
-        self.push_popup(widget, anchor, false)
+        self.push_popup(widget, anchor, false, None)
     }
 
     /// 打开一个**模态**浮层：底层不接收事件，直到它被关闭。
     pub fn open_modal_popup(&mut self, widget: Box<dyn Widget>, anchor: Rect) -> bool {
-        self.push_popup(widget, anchor, true)
+        self.push_popup(widget, anchor, true, None)
     }
 
-    fn push_popup(&mut self, mut widget: Box<dyn Widget>, anchor: Rect, modal: bool) -> bool {
+    /// 打开一个锚点跟随指定 owner 控件移动的浮层。
+    ///
+    /// `owner` 是主树或更早打开浮层内控件的稳定 id。之后每次布局都会重新读取
+    /// owner 的矩形并移动浮层；owner 暂时隐藏、被移除或落在后续浮层里时保留
+    /// 上一次锚点。旧 [`UiTree::open_popup`] 保持一次性静态锚点语义不变。
+    pub fn open_popup_following(
+        &mut self,
+        widget: Box<dyn Widget>,
+        owner: impl Into<String>,
+        anchor: Rect,
+    ) -> bool {
+        self.push_popup(widget, anchor, false, Some(owner.into()))
+    }
+
+    /// 打开一个锚点跟随指定 owner 控件移动的**模态**浮层。
+    pub fn open_modal_popup_following(
+        &mut self,
+        widget: Box<dyn Widget>,
+        owner: impl Into<String>,
+        anchor: Rect,
+    ) -> bool {
+        self.push_popup(widget, anchor, true, Some(owner.into()))
+    }
+
+    fn push_popup(
+        &mut self,
+        mut widget: Box<dyn Widget>,
+        anchor: Rect,
+        modal: bool,
+        anchor_owner: Option<String>,
+    ) -> bool {
         let id = widget.id().to_string();
         if self.popups.iter().any(|p| p.id == id) {
             return false;
@@ -2407,8 +3098,23 @@ impl UiTree {
             eprintln!("[y901] open_popup: duplicate id `{id}` rejected");
             return false;
         }
+        let anchor_owner = anchor_owner.filter(|owner| !owner.is_empty());
+        let anchor_binding = anchor_owner.map(|owner| {
+            let owner_rect = self
+                .resolve_popup_anchor_owner(&owner, self.popups.len())
+                .unwrap_or(Rect::ZERO);
+            PopupAnchorBinding::new(owner, owner_rect, anchor)
+        });
         let invalidation = self.invalidation_queue.clone();
         mount_recursive(widget.as_mut(), &invalidation);
+        // 浮层不在主树里，但同样需要 generation 与首帧语义基线；否则首次
+        // 语义变化只会被 refresh_semantics 当作“新实例”记账而不会推进 revision。
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        for id in collect_ids(widget.as_ref()) {
+            self.generations.insert(id.clone(), generation);
+            self.pending_semantic.insert(id);
+        }
         // 新浮层会改变指针的直接命中层；旧捕获不能继续越过它。
         self.clear_pointer_capture_lost();
         // 记下弹出前的焦点：关闭时要还回去（否则键盘用户会"丢失焦点"）。
@@ -2417,6 +3123,7 @@ impl UiTree {
             id,
             widget,
             anchor,
+            anchor_binding,
             rect: Rect::ZERO,
             modal,
             native: false,
@@ -2459,15 +3166,39 @@ impl UiTree {
         true
     }
 
-    /// 关闭指定浮层（不存在返回 `false`）。
+    /// 解析动态锚点 owner 的当前可见矩形。
+    ///
+    /// 先查主树，再按从顶向底的顺序查 `below_index` 之前的浮层。只接受打开且
+    /// 可见、路径上所有祖先可见、且矩形非空有限的控件；否则返回 `None`，调用方
+    /// 保留上一次锚点。
+    fn resolve_popup_anchor_owner(&self, owner: &str, below_index: usize) -> Option<Rect> {
+        resolve_visible_widget_rect(self.root.as_ref(), owner).or_else(|| {
+            self.popups[..below_index.min(self.popups.len())]
+                .iter()
+                .rev()
+                .find_map(|popup| {
+                    if !popup_is_visible(popup) || popup.rect.is_empty() {
+                        return None;
+                    }
+                    resolve_visible_widget_rect(popup.widget.as_ref(), owner)
+                })
+        })
+    }
+
     /// 取树内或浮层节点的可变引用（按具体类型）。
     ///
     /// 主树找不到时会继续搜索浮层，顺序与 [`UiTree::node_semantics`] 一致；
     /// 用于测试、诊断与需要按类型更新浮层内控件的控制器。类型不对返回 `None`。
     ///
-    /// 注意：直接修改返回的控件**不会**自动标脏或请求布局。几何可能变化时调用
-    /// [`UiTree::mark_layout_dirty`] + [`UiTree::request_layout`]，随后用
-    /// [`UiTree::invalidate`] 标脏；只影响像素时至少调用 `invalidate`。
+    /// 注意：这是原始可变逃逸，返回引用期间及归还之后都**不会**自动标脏、请求布局
+    /// 或重建索引；增删/替换子节点或改变 id 会绕过挂载/卸载与 generation 管理。
+    /// 仅视觉/语义状态且不改几何时优先用 [`UiTree::with_node_state_mut`] /
+    /// [`UiTree::with_popup_state_mut`]（不请求重排、局部标脏并刷新语义）；
+    /// 几何或结构可能变化的修改使用 [`UiTree::with_node_mut`]（回调后自动使
+    /// 布局缓存失效、请求重排并整窗标脏）；确实需要手动事务时，几何可能变化请调用
+    /// [`UiTree::mark_layout_dirty`] + [`UiTree::request_layout`] 并标脏，结构性变更
+    /// 只能走 [`UiTree::add_node`] / [`UiTree::insert_node`] /
+    /// [`UiTree::remove_node`] / [`UiTree::replace_root`]。
     pub fn node_as_mut<T: 'static>(&mut self, id: &str) -> Option<&mut T> {
         if let Some(path) = self.find_path(id) {
             let node = self.node_at_mut(&path)?;
@@ -2485,6 +3216,9 @@ impl UiTree {
     ///
     /// 返回：`None` = 浮层不存在、或类型不对（**不 panic**）。
     /// 用途：浮层不在主树上，测试与诊断需要拿到它才能驱动。
+    ///
+    /// **逃逸警告**：与 [`UiTree::node_as_mut`] 相同，不自动失效缓存或索引；优先使用
+    /// [`UiTree::with_popup_mut`]，结构性修改不要通过该引用进行。
     pub fn popup_as_mut<T: 'static>(&mut self, id: &str) -> Option<&mut T> {
         let popup = self.popups.iter_mut().find(|p| p.id() == id)?;
         popup.widget.as_any_mut()?.downcast_mut::<T>()
@@ -2515,7 +3249,12 @@ impl UiTree {
         // 关闭后必须重排，否则从“整栈 Overlay”切回“顶层 native”要等
         // 下一次无关布局才发生。
         self.layout_requested = true;
+        // 浮层节点也进入主树的 `nodes` 索引（见 `layout` 末尾的 `walk_rects`），
+        // 因此关闭后必须击穿根 fast path，让下一次 `layout` 重建索引并移除
+        // 已卸载浮层的残留条目；仅置 `layout_requested` 不足以阻止布局缓存跳过。
+        self.cache.mark_dirty(self.root.id());
         let rect = self.popups[pos].rect;
+        let popup_ink = indexed_subtree_ink_margin(self.popups[pos].widget.as_ref(), &self.nodes);
         let was_modal = self.popups[pos].modal;
         let prev = self.popups[pos].prev_focus.clone();
         let had_focus = self.blur_focused_popup(pos, already_blurred);
@@ -2561,6 +3300,7 @@ impl UiTree {
         let mut releases = Vec::new();
         unmount_recursive(removed_widget, &mut releases);
         self.pending_texture_releases.extend(releases);
+        self.notify_observers_popup_closed(id);
 
         if had_focus {
             self.restore_focus(prev);
@@ -2573,7 +3313,10 @@ impl UiTree {
         if was_modal {
             self.invalidate_all();
         } else if !rect.is_empty() {
-            self.add_dirty_rect(rect);
+            match popup_ink {
+                Some(margin) => self.add_dirty_rect_with_margin(rect, margin),
+                None => self.add_dirty_rect(rect),
+            }
         }
         true
     }
@@ -2600,12 +3343,13 @@ impl UiTree {
                 self.close_popup_now(&pending.id, pending.already_blurred.as_deref());
             }
             for request in requests {
-                let widget = (request.factory)();
-                if request.modal {
-                    self.open_modal_popup(widget, request.anchor);
-                } else {
-                    self.open_popup(widget, request.anchor);
-                }
+                let widget = (request.request.factory)();
+                self.push_popup(
+                    widget,
+                    request.request.anchor,
+                    request.request.modal,
+                    request.anchor_owner,
+                );
             }
         }
         self.flushing_popup_ops = false;
@@ -2638,14 +3382,18 @@ impl UiTree {
         ) {
             self.clear_pending_ime();
         }
+        let removed_ids: Vec<String> = self.popups.iter().map(|popup| popup.id.clone()).collect();
         // 先收集再看（`drain` 持有 `self.popups` 的可变借用，期间不能调 `&mut self` 的方法）
         let mut was_modal = false;
         let removed: Vec<Popup> = self.popups.drain(..).collect();
-        let popped: Vec<Rect> = removed
+        let popped: Vec<(Rect, Option<f32>)> = removed
             .iter()
             .map(|p| {
                 was_modal |= p.modal;
-                p.rect
+                (
+                    p.rect,
+                    indexed_subtree_ink_margin(p.widget.as_ref(), &self.nodes),
+                )
             })
             .collect();
         for popup in removed {
@@ -2655,12 +3403,21 @@ impl UiTree {
             unmount_recursive(widget, &mut releases);
             self.pending_texture_releases.extend(releases);
         }
+        for id in &removed_ids {
+            self.notify_observers_popup_closed(id);
+        }
         // 同 `close_popup`：关掉过模态浮层就必须整窗重绘（遮罩覆盖视口）。
         if was_modal {
             self.invalidate_all();
         } else {
-            for rect in popped {
-                self.add_dirty_rect(rect);
+            for (rect, ink) in popped {
+                if rect.is_empty() {
+                    continue;
+                }
+                match ink {
+                    Some(margin) => self.add_dirty_rect_with_margin(rect, margin),
+                    None => self.add_dirty_rect(rect),
+                }
             }
         }
         if had_focus {
@@ -2670,6 +3427,13 @@ impl UiTree {
         // 这是新手势边界，不允许旧/新捕获继续存在。
         self.clear_pointer_capture_lost();
         n
+    }
+
+    fn notify_observers_popup_closed(&mut self, popup_id: &str) {
+        notify_popup_closed_recursive(self.root.as_mut(), popup_id);
+        for popup in &mut self.popups {
+            notify_popup_closed_recursive(popup.widget.as_mut(), popup_id);
+        }
     }
 
     /// 关闭所有由平台原生表面托管的浮层，返回关了几个。
@@ -3142,15 +3906,119 @@ impl UiTree {
         }
     }
 
-    /// 抉一个浮层内部控件的可变引用（改内容后记得标脏）。
+    /// 取一个浮层内部控件的可变引用，并在回调后统一失效缓存。
+    ///
+    /// 回调返回后，框架会使该浮层子树（含根节点）的布局缓存失效、请求下一次布局
+    /// 并整窗标脏，避免调用方漏掉 `invalidate` / `mark_layout_dirty`。回调不得增删/
+    /// 替换浮层内部子控件或修改任何节点 id；结构性变更请关闭并用新控件重新打开浮层。
+    /// 调试构建会在回调后断言控件 id 与子树结构保持不变。
     pub fn with_popup_mut(&mut self, id: &str, f: &mut dyn FnMut(&mut dyn Widget)) -> bool {
-        match self.popups.iter_mut().find(|p| p.id() == id) {
-            Some(p) => {
-                f(p.widget.as_mut());
-                true
-            }
-            None => false,
+        let Some(index) = self.popups.iter().position(|popup| popup.id() == id) else {
+            return false;
+        };
+        let widget = self.popups[index].widget.as_mut();
+        #[cfg(debug_assertions)]
+        let structure_before = debug_widget_structure_snapshot(widget);
+        f(widget);
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            structure_before == debug_widget_structure_snapshot(widget),
+            "UiTree::with_popup_mut callback must not change widget ids or child structure; \
+             close and reopen the popup with new widgets instead"
+        );
+        self.invalidate_after_widget_mutation(id);
+        true
+    }
+
+    /// 以“仅视觉/语义状态变化”事务修改浮层根控件。
+    ///
+    /// 与 [`Self::with_popup_mut`] 相比，本入口不会吊销布局缓存、请求重排或
+    /// 无条件整窗标脏。适用于 `selected`、`checked`、悬停/按下等不改变控件
+    /// 内在尺寸、子结构或索引可见性的状态切换。
+    ///
+    /// 调用方契约：
+    /// - 回调只能修改目标控件自身的视觉/语义状态，不得增删/替换/重排子控件、
+    ///   修改 id，或改变 `layout_version`、`is_open`、`visibility`、`disabled`、
+    ///   `focusable`、`modal`、`clip` 等布局/索引相关状态；
+    /// - 不得扩大 `ink_overflow` 足迹。若需要改变尺寸、布局或裁剪，请改用
+    ///   [`Self::with_popup_mut`]（或关闭后重新打开浮层）。
+    ///
+    /// 返回：浮层不存在时为 `false`；找到并执行回调后为 `true`。
+    ///
+    /// 副作用：登记并立即刷新目标根节点的语义面（可见语义变化会推进
+    /// `effective_revision`）；对窗口内可见浮层按根矩形加子树墨迹边距做局部标脏。
+    /// 隐藏、尚未布局或由平台原生表面托管的浮层保守退化为整窗标脏，以便宿主
+    /// 帧循环与原生表面被唤醒；**不会**请求重新布局。调试构建会在回调后断言
+    /// 结构及布局相关状态保持不变，违反契约会 panic。
+    pub fn with_popup_state_mut(&mut self, id: &str, f: &mut dyn FnMut(&mut dyn Widget)) -> bool {
+        let Some(index) = self.popups.iter().position(|popup| popup.id() == id) else {
+            return false;
+        };
+        let widget = self.popups[index].widget.as_mut();
+        #[cfg(debug_assertions)]
+        let transaction_before = debug_widget_transaction_snapshot(widget);
+        f(widget);
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            transaction_before == debug_widget_transaction_snapshot(widget),
+            "UiTree::with_popup_state_mut callback must not change widget ids, child structure, \
+             layout version, or layout/index-affecting attributes; use with_popup_mut instead"
+        );
+
+        let native = self.popups[index].native;
+        let visible = popup_is_visible(&self.popups[index]);
+        let indexed = self
+            .nodes
+            .get(&crate::layout::id_key(id))
+            .copied()
+            .filter(|data| !data.rect.is_empty());
+        let dirty = if native || !visible {
+            None
+        } else {
+            indexed.map(|data| {
+                let ink =
+                    indexed_subtree_ink_margin(self.popups[index].widget.as_ref(), &self.nodes)
+                        .unwrap_or(data.ink);
+                (data.rect, ink)
+            })
+        };
+        self.finish_state_only_mutation(id, dirty);
+        true
+    }
+
+    /// 完成一次仅状态更新的公共收尾：局部标脏或保守整窗标脏，并刷新语义。
+    fn finish_state_only_mutation(&mut self, id: &str, dirty: Option<(Rect, f32)>) {
+        match dirty {
+            Some((rect, margin)) => self.add_dirty_rect_with_margin(rect, margin),
+            None => self.invalidate_all(),
         }
+        self.pending_semantic.insert(id.to_string());
+        self.refresh_semantics();
+    }
+
+    /// 原始可变回调结束后的保守事务：布局缓存、下一帧重排、整窗重绘与语义复查。
+    ///
+    /// 除了标脏目标节点及其祖先，还会吊销其可见子树的后代缓存条目。原因是回调
+    /// 可能通过向下转型修改容器内部状态，而浮层根节点本身又是直接 measure、不经过
+    /// `LayoutCache` 的，只标根键不足以让缓存的子节点重新测量。
+    fn invalidate_after_widget_mutation(&mut self, id: &str) {
+        self.mark_layout_dirty(id);
+        let descendants = self
+            .find(id)
+            .or_else(|| {
+                self.popups
+                    .iter()
+                    .rev()
+                    .find_map(|popup| find_in(popup.widget.as_ref(), id))
+            })
+            .map(|node| collect_ids(node).into_iter().skip(1));
+        if let Some(ids) = descendants {
+            for descendant_id in ids {
+                self.cache.forget(crate::layout::id_key(&descendant_id));
+            }
+        }
+        self.request_layout();
+        self.invalidate_all();
     }
 
     /// 按**像素矩形**标脏（不查树、不找节点）。
@@ -3231,8 +4099,11 @@ impl UiTree {
 
     /// 根节点（可变）。
     ///
-    /// **危险**：绕过框架直接改根节点不会触发布局失效/索引重建。
-    /// 只给测试与"换整棵树"的场景用；正常改结构请用 `add_node` / `remove_node`。
+    /// **危险**：绕过框架直接改根节点不会触发缓存失效、索引重建、焦点/捕获校正或
+    /// 挂载/卸载生命周期。只给测试与诊断读取状态用；换整棵树请用
+    /// [`UiTree::replace_root`] / [`UiTree::try_replace_root`]，改子结构请用
+    /// [`UiTree::add_node`] / [`UiTree::insert_node`] / [`UiTree::remove_node`]。
+    /// 调试构建可用 [`UiTree::debug_verify_invariants`] 检查索引与绘制序是否已脱节。
     pub fn root_mut(&mut self) -> &mut dyn Widget {
         self.root.as_mut()
     }
@@ -3257,8 +4128,22 @@ impl UiTree {
     ///
     /// **v1 限制**：所有浮层（popups）会在替换时关闭并清空，不迁移浮层及其内部
     /// 控件状态。需要保留浮层时，应先自行保存其状态，再在替换后重新打开。
+    ///
+    /// # Panics
+    ///
+    /// 新根子树内存在重复 Widget id 时 panic；旧树与浮层保持不变。需要可恢复错误时
+    /// 使用 [`Self::try_replace_root`]。
     pub fn replace_root(&mut self, root: Box<dyn Widget>) -> bool {
-        self.replace_root_with_states_internal(root, None)
+        self.try_replace_root(root)
+            .unwrap_or_else(|error| panic!("UiTree::replace_root: {error}"))
+    }
+
+    /// 用一棵全新的主树替换当前根控件；重复 id 时返回错误且不改动旧树。
+    ///
+    /// 校验发生在关闭浮层、卸载旧树和改写任何缓存之前。成功时返回值的语义与
+    /// [`Self::replace_root`] 相同。
+    pub fn try_replace_root(&mut self, root: Box<dyn Widget>) -> Result<bool, DuplicateWidgetIds> {
+        self.try_replace_root_with_states_internal(root, None)
     }
 
     /// 用新主树替换当前根控件，并在恢复焦点**之前**迁移控件内部状态。
@@ -3266,24 +4151,47 @@ impl UiTree {
     /// 与 [`Self::replace_root`] 的唯一差异：`states`（通常来自
     /// [`Self::save_widget_states`]）会在新树挂载后立即恢复，因此自定义控件
     /// 在 `Focus(true)` 处理器里看到的已经是迁移后的内部状态。
+    ///
+    /// # Panics
+    ///
+    /// 新根子树内存在重复 Widget id 时 panic；旧树与浮层保持不变。需要可恢复错误时
+    /// 使用 [`Self::try_replace_root_with_widget_states`]。
     pub fn replace_root_with_widget_states(
         &mut self,
         root: Box<dyn Widget>,
         states: WidgetStateMap,
     ) -> bool {
-        self.replace_root_with_states_internal(root, Some(states))
+        self.try_replace_root_with_widget_states(root, states)
+            .unwrap_or_else(|error| panic!("UiTree::replace_root_with_widget_states: {error}"))
     }
 
-    fn replace_root_with_states_internal(
+    /// 用新主树替换当前根控件并迁移控件状态；重复 id 时返回错误且不改动旧树。
+    ///
+    /// 与 [`Self::replace_root_with_widget_states`] 的差异仅是错误通过 `Result`
+    /// 返回；校验仍发生在关闭浮层、卸载旧树和恢复状态之前。
+    pub fn try_replace_root_with_widget_states(
+        &mut self,
+        root: Box<dyn Widget>,
+        states: WidgetStateMap,
+    ) -> Result<bool, DuplicateWidgetIds> {
+        self.try_replace_root_with_states_internal(root, Some(states))
+    }
+
+    fn try_replace_root_with_states_internal(
         &mut self,
         root: Box<dyn Widget>,
         states: Option<WidgetStateMap>,
-    ) -> bool {
-        let previous_focus = self.focus.clone();
-        let previous_focus_source = self.focus_source;
-
+    ) -> Result<bool, DuplicateWidgetIds> {
+        let duplicates = Self::duplicate_ids_in(root.as_ref());
+        if !duplicates.is_empty() {
+            return Err(DuplicateWidgetIds::new(duplicates));
+        }
         // 浮层不在主树里，v1 直接关闭；关闭过程会清理捕获、IME 与焦点引用。
         self.close_all_popups();
+        // Popup teardown 可能把焦点恢复回背景节点；必须在这之后捕获有效焦点，
+        // 否则旧 Popup 子项会覆盖背景恢复结果，在新树里查不到而丢焦点。
+        let previous_focus = self.focus.clone();
+        let previous_focus_source = self.focus_source;
 
         // 拖放会话保存的是两个具体控件的交互身份。整树替换后同 id 的新控件
         // 尚未收到 `DragStart`/`DragEnter`，若源或当前目标已不在新树里，继续
@@ -3433,12 +4341,12 @@ impl UiTree {
             }
         }
 
-        restored_focus
+        Ok(restored_focus)
     }
 
     /// 保存主树中所有控件声明的可迁移内部状态。
     ///
-    /// 遍历只走真实 widget 的 [`Widget::children`]，不包含浮层或虚拟无障碍节点。
+    /// 遍历只走真实 widget 的逻辑子节点（含 Dock 隐藏面板），不包含浮层或虚拟无障碍节点。
     /// 只有 [`Widget::save_state`] 返回 `Some` 的节点会以 id 为键写入结果；
     /// 同一棵树内 id 唯一，因此不会发生覆盖。
     pub fn save_widget_states(&self) -> WidgetStateMap {
@@ -3446,9 +4354,7 @@ impl UiTree {
             if let Some(state) = node.save_state() {
                 out.insert(node.id().to_string(), state);
             }
-            for child in node.children() {
-                walk(child.as_ref(), out);
-            }
+            node.for_each_state_child(&mut |child| walk(child, out));
         }
 
         let mut out = WidgetStateMap::new();
@@ -3466,11 +4372,7 @@ impl UiTree {
             if let Some(state) = states.remove(node.id()) {
                 node.restore_state(state);
             }
-            if let Some(children) = node.children_mut_for_traversal() {
-                for child in children {
-                    walk(child.as_mut(), states);
-                }
-            }
+            node.for_each_state_child_mut(&mut |child| walk(child, states));
         }
 
         if states.is_empty() {
@@ -4000,9 +4902,9 @@ impl UiTree {
     fn subtree_has_id_conflict(&self, node: &dyn Widget) -> bool {
         fn collect_existing(node: &dyn Widget, ids: &mut std::collections::HashSet<String>) {
             ids.insert(node.id().to_string());
-            for child in node.children() {
-                collect_existing(child.as_ref(), ids);
-            }
+            node.for_each_state_child(&mut |child| {
+                collect_existing(child, ids);
+            });
         }
         fn collect_candidate(
             node: &dyn Widget,
@@ -4012,9 +4914,13 @@ impl UiTree {
             if existing.contains(node.id()) || !candidate.insert(node.id().to_string()) {
                 return true;
             }
-            node.children()
-                .iter()
-                .any(|child| collect_candidate(child.as_ref(), existing, candidate))
+            let mut conflict = false;
+            node.for_each_state_child(&mut |child| {
+                if !conflict && collect_candidate(child, existing, candidate) {
+                    conflict = true;
+                }
+            });
+            conflict
         }
 
         let mut existing = std::collections::HashSet::new();
@@ -4603,6 +5509,9 @@ impl UiTree {
     /// 当前焦点不在最内层作用域（Modal 或显式焦点作用域）内时，自动聚焦
     /// 作用域中的第一个可聚焦节点。
     fn enforce_focus_scope(&mut self) {
+        if self.focus_is_popup_owned() {
+            return;
+        }
         let Some(scope) = self.active_focus_scope_path() else {
             return;
         };
@@ -4620,6 +5529,15 @@ impl UiTree {
                 let _ = self.set_focus(Some(id));
             }
         }
+    }
+
+    /// 当前焦点是否属于任一浮层（含等待拆除的关闭浮层）。
+    ///
+    /// 浮层有独立焦点规则；主树作用域校正不得把焦点从浮层抢回背景。
+    fn focus_is_popup_owned(&self) -> bool {
+        self.focus
+            .as_deref()
+            .is_some_and(|id| self.popup_index_of(id).is_some())
     }
 
     /// 在 `scope` 子树里找第一个 `focusable()` 的节点路径。
@@ -4732,7 +5650,8 @@ impl UiTree {
         // 把它放在锚点旁且不超出视口。绘制与命中都用这个 rect。
         let bounds = Rect::new(0.0, 0.0, viewport.w, viewport.h);
         // 位移先收集再标脏：`add_dirty_rect` 要 `&mut self`，与 `popups` 的 `&mut` 冲突。
-        let mut moved_popups: Vec<Rect> = Vec::new();
+        let mut moved_popups: Vec<(Rect, f32)> = Vec::new();
+        let mut popup_ink_margins: Vec<f32> = Vec::with_capacity(self.popups.len());
         let native_when_clipped = self.popup_hosting == PopupHosting::NativeWhenClipped;
         // 先完成测量与常规摆放，再统一选 native。隐藏或零尺寸层仍可能留在
         // 列表里，但它们不能进入可见层集合或 native 后缀。
@@ -4744,12 +5663,24 @@ impl UiTree {
             _ => None,
         };
         let mut pending_ime_owner_rect_before = None;
-        for (index, popup) in self.popups.iter_mut().enumerate() {
-            let size = popup.widget.measure(
+        for index in 0..self.popups.len() {
+            let size = self.popups[index].widget.measure(
                 metrics,
                 crate::Constraints::loose(viewport),
                 &mut self.cache,
             );
+            let resolved_anchor = self.popups[index]
+                .anchor_binding
+                .as_ref()
+                .and_then(|binding| {
+                    let owner_rect = self.resolve_popup_anchor_owner(&binding.owner, index)?;
+                    let anchor = binding.resolve(owner_rect);
+                    is_finite_non_empty_rect(anchor).then_some(anchor)
+                });
+            let popup = &mut self.popups[index];
+            if let Some(anchor) = resolved_anchor {
+                popup.anchor = anchor;
+            }
             let clamped = crate::place_popup(popup.anchor, size, bounds);
             // 用一块远大于视口的虚拟边界求出“自然摆放”位置。它与视口内
             // clamp 结果不同，说明主窗口放不下，才可能需要平台原生表面。
@@ -4774,14 +5705,29 @@ impl UiTree {
             if pending_ime_owner_id.as_deref() == Some(popup.id.as_str()) {
                 pending_ime_owner_rect_before = Some((index, old));
             }
+            // 浮层外溢边距（主题投影/模糊 halo）：索引里是上一轮布局的边距，
+            // 现场遍历是当前边距，取较大值；与 `mark_moved_map` 对普通节点的
+            // `old.ink.max(new_ink)` 口径一致，保证旧位置外溢也被清理。
+            let popup_ink = {
+                let current = &self.popups[index];
+                let old_ink = indexed_subtree_ink_margin(current.widget.as_ref(), &self.nodes)
+                    .unwrap_or(self.ink_margin);
+                let new_ink =
+                    measured_subtree_ink_margin(current.widget.as_ref(), metrics, self.ink_margin);
+                old_ink.max(new_ink)
+            };
+            popup_ink_margins.push(popup_ink);
             // **浮层挪位也要标脏**：锚点移动（滚动、窗口缩放、内容变高）时它会被重新摆放，
             // 而浮层不在树里、`mark_moved_map` 看不到它 —— 不标就会在旧位置留残影。
             if old != clamped {
-                moved_popups.push(if old.is_empty() {
-                    clamped
-                } else {
-                    old.union(clamped)
-                });
+                moved_popups.push((
+                    if old.is_empty() {
+                        clamped
+                    } else {
+                        old.union(clamped)
+                    },
+                    popup_ink,
+                ));
             }
         }
 
@@ -4803,12 +5749,12 @@ impl UiTree {
                     // 默认摆放循环已经为 old != clamped 的情况合并过旧/夹取
                     // 区域；这里补充 native 选层后从夹取位置移动到自然位置
                     // 的脏区，避免重复标脏。
-                    moved_popups.push(clamped.union(natural));
+                    moved_popups.push((clamped.union(natural), popup_ink_margins[index]));
                 }
             }
         }
-        for r in moved_popups {
-            self.add_dirty_rect(r);
+        for (r, margin) in moved_popups {
+            self.add_dirty_rect_with_margin(r, margin);
         }
         // popup 隐藏、关闭或矩形变化会让旧候选点失去坐标系。这里在布局后
         // 立即丢弃，避免下一次查询把它按新原点重新换算后“复活”。
@@ -4901,6 +5847,22 @@ impl UiTree {
         for popup in &self.popups {
             walk_rects(popup.widget.as_ref(), metrics, ink_default, &mut self.nodes);
         }
+        // 整次布局被跳过时，规范事务要求调用方在结构性修改前已经使缓存失效；
+        // 直写 Widget 的逃逸接口属于未定义事务，不能把旧索引当成本轮布局结果。
+        #[cfg(debug_assertions)]
+        if !skipped {
+            self.debug_assert_invariants("layout");
+        } else {
+            // 即使几何缓存命中，重复 id 也绝不能被旧的干净索引掩盖。
+            let mut errors = Vec::new();
+            self.debug_verify_identity_invariants(&mut errors);
+            if !errors.is_empty() {
+                panic!(
+                    "UiTree invariant violation during layout: {}",
+                    errors.join("; ")
+                );
+            }
+        }
     }
 
     /// 对比布局前后的 rect：变了就标记 `旧 ∪ 新`（键是缓存键，零字符串哈希）。
@@ -4913,14 +5875,19 @@ impl UiTree {
     /// 索引表本来就用 `Widget::cache_key()` 预算好的键。
     fn mark_moved_map(&mut self, before: &FastMap<u64, NodeData>) {
         for (key, old) in before {
-            let Some(new) = self.nodes.get(key).map(|d| d.rect) else {
+            let Some((new_rect, new_ink)) = self.nodes.get(key).map(|d| (d.rect, d.ink)) else {
                 // 节点消失了（弹窗关闭、列表删行、子树被隐藏）：
                 // **旧矩形必须重绘**，否则原来的内容留在屏幕上（弹窗残影）。
-                self.add_dirty_rect_for_key(*key, old.rect);
+                // 旧节点的墨迹/图层外溢边距同样要保留：否则 blur/shadow halo
+                // 超出树级默认边距的部分会残留在屏幕上。
+                self.add_dirty_rect_with_margin(old.rect, old.ink);
                 continue;
             };
-            if new != old.rect {
-                self.add_dirty_rect_for_key(*key, old.rect.union(new));
+            if new_rect != old.rect {
+                // 旧边距可能大于新边距（字号变化、布局收缩）：取较大值，保证
+                // 旧位置的外溢与新位置一起进入脏区。
+                let margin = old.ink.max(new_ink);
+                self.add_dirty_rect_with_margin(old.rect.union(new_rect), margin);
             }
         }
         // **反向**：本轮**新出现**的节点（`before` 里没有它）也要标脏。
@@ -4931,20 +5898,18 @@ impl UiTree {
         // 于是这类节点重建后不会被标脏 —— 若它恰好又在关闭期间被重新布局过，
         // 新位置就画不出来（旧位置的内容也不会被擦）。
         //
-        // 为什么只在**节点数变化**时才做这一遍：稳态下两张表键集合相同，
-        // 多走一遍 11k 次哈希纯属浪费；而"有无增删"正是键集合变化最常见的形态
-        // （增删接口本身还会 `dirty = full`，所以这里只是兜底）。
-        if before.len() != self.nodes.len() {
-            // 先收集再标脏：`add_dirty_rect_for_key` 要 `&mut self`，不能与遍历 `self.nodes` 并存。
-            let appearing: Vec<(u64, Rect)> = self
-                .nodes
-                .iter()
-                .filter(|(key, _)| !before.contains_key(key))
-                .map(|(key, data)| (*key, data.rect))
-                .collect();
-            for (key, rect) in appearing {
-                self.add_dirty_rect_for_key(key, rect);
-            }
+        // 不能只在节点数变化时检查：同一容器内 A 隐藏、B 显示时节点总数不变，
+        // 但新出现的 B 仍必须进入脏区。这里按 key 集合差完整处理新增节点。
+        // 先收集再标脏：`add_dirty_rect_for_key` 要 `&mut self`，不能与遍历
+        // `self.nodes` 并存。
+        let appearing: Vec<(u64, Rect)> = self
+            .nodes
+            .iter()
+            .filter(|(key, _)| !before.contains_key(key))
+            .map(|(key, data)| (*key, data.rect))
+            .collect();
+        for (key, rect) in appearing {
+            self.add_dirty_rect_for_key(key, rect);
         }
     }
 
@@ -5257,102 +6222,92 @@ impl UiTree {
             dirty.rects().to_vec()
         };
 
-        let draw = |this: &mut UiTree,
-                    ctx: &mut dyn RenderCtx,
-                    paint_all: bool,
-                    only: Option<Rect>| {
-            // 单遍绘制：**树序就是绘制顺序**（后访问的后画，后画的在上）。
-            //
-            // 之前有 `Layer::{Base,Overlay,Modal}` + `deferred` 回放：子树先记路径、遍历完
-            // 再按层回放。那是"画在上层"的局部手段；现在浯层统一走
-            // `UiTree::popups`（树外、最后画），树内只需"父先子后、兄弟按序"。
-            match only {
-                // 局部：按索引稠密扫描候选（只画脏区附近）
-                Some(r) => this.render_candidates(ctx, r),
-                // 整帧：整树一次遍历（顺序即绘制顺序）
-                // 整帧：按稠密索引顺序绘制（与递归遍历同序、同裁切，像素一致）
-                None => this.render_full(ctx),
-            }
-            if !this.popups.is_empty() {
-                let viewport = Rect::new(0.0, 0.0, this.viewport.w, this.viewport.h);
-                ctx.push_clip(viewport);
-                // 模态弹层：先铺一层遮罩（与 Dialog 的 0.55 黑一致）
-                if this.popups.iter().any(|p| p.modal && popup_is_visible(p)) {
-                    ctx.fill_rect(viewport, crate::Color::rgba(0.0, 0.0, 0.0, 0.55));
+        let draw =
+            |this: &mut UiTree, ctx: &mut dyn RenderCtx, paint_all: bool, only: Option<Rect>| {
+                // 单遍绘制：**树序就是绘制顺序**（后访问的后画，后画的在上）。
+                //
+                // 之前有 `Layer::{Base,Overlay,Modal}` + `deferred` 回放：子树先记路径、遍历完
+                // 再按层回放。那是"画在上层"的局部手段；现在浯层统一走
+                // `UiTree::popups`（树外、最后画），树内只需"父先子后、兄弟按序"。
+                match only {
+                    // 局部：按索引稠密扫描候选（只画脏区附近）
+                    Some(r) => this.render_candidates(ctx, r),
+                    // 整帧：整树一次遍历（顺序即绘制顺序）
+                    // 整帧：按稠密索引顺序绘制（与递归遍历同序、同裁切，像素一致）
+                    None => this.render_full(ctx),
                 }
-                // **popup 也要递归渲染：**原先只调 `popup.widget.render(ctx)`，
-                // 导致 `Flex`/`Grid` 这类"靠子节点绘制"的容器在弹层里
-                // 只有面板尺寸、内容全空（ComboBox 用自绘制的 ComboList 所以没暴露）。
-                // 这里改成与普通树同一套递归入口，并复用一小份缓存。
-                let mut popup_path: Vec<usize> = Vec::new();
-                let mut popup_rects: Vec<Rect> = Vec::new();
-                let mut popup_clips: Vec<Option<Rect>> = Vec::new();
-                for popup in this.popups.iter_mut() {
-                    if !popup_is_visible(popup) {
-                        continue;
+                if !this.popups.is_empty() {
+                    let viewport = Rect::new(0.0, 0.0, this.viewport.w, this.viewport.h);
+                    ctx.push_clip(viewport);
+                    // 模态弹层：先铺一层遮罩（与 Dialog 的 0.55 黑一致）
+                    if this.popups.iter().any(|p| p.modal && popup_is_visible(p)) {
+                        ctx.fill_rect(viewport, crate::Color::rgba(0.0, 0.0, 0.0, 0.55));
                     }
-                    if popup.native {
-                        // 原生弹层由平台表面单独绘制；主窗口不能重复画一份。
-                        continue;
+                    // **popup 也要递归渲染：**原先只调 `popup.widget.render(ctx)`，
+                    // 导致 `Flex`/`Grid` 这类"靠子节点绘制"的容器在弹层里
+                    // 只有面板尺寸、内容全空（ComboBox 用自绘制的 ComboList 所以没暴露）。
+                    // 这里改成与普通树同一套递归入口，并复用一小份缓存。
+                    let mut popup_path: Vec<usize> = Vec::new();
+                    let mut popup_rects: Vec<Rect> = Vec::new();
+                    let mut popup_clips: Vec<Option<Rect>> = Vec::new();
+                    for popup in this.popups.iter_mut() {
+                        if !popup_is_visible(popup) {
+                            continue;
+                        }
+                        if popup.native {
+                            // 原生弹层由平台表面单独绘制；主窗口不能重复画一份。
+                            continue;
+                        }
+                        if popup.rect.is_empty() {
+                            continue;
+                        }
+                        if popup.rect.intersect(viewport).is_empty() && !dirty.is_full() {
+                            continue;
+                        }
+                        // 弹层开启动画：从锚点缩放 + 淡入。
+                        //
+                        // 为什么"缩放"和"淡入"要同时做：只缩放会让内容瞬间出现（只是变小），
+                        // 只淡入则没有"从哪里弹出来"的空间感。两者叠加才是常见弹层观感。
+                        let progress = ctx.animation(crate::animation::key_of(popup.id()));
+                        if progress < 1.0 {
+                            let popup_rect = popup.rect;
+                            let anchor = Pos::new(
+                                popup_rect.x + popup_rect.w * 0.5,
+                                popup_rect.y + popup_rect.h * 0.5,
+                            );
+                            render_popup_animated(
+                                popup.widget.as_mut(),
+                                ctx,
+                                &dirty,
+                                &this.nodes,
+                                paint_all,
+                                &mut popup_path,
+                                &mut popup_rects,
+                                &mut popup_clips,
+                                viewport,
+                                anchor,
+                                progress,
+                                popup_rect,
+                            );
+                        } else {
+                            popup_path.clear();
+                            popup_rects.clear();
+                            popup_clips.clear();
+                            render_pass(
+                                popup.widget.as_mut(),
+                                ctx,
+                                &dirty,
+                                &this.nodes,
+                                paint_all,
+                                &mut popup_path,
+                                &mut popup_rects,
+                                &mut popup_clips,
+                            );
+                        }
                     }
-                    if popup.rect.is_empty() {
-                        continue;
-                    }
-                    if popup.rect.intersect(viewport).is_empty() && !dirty.is_full() {
-                        continue;
-                    }
-                    // 弹层开启动画：从锚点缩放 + 淡入。
-                    //
-                    // 为什么"缩放"和"淡入"要同时做：只缩放会让内容瞬间出现（只是变小），
-                    // 只淡入则没有"从哪里弹出来"的空间感。两者叠加才是常见弹层观感。
-                    let progress = ctx.animation(crate::animation::key_of(popup.id()));
-                    if progress < 1.0 {
-                        let anchor = Pos::new(
-                            popup.rect.x + popup.rect.w * 0.5,
-                            popup.rect.y + popup.rect.h * 0.5,
-                        );
-                        // scale 下限 0.8：再小会让文字糊成一团，且 rect 可能算成负尺寸
-                        let scale = (0.8 + 0.2 * progress).clamp(0.6, 1.0);
-                        ctx.push_transform(anchor, scale);
-                        popup_path.clear();
-                        popup_rects.clear();
-                        popup_clips.clear();
-                        render_pass(
-                            popup.widget.as_mut(),
-                            ctx,
-                            &dirty,
-                            &this.nodes,
-                            paint_all,
-                            &mut popup_path,
-                            &mut popup_rects,
-                            &mut popup_clips,
-                        );
-                        ctx.pop_transform();
-                        // 淡入：用背景色盖一层 (1-progress) 透明度的膜
-                        let bg = ctx.background_color();
-                        ctx.fill_rect(
-                            popup.rect,
-                            crate::Color::rgba(bg.r, bg.g, bg.b, (1.0 - progress).clamp(0.0, 1.0)),
-                        );
-                    } else {
-                        popup_path.clear();
-                        popup_rects.clear();
-                        popup_clips.clear();
-                        render_pass(
-                            popup.widget.as_mut(),
-                            ctx,
-                            &dirty,
-                            &this.nodes,
-                            paint_all,
-                            &mut popup_path,
-                            &mut popup_rects,
-                            &mut popup_clips,
-                        );
-                    }
+                    ctx.pop_clip();
                 }
-                ctx.pop_clip();
-            }
-        };
+            };
 
         if paint_all {
             draw(self, ctx, true, None);
@@ -5379,11 +6334,41 @@ impl UiTree {
     /// 把指定的原生浮层渲染到独立表面。
     ///
     /// 后端负责先建立自己的帧边界（D3D 的 `begin` / Soft 的 `begin_frame`）。
-    /// 本方法临时把浮层子树排到局部坐标 `(0, 0, w, h)`，渲染后立即恢复
-    /// 原来的主窗口坐标，因此下一帧的事件命中与语义查询仍使用同一套全局矩形。
+    /// 本方法临时把浮层子树排到目标表面自己的物理像素尺寸
+    /// `(0, 0, ctx.size().w, ctx.size().h)`，因此即使弹层拥有独立于主窗口的
+    /// DPI/分数缩放，也会按该表面的 `ctx.scale()` 产出完整缓冲。渲染后立即
+    /// 恢复原来的主窗口坐标，下一帧的事件命中与语义查询仍使用同一套全局矩形；
+    /// 平台只负责把表面局部输入按主窗口坐标系投回。
     ///
-    /// 返回：`false` = 浮层不存在、不是原生浮层或尺寸为空。
+    /// 返回：`false` = 浮层不存在、不是原生浮层、弹层矩形或表面尺寸无效。
     pub fn render_native_popup(&mut self, id: &str, ctx: &mut dyn RenderCtx) -> bool {
+        self.render_native_popup_impl(id, ctx, None)
+    }
+
+    /// 按目标表面度量渲染原生浮层，并在返回前还原主树度量布局。
+    ///
+    /// 与 [`Self::render_native_popup`] 相比，本方法显式接收主窗口当前使用的
+    /// `layout_metrics`。弹层表面拥有独立缩放时，子树会先用 `ctx` 重新测量和
+    /// 排版以产出正确分辨率的画面，随后用 `layout_metrics` 恢复主树矩形与
+    /// 内部缓存，避免下一帧命中、语义或跳过式布局沿用表面缩放状态。
+    ///
+    /// 返回：`false` = 浮层不存在、不是原生浮层、弹层矩形或表面尺寸无效。
+    #[doc(hidden)]
+    pub fn render_native_popup_with_metrics(
+        &mut self,
+        id: &str,
+        ctx: &mut dyn RenderCtx,
+        layout_metrics: &dyn TextMetrics,
+    ) -> bool {
+        self.render_native_popup_impl(id, ctx, Some(layout_metrics))
+    }
+
+    fn render_native_popup_impl(
+        &mut self,
+        id: &str,
+        ctx: &mut dyn RenderCtx,
+        layout_metrics: Option<&dyn TextMetrics>,
+    ) -> bool {
         let Some(index) = self.popups.iter().position(|p| p.id() == id) else {
             return false;
         };
@@ -5392,6 +6377,11 @@ impl UiTree {
         }
         let rect = self.popups[index].rect;
         if rect.is_empty() || rect.w <= 0.0 || rect.h <= 0.0 {
+            return false;
+        }
+        let surface = ctx.size();
+        if !surface.w.is_finite() || !surface.h.is_finite() || surface.w <= 0.0 || surface.h <= 0.0
+        {
             return false;
         }
 
@@ -5403,13 +6393,17 @@ impl UiTree {
                 .map(|a| (a.key, a.anim.progress()))
                 .collect(),
         );
-        let local = Rect::new(0.0, 0.0, rect.w, rect.h);
+        let local = Rect::new(0.0, 0.0, surface.w, surface.h);
+        let viewport = self.viewport;
         let dirty = DirtyRegion::full();
         let nodes = &self.nodes;
         let cache = &mut self.cache;
         let popup = &mut self.popups[index];
         let old = popup.widget.rect();
 
+        popup
+            .widget
+            .measure(ctx, crate::Constraints::loose(surface), cache);
         popup.widget.arrange(local, ctx, cache);
         ctx.set_hovered(hovered.as_deref());
         ctx.set_animations(&snapshot);
@@ -5419,12 +6413,11 @@ impl UiTree {
         let mut rects = Vec::new();
         let mut clips = Vec::new();
         if progress < 1.0 {
-            // 与窗口内 Overlay 保持同一开启动画：围绕局部中心缩放，再铺一层
-            // 随进度变淡的背景膜。原生表面只是换了宿主窗口，不应改变视觉语义。
+            // 与窗口内 Overlay 保持同一开启动画：在宿主表面整幅范围内用隔离图层
+            // 完成组透明度与围绕局部中心的仿射缩放。原生表面只是换了宿主窗口，
+            // 不应改变视觉语义；旧后端仍由 helper 回退到变换 + 背景膜。
             let anchor = Pos::new(local.x + local.w * 0.5, local.y + local.h * 0.5);
-            let scale = (0.8 + 0.2 * progress).clamp(0.6, 1.0);
-            ctx.push_transform(anchor, scale);
-            render_pass(
+            render_popup_animated(
                 popup.widget.as_mut(),
                 ctx,
                 &dirty,
@@ -5433,12 +6426,10 @@ impl UiTree {
                 &mut path,
                 &mut rects,
                 &mut clips,
-            );
-            ctx.pop_transform();
-            let bg = ctx.background_color();
-            ctx.fill_rect(
                 local,
-                crate::Color::rgba(bg.r, bg.g, bg.b, (1.0 - progress).clamp(0.0, 1.0)),
+                anchor,
+                progress,
+                local,
             );
         } else {
             render_pass(
@@ -5454,7 +6445,14 @@ impl UiTree {
         }
 
         ctx.pop_clip();
-        popup.widget.arrange(old, ctx, cache);
+        if let Some(metrics) = layout_metrics {
+            popup
+                .widget
+                .measure(metrics, crate::Constraints::loose(viewport), cache);
+            popup.widget.arrange(old, metrics, cache);
+        } else {
+            popup.widget.arrange(old, ctx, cache);
+        }
         true
     }
 
@@ -5482,13 +6480,45 @@ impl UiTree {
     /// 收益：递归版每层都要走 `is_open()` / `rect()` / `children()` / `needs_paint()`
     /// 等虚调用，且每节点查一次墨迹哈希；稠密版只是数组扫描 + 按 `(parent, slot)` 还原
     /// 路径（复用缓冲，零分配）。
+    ///
+    /// 整帧重绘也会按后端实际视口做保守剔除：节点绘制区取自己的 `rect ∩ render_clip`
+    /// （与递归路径一致，不把只约束子节点的 `clip()` 算到节点自身），再外扩该节点的
+    /// 墨迹边距；与视口不相交时才跳过。离屏节点不会重建路径或调用 `Widget::render`，
+    /// 但视口内节点仍严格按 `paint_order` 顺序绘制。
     fn render_full(&mut self, ctx: &mut dyn RenderCtx) {
+        let size = ctx.size();
+        let cull_viewport =
+            (size.w.is_finite() && size.h.is_finite() && size.w > 0.0 && size.h > 0.0)
+                .then_some(Rect::new(0.0, 0.0, size.w, size.h));
         let count = self.paint_order.len();
         let mut path = std::mem::take(&mut self.path_buf);
         for idx in 0..count {
             let entry = self.paint_order[idx];
             if entry.rect.is_empty() {
                 continue;
+            }
+            if let Some(viewport) = cull_viewport {
+                let draw_rect = match entry.render_clip {
+                    Some(clip) => entry.rect.intersect(clip),
+                    None => entry.rect,
+                };
+                if draw_rect.is_empty() {
+                    continue;
+                }
+                let margin = if entry.ink.is_finite() && entry.ink > 0.0 {
+                    entry.ink
+                } else {
+                    0.0
+                };
+                let bounds = Rect::new(
+                    draw_rect.x - margin,
+                    draw_rect.y - margin,
+                    draw_rect.w + 2.0 * margin,
+                    draw_rect.h + 2.0 * margin,
+                );
+                if bounds.intersect(viewport).is_empty() {
+                    continue;
+                }
             }
             path.clear();
             let mut cur = idx;
@@ -5730,11 +6760,7 @@ impl UiTree {
         let Some(scope) = self.active_focus_scope_path() else {
             return;
         };
-        if self
-            .focus
-            .as_deref()
-            .is_some_and(|id| self.popup_index_of(id).is_some())
-        {
+        if self.focus_is_popup_owned() {
             return;
         }
         let inside = self
@@ -5783,23 +6809,27 @@ impl UiTree {
         /// 的几十个节点。按绘制顺序**从后往前**找第一个命中的子树；一旦命中，
         /// 被它遮住的兄弟就不再贡献光标。返回 `None` 表示子树无命中，
         /// `Some(None)` 表示有命中但其链上没有非默认光标。
-        fn walk(node: &dyn Widget, pos: Pos) -> Option<Option<Cursor>> {
+        fn walk(
+            node: &dyn Widget,
+            pos: Pos,
+            inherited_clip: Option<Rect>,
+        ) -> Option<Option<Cursor>> {
             // 1) 关闭节点整棵跳过（与 rebuild_indices 一致）
             if !node_is_visible(node) {
                 return None;
             }
             // 2) 可见区检查（与 deepest_at 保持同一套几何语义）
-            let visible = match node.clip() {
-                Some(c) => node.rect().intersect(c),
-                None => node.rect(),
-            };
+            let rect = node.rect();
+            let effective_clip = node_effective_clip(node, inherited_clip);
+            let visible = effective_clip.map_or(rect, |clip| rect.intersect(clip));
             if !visible.contains(pos) {
                 return None;
             }
             // 3) 后画的子节点优先。找到命中子树后，只有它在链上找不到
             //    非默认光标时才回退到当前节点；更早的兄弟已被遮住，不再询问。
             for child in node.children().iter().rev() {
-                if let Some(found) = walk(child.as_ref(), pos) {
+                let child_clip = child_inherited_clip(node, rect, effective_clip, child.rect());
+                if let Some(found) = walk(child.as_ref(), pos, child_clip) {
                     return Some(match found {
                         Some(c) => Some(c),
                         None => {
@@ -5819,7 +6849,7 @@ impl UiTree {
         // 必须从浮层**根**开始：`popup_hit` 只返回最深节点，从那里递归
         // 会看不到浮层内的祖先光标。
         if let Some(popup) = self.popup_at(pos) {
-            return walk(popup.widget.as_ref(), pos)
+            return walk(popup.widget.as_ref(), pos, None)
                 .flatten()
                 .unwrap_or(Cursor::Default);
         }
@@ -6126,7 +7156,9 @@ impl UiTree {
             | UiEvent::KeyUp { .. }
             | UiEvent::Text(_)
             | UiEvent::Compose(_)
-            | UiEvent::ComposeSnapshot(_) => Some(FocusSource::Keyboard),
+            | UiEvent::ComposeSnapshot(_)
+            | UiEvent::DeleteSurroundingText(_)
+            | UiEvent::ReplaceTextRange(_) => Some(FocusSource::Keyboard),
             _ => None,
         };
         ctx
@@ -6147,18 +7179,87 @@ impl UiTree {
     /// 输入：`id`；`f` 拿到 `&mut dyn Widget`（通常再 `as_any_mut().downcast_mut::<T>()`）。
     /// 返回：是否找到该节点。
     /// 用途：应用层改组件状态（关弹窗、设文本）而不必自己遍历树。
-    /// 注意：**不会**自动标脏——改完记得 `invalidate(id)` / `mark_layout_dirty(id)`。
+    ///
+    /// 回调返回后，框架会保守地使该节点的布局缓存及其祖先失效、请求下一次布局、把
+    /// 脏区提升为整窗，并登记语义复查；该节点的后代布局缓存也会一并吊销，因为
+    /// 回调可以向下转型修改容器内部状态。即使只读也会付出一次重排/重绘成本。
+    /// 回调**不得**增删或替换子孙控件、修改自身 id；这些结构性变更必须走
+    /// [`UiTree::add_node`] / [`UiTree::insert_node`] / [`UiTree::remove_node`] 或
+    /// [`UiTree::replace_root`]，否则会跳过 `on_mount`/`on_unmount` 与 generation
+    /// 管理，并可由 [`UiTree::debug_verify_invariants`] 检出索引不一致。调试构建
+    /// 会在回调后断言控件 id 与子树结构保持不变。
     pub fn with_node_mut(&mut self, id: &str, f: &mut dyn FnMut(&mut dyn Widget)) -> bool {
         let Some(path) = self.find_path(id) else {
             return false;
         };
-        match self.node_at_mut(&path) {
-            Some(node) => {
-                f(node);
-                true
-            }
-            None => false,
-        }
+        let Some(node) = self.node_at_mut(&path) else {
+            return false;
+        };
+        #[cfg(debug_assertions)]
+        let structure_before = debug_widget_structure_snapshot(node);
+        f(node);
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            structure_before == debug_widget_structure_snapshot(node),
+            "UiTree::with_node_mut callback must not change widget ids or child structure; \
+             use add_node/insert_node/remove_node/replace_root instead"
+        );
+        self.invalidate_after_widget_mutation(id);
+        true
+    }
+
+    /// 以“仅视觉/语义状态变化”事务修改主树控件。
+    ///
+    /// 这是 [`Self::with_node_mut`] 的低成本 additive 入口。旧入口继续保留
+    /// “布局缓存失效 + 请求重排 + 整窗重绘”的保守兼容语义；当修改只涉及
+    /// `selected`、`checked`、悬停/按下外观等不会改变几何的状态时，使用本入口
+    /// 可避免整树重排与整窗重绘。
+    ///
+    /// 调用方契约：
+    /// - 回调只能修改 `id` 目标控件自身的视觉/语义状态；不得增删/替换/重排
+    ///   子控件、修改 id，或改变 `layout_version`、`is_open`、`visibility`、
+    ///   `disabled`、`focusable`、`modal`、`clip` 等布局/索引相关状态；
+    /// - 不得扩大 `ink_overflow` 足迹。任何尺寸、布局、裁剪或结构变化都必须
+    ///   使用 [`Self::with_node_mut`] 或专用结构接口。
+    ///
+    /// 返回：主树中不存在该 id 时为 `false`；否则执行回调后返回 `true`。
+    ///
+    /// 副作用：不使布局缓存失效，也不置位布局请求；若目标当前已布局且可见，
+    /// 仅按其矩形与子树索引墨迹边距标脏。目标未布局、不可见或矩形为空时保守
+    /// 退化为整窗标脏。目标节点会登记语义复查并立即刷新；可见语义面变化时
+    /// `effective_revision` 同步推进。调试构建会在回调后断言结构及布局相关
+    /// 状态保持不变，违反契约会 panic。
+    pub fn with_node_state_mut(&mut self, id: &str, f: &mut dyn FnMut(&mut dyn Widget)) -> bool {
+        let Some(path) = self.find_path(id) else {
+            return false;
+        };
+        let Some(node) = self.node_at_mut(&path) else {
+            return false;
+        };
+        #[cfg(debug_assertions)]
+        let transaction_before = debug_widget_transaction_snapshot(node);
+        f(node);
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            transaction_before == debug_widget_transaction_snapshot(node),
+            "UiTree::with_node_state_mut callback must not change widget ids, child structure, \
+             layout version, or layout/index-affecting attributes; use with_node_mut instead"
+        );
+
+        let dirty = self
+            .nodes
+            .get(&crate::layout::id_key(id))
+            .copied()
+            .filter(|data| !data.rect.is_empty())
+            .map(|data| {
+                let ink = self
+                    .node_at_ref(&path)
+                    .and_then(|node| indexed_subtree_ink_margin(node, &self.nodes))
+                    .unwrap_or(data.ink);
+                (data.rect, ink)
+            });
+        self.finish_state_only_mutation(id, dirty);
+        true
     }
 
     /// 按 id 求从根到该节点的子索引路径。为什么用路径而不是指针：路径可跨帧保存，且能在重排后重新定位（指针在树变动后会失效）。
@@ -6254,8 +7355,10 @@ impl UiTree {
 
     /// 按 id 查节点（可变）。
     ///
-    /// 复杂度与 `find` 相同（O(n)）。**绕过框架的字段修改不会触发重绘/重排**，
-    /// 组件内部状态请走 `dispatch` 或组件自己的方法。
+    /// 复杂度与 `find` 相同（O(n)）。**原始可变引用绕过框架的字段修改不会触发重绘、
+    /// 重排或索引校正**；组件内部状态请走 `dispatch` 或 [`Self::with_node_mut`]。
+    /// 改变子节点结构或 id 会破坏树不变量，调试构建可被
+    /// [`Self::debug_verify_invariants`] 检出。
     pub fn find_mut(&mut self, id: &str) -> Option<&mut dyn Widget> {
         find_in_mut(self.root.as_mut(), id)
     }
@@ -6367,6 +7470,8 @@ impl UiTree {
         // `is_open=false` 的浮层可能还没等到显式 close 请求；输入入口先把它
         // 按正常关闭路径拆掉，焦点、capture 与原生表面都不会继续悬挂。
         self.sweep_closed_popups();
+        #[cfg(debug_assertions)]
+        self.debug_assert_dispatch_invariants("dispatch");
 
         if let Some(pos) = positional_pos(event) {
             self.pointer_pos = Some(pos);
@@ -6459,7 +7564,9 @@ impl UiTree {
                 | UiEvent::KeyUp { .. }
                 | UiEvent::Text(_)
                 | UiEvent::Compose(_)
-                | UiEvent::ComposeSnapshot(_) => {
+                | UiEvent::ComposeSnapshot(_)
+                | UiEvent::DeleteSurroundingText(_)
+                | UiEvent::ReplaceTextRange(_) => {
                     let in_popup = self
                         .focus
                         .as_deref()
@@ -6723,6 +7830,8 @@ impl UiTree {
                 | UiEvent::Text(_)
                 | UiEvent::Compose(_)
                 | UiEvent::ComposeSnapshot(_)
+                | UiEvent::DeleteSurroundingText(_)
+                | UiEvent::ReplaceTextRange(_)
                 | UiEvent::Action { .. }
         ) {
             if let Some(fp) = self.focus_path.clone() {
@@ -6743,6 +7852,8 @@ impl UiTree {
                     | UiEvent::Text(_)
                     | UiEvent::Compose(_)
                     | UiEvent::ComposeSnapshot(_)
+                    | UiEvent::DeleteSurroundingText(_)
+                    | UiEvent::ReplaceTextRange(_)
                     | UiEvent::Action { .. }
             ) {
             self.focus.as_deref().and_then(|id| {
@@ -7375,6 +8486,8 @@ impl UiTree {
 
     fn dispatch_to_impl(&mut self, id: &str, event: &UiEvent) -> EventResult {
         self.sweep_closed_popups();
+        #[cfg(debug_assertions)]
+        self.debug_assert_dispatch_invariants("dispatch_to");
         if let Some(path) = self.find_path(id) {
             return self.dispatch_target_only(&path, event);
         }
@@ -7502,6 +8615,9 @@ impl UiTree {
         // 归口到这里后，`dispatch()` 不必再额外构造一份 `target_id`；特别是
         // 高频 MouseMove 返回 Handled 时，目标字符串只在这里短暂使用一次。
         if merged.needs_relayout() {
+            // Relayout 是持久化的树状态：即使调用方只读取返回值而不再查询
+            // `take_layout_request()`，下一次运行时帧也必须进入 layout。
+            self.layout_requested = true;
             let relayout_from = self.relayout_from.clone();
             let who = relayout_from.as_deref().or({
                 if target.is_empty() {
@@ -7563,16 +8679,19 @@ impl UiTree {
             for id in std::mem::take(&mut ctx.close_popup_requests) {
                 self.close_popup(&id);
             }
+            let popup_requests = ctx.take_popup_requests();
             if self.in_focus_change {
-                self.deferred_popup_requests.append(&mut ctx.popup_requests);
+                self.deferred_popup_requests
+                    .extend(popup_requests.into_iter().map(|(request, anchor_owner)| {
+                        PendingPopupOpen {
+                            request,
+                            anchor_owner,
+                        }
+                    }));
             } else {
-                for req in ctx.popup_requests.drain(..) {
+                for (req, anchor_owner) in popup_requests {
                     let widget = (req.factory)();
-                    if req.modal {
-                        self.open_modal_popup(widget, req.anchor);
-                    } else {
-                        self.open_popup(widget, req.anchor);
-                    }
+                    self.push_popup(widget, req.anchor, req.modal, anchor_owner);
                 }
             }
         }
@@ -7682,6 +8801,7 @@ impl UiTree {
         let mut rects = std::mem::take(&mut self.broadcast_rects);
         rects.clear();
         let mut subs = 0usize;
+        let mut relayout_nodes = Vec::new();
         broadcast(
             self.root.as_mut(),
             &mut ctx,
@@ -7689,13 +8809,43 @@ impl UiTree {
             &mut acc,
             &mut rects,
             &mut subs,
+            &mut relayout_nodes,
         );
+        for popup in self.popups.iter_mut() {
+            broadcast(
+                popup.widget.as_mut(),
+                &mut ctx,
+                event,
+                &mut acc,
+                &mut rects,
+                &mut subs,
+                &mut relayout_nodes,
+            );
+        }
+        for id in &relayout_nodes {
+            self.cache.mark_dirty(id);
+        }
         if matches!(event, UiEvent::Tick) {
             // **广播之后**才写入：`wants_tick()` 是组件在本次分发后的意愿。
             self.tick_subscribers = subs;
         }
         self.broadcast_rects = rects;
-        self.finish_dispatch(ctx, acc)
+        let result = self.finish_dispatch(ctx, acc);
+        if result.needs_relayout() {
+            // 广播没有单一命中目标：把所有返回 Relayout 的节点矩形都补进脏区，
+            // 而不是只标第一个请求者或整窗。
+            let rects = std::mem::take(&mut self.broadcast_rects);
+            if rects.is_empty() {
+                self.invalidate_all();
+            } else {
+                for rect in &rects {
+                    self.add_dirty_rect(*rect);
+                }
+            }
+            self.broadcast_rects = rects;
+            self.broadcast_rects.clear();
+        }
+        result
     }
     /// 取出并处理命令队列。
     ///
@@ -8753,13 +9903,60 @@ impl UiTree {
     }
 }
 
-fn debug_event_category(event: &UiEvent) -> &'static str {
+/// 当前调试 trace 可产生的稳定事件类别。
+///
+/// runtime 诊断包沿用同一份 allowlist，避免脱敏导出把合法类别误置为 `null`。
+/// 这是 `#[doc(hidden)]` 的内部协作常量，不属于稳定用户 API。
+#[doc(hidden)]
+pub const DEBUG_TRACE_CATEGORIES: &[&str] = &[
+    "key",
+    "keyRepeat",
+    "keyUp",
+    "text",
+    "composition",
+    "deleteSurroundingText",
+    "replaceTextRange",
+    "fileDrop",
+    "wheel",
+    "scroll",
+    "mouseDown",
+    "mouseEnter",
+    "mouseLeave",
+    "mouseUp",
+    "mouseMove",
+    "pointerDown",
+    "pointerMove",
+    "pointerUp",
+    "pointerCancel",
+    "focus",
+    "resize",
+    "tick",
+    "action",
+    "setTextSelection",
+    "dragStart",
+    "dragMove",
+    "dragEnter",
+    "dragOver",
+    "dragLeave",
+    "drop",
+    "dragEnd",
+    // 旧快照和自定义诊断生产者可能使用的泛化类别。
+    "event",
+];
+
+/// 把 [`UiEvent`] 映射为调试 trace 的稳定类别名。
+///
+/// `#[doc(hidden)]`：由 [`UiTree`] trace 与诊断包测试共享，不承诺作为用户 API。
+#[doc(hidden)]
+pub fn debug_event_category(event: &UiEvent) -> &'static str {
     match event {
         UiEvent::Key { .. } => "key",
         UiEvent::KeyRepeat { .. } => "keyRepeat",
         UiEvent::KeyUp { .. } => "keyUp",
         UiEvent::Text(_) => "text",
         UiEvent::Compose(_) | UiEvent::ComposeSnapshot(_) => "composition",
+        UiEvent::DeleteSurroundingText(_) => "deleteSurroundingText",
+        UiEvent::ReplaceTextRange(_) => "replaceTextRange",
         UiEvent::FileDrop { .. } => "fileDrop",
         UiEvent::Wheel { .. } => "wheel",
         UiEvent::Scroll { .. } => "scroll",
@@ -8832,6 +10029,27 @@ fn node_is_visible(node: &dyn Widget) -> bool {
 /// 浮层根节点是否可见；隐藏浮层仍保持打开状态，等待重新显示或显式关闭。
 fn popup_is_visible(popup: &Popup) -> bool {
     node_is_visible(popup.widget.as_ref())
+}
+
+fn is_finite_non_empty_rect(rect: Rect) -> bool {
+    rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.w.is_finite()
+        && rect.h.is_finite()
+        && !rect.is_empty()
+}
+
+/// 在给定根树内按 id 查找仍处于打开、可见路径上的控件矩形。
+fn resolve_visible_widget_rect(root: &dyn Widget, id: &str) -> Option<Rect> {
+    if !node_is_visible(root) {
+        return None;
+    }
+    let path = find_path_in(root, id)?;
+    if !path_is_open_in(root, &path) {
+        return None;
+    }
+    let rect = node_at_path_in(root, &path)?.rect();
+    is_finite_non_empty_rect(rect).then_some(rect)
 }
 
 /// 在真实控件树里找出某个虚拟无障碍节点的父控件 id。
@@ -8939,6 +10157,8 @@ fn is_disabled_gated_event(event: &UiEvent) -> bool {
             | UiEvent::Text(_)
             | UiEvent::Compose(_)
             | UiEvent::ComposeSnapshot(_)
+            | UiEvent::DeleteSurroundingText(_)
+            | UiEvent::ReplaceTextRange(_)
             | UiEvent::Action { .. }
             | UiEvent::Drop { .. }
     )
@@ -9167,6 +10387,7 @@ fn broadcast(
     acc: &mut EventResult,
     redraw_rects: &mut Vec<Rect>,
     tick_subscribers: &mut usize,
+    relayout_nodes: &mut Vec<String>,
 ) {
     // 关闭或隐藏的节点及其整棵子树不参与树级广播。隐藏 Spinner/Skeleton
     // 不应继续制造 Tick 订阅或把隐藏矩形推进脏区列表。
@@ -9176,21 +10397,39 @@ fn broadcast(
     // `Tick` 是每帧心跳：只发给显式订阅的节点（`wants_tick`），
     // 否则每帧 8 轮 × 全树虚调用。其他广播事件（Focus/Resize）照常全员送达。
     let is_tick = matches!(event, UiEvent::Tick);
-    if is_tick && node.wants_tick() {
-        *tick_subscribers += 1;
-    }
     let wants = !is_tick || node.wants_tick();
+    let redraw_before = ctx.redraw;
+    let relayout_before = ctx.relayout;
     let r = if wants {
         deliver_event(node, ctx, event)
     } else {
         EventResult::Ignored
     };
-    if r.needs_redraw() {
-        // 广播事件（Tick 等）没有单一 target：记录每个**真的要求重绘**的节点矩形，
+    let requested_redraw = r.needs_redraw() || (!redraw_before && ctx.redraw);
+    let requested_relayout = r.needs_relayout() || (!relayout_before && ctx.relayout);
+    ctx.redraw = false;
+    ctx.relayout = false;
+    if requested_redraw || requested_relayout {
+        // 广播事件（Tick 等）没有单一 target：记录每个**真的要求重绘/重排**的节点矩形，
         // 稍后逐块标脏，而不是整窗重绘（见 §35）。
         redraw_rects.push(node.rect());
     }
     *acc = acc.merge(r);
+    if requested_redraw {
+        *acc = acc.merge(EventResult::Redraw);
+    }
+    if requested_relayout {
+        if ctx.relayout_from.is_none() {
+            ctx.relayout_from = Some(node.id().to_string());
+        }
+        relayout_nodes.push(node.id().to_string());
+        *acc = acc.merge(EventResult::Relayout);
+    }
+    if is_tick && node.wants_tick() {
+        // 统计本次 Tick 分发后的最新意愿：组件在处理 Tick 时取消订阅，
+        // 下一帧等待就不应再为它维持忙档。
+        *tick_subscribers += 1;
+    }
     if let Some(children) = node.children_mut_for_traversal() {
         for child in children.iter_mut() {
             broadcast(
@@ -9200,6 +10439,7 @@ fn broadcast(
                 acc,
                 redraw_rects,
                 tick_subscribers,
+                relayout_nodes,
             );
         }
     }
@@ -9409,6 +10649,69 @@ fn render_pass(
     if clip.is_some() {
         ctx.pop_clip();
     }
+}
+
+/// 弹层开启动画的缩放系数：保持既有 `0.8 → 1.0` 区间与安全下限。
+#[inline]
+fn popup_transition_scale(progress: f32) -> f32 {
+    if !progress.is_finite() {
+        return 1.0;
+    }
+    (0.8 + 0.2 * progress).clamp(0.6, 1.0)
+}
+
+/// 渲染处于开启动画中的弹层子树。
+///
+/// 支持完整 [`LayerSpec`] 的后端用隔离图层一次完成组透明度与仿射缩放，避免逐个
+/// 图元分别透明造成重叠区颜色变深；旧后端在占位层配对后回退到
+/// `push_transform` + 背景膜，保持原有兼容语义，不静默丢失动画。
+#[allow(clippy::too_many_arguments)]
+fn render_popup_animated(
+    widget: &mut dyn Widget,
+    ctx: &mut dyn RenderCtx,
+    dirty: &DirtyRegion,
+    nodes: &FastMap<u64, NodeData>,
+    paint_all: bool,
+    path: &mut Vec<usize>,
+    rects: &mut Vec<Rect>,
+    clips: &mut Vec<Option<Rect>>,
+    layer_bounds: Rect,
+    anchor: Pos,
+    progress: f32,
+    legacy_film: Rect,
+) {
+    let scale = popup_transition_scale(progress);
+    let opacity = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let spec = LayerSpec::new(layer_bounds, opacity)
+        .with_transform(Affine2D::uniform_scale_about(anchor, scale));
+    if ctx.push_layer_spec(spec) {
+        path.clear();
+        rects.clear();
+        clips.clear();
+        render_pass(widget, ctx, dirty, nodes, paint_all, path, rects, clips);
+        ctx.pop_layer();
+        return;
+    }
+    // RenderCtx 契约：失败的 push_layer_spec 已压入占位层，必须配对弹出。
+    ctx.pop_layer();
+
+    ctx.push_transform(anchor, scale);
+    path.clear();
+    rects.clear();
+    clips.clear();
+    render_pass(widget, ctx, dirty, nodes, paint_all, path, rects, clips);
+    ctx.pop_transform();
+    let bg = ctx.background_color();
+    let alpha = if progress.is_finite() {
+        (1.0 - progress).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    ctx.fill_rect(legacy_film, crate::Color::rgba(bg.r, bg.g, bg.b, alpha));
 }
 
 /// 一条语义订阅。
@@ -9720,11 +11023,9 @@ fn unmount_recursive_ref(node: &mut dyn Widget, releases: &mut Vec<crate::image:
 fn mount_recursive(node: &mut dyn Widget, invalidation: &crate::signal::Invalidation) {
     let mut ctx = crate::widget::MountCtx::new(node.id().to_string(), invalidation.clone());
     node.on_mount(&mut ctx);
-    if let Some(children) = node.children_mut_for_traversal() {
-        for child in children.iter_mut() {
-            mount_recursive(child.as_mut(), invalidation);
-        }
-    }
+    node.for_each_state_child_mut(&mut |child| {
+        mount_recursive(child, invalidation);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -9859,9 +11160,71 @@ pub fn hash_semantics(role: Role, sem: &crate::widget::Semantics) -> u64 {
 /// 收集子树里所有 id（前序）。
 fn collect_ids(node: &dyn Widget) -> Vec<String> {
     let mut out = vec![node.id().to_string()];
-    for child in node.children() {
-        out.extend(collect_ids(child.as_ref()));
+    node.for_each_state_child(&mut |child| {
+        out.extend(collect_ids(child));
+    });
+    out
+}
+
+#[cfg(debug_assertions)]
+fn debug_widget_structure_snapshot(node: &dyn Widget) -> Vec<(Vec<usize>, String)> {
+    fn walk(node: &dyn Widget, path: &mut Vec<usize>, out: &mut Vec<(Vec<usize>, String)>) {
+        out.push((path.clone(), node.id().to_string()));
+        let mut index = 0usize;
+        node.for_each_state_child(&mut |child| {
+            path.push(index);
+            index += 1;
+            walk(child, path, out);
+            path.pop();
+        });
     }
+
+    let mut out = Vec::new();
+    let mut path = Vec::new();
+    walk(node, &mut path, &mut out);
+    out
+}
+
+#[cfg(debug_assertions)]
+#[derive(PartialEq)]
+struct DebugWidgetTransactionNode {
+    path: Vec<usize>,
+    id: String,
+    layout_version: u64,
+    open: bool,
+    disabled: bool,
+    visibility: Visibility,
+    focusable: bool,
+    modal: bool,
+    clip: Option<Rect>,
+}
+
+#[cfg(debug_assertions)]
+fn debug_widget_transaction_snapshot(node: &dyn Widget) -> Vec<DebugWidgetTransactionNode> {
+    fn walk(node: &dyn Widget, path: &mut Vec<usize>, out: &mut Vec<DebugWidgetTransactionNode>) {
+        out.push(DebugWidgetTransactionNode {
+            path: path.clone(),
+            id: node.id().to_string(),
+            layout_version: node.layout_version(),
+            open: node.is_open(),
+            disabled: node.is_disabled(),
+            visibility: node.visibility(),
+            focusable: node.focusable(),
+            modal: node.is_modal(),
+            clip: node.clip(),
+        });
+        let mut index = 0usize;
+        node.for_each_state_child(&mut |child| {
+            path.push(index);
+            index += 1;
+            walk(child, path, out);
+            path.pop();
+        });
+    }
+
+    let mut out = Vec::new();
+    let mut path = Vec::new();
+    walk(node, &mut path, &mut out);
     out
 }
 
@@ -9874,9 +11237,11 @@ fn collect_duplicate_ids(
     if !seen.insert(id.to_string()) && !out.iter().any(|known| known == id) {
         out.push(id.to_string());
     }
-    for child in node.children() {
-        collect_duplicate_ids(child.as_ref(), seen, out);
-    }
+    // 逻辑子控件也必须参与重复 id 校验：DockLayout 的隐藏面板虽不在
+    // `children()` 中，但重新显示后会进入活动树；若在此漏检，索引会被破坏。
+    node.for_each_state_child(&mut |child| {
+        collect_duplicate_ids(child, &mut *seen, &mut *out);
+    });
 }
 
 /// 把子树里每个 id 从所有 revision 相关 map 里清掉，并吊销布局缓存条目。
@@ -9890,9 +11255,16 @@ fn forget_recursive(node: &dyn Widget, tree: &mut UiTree) {
     // 视口/约束没变时 `is_fresh_by_key` 会命中旧条目、直接返回旧尺寸而**不调 `measure`**。
     // 见 `LayoutCache::forget` 的说明与 `tests/layout_cache_identity.rs`。
     tree.cache.forget(crate::layout::key_of(node));
-    for child in node.children() {
-        forget_recursive(child.as_ref(), tree);
-    }
+    node.for_each_state_child(&mut |child| {
+        forget_recursive(child, tree);
+    });
+}
+
+fn notify_popup_closed_recursive(node: &mut dyn Widget, popup_id: &str) {
+    node.on_popup_closed(popup_id);
+    node.for_each_state_child_mut(&mut |child| {
+        notify_popup_closed_recursive(child, popup_id);
+    });
 }
 
 #[cfg(test)]
@@ -9906,7 +11278,7 @@ mod dirty_clip_tests {
     use crate::event::{EventResult, UiEvent};
     use crate::layout::LayoutCache;
     use crate::widget::{EventCtx, RenderCtx, Semantics, Widget};
-    use crate::{Color, Constraints, Pos, Rect, Size};
+    use crate::{BlendMode, Color, Constraints, Pos, Rect, Size};
     use std::rc::Rc;
 
     /// 记录一次绘制：`(类型, 矩形, 当时的剪裁区)`。
@@ -9915,12 +11287,20 @@ mod dirty_clip_tests {
         kind: &'static str,
         rect: Rect,
         clip: Option<Rect>,
+        layer_depth: usize,
     }
 
     struct RecordingCtx {
         size: Size,
         ops: Vec<Op>,
         clips: Vec<Rect>,
+        anim: crate::animation::AnimSnapshot,
+        accept_layers: bool,
+        layers: Vec<LayerSpec>,
+        layer_depth: usize,
+        layer_pops: usize,
+        transforms: Vec<(Pos, f32)>,
+        transform_pushes: usize,
     }
 
     impl RecordingCtx {
@@ -9929,6 +11309,13 @@ mod dirty_clip_tests {
                 size: Size::new(w, h),
                 ops: Vec::new(),
                 clips: Vec::new(),
+                anim: crate::animation::AnimSnapshot::default(),
+                accept_layers: false,
+                layers: Vec::new(),
+                layer_depth: 0,
+                layer_pops: 0,
+                transforms: Vec::new(),
+                transform_pushes: 0,
             }
         }
 
@@ -9972,6 +11359,7 @@ mod dirty_clip_tests {
                 kind: "fill",
                 rect,
                 clip: self.clip_now(),
+                layer_depth: self.layer_depth,
             });
         }
         fn stroke_rect(&mut self, rect: Rect, _color: Color, _width: f32) {
@@ -9979,6 +11367,7 @@ mod dirty_clip_tests {
                 kind: "stroke",
                 rect,
                 clip: self.clip_now(),
+                layer_depth: self.layer_depth,
             });
         }
         fn draw_text(&mut self, origin: Pos, _text: &str, _style: &crate::TextStyle) -> f32 {
@@ -9986,6 +11375,7 @@ mod dirty_clip_tests {
                 kind: "text",
                 rect: Rect::new(origin.x, origin.y, 1.0, 1.0),
                 clip: self.clip_now(),
+                layer_depth: self.layer_depth,
             });
             origin.x
         }
@@ -9994,6 +11384,32 @@ mod dirty_clip_tests {
         }
         fn pop_clip(&mut self) {
             self.clips.pop();
+        }
+        fn set_animations(&mut self, snapshot: &crate::animation::AnimSnapshot) {
+            self.anim = snapshot.clone();
+        }
+        fn animation(&self, key: u64) -> f32 {
+            self.anim.get(key).unwrap_or(1.0)
+        }
+        fn push_transform(&mut self, origin: Pos, scale: f32) {
+            self.transforms.push((origin, scale));
+            self.transform_pushes += 1;
+        }
+        fn pop_transform(&mut self) {
+            self.transforms.pop();
+        }
+        fn push_layer_spec(&mut self, spec: LayerSpec) -> bool {
+            self.layers.push(spec);
+            if self.accept_layers {
+                self.layer_depth += 1;
+                true
+            } else {
+                false
+            }
+        }
+        fn pop_layer(&mut self) {
+            self.layer_pops += 1;
+            self.layer_depth = self.layer_depth.saturating_sub(1);
         }
     }
 
@@ -10101,6 +11517,272 @@ mod dirty_clip_tests {
         }
     }
 
+    struct SizedBox {
+        id: &'static str,
+        size: Size,
+        rect: Rect,
+        color: Color,
+    }
+
+    impl SizedBox {
+        fn new(id: &'static str, size: Size, color: Color) -> Self {
+            Self {
+                id,
+                size,
+                rect: Rect::ZERO,
+                color,
+            }
+        }
+    }
+
+    impl Widget for SizedBox {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn measure(
+            &mut self,
+            _m: &dyn crate::widget::TextMetrics,
+            c: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            c.constrain(self.size)
+        }
+
+        fn arrange(
+            &mut self,
+            rect: Rect,
+            _m: &dyn crate::widget::TextMetrics,
+            _cache: &mut LayoutCache,
+        ) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, _c: &mut EventCtx, _e: &UiEvent) -> EventResult {
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, ctx: &mut dyn RenderCtx) {
+            ctx.fill_rect(self.rect, self.color);
+        }
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+        }
+    }
+
+    /// 一个会通过 `LayerSpec` 产生 blur halo 的探针控件。
+    struct HaloChild {
+        rect: Rect,
+        renders: Rc<std::cell::Cell<usize>>,
+        sigma: f32,
+        halo: f32,
+    }
+
+    impl Widget for HaloChild {
+        fn id(&self) -> &str {
+            "halo"
+        }
+
+        fn measure(
+            &mut self,
+            _m: &dyn crate::widget::TextMetrics,
+            c: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            c.constrain(Size::new(40.0, 40.0))
+        }
+
+        fn arrange(
+            &mut self,
+            rect: Rect,
+            _m: &dyn crate::widget::TextMetrics,
+            _cache: &mut LayoutCache,
+        ) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn ink_overflow(&self, _metrics: &dyn crate::widget::TextMetrics) -> Option<f32> {
+            Some(self.halo)
+        }
+
+        fn event(&mut self, _c: &mut EventCtx, _e: &UiEvent) -> EventResult {
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, ctx: &mut dyn RenderCtx) {
+            self.renders.set(self.renders.get() + 1);
+            let spec = LayerSpec::new(self.rect, 1.0).with_gaussian_blur(self.sigma);
+            if ctx.push_layer_spec(spec) {
+                ctx.fill_rect(self.rect, Color::rgba(0.8, 0.2, 0.2, 1.0));
+                ctx.pop_layer();
+            } else {
+                ctx.pop_layer();
+            }
+        }
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+        }
+    }
+
+    struct HaloRoot {
+        rect: Rect,
+        kids: Vec<Box<dyn Widget>>,
+    }
+
+    impl Widget for HaloRoot {
+        fn id(&self) -> &str {
+            "halo-root"
+        }
+
+        fn measure(
+            &mut self,
+            _m: &dyn crate::widget::TextMetrics,
+            c: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            c.constrain(Size::new(200.0, 100.0))
+        }
+
+        fn arrange(
+            &mut self,
+            rect: Rect,
+            m: &dyn crate::widget::TextMetrics,
+            cache: &mut LayoutCache,
+        ) {
+            self.rect = rect;
+            for child in &mut self.kids {
+                child.arrange(Rect::new(20.0, 20.0, 40.0, 40.0), m, cache);
+            }
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn event(&mut self, _c: &mut EventCtx, _e: &UiEvent) -> EventResult {
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+        }
+
+        fn children(&self) -> &[Box<dyn Widget>] {
+            &self.kids
+        }
+
+        fn children_mut(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
+            Some(&mut self.kids)
+        }
+    }
+
+    /// 带动态尺寸与投影 halo 的浮层面板探针。
+    struct ShadowPanel {
+        id: &'static str,
+        rect: Rect,
+        halo: f32,
+        size: Rc<std::cell::Cell<Size>>,
+        kids: Vec<Box<dyn Widget>>,
+    }
+
+    impl ShadowPanel {
+        fn new(id: &'static str, halo: f32, size: Size) -> Self {
+            Self {
+                id,
+                rect: Rect::ZERO,
+                halo,
+                size: Rc::new(std::cell::Cell::new(size)),
+                kids: Vec::new(),
+            }
+        }
+    }
+
+    impl Widget for ShadowPanel {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn measure(
+            &mut self,
+            _m: &dyn crate::widget::TextMetrics,
+            c: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            c.constrain(self.size.get())
+        }
+
+        fn arrange(
+            &mut self,
+            rect: Rect,
+            m: &dyn crate::widget::TextMetrics,
+            cache: &mut LayoutCache,
+        ) {
+            self.rect = rect;
+            for child in &mut self.kids {
+                child.arrange(rect, m, cache);
+            }
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn ink_overflow(&self, _metrics: &dyn crate::widget::TextMetrics) -> Option<f32> {
+            Some(self.halo)
+        }
+
+        fn event(&mut self, _c: &mut EventCtx, _e: &UiEvent) -> EventResult {
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+        }
+
+        fn children(&self) -> &[Box<dyn Widget>] {
+            &self.kids
+        }
+
+        fn children_mut(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
+            Some(&mut self.kids)
+        }
+    }
+
+    fn halo_tree() -> (UiTree, Rc<std::cell::Cell<usize>>) {
+        let renders = Rc::new(std::cell::Cell::new(0usize));
+        let root = HaloRoot {
+            rect: Rect::ZERO,
+            kids: vec![Box::new(HaloChild {
+                rect: Rect::ZERO,
+                renders: Rc::clone(&renders),
+                sigma: 4.0,
+                halo: 12.0,
+            })],
+        };
+        let mut tree = UiTree::new(Box::new(root));
+        let metrics = RecordingCtx::new(200.0, 100.0);
+        tree.layout(Size::new(200.0, 100.0), &metrics);
+        let mut ctx = RecordingCtx::new(200.0, 100.0);
+        ctx.accept_layers = true;
+        tree.render(&mut ctx);
+        assert_eq!(renders.get(), 1, "首帧应绘制探针");
+        (tree, renders)
+    }
+
     fn tree_with_box() -> UiTree {
         let child = PaintBox::new("child", Color::rgba(0.2, 0.8, 0.2, 1.0), Vec::new());
         let root = PaintBox::new(
@@ -10122,6 +11804,285 @@ mod dirty_clip_tests {
         let mut sink = RecordingCtx::new(200.0, 100.0);
         tree.render(&mut sink);
         tree
+    }
+
+    fn popup_animation_tree() -> UiTree {
+        let mut tree = laid_out_tree();
+        let popup = SizedBox::new(
+            "popup",
+            Size::new(80.0, 40.0),
+            Color::rgba(0.9, 0.2, 0.2, 1.0),
+        );
+        assert!(tree.open_popup(Box::new(popup), Rect::new(10.0, 10.0, 20.0, 20.0)));
+        tree.layout(Size::new(200.0, 100.0), &RecordingCtx::new(200.0, 100.0));
+        assert!(
+            tree.tick_animations(std::time::Duration::from_millis(40)),
+            "弹层开启动画应在中段继续运行"
+        );
+        tree
+    }
+
+    #[test]
+    fn popup_transition_uses_isolated_group_layer_when_supported() {
+        let mut tree = popup_animation_tree();
+        let popup_rect = tree.popup_rect("popup").expect("弹层矩形");
+        let anchor = Pos::new(
+            popup_rect.x + popup_rect.w * 0.5,
+            popup_rect.y + popup_rect.h * 0.5,
+        );
+
+        let mut ctx = RecordingCtx::new(200.0, 100.0);
+        ctx.accept_layers = true;
+        tree.render(&mut ctx);
+
+        assert_eq!(
+            ctx.layers.len(),
+            1,
+            "支持 LayerSpec 的后端应只压入一个过渡层"
+        );
+        let progress = ctx
+            .anim
+            .get(crate::animation::key_of("popup"))
+            .expect("本帧应注入弹层动画进度");
+        assert!(
+            progress > 0.0 && progress < 1.0,
+            "中段动画进度应在 (0,1)，实际 {progress}"
+        );
+        let spec = ctx.layers[0];
+        assert_eq!(spec.bounds, Rect::new(0.0, 0.0, 200.0, 100.0));
+        assert!(
+            (spec.opacity - progress).abs() < 1e-6,
+            "组透明度必须直接取动画进度，不能退化为逐图元透明度"
+        );
+        let expected_scale = (0.8 + 0.2 * progress).clamp(0.6, 1.0);
+        assert_eq!(
+            spec.transform,
+            Some(Affine2D::uniform_scale_about(anchor, expected_scale))
+        );
+        assert_eq!(spec.blend, BlendMode::Normal);
+        assert!(spec.mask.is_none());
+        assert_eq!(spec.gaussian_blur, 0.0);
+
+        assert_eq!(ctx.layer_pops, 1, "成功图层必须配对弹出");
+        assert_eq!(ctx.layer_depth, 0);
+        assert_eq!(ctx.transform_pushes, 0, "新路径不得叠加旧 push_transform");
+        assert!(ctx.transforms.is_empty());
+        assert!(
+            ctx.ops
+                .iter()
+                .any(|op| op.kind == "fill" && op.rect == popup_rect && op.layer_depth == 1),
+            "弹层内容必须绘制在隔离层内部"
+        );
+        assert!(
+            !ctx.ops
+                .iter()
+                .any(|op| op.kind == "fill" && op.rect == popup_rect && op.layer_depth == 0),
+            "新路径不得再叠加旧背景膜"
+        );
+    }
+
+    #[test]
+    fn popup_transition_falls_back_when_layer_spec_is_unsupported() {
+        let mut tree = popup_animation_tree();
+        let popup_rect = tree.popup_rect("popup").expect("弹层矩形");
+
+        let mut ctx = RecordingCtx::new(200.0, 100.0);
+        ctx.accept_layers = false;
+        tree.render(&mut ctx);
+
+        assert_eq!(ctx.layers.len(), 1, "旧后端也应收到统一 LayerSpec 请求");
+        assert_eq!(ctx.layer_pops, 1, "失败占位层必须配对弹出");
+        assert_eq!(ctx.layer_depth, 0);
+        assert_eq!(ctx.transform_pushes, 1, "回退路径必须保留既有缩放变换");
+        assert!(ctx.transforms.is_empty(), "pop_transform 必须配对");
+        let popup_fills: Vec<_> = ctx
+            .ops
+            .iter()
+            .filter(|op| op.kind == "fill" && op.rect == popup_rect)
+            .collect();
+        assert_eq!(popup_fills.len(), 2, "回退路径应包含弹层内容 + 一层背景膜");
+        assert!(popup_fills.iter().all(|op| op.layer_depth == 0));
+    }
+
+    #[test]
+    fn layer_halo_is_included_in_per_node_dirty_expansion() {
+        let (mut tree, _renders) = halo_tree();
+        tree.invalidate("halo");
+        assert!(!tree.dirty().is_full());
+        assert!(
+            tree.dirty().intersects(Rect::new(70.0, 30.0, 1.0, 1.0)),
+            "blur halo 超出节点矩形，仍必须进入脏区"
+        );
+        assert!(
+            !tree.dirty().intersects(Rect::new(90.0, 30.0, 1.0, 1.0)),
+            "不得把脏区扩到声明 halo 之外"
+        );
+    }
+
+    #[test]
+    fn removed_and_moved_nodes_keep_old_halo_margin_in_dirty_region() {
+        let (mut tree, _renders) = halo_tree();
+        let halo_key = crate::layout::id_key("halo");
+        let root_key = crate::layout::id_key("halo-root");
+        let old_rect = Rect::new(20.0, 20.0, 40.0, 40.0);
+        let mut before = FastMap::default();
+        before.insert(
+            halo_key,
+            NodeData {
+                rect: old_rect,
+                ink: 12.0,
+            },
+        );
+        before.insert(
+            root_key,
+            NodeData {
+                rect: Rect::new(0.0, 0.0, 200.0, 100.0),
+                ink: 2.0,
+            },
+        );
+
+        tree.nodes.remove(&halo_key);
+        tree.mark_moved_map(&before);
+        assert!(
+            tree.dirty().intersects(Rect::new(70.0, 30.0, 1.0, 1.0)),
+            "节点消失时必须按旧 ink 边距扩展脏区，否则 halo 残影留在屏幕上"
+        );
+        assert!(
+            !tree.dirty().intersects(Rect::new(80.0, 30.0, 1.0, 1.0)),
+            "旧 halo 之外不得被无谓扩展"
+        );
+
+        tree.dirty.clear();
+        tree.nodes.insert(
+            halo_key,
+            NodeData {
+                rect: Rect::new(100.0, 20.0, 40.0, 40.0),
+                ink: 4.0,
+            },
+        );
+        tree.mark_moved_map(&before);
+        assert!(
+            tree.dirty().intersects(Rect::new(8.0, 30.0, 1.0, 1.0)),
+            "移动后的旧位置必须按旧 ink 边距（12px）清理，不能只按新边距"
+        );
+    }
+
+    #[test]
+    fn partial_dirty_inside_blur_halo_selects_layer_widget() {
+        let (mut tree, renders) = halo_tree();
+        tree.invalidate_rect(Rect::new(70.0, 30.0, 1.0, 1.0));
+        assert!(!tree.dirty().is_full());
+        let child_rect = Rect::new(20.0, 20.0, 40.0, 40.0);
+        assert!(
+            !tree.dirty().intersects(child_rect),
+            "前置：本次脏区只与 halo 相交，不碰节点 rect"
+        );
+
+        let mut ctx = RecordingCtx::new(200.0, 100.0);
+        ctx.accept_layers = true;
+        tree.render(&mut ctx);
+
+        assert_eq!(renders.get(), 2, "halo 命中时必须重绘图层控件");
+        assert_eq!(ctx.layers.len(), 1);
+        assert_eq!(ctx.layers[0].gaussian_blur, 4.0);
+        let fill = ctx
+            .ops
+            .iter()
+            .find(|op| op.kind == "fill" && op.rect == child_rect)
+            .expect("图层内容必须被绘制");
+        assert_eq!(fill.layer_depth, 1);
+        let clip = fill.clip.expect("局部重绘必须带脏区 clip");
+        assert!(
+            !clip.intersect(Rect::new(70.0, 30.0, 1.0, 1.0)).is_empty(),
+            "重绘 clip 必须覆盖 halo 脏点: {clip:?}"
+        );
+    }
+
+    fn expanded_clipped(rect: Rect, margin: f32, viewport: Rect) -> Rect {
+        Rect::new(
+            rect.x - margin,
+            rect.y - margin,
+            rect.w + 2.0 * margin,
+            rect.h + 2.0 * margin,
+        )
+        .intersect(viewport)
+    }
+
+    #[test]
+    fn closing_popup_clears_root_and_descendant_ink_overflow_halo() {
+        let mut tree = laid_out_tree();
+        let mut panel = ShadowPanel::new("shadow-popup", 14.0, Size::new(80.0, 50.0));
+        panel.kids.push(Box::new(HaloChild {
+            rect: Rect::ZERO,
+            renders: Rc::new(std::cell::Cell::new(0)),
+            sigma: 4.0,
+            halo: 18.0,
+        }));
+        assert!(tree.open_popup(Box::new(panel), Rect::new(40.0, 20.0, 10.0, 10.0)));
+        tree.layout(Size::new(200.0, 100.0), &RecordingCtx::new(200.0, 100.0));
+        let mut sink = RecordingCtx::new(200.0, 100.0);
+        tree.render(&mut sink);
+
+        let popup_rect = tree.popup_rect("shadow-popup").expect("浮层矩形");
+        assert!(tree.close_popup("shadow-popup"));
+        let viewport = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let expected = expanded_clipped(popup_rect, 18.0, viewport);
+        assert_eq!(
+            tree.dirty.rects(),
+            &[expected],
+            "关闭浮层必须按根/后代中最大的 ink_overflow 清理阴影 halo"
+        );
+    }
+
+    #[test]
+    fn closing_all_popups_uses_each_popup_subtree_halo() {
+        let mut tree = laid_out_tree();
+        let panel_a = ShadowPanel::new("popup-a", 14.0, Size::new(60.0, 40.0));
+        let panel_b = ShadowPanel::new("popup-b", 6.0, Size::new(70.0, 40.0));
+        assert!(tree.open_popup(Box::new(panel_a), Rect::new(10.0, 10.0, 10.0, 10.0)));
+        assert!(tree.open_popup(Box::new(panel_b), Rect::new(110.0, 50.0, 10.0, 10.0)));
+        tree.layout(Size::new(200.0, 100.0), &RecordingCtx::new(200.0, 100.0));
+        let mut sink = RecordingCtx::new(200.0, 100.0);
+        tree.render(&mut sink);
+
+        let rect_a = tree.popup_rect("popup-a").expect("popup-a 矩形");
+        let rect_b = tree.popup_rect("popup-b").expect("popup-b 矩形");
+        assert_eq!(tree.close_all_popups(), 2);
+        let viewport = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let expected_a = expanded_clipped(rect_a, 14.0, viewport);
+        let expected_b = expanded_clipped(rect_b, 6.0, viewport);
+        assert_eq!(
+            tree.dirty.rects().len(),
+            2,
+            "两个浮层的清理矩形不应合并：{:?}",
+            tree.dirty.rects()
+        );
+        assert!(tree.dirty.rects().contains(&expected_a));
+        assert!(tree.dirty.rects().contains(&expected_b));
+    }
+
+    #[test]
+    fn moving_popup_keeps_theme_halo_in_dirty_region() {
+        let mut tree = laid_out_tree();
+        let panel = ShadowPanel::new("mover", 14.0, Size::new(40.0, 20.0));
+        let size = Rc::clone(&panel.size);
+        assert!(tree.open_popup(Box::new(panel), Rect::new(150.0, 20.0, 20.0, 10.0)));
+        tree.layout(Size::new(200.0, 100.0), &RecordingCtx::new(200.0, 100.0));
+        let old = tree.popup_rect("mover").expect("首轮浮层矩形");
+        let mut sink = RecordingCtx::new(200.0, 100.0);
+        tree.render(&mut sink);
+
+        size.set(Size::new(80.0, 40.0));
+        tree.layout(Size::new(200.0, 100.0), &RecordingCtx::new(200.0, 100.0));
+        let new = tree.popup_rect("mover").expect("次轮浮层矩形");
+        assert_ne!(old, new, "尺寸增大应触发 place_popup 重定位");
+        let viewport = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let expected = expanded_clipped(old.union(new), 14.0, viewport);
+        assert!(
+            tree.dirty.rects().contains(&expected),
+            "浮层移动需按 ink_overflow 覆盖旧∪新阴影 halo：dirty={:?} expected={expected:?}",
+            tree.dirty.rects()
+        );
     }
 
     /// 只改度量身份（DPI/字体代次），视口保持不变。
@@ -10397,6 +12358,174 @@ mod dirty_clip_tests {
         );
     }
 
+    #[test]
+    fn full_render_culls_offscreen_nodes_with_ink_and_ancestor_clip() {
+        use crate::widget::{Constraints, RenderCtx, Semantics, Widget};
+        use std::cell::RefCell;
+
+        struct CullProbe {
+            id: &'static str,
+            rect: Rect,
+            ink: Option<f32>,
+            own_clip: Option<Rect>,
+            log: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Widget for CullProbe {
+            fn id(&self) -> &str {
+                self.id
+            }
+
+            fn measure(
+                &mut self,
+                _metrics: &dyn crate::widget::TextMetrics,
+                constraints: Constraints,
+                _cache: &mut LayoutCache,
+            ) -> Size {
+                constraints.constrain(Size::new(10.0, 10.0))
+            }
+
+            fn arrange(
+                &mut self,
+                rect: Rect,
+                _metrics: &dyn crate::widget::TextMetrics,
+                _cache: &mut LayoutCache,
+            ) {
+                self.rect = rect;
+            }
+
+            fn rect(&self) -> Rect {
+                self.rect
+            }
+
+            fn clip(&self) -> Option<Rect> {
+                self.own_clip
+            }
+
+            fn ink_overflow(&self, _metrics: &dyn crate::widget::TextMetrics) -> Option<f32> {
+                self.ink
+            }
+
+            fn event(&mut self, _ctx: &mut EventCtx, _event: &UiEvent) -> EventResult {
+                EventResult::Ignored
+            }
+
+            fn render(&mut self, _ctx: &mut dyn RenderCtx) {
+                self.log.borrow_mut().push(self.id);
+            }
+
+            fn semantics(&self) -> Semantics {
+                Semantics::default()
+            }
+        }
+
+        struct CullRoot {
+            rect: Rect,
+            kids: Vec<Box<dyn Widget>>,
+        }
+
+        impl Widget for CullRoot {
+            fn id(&self) -> &str {
+                "root"
+            }
+
+            fn measure(
+                &mut self,
+                _metrics: &dyn crate::widget::TextMetrics,
+                constraints: Constraints,
+                _cache: &mut LayoutCache,
+            ) -> Size {
+                constraints.constrain(Size::new(200.0, 100.0))
+            }
+
+            fn arrange(
+                &mut self,
+                rect: Rect,
+                metrics: &dyn crate::widget::TextMetrics,
+                cache: &mut LayoutCache,
+            ) {
+                self.rect = rect;
+                let placements = [
+                    Rect::new(10.0, 10.0, 10.0, 10.0),
+                    Rect::new(10.0, 150.0, 10.0, 10.0),
+                    Rect::new(120.0, 10.0, 10.0, 10.0),
+                    Rect::new(10.0, 105.0, 10.0, 10.0),
+                    Rect::new(20.0, 20.0, 10.0, 10.0),
+                ];
+                for (child, rect) in self.kids.iter_mut().zip(placements) {
+                    child.arrange(rect, metrics, cache);
+                }
+            }
+
+            fn rect(&self) -> Rect {
+                self.rect
+            }
+
+            fn clip(&self) -> Option<Rect> {
+                Some(Rect::new(0.0, 0.0, 100.0, 150.0))
+            }
+
+            fn event(&mut self, _ctx: &mut EventCtx, _event: &UiEvent) -> EventResult {
+                EventResult::Ignored
+            }
+
+            fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+            fn semantics(&self) -> Semantics {
+                Semantics::default()
+            }
+
+            fn children(&self) -> &[Box<dyn Widget>] {
+                &self.kids
+            }
+
+            fn children_mut(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
+                Some(&mut self.kids)
+            }
+        }
+
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let probe = |id, ink, own_clip| {
+            Box::new(CullProbe {
+                id,
+                rect: Rect::ZERO,
+                ink,
+                own_clip,
+                log: Rc::clone(&log),
+            }) as Box<dyn Widget>
+        };
+        let root = CullRoot {
+            rect: Rect::ZERO,
+            kids: vec![
+                probe("visible", None, None),
+                probe("below-viewport", None, None),
+                probe("outside-ancestor-clip", None, None),
+                probe("ink-reaches-viewport", Some(20.0), None),
+                probe(
+                    "self-clip-does-not-hide-node",
+                    None,
+                    Some(Rect::new(500.0, 500.0, 1.0, 1.0)),
+                ),
+            ],
+        };
+        let mut tree = UiTree::new(Box::new(root));
+        let metrics = RecordingCtx::new(200.0, 100.0);
+        tree.layout(Size::new(200.0, 100.0), &metrics);
+        tree.invalidate_all();
+        let mut ctx = RecordingCtx::new(200.0, 100.0);
+        tree.render(&mut ctx);
+
+        assert_eq!(
+            log.borrow().as_slice(),
+            [
+                "visible",
+                "ink-reaches-viewport",
+                "self-clip-does-not-hide-node"
+            ],
+            "整帧剔除必须保守保留祖先裁切、墨迹溢出与节点自身绘制"
+        );
+    }
+
     // ---- T12：悬停在容器上不标脏容器的整块矩形 ----
 }
 
@@ -10407,7 +12536,7 @@ mod debug_query_tests {
     use crate::json::Json;
     use crate::layout::LayoutCache;
     use crate::query::Query;
-    use crate::widget::Constraints;
+    use crate::widget::{Constraints, Cursor};
 
     struct Metrics;
 
@@ -10438,6 +12567,7 @@ mod debug_query_tests {
         focusable: bool,
         wants_tab: bool,
         modal: bool,
+        cursor: Cursor,
     }
 
     impl Node {
@@ -10455,6 +12585,7 @@ mod debug_query_tests {
                 focusable: true,
                 wants_tab: false,
                 modal: false,
+                cursor: Cursor::Default,
             }
         }
 
@@ -10471,6 +12602,11 @@ mod debug_query_tests {
 
         fn child_clip(mut self, clip: Rect) -> Self {
             self.child_clip = Some(clip);
+            self
+        }
+
+        fn with_cursor(mut self, cursor: Cursor) -> Self {
+            self.cursor = cursor;
             self
         }
 
@@ -10560,6 +12696,10 @@ mod debug_query_tests {
             self.clip
         }
 
+        fn cursor_at(&self, _pos: Pos) -> Cursor {
+            self.cursor
+        }
+
         fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
             if matches!(event, UiEvent::Focus(true)) {
                 ctx.set_ime_candidate(Pos::new(17.0, 29.0));
@@ -10619,6 +12759,104 @@ mod debug_query_tests {
         assert!(
             tree.set_focus(Some(id.to_string())).is_ok(),
             "set_focus({id}) failed"
+        );
+    }
+
+    #[test]
+    fn popup_hit_and_cursor_respect_inherited_children_clip() {
+        let mut tree = focus_tree(&["main"]);
+        let popup = Node::new(
+            "popup",
+            vec![
+                Box::new(Node::new("visible-child", Vec::new())),
+                Box::new(Node::new("clipped-child", Vec::new()).with_cursor(Cursor::Pointer)),
+            ],
+        )
+        .child_clip(Rect::new(0.0, 0.0, 320.0, 80.0));
+
+        assert!(tree.open_popup(Box::new(popup), Rect::new(10.0, 10.0, 120.0, 40.0)));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+        assert_eq!(tree.popups[0].rect, Rect::new(10.0, 50.0, 120.0, 40.0));
+
+        let visible_pos = Pos::new(60.0, 65.0);
+        let clipped_pos = Pos::new(60.0, 85.0);
+        assert_eq!(tree.hit_test(visible_pos).as_deref(), Some("visible-child"));
+        assert_eq!(
+            tree.hit_test(clipped_pos).as_deref(),
+            Some("popup"),
+            "被 children_clip 裁掉的浮层子项不得获得命中"
+        );
+        assert_eq!(
+            tree.cursor_at(clipped_pos),
+            Cursor::Default,
+            "被裁剪的浮层子项不得贡献光标"
+        );
+    }
+
+    #[test]
+    fn focus_scope_does_not_steal_focus_from_popup_on_layout() {
+        let root = Node::new(
+            "root",
+            vec![
+                Box::new(Node::new(
+                    "panel",
+                    vec![
+                        Box::new(Node::new("inside-a", Vec::new())),
+                        Box::new(Node::new("inside-b", Vec::new())),
+                    ],
+                )),
+                Box::new(Node::new("outside", Vec::new())),
+            ],
+        );
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+        focus_id(&mut tree, "inside-a");
+        assert!(tree.push_focus_scope("panel", "panel"));
+
+        let popup = Node::new(
+            "popup",
+            vec![
+                Box::new(Node::new("popup-a", Vec::new())),
+                Box::new(Node::new("popup-b", Vec::new())),
+            ],
+        )
+        .not_focusable();
+        assert!(tree.open_popup(Box::new(popup), Rect::new(10.0, 10.0, 120.0, 40.0)));
+        assert_eq!(tree.focus(), Some("popup-a"));
+
+        tree.layout(Size::new(320.0, 200.0), &Metrics);
+        assert_eq!(
+            tree.focus(),
+            Some("popup-a"),
+            "主树作用域校正不得在下一次 layout 抢走浮层焦点"
+        );
+        assert_eq!(tree.active_focus_scope(), Some("panel"));
+
+        tree.dispatch(&tab_event(false, false, false));
+        assert_eq!(tree.focus(), Some("popup-b"));
+    }
+
+    #[test]
+    fn replace_root_restores_background_focus_after_closing_focused_popup() {
+        let mut tree = focus_tree(&["trigger"]);
+        focus_id(&mut tree, "trigger");
+
+        let popup =
+            Node::new("popup", vec![Box::new(Node::new("popup-item", Vec::new()))]).not_focusable();
+        assert!(tree.open_popup(Box::new(popup), Rect::new(10.0, 10.0, 120.0, 40.0)));
+        assert_eq!(
+            tree.focus(),
+            Some("popup-item"),
+            "前置：打开浮层后焦点必须进入浮层"
+        );
+
+        let replacement = Node::new("root", vec![Box::new(Node::new("trigger", Vec::new()))]);
+        assert!(tree.replace_root(Box::new(replacement)));
+        assert!(!tree.has_popup());
+        assert_eq!(
+            tree.focus(),
+            Some("trigger"),
+            "整树替换应先完成浮层关闭与背景焦点恢复，再把恢复结果迁移到新树"
         );
     }
 
@@ -15382,6 +17620,7 @@ mod drag_drop_tests {
         accepts: Option<&'static str>,
         accept_drop: bool,
         visibility: Visibility,
+        child_clip: Option<Rect>,
         disabled: Rc<Cell<bool>>,
         log: Log,
     }
@@ -15396,6 +17635,7 @@ mod drag_drop_tests {
                 accepts: None,
                 accept_drop: true,
                 visibility: Visibility::Visible,
+                child_clip: None,
                 disabled: Rc::new(Cell::new(false)),
                 log: Rc::clone(log),
             }
@@ -15410,6 +17650,7 @@ mod drag_drop_tests {
                 accepts: Some(accepts),
                 accept_drop: true,
                 visibility: Visibility::Visible,
+                child_clip: None,
                 disabled: Rc::new(Cell::new(false)),
                 log: Rc::clone(log),
             }
@@ -15438,9 +17679,15 @@ mod drag_drop_tests {
                 accepts,
                 accept_drop: true,
                 visibility: Visibility::Visible,
+                child_clip: None,
                 disabled: Rc::new(Cell::new(false)),
                 log: Rc::clone(log),
             }
+        }
+
+        fn with_child_clip(mut self, clip: Rect) -> Self {
+            self.child_clip = Some(clip);
+            self
         }
     }
 
@@ -15485,6 +17732,10 @@ mod drag_drop_tests {
 
         fn children_mut(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
             Some(&mut self.kids)
+        }
+
+        fn children_clip(&self, _cell_rect: Rect) -> Option<Rect> {
+            self.child_clip
         }
 
         fn drop_target(&self) -> Option<DropTarget> {
@@ -16047,6 +18298,48 @@ mod drag_drop_tests {
     }
 
     #[test]
+    fn popup_drop_target_outside_children_clip_is_ignored() {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let root = DropNode::root(&log, Vec::new(), Vec::new());
+        let clipped_rect = Rect::new(20.0, 60.0, 60.0, 30.0);
+        let popup_root = DropNode::container(
+            "popup-root",
+            Rect::ZERO,
+            None,
+            vec![Box::new(DropNode::target(
+                "clipped-drop",
+                clipped_rect,
+                "item",
+                &log,
+            ))],
+            vec![("clipped-drop", clipped_rect)],
+            &log,
+        )
+        .with_child_clip(Rect::new(0.0, 0.0, 400.0, 70.0));
+
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(400.0, 300.0), &Mono);
+        assert!(tree.open_popup(Box::new(popup_root), Rect::new(10.0, 10.0, 120.0, 40.0)));
+        tree.layout(Size::new(400.0, 300.0), &Mono);
+        assert_eq!(
+            tree.popup_rect("popup-root"),
+            Some(Rect::new(10.0, 50.0, 200.0, 120.0))
+        );
+
+        let payload = DragPayload::new("item", 7u32);
+        assert_eq!(
+            tree.drop_target_at(Pos::new(40.0, 80.0), &payload),
+            None,
+            "被 children_clip 裁掉的浮层节点不得成为拖放目标"
+        );
+        assert_eq!(
+            tree.drop_target_at(Pos::new(40.0, 65.0), &payload)
+                .as_deref(),
+            Some("clipped-drop")
+        );
+    }
+
+    #[test]
     fn modal_popup_drop_target_is_reachable_only_inside_modal() {
         let log: Log = Rc::new(RefCell::new(Vec::new()));
         let source_rect = Rect::new(210.0, 160.0, 30.0, 24.0);
@@ -16205,6 +18498,7 @@ mod visibility_tests {
     struct ProbeOptions {
         focusable: bool,
         wants_tick: bool,
+        relayout_on_tick: bool,
         capture_on_down: bool,
         hide_on_action: Option<&'static str>,
         drop_kind: Option<&'static str>,
@@ -16217,7 +18511,8 @@ mod visibility_tests {
         kids: Vec<Box<dyn Widget>>,
         visibility: Rc<Cell<Visibility>>,
         focusable: bool,
-        wants_tick: bool,
+        wants_tick: Cell<bool>,
+        relayout_on_tick: bool,
         capture_on_down: bool,
         hide_on_action: Option<&'static str>,
         drop_kind: Option<&'static str>,
@@ -16242,7 +18537,8 @@ mod visibility_tests {
                     kids,
                     visibility: Rc::clone(&visibility),
                     focusable: options.focusable,
-                    wants_tick: options.wants_tick,
+                    wants_tick: Cell::new(options.wants_tick),
+                    relayout_on_tick: options.relayout_on_tick,
                     capture_on_down: options.capture_on_down,
                     hide_on_action: options.hide_on_action,
                     drop_kind: options.drop_kind,
@@ -16279,7 +18575,7 @@ mod visibility_tests {
         }
 
         fn wants_tick(&self) -> bool {
-            self.wants_tick
+            self.wants_tick.get()
         }
 
         fn drop_target(&self) -> Option<DropTarget> {
@@ -16337,7 +18633,14 @@ mod visibility_tests {
                     EventResult::Relayout
                 }
                 UiEvent::Action { .. } => EventResult::Handled,
-                UiEvent::Tick if self.wants_tick => EventResult::Redraw,
+                UiEvent::Tick if self.wants_tick.get() => {
+                    if self.relayout_on_tick {
+                        self.wants_tick.set(false);
+                        EventResult::Relayout
+                    } else {
+                        EventResult::Redraw
+                    }
+                }
                 UiEvent::DragEnter { .. }
                 | UiEvent::DragOver { .. }
                 | UiEvent::DragLeave { .. }
@@ -16678,6 +18981,178 @@ mod visibility_tests {
             .debug_query_nodes(&Query::parse("id=flip").unwrap(), 4)
             .iter()
             .any(|node| node.id == "flip"));
+    }
+
+    #[test]
+    fn equal_count_visibility_swap_dirties_hidden_old_and_appearing_new_rects() {
+        let logs = Rc::new(ProbeLogs::default());
+        let (a, a_handle) = VisibilityProbe::make(
+            "a",
+            Size::new(40.0, 20.0),
+            Visibility::Visible,
+            Vec::new(),
+            ProbeOptions::default(),
+            &logs,
+        );
+        let (b, b_handle) = VisibilityProbe::make(
+            "b",
+            Size::new(40.0, 20.0),
+            Visibility::Hidden,
+            Vec::new(),
+            ProbeOptions::default(),
+            &logs,
+        );
+        let root = Flex::row("root").align(Align::Start).push(a).push(b);
+        let mut tree = UiTree::new(Box::new(root));
+        let metrics = ProbeCtx::new(200.0, 60.0);
+        tree.layout(Size::new(200.0, 60.0), &metrics);
+
+        let a_rect = tree.rect_of("a").expect("visible a");
+        let b_rect = tree.find("b").expect("mounted b").rect();
+        assert!(!a_rect.is_empty());
+        assert!(!b_rect.is_empty());
+        assert!(tree.rect_of("b").is_none());
+        render_once(&mut tree);
+        assert!(tree.dirty().is_empty());
+
+        a_handle.set_visibility(Visibility::Hidden);
+        b_handle.set_visibility(Visibility::Visible);
+        tree.mark_layout_dirty("root");
+        tree.request_layout();
+        tree.layout(Size::new(200.0, 60.0), &metrics);
+
+        assert!(!tree.layout_stats().skipped);
+        assert_eq!(tree.rect_of("a"), None);
+        assert_eq!(tree.rect_of("b"), Some(b_rect));
+        assert!(
+            tree.dirty().intersects(a_rect),
+            "隐藏旧节点必须标脏旧矩形，避免残影"
+        );
+        assert!(
+            tree.dirty().intersects(b_rect),
+            "等数量替换中新显示节点也必须标脏，不能因节点总数未变而漏画"
+        );
+    }
+
+    #[test]
+    fn tick_broadcast_reaches_subscribers_inside_popup_without_double_counting() {
+        let logs = Rc::new(ProbeLogs::default());
+        let (popup_child, _) = VisibilityProbe::make(
+            "popup-child",
+            Size::new(40.0, 20.0),
+            Visibility::Visible,
+            Vec::new(),
+            ProbeOptions {
+                wants_tick: true,
+                ..ProbeOptions::default()
+            },
+            &logs,
+        );
+        let (popup, _) = VisibilityProbe::make(
+            "popup",
+            Size::new(80.0, 40.0),
+            Visibility::Visible,
+            vec![popup_child],
+            ProbeOptions::default(),
+            &logs,
+        );
+        let (main, _) = VisibilityProbe::make(
+            "main",
+            Size::new(40.0, 20.0),
+            Visibility::Visible,
+            Vec::new(),
+            ProbeOptions {
+                wants_tick: true,
+                ..ProbeOptions::default()
+            },
+            &logs,
+        );
+        let (root, _) = VisibilityProbe::make(
+            "root",
+            Size::new(200.0, 100.0),
+            Visibility::Visible,
+            vec![main],
+            ProbeOptions::default(),
+            &logs,
+        );
+        let mut tree = UiTree::new(root);
+        let metrics = ProbeCtx::new(200.0, 100.0);
+        assert!(tree.open_popup(popup, Rect::new(20.0, 20.0, 80.0, 40.0)));
+        tree.layout(Size::new(200.0, 100.0), &metrics);
+        logs.events.borrow_mut().clear();
+
+        let result = tree.dispatch(&UiEvent::Tick);
+
+        assert_eq!(result, EventResult::Redraw);
+        assert_eq!(
+            tree.tick_subscribers(),
+            2,
+            "主树与可见浮层内的 Tick 订阅者都必须计入"
+        );
+        let events = logs.events.borrow();
+        assert_eq!(
+            events.iter().filter(|entry| *entry == "main:tick").count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|entry| *entry == "popup-child:tick")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn tick_relayout_requests_persist_and_keep_next_wait_on_fast_path() {
+        let logs = Rc::new(ProbeLogs::default());
+        let (probe, _) = VisibilityProbe::make(
+            "probe",
+            Size::new(60.0, 20.0),
+            Visibility::Visible,
+            Vec::new(),
+            ProbeOptions {
+                wants_tick: true,
+                relayout_on_tick: true,
+                ..ProbeOptions::default()
+            },
+            &logs,
+        );
+        let root = Flex::row("root").align(Align::Start).push(probe);
+        let mut tree = UiTree::new(Box::new(root));
+        let metrics = ProbeCtx::new(200.0, 60.0);
+        tree.layout(Size::new(200.0, 60.0), &metrics);
+        render_once(&mut tree);
+        assert!(tree.dirty().is_empty());
+        assert!(!tree.take_layout_request());
+        logs.events.borrow_mut().clear();
+
+        let result = tree.dispatch(&UiEvent::Tick);
+
+        assert_eq!(result, EventResult::Relayout);
+        assert_eq!(
+            tree.tick_subscribers(),
+            0,
+            "组件取消 wants_tick 后订阅计数必须同步归零"
+        );
+        assert!(
+            tree.take_layout_request(),
+            "Tick 的 Relayout 必须持久化为树级重排请求，供运行时下一帧消费"
+        );
+        assert!(!tree.dirty().is_empty(), "Tick 请求重排时必须留下重绘脏区");
+        tree.layout(Size::new(200.0, 60.0), &metrics);
+        assert!(
+            !tree.layout_stats().skipped,
+            "Tick 标脏的节点必须使下一次 layout 真正执行"
+        );
+        assert_eq!(
+            logs.events
+                .borrow()
+                .iter()
+                .filter(|entry| *entry == "probe:tick")
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -17565,5 +20040,1908 @@ mod semantic_hash_tests {
                     Json::obj().set("anchor", 3).set("focus", 4),
                 )
         );
+    }
+}
+
+#[cfg(test)]
+mod popup_anchor_tests {
+    use super::*;
+    use crate::layout::LayoutCache;
+    use crate::widget::{Constraints, TextMetrics};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Metrics;
+
+    impl TextMetrics for Metrics {
+        fn measure_text(&self, text: &str, _style: &crate::TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &crate::TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    struct TestLeaf {
+        id: &'static str,
+        preferred: Size,
+        rect: Rect,
+    }
+
+    impl TestLeaf {
+        fn new(id: &'static str, preferred: Size) -> Self {
+            Self {
+                id,
+                preferred,
+                rect: Rect::ZERO,
+            }
+        }
+    }
+
+    impl Widget for TestLeaf {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(self.preferred)
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    /// 主树根：把自己铺满视口，并把唯一子控件放在共享可变矩形里。
+    struct AnchorHost {
+        id: &'static str,
+        rect: Rect,
+        target: Rc<Cell<Rect>>,
+        open: Rc<Cell<bool>>,
+        kids: Vec<Box<dyn Widget>>,
+    }
+
+    impl AnchorHost {
+        fn new(target: Rc<Cell<Rect>>, open: Rc<Cell<bool>>, child: Box<dyn Widget>) -> Self {
+            Self {
+                id: "root",
+                rect: Rect::ZERO,
+                target,
+                open,
+                kids: vec![child],
+            }
+        }
+    }
+
+    impl Widget for AnchorHost {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn is_open(&self) -> bool {
+            self.open.get()
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(400.0, 300.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, metrics: &dyn TextMetrics, cache: &mut LayoutCache) {
+            self.rect = rect;
+            let child_rect = self.target.get();
+            for child in &mut self.kids {
+                child.arrange(child_rect, metrics, cache);
+            }
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn children(&self) -> &[Box<dyn Widget>] {
+            &self.kids
+        }
+
+        fn children_mut(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
+            Some(&mut self.kids)
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    /// 浮层容器：把自己的子控件放在相对自身左上角的固定偏移，便于验证嵌套浮层。
+    struct OffsetPanel {
+        id: &'static str,
+        rect: Rect,
+        offset: Pos,
+        kids: Vec<Box<dyn Widget>>,
+    }
+
+    impl OffsetPanel {
+        fn new(id: &'static str, offset: Pos, child: Box<dyn Widget>) -> Self {
+            Self {
+                id,
+                rect: Rect::ZERO,
+                offset,
+                kids: vec![child],
+            }
+        }
+    }
+
+    impl Widget for OffsetPanel {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(120.0, 40.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, metrics: &dyn TextMetrics, cache: &mut LayoutCache) {
+            self.rect = rect;
+            let child_rect = Rect::new(rect.x + self.offset.x, rect.y + self.offset.y, 60.0, 20.0);
+            for child in &mut self.kids {
+                child.arrange(child_rect, metrics, cache);
+            }
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn children(&self) -> &[Box<dyn Widget>] {
+            &self.kids
+        }
+
+        fn children_mut(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
+            Some(&mut self.kids)
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    fn layout_anchor_tree(
+        tree: &mut UiTree,
+        target: &Rc<Cell<Rect>>,
+        open: &Rc<Cell<bool>>,
+        next: Rect,
+    ) {
+        target.set(next);
+        open.set(true);
+        tree.clear_layout_cache();
+        tree.request_layout();
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+    }
+
+    fn anchor_tree(initial: Rect) -> (UiTree, Rc<Cell<Rect>>, Rc<Cell<bool>>) {
+        let target = Rc::new(Cell::new(initial));
+        let open = Rc::new(Cell::new(true));
+        let leaf = TestLeaf::new("trigger", initial.size());
+        let root = AnchorHost::new(Rc::clone(&target), Rc::clone(&open), Box::new(leaf));
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        (tree, target, open)
+    }
+
+    #[test]
+    fn following_popup_tracks_owner_movement_and_full_size() {
+        let initial = Rect::new(20.0, 20.0, 80.0, 30.0);
+        let (mut tree, target, open) = anchor_tree(initial);
+        assert!(tree.open_popup_following(
+            Box::new(TestLeaf::new("popup", Size::new(120.0, 40.0))),
+            "trigger",
+            initial,
+        ));
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+
+        let bounds = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let popup_size = Size::new(120.0, 40.0);
+        assert_eq!(tree.popups()[0].anchor, initial);
+        assert_eq!(
+            tree.popup_rect("popup"),
+            Some(crate::place_popup(initial, popup_size, bounds))
+        );
+
+        let moved = Rect::new(60.0, 100.0, 110.0, 46.0);
+        layout_anchor_tree(&mut tree, &target, &open, moved);
+        assert_eq!(
+            tree.popups()[0].anchor,
+            moved,
+            "锚点与 owner 整体一致时，owner 移动和缩放都应同步"
+        );
+        assert_eq!(
+            tree.popup_rect("popup"),
+            Some(crate::place_popup(moved, popup_size, bounds))
+        );
+    }
+
+    #[test]
+    fn following_popup_passes_invariant_checks_across_layout() {
+        let initial = Rect::new(20.0, 20.0, 80.0, 30.0);
+        let (mut tree, target, open) = anchor_tree(initial);
+        assert!(tree.open_popup_following(
+            Box::new(TestLeaf::new("invariant-popup", Size::new(120.0, 40.0))),
+            "trigger",
+            initial,
+        ));
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        assert_eq!(tree.debug_verify_invariants(), Ok(()));
+
+        let moved = Rect::new(110.0, 90.0, 95.0, 35.0);
+        layout_anchor_tree(&mut tree, &target, &open, moved);
+        assert_eq!(tree.popups()[0].anchor, moved);
+        assert_eq!(tree.debug_verify_invariants(), Ok(()));
+    }
+
+    #[test]
+    fn following_subrect_keeps_offset_and_fails_closed_when_hidden() {
+        let owner_rect = Rect::new(40.0, 40.0, 200.0, 30.0);
+        let subrect = Rect::new(48.0, 44.0, 80.0, 20.0);
+        let (mut tree, target, open) = anchor_tree(owner_rect);
+        assert!(tree.open_popup_following(
+            Box::new(TestLeaf::new("popup", Size::new(120.0, 40.0))),
+            "trigger",
+            subrect,
+        ));
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        assert_eq!(tree.popups()[0].anchor, subrect);
+
+        let moved_owner = Rect::new(80.0, 90.0, 200.0, 30.0);
+        layout_anchor_tree(&mut tree, &target, &open, moved_owner);
+        assert_eq!(
+            tree.popups()[0].anchor,
+            Rect::new(88.0, 94.0, 80.0, 20.0),
+            "子区域锚点必须保持相对 owner 左上角的偏移"
+        );
+
+        let resized_owner = Rect::new(80.0, 90.0, 260.0, 70.0);
+        layout_anchor_tree(&mut tree, &target, &open, resized_owner);
+        assert_eq!(
+            tree.popups()[0].anchor,
+            Rect::new(88.0, 94.0, 80.0, 20.0),
+            "非整块子区域不应被 owner 缩放拉伸"
+        );
+
+        let last_anchor = tree.popups()[0].anchor;
+        open.set(false);
+        tree.clear_layout_cache();
+        tree.request_layout();
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        assert_eq!(
+            tree.popups()[0].anchor,
+            last_anchor,
+            "owner 隐藏时必须保留最后锚点，不能跳到零矩形"
+        );
+
+        layout_anchor_tree(
+            &mut tree,
+            &target,
+            &open,
+            Rect::new(120.0, 110.0, 200.0, 30.0),
+        );
+        assert_eq!(
+            tree.popups()[0].anchor,
+            Rect::new(128.0, 114.0, 80.0, 20.0),
+            "owner 重新可见后应恢复动态跟随"
+        );
+    }
+
+    #[test]
+    fn legacy_open_popup_keeps_static_anchor() {
+        let initial = Rect::new(20.0, 20.0, 80.0, 30.0);
+        let (mut tree, target, open) = anchor_tree(initial);
+        assert!(tree.open_popup(
+            Box::new(TestLeaf::new("popup", Size::new(120.0, 40.0))),
+            initial,
+        ));
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        layout_anchor_tree(
+            &mut tree,
+            &target,
+            &open,
+            Rect::new(140.0, 150.0, 80.0, 30.0),
+        );
+        assert_eq!(
+            tree.popups()[0].anchor,
+            initial,
+            "旧 open_popup 必须保留一次性静态锚点语义"
+        );
+    }
+
+    #[test]
+    fn nested_following_popup_uses_parent_popup_current_rect_in_same_layout() {
+        let initial = Rect::new(20.0, 20.0, 80.0, 30.0);
+        let (mut tree, target, open) = anchor_tree(initial);
+        let inner = TestLeaf::new("inner-trigger", Size::new(60.0, 20.0));
+        assert!(tree.open_popup_following(
+            Box::new(OffsetPanel::new(
+                "outer-popup",
+                Pos::new(10.0, 12.0),
+                Box::new(inner)
+            )),
+            "trigger",
+            initial,
+        ));
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        let outer_rect = tree.popup_rect("outer-popup").expect("outer popup rect");
+        let inner_rect = Rect::new(outer_rect.x + 10.0, outer_rect.y + 12.0, 60.0, 20.0);
+        assert!(tree.open_popup_following(
+            Box::new(TestLeaf::new("inner-popup", Size::new(100.0, 30.0))),
+            "inner-trigger",
+            inner_rect,
+        ));
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        assert_eq!(tree.popups()[1].anchor, inner_rect);
+
+        layout_anchor_tree(
+            &mut tree,
+            &target,
+            &open,
+            Rect::new(100.0, 80.0, 80.0, 30.0),
+        );
+        let moved_outer = tree
+            .popup_rect("outer-popup")
+            .expect("outer popup rect after move");
+        assert_ne!(moved_outer, outer_rect);
+        assert_eq!(
+            tree.popups()[1].anchor,
+            Rect::new(moved_outer.x + 10.0, moved_outer.y + 12.0, 60.0, 20.0,),
+            "上层浮层移动后，子浮层必须在同一轮布局中跟到新位置"
+        );
+    }
+
+    #[test]
+    fn event_ctx_take_popup_requests_pairs_owner_metadata_by_index() {
+        let mut ctx = EventCtx::new(None, Size::new(400.0, 300.0));
+        ctx.request_popup(
+            Box::new(|| Box::new(TestLeaf::new("static-popup", Size::ZERO))),
+            Rect::new(1.0, 2.0, 3.0, 4.0),
+        );
+        ctx.request_popup_following(
+            Box::new(|| Box::new(TestLeaf::new("follow-popup", Size::ZERO))),
+            "trigger",
+            Rect::new(5.0, 6.0, 7.0, 8.0),
+        );
+        ctx.request_modal_popup(
+            Box::new(|| Box::new(TestLeaf::new("modal-popup", Size::ZERO))),
+            Rect::new(9.0, 10.0, 11.0, 12.0),
+        );
+        ctx.request_modal_popup_following(
+            Box::new(|| Box::new(TestLeaf::new("modal-follow-popup", Size::ZERO))),
+            "owner-2",
+            Rect::new(13.0, 14.0, 15.0, 16.0),
+        );
+
+        assert_eq!(ctx.popup_requests.len(), 4);
+        let requests = ctx.take_popup_requests();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|(_, owner)| owner.as_deref())
+                .collect::<Vec<_>>(),
+            vec![None, Some("trigger"), None, Some("owner-2")]
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .map(|(request, _)| request.modal)
+                .collect::<Vec<_>>(),
+            vec![false, false, true, true]
+        );
+        assert!(ctx.popup_requests.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod audit_tree_contract_tests {
+    use super::*;
+    use crate::event::{PointerId, PointerKind, UiEvent};
+    use crate::layout::LayoutCache;
+    use crate::widget::{
+        Constraints, MountCtx, RenderCtx, Semantics, TextMetrics, Visibility, Widget,
+    };
+    use std::cell::Cell;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::rc::Rc;
+
+    type Counter = Rc<Cell<usize>>;
+
+    struct Metrics;
+
+    impl TextMetrics for Metrics {
+        fn measure_text(&self, text: &str, _style: &crate::TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &crate::TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    struct AuditNode {
+        id: String,
+        preferred: Size,
+        rect: Rect,
+        kids: Vec<Box<dyn Widget>>,
+        logical_kids: Vec<Box<dyn Widget>>,
+        child_sizes: Vec<Size>,
+        focusable: bool,
+        open: bool,
+        disabled: bool,
+        visibility: Visibility,
+        modal: bool,
+        selected: bool,
+        layout_extra: u64,
+        mounts: Option<Counter>,
+        unmounts: Option<Counter>,
+        measures: Option<Counter>,
+    }
+
+    impl AuditNode {
+        fn new(id: impl Into<String>) -> Self {
+            Self {
+                id: id.into(),
+                preferred: Size::new(80.0, 20.0),
+                rect: Rect::ZERO,
+                kids: Vec::new(),
+                logical_kids: Vec::new(),
+                child_sizes: Vec::new(),
+                focusable: false,
+                open: true,
+                disabled: false,
+                visibility: Visibility::Visible,
+                modal: false,
+                selected: false,
+                layout_extra: 0,
+                mounts: None,
+                unmounts: None,
+                measures: None,
+            }
+        }
+
+        fn preferred(mut self, size: Size) -> Self {
+            self.preferred = size;
+            self
+        }
+
+        fn child(mut self, child: Box<dyn Widget>) -> Self {
+            self.kids.push(child);
+            self
+        }
+
+        fn state_child(mut self, child: Box<dyn Widget>) -> Self {
+            self.logical_kids.push(child);
+            self
+        }
+
+        fn focusable(mut self) -> Self {
+            self.focusable = true;
+            self
+        }
+
+        fn selected(mut self, selected: bool) -> Self {
+            self.selected = selected;
+            self
+        }
+
+        fn mount_counter(mut self, counter: Counter) -> Self {
+            self.mounts = Some(counter);
+            self
+        }
+
+        fn unmount_counter(mut self, counter: Counter) -> Self {
+            self.unmounts = Some(counter);
+            self
+        }
+
+        fn measure_counter(mut self, counter: Counter) -> Self {
+            self.measures = Some(counter);
+            self
+        }
+    }
+
+    impl Widget for AuditNode {
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        fn focusable(&self) -> bool {
+            self.focusable
+        }
+
+        fn is_open(&self) -> bool {
+            self.open
+        }
+
+        fn is_disabled(&self) -> bool {
+            self.disabled
+        }
+
+        fn visibility(&self) -> Visibility {
+            self.visibility
+        }
+
+        fn is_modal(&self) -> bool {
+            self.modal
+        }
+
+        fn layout_version(&self) -> u64 {
+            self.layout_extra
+        }
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default().state("selected", self.selected)
+        }
+
+        fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+            Some(self)
+        }
+
+        fn on_mount(&mut self, _ctx: &mut MountCtx) {
+            if let Some(counter) = &self.mounts {
+                counter.set(counter.get() + 1);
+            }
+        }
+
+        fn on_unmount(&mut self) {
+            if let Some(counter) = &self.unmounts {
+                counter.set(counter.get() + 1);
+            }
+        }
+
+        fn measure(
+            &mut self,
+            metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            cache: &mut LayoutCache,
+        ) -> Size {
+            if let Some(counter) = &self.measures {
+                counter.set(counter.get() + 1);
+            }
+            self.child_sizes.clear();
+            if self.kids.is_empty() {
+                return constraints.constrain(self.preferred);
+            }
+            let max_avail = Size::new(
+                if constraints.max.w.is_finite() {
+                    constraints.max.w
+                } else {
+                    10_000.0
+                },
+                if constraints.max.h.is_finite() {
+                    constraints.max.h
+                } else {
+                    10_000.0
+                },
+            );
+            let mut total_w: f32 = 0.0;
+            let mut max_h: f32 = 0.0;
+            for index in 0..self.kids.len() {
+                if index > 0 {
+                    total_w += 4.0;
+                }
+                let size = cache.measure(
+                    self.kids[index].as_mut(),
+                    metrics,
+                    Constraints::loose(max_avail),
+                );
+                self.child_sizes.push(size);
+                total_w += size.w;
+                max_h = max_h.max(size.h);
+            }
+            constraints.constrain(Size::new(
+                total_w.max(self.preferred.w),
+                max_h.max(self.preferred.h),
+            ))
+        }
+
+        fn arrange(&mut self, rect: Rect, metrics: &dyn TextMetrics, cache: &mut LayoutCache) {
+            self.rect = rect;
+            let mut x = rect.x;
+            for index in 0..self.kids.len() {
+                let size = self
+                    .child_sizes
+                    .get(index)
+                    .copied()
+                    .unwrap_or(Size::new(60.0, 20.0));
+                let child_rect = Rect::new(x, rect.y, size.w.max(1.0), size.h.max(1.0));
+                self.kids[index].arrange(child_rect, metrics, cache);
+                x += child_rect.w + 4.0;
+            }
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn children(&self) -> &[Box<dyn Widget>] {
+            &self.kids
+        }
+
+        fn children_mut(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
+            Some(&mut self.kids)
+        }
+
+        fn for_each_state_child(&self, f: &mut dyn FnMut(&dyn Widget)) {
+            for child in &self.kids {
+                f(child.as_ref());
+            }
+            for child in &self.logical_kids {
+                f(child.as_ref());
+            }
+        }
+
+        fn for_each_state_child_mut(&mut self, f: &mut dyn FnMut(&mut dyn Widget)) {
+            for child in &mut self.kids {
+                f(child.as_mut());
+            }
+            for child in &mut self.logical_kids {
+                f(child.as_mut());
+            }
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    #[test]
+    fn duplicate_ids_include_logical_hidden_children() {
+        let root = AuditNode::new("root")
+            .child(Box::new(AuditNode::new("same")))
+            .state_child(Box::new(AuditNode::new("same")));
+        let error = match UiTree::try_new(Box::new(root)) {
+            Ok(_) => panic!("duplicate logical hidden id must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.ids(), &["same".to_string()]);
+    }
+
+    #[test]
+    fn removing_parent_forgets_logical_hidden_descendant_generation() {
+        let root = AuditNode::new("root").child(Box::new(
+            AuditNode::new("parent").state_child(Box::new(AuditNode::new("hidden"))),
+        ));
+        let mut tree = UiTree::new(Box::new(root));
+        assert!(
+            tree.generations.contains_key("hidden"),
+            "逻辑隐藏子控件在挂载时必须获得 generation"
+        );
+
+        assert!(tree.remove_node("parent"));
+        assert!(
+            !tree.generations.contains_key("hidden"),
+            "移除父子树时必须清掉逻辑隐藏后代的 generation 映射"
+        );
+        assert!(
+            !tree.pending_semantic.contains("hidden"),
+            "逻辑隐藏后代不得留下悬空语义基线"
+        );
+    }
+
+    fn counter() -> Counter {
+        Rc::new(Cell::new(0))
+    }
+
+    fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+        if let Some(message) = payload.downcast_ref::<String>() {
+            message.clone()
+        } else if let Some(message) = payload.downcast_ref::<&'static str>() {
+            (*message).to_string()
+        } else {
+            "<non-string panic payload>".to_string()
+        }
+    }
+
+    fn duplicate_root(mounts: Counter) -> Box<dyn Widget> {
+        let root = AuditNode::new("dup-b").mount_counter(Rc::clone(&mounts));
+        Box::new(
+            root.child(Box::new(
+                AuditNode::new("dup-a").mount_counter(Rc::clone(&mounts)),
+            ))
+            .child(Box::new(
+                AuditNode::new("dup-b").mount_counter(Rc::clone(&mounts)),
+            ))
+            .child(Box::new(
+                AuditNode::new("dup-a").mount_counter(Rc::clone(&mounts)),
+            )),
+        )
+    }
+
+    fn simple_tree() -> UiTree {
+        let root = AuditNode::new("root").child(Box::new(
+            AuditNode::new("child")
+                .preferred(Size::new(120.0, 30.0))
+                .focusable(),
+        ));
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        tree
+    }
+
+    struct ReplacementFixture {
+        tree: UiTree,
+        old_unmounts: Counter,
+        popup_unmounts: Counter,
+    }
+
+    fn replacement_fixture(popup_focus: bool) -> ReplacementFixture {
+        let old_unmounts = counter();
+        let popup_unmounts = counter();
+        let root = AuditNode::new("root")
+            .unmount_counter(Rc::clone(&old_unmounts))
+            .child(Box::new(
+                AuditNode::new("old-focus")
+                    .preferred(Size::new(120.0, 24.0))
+                    .focusable()
+                    .unmount_counter(Rc::clone(&old_unmounts)),
+            ));
+        let mut tree = UiTree::new(Box::new(root));
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+
+        let popup = AuditNode::new("popup")
+            .unmount_counter(Rc::clone(&popup_unmounts))
+            .child(Box::new(
+                AuditNode::new("popup-focus")
+                    .preferred(Size::new(90.0, 20.0))
+                    .focusable()
+                    .unmount_counter(Rc::clone(&popup_unmounts)),
+            ));
+        assert!(tree.open_popup(Box::new(popup), Rect::new(20.0, 20.0, 120.0, 60.0)));
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+
+        let focus_id = if popup_focus {
+            "popup-focus"
+        } else {
+            "old-focus"
+        };
+        tree.set_focus(Some(focus_id.to_string()))
+            .expect("fixture focus target");
+        tree.captures.push(CaptureState {
+            owner: CaptureOwner::Main,
+            target: "old-focus".to_string(),
+            path: tree.find_path("old-focus").expect("capture path"),
+            button: None,
+            pointer: PointerId::new(7),
+            kind: PointerKind::Mouse,
+        });
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        assert!(
+            tree.layout_stats().skipped,
+            "fixture layout must be settled"
+        );
+        assert_eq!(tree.debug_verify_invariants(), Ok(()));
+        tree.dirty.clear();
+        ReplacementFixture {
+            tree,
+            old_unmounts,
+            popup_unmounts,
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct PreservedState {
+        root_id: String,
+        focus: Option<String>,
+        focus_path: Option<Vec<usize>>,
+        popup_ids: Vec<String>,
+        popup_rect: Option<Rect>,
+        root_rect: Option<Rect>,
+        old_focus_rect: Option<Rect>,
+        captures: Vec<(CaptureOwner, String, Vec<usize>)>,
+        layout_requested: bool,
+        layout_skipped: bool,
+        dirty_full: bool,
+        dirty_rects: Vec<Rect>,
+    }
+
+    fn preserved_state(tree: &UiTree) -> PreservedState {
+        PreservedState {
+            root_id: tree.root().id().to_string(),
+            focus: tree.focus().map(str::to_string),
+            focus_path: tree.focus_path.clone(),
+            popup_ids: tree
+                .popups()
+                .iter()
+                .map(|popup| popup.id().to_string())
+                .collect(),
+            popup_rect: tree.popup_rect("popup"),
+            root_rect: tree.rect_of("root"),
+            old_focus_rect: tree.rect_of("old-focus"),
+            captures: tree
+                .captures
+                .iter()
+                .map(|capture| {
+                    (
+                        capture.owner.clone(),
+                        capture.target.clone(),
+                        capture.path.clone(),
+                    )
+                })
+                .collect(),
+            layout_requested: tree.layout_requested,
+            layout_skipped: tree.layout_stats().skipped,
+            dirty_full: tree.dirty().is_full(),
+            dirty_rects: tree.dirty().rects().to_vec(),
+        }
+    }
+
+    fn expected_duplicate_ids() -> Vec<String> {
+        vec!["dup-b".to_string(), "dup-a".to_string()]
+    }
+
+    #[test]
+    fn try_new_reports_duplicates_before_any_mount() {
+        let mounts = counter();
+        let error = match UiTree::try_new(duplicate_root(Rc::clone(&mounts))) {
+            Ok(_) => panic!("duplicate ids must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.ids(), expected_duplicate_ids().as_slice());
+        assert_eq!(error.clone().into_ids(), expected_duplicate_ids());
+        assert_eq!(error.to_string(), "duplicate widget ids: `dup-b`, `dup-a`");
+        assert_eq!(mounts.get(), 0, "rejected trees must not mount any widget");
+
+        let panic_mounts = counter();
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _tree = UiTree::new(duplicate_root(Rc::clone(&panic_mounts)));
+        }))
+        .expect_err("UiTree::new must fail fast on duplicate ids");
+        assert_eq!(
+            panic_mounts.get(),
+            0,
+            "panicking constructor must validate before mounting"
+        );
+        let message = panic_message(panic);
+        assert!(message.contains("UiTree::new"), "{message}");
+        assert!(
+            message.contains("duplicate widget ids: `dup-b`, `dup-a`"),
+            "{message}"
+        );
+
+        let ok_mounts = counter();
+        let tree = match UiTree::try_new(Box::new(
+            AuditNode::new("root").mount_counter(Rc::clone(&ok_mounts)),
+        )) {
+            Ok(tree) => tree,
+            Err(error) => panic!("unexpected duplicate ids: {error}"),
+        };
+        assert_eq!(ok_mounts.get(), 1);
+        assert_eq!(tree.root().id(), "root");
+    }
+
+    #[test]
+    fn try_replace_root_rejects_duplicates_before_teardown() {
+        let ReplacementFixture {
+            mut tree,
+            old_unmounts,
+            popup_unmounts,
+        } = replacement_fixture(false);
+        let before = preserved_state(&tree);
+        let new_mounts = counter();
+
+        let error = match tree.try_replace_root(duplicate_root(Rc::clone(&new_mounts))) {
+            Ok(_) => panic!("duplicate ids must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.ids(), expected_duplicate_ids().as_slice());
+        assert_eq!(new_mounts.get(), 0);
+        assert_eq!(old_unmounts.get(), 0, "old tree must not unmount");
+        assert_eq!(popup_unmounts.get(), 0, "old popup must not unmount");
+        assert_eq!(preserved_state(&tree), before);
+        assert_eq!(tree.debug_verify_invariants(), Ok(()));
+
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        assert!(
+            tree.layout_stats().skipped,
+            "failed replacement must not invalidate the old layout cache"
+        );
+    }
+
+    #[test]
+    fn try_replace_root_with_state_rejects_duplicates_before_restore() {
+        let ReplacementFixture {
+            mut tree,
+            old_unmounts,
+            popup_unmounts,
+        } = replacement_fixture(true);
+        let before = preserved_state(&tree);
+        let new_mounts = counter();
+        let mut states = WidgetStateMap::new();
+        states.insert("old-focus".to_string(), Box::new(99i32));
+        states.insert("popup-focus".to_string(), Box::new(7i32));
+
+        let error = match tree
+            .try_replace_root_with_widget_states(duplicate_root(Rc::clone(&new_mounts)), states)
+        {
+            Ok(_) => panic!("duplicate ids must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.ids(), expected_duplicate_ids().as_slice());
+        assert_eq!(new_mounts.get(), 0);
+        assert_eq!(old_unmounts.get(), 0, "old tree must not unmount");
+        assert_eq!(popup_unmounts.get(), 0, "old popup must not unmount");
+        assert_eq!(tree.focus(), Some("popup-focus"));
+        assert_eq!(preserved_state(&tree), before);
+        assert_eq!(tree.debug_verify_invariants(), Ok(()));
+
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        assert!(
+            tree.layout_stats().skipped,
+            "failed stateful replacement must leave the old layout cache untouched"
+        );
+    }
+
+    #[test]
+    fn panicking_replacement_wrappers_keep_old_tree_and_popup_intact() {
+        let ReplacementFixture {
+            mut tree,
+            old_unmounts,
+            popup_unmounts,
+        } = replacement_fixture(false);
+        let before = preserved_state(&tree);
+
+        let new_mounts = counter();
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = tree.replace_root(duplicate_root(Rc::clone(&new_mounts)));
+        }))
+        .expect_err("replace_root must panic on duplicate ids");
+        let message = panic_message(panic);
+        assert!(message.contains("UiTree::replace_root"), "{message}");
+        assert!(
+            message.contains("duplicate widget ids: `dup-b`, `dup-a`"),
+            "{message}"
+        );
+        assert_eq!(new_mounts.get(), 0);
+        assert_eq!(old_unmounts.get(), 0);
+        assert_eq!(popup_unmounts.get(), 0);
+        assert_eq!(preserved_state(&tree), before);
+
+        let new_mounts = counter();
+        let mut states = WidgetStateMap::new();
+        states.insert("old-focus".to_string(), Box::new(42i32));
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = tree
+                .replace_root_with_widget_states(duplicate_root(Rc::clone(&new_mounts)), states);
+        }))
+        .expect_err("replace_root_with_widget_states must panic on duplicate ids");
+        let message = panic_message(panic);
+        assert!(
+            message.contains("UiTree::replace_root_with_widget_states"),
+            "{message}"
+        );
+        assert!(
+            message.contains("duplicate widget ids: `dup-b`, `dup-a`"),
+            "{message}"
+        );
+        assert_eq!(new_mounts.get(), 0);
+        assert_eq!(old_unmounts.get(), 0);
+        assert_eq!(popup_unmounts.get(), 0);
+        assert_eq!(preserved_state(&tree), before);
+        assert_eq!(tree.debug_verify_invariants(), Ok(()));
+    }
+
+    #[test]
+    fn with_node_mut_invalidates_layout_dirty_and_descendant_caches() {
+        let leaf_measures = counter();
+        let root = AuditNode::new("root").child(Box::new(
+            AuditNode::new("panel").child(Box::new(
+                AuditNode::new("leaf")
+                    .preferred(Size::new(60.0, 20.0))
+                    .measure_counter(Rc::clone(&leaf_measures)),
+            )),
+        ));
+        let mut tree = UiTree::new(Box::new(root));
+        let viewport = Size::new(400.0, 300.0);
+        tree.layout(viewport, &Metrics);
+        tree.layout(viewport, &Metrics);
+        assert!(tree.layout_stats().skipped);
+        assert_eq!(leaf_measures.get(), 1);
+        tree.dirty.clear();
+
+        assert!(tree.with_node_mut("panel", &mut |widget| {
+            let panel = widget
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<AuditNode>())
+                .expect("panel node");
+            let leaf = panel.kids[0]
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<AuditNode>())
+                .expect("leaf node");
+            leaf.preferred = Size::new(140.0, 36.0);
+        }));
+        assert!(tree.layout_requested);
+        assert!(tree.dirty.is_full());
+        assert_eq!(
+            tree.rect_of("leaf").expect("old leaf rect").size(),
+            Size::new(60.0, 20.0)
+        );
+
+        tree.layout(viewport, &Metrics);
+        assert!(!tree.layout_stats().skipped);
+        assert_eq!(leaf_measures.get(), 2);
+        assert_eq!(
+            tree.rect_of("leaf").expect("new leaf rect").size(),
+            Size::new(140.0, 36.0)
+        );
+        assert_eq!(tree.debug_verify_invariants(), Ok(()));
+    }
+
+    fn set_audit_selected(widget: &mut dyn Widget, selected: bool) {
+        let node = widget
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<AuditNode>())
+            .expect("AuditNode target");
+        node.selected = selected;
+    }
+
+    #[test]
+    fn with_node_state_mut_locally_marks_dirty_and_refreshes_semantics_without_layout() {
+        let leaf_measures = counter();
+        let root = AuditNode::new("root")
+            .child(Box::new(
+                AuditNode::new("state-node")
+                    .preferred(Size::new(60.0, 20.0))
+                    .measure_counter(Rc::clone(&leaf_measures)),
+            ))
+            .child(Box::new(
+                AuditNode::new("other").preferred(Size::new(60.0, 20.0)),
+            ));
+        let mut tree = UiTree::new(Box::new(root));
+        let viewport = Size::new(400.0, 300.0);
+        tree.layout(viewport, &Metrics);
+        tree.layout(viewport, &Metrics);
+        assert!(tree.layout_stats().skipped);
+        assert_eq!(leaf_measures.get(), 1);
+        let target_rect = tree.rect_of("state-node").expect("state node rect");
+        let other_rect = tree.rect_of("other").expect("other node rect");
+        assert!(!target_rect.is_empty());
+        assert!(!other_rect.is_empty());
+        let before_rev = tree.effective_revision("state-node");
+        tree.dirty.clear();
+
+        assert!(tree.with_node_state_mut("state-node", &mut |widget| {
+            set_audit_selected(widget, true);
+        }));
+        assert!(!tree.layout_requested, "仅状态变化不得请求下一次重新布局");
+        assert!(!tree.dirty.is_full());
+        assert_eq!(tree.dirty.len(), 1);
+        assert!(
+            tree.dirty.intersects(target_rect),
+            "目标节点矩形必须进入局部脏区"
+        );
+        assert!(
+            !tree.dirty.intersects(other_rect),
+            "相邻兄弟不应被单节点状态变化标脏"
+        );
+        assert_eq!(
+            tree.effective_revision("state-node"),
+            before_rev + 1,
+            "无布局路径也必须立即推进语义 revision"
+        );
+        let semantics = tree
+            .node_semantics("state-node")
+            .expect("visible state-node semantics");
+        assert_eq!(
+            semantics
+                .state
+                .get("selected")
+                .and_then(crate::json::Json::as_bool),
+            Some(true)
+        );
+
+        tree.layout(viewport, &Metrics);
+        assert!(
+            tree.layout_stats().skipped,
+            "状态事务后调用 layout 仍应命中既有布局缓存"
+        );
+        assert_eq!(leaf_measures.get(), 1, "不得重新 measure 目标节点");
+        assert_eq!(
+            tree.rect_of("state-node"),
+            Some(target_rect),
+            "几何必须保持不变"
+        );
+
+        assert!(tree.with_node_state_mut("state-node", &mut |widget| {
+            set_audit_selected(widget, false);
+        }));
+        assert_eq!(
+            tree.effective_revision("state-node"),
+            before_rev + 2,
+            "每次可见语义变化都应推进一次 revision"
+        );
+        assert_eq!(
+            tree.node_semantics("state-node")
+                .expect("state-node semantics after toggle")
+                .state
+                .get("selected")
+                .and_then(crate::json::Json::as_bool),
+            Some(false)
+        );
+        assert_eq!(tree.debug_verify_invariants(), Ok(()));
+    }
+
+    #[test]
+    fn with_node_state_mut_unindexed_target_and_missing_id_are_conservative() {
+        let hidden = AuditNode::new("hidden")
+            .preferred(Size::new(60.0, 20.0))
+            .selected(false);
+        let mut hidden = hidden;
+        hidden.visibility = Visibility::Hidden;
+        let root = AuditNode::new("root").child(Box::new(hidden));
+        let mut tree = UiTree::new(Box::new(root));
+        let viewport = Size::new(400.0, 300.0);
+        tree.layout(viewport, &Metrics);
+        assert!(tree.rect_of("hidden").is_none());
+        tree.dirty.clear();
+
+        assert!(tree.with_node_state_mut("hidden", &mut |widget| {
+            set_audit_selected(widget, true);
+        }));
+        assert!(!tree.layout_requested);
+        assert!(
+            tree.dirty.is_full(),
+            "不可见/未索引目标缺少可靠局部矩形时必须保守整窗标脏"
+        );
+        assert_eq!(
+            tree.effective_revision("hidden"),
+            0,
+            "隐藏节点不进入语义树，首帧不应伪造 revision"
+        );
+
+        tree.dirty.clear();
+        assert!(
+            !tree.with_node_state_mut("missing", &mut |widget| {
+                set_audit_selected(widget, true);
+            }),
+            "不存在 id 必须返回 false"
+        );
+        assert!(tree.dirty.is_empty());
+        assert!(!tree.layout_requested);
+        assert_eq!(tree.debug_verify_invariants(), Ok(()));
+    }
+
+    #[test]
+    fn with_popup_mut_invalidates_popup_subtree_caches() {
+        let popup_child_measures = counter();
+        let root = AuditNode::new("root").child(Box::new(
+            AuditNode::new("owner").preferred(Size::new(100.0, 30.0)),
+        ));
+        let popup = AuditNode::new("popup").child(Box::new(
+            AuditNode::new("popup-child")
+                .preferred(Size::new(50.0, 20.0))
+                .measure_counter(Rc::clone(&popup_child_measures)),
+        ));
+        let mut tree = UiTree::new(Box::new(root));
+        let viewport = Size::new(400.0, 300.0);
+        tree.layout(viewport, &Metrics);
+        assert!(tree.open_popup(Box::new(popup), Rect::new(10.0, 10.0, 100.0, 30.0)));
+        tree.layout(viewport, &Metrics);
+        tree.layout(viewport, &Metrics);
+        assert_eq!(popup_child_measures.get(), 1);
+        assert_eq!(
+            tree.popup_rect("popup").expect("popup rect").size(),
+            Size::new(80.0, 20.0)
+        );
+        tree.dirty.clear();
+
+        assert!(tree.with_popup_mut("popup", &mut |widget| {
+            let popup = widget
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<AuditNode>())
+                .expect("popup node");
+            let child = popup.kids[0]
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<AuditNode>())
+                .expect("popup child node");
+            child.preferred = Size::new(160.0, 44.0);
+        }));
+        assert!(tree.layout_requested);
+        assert!(tree.dirty.is_full());
+
+        tree.layout(viewport, &Metrics);
+        assert_eq!(popup_child_measures.get(), 2);
+        assert_eq!(
+            tree.popup_rect("popup").expect("grown popup rect").size(),
+            Size::new(160.0, 44.0)
+        );
+        assert_eq!(tree.debug_verify_invariants(), Ok(()));
+    }
+
+    #[test]
+    fn with_popup_state_mut_updates_popup_semantics_without_layout_or_full_dirty() {
+        let popup_child_measures = counter();
+        let root = AuditNode::new("root").child(Box::new(
+            AuditNode::new("owner").preferred(Size::new(100.0, 30.0)),
+        ));
+        let popup = AuditNode::new("popup").selected(false).child(Box::new(
+            AuditNode::new("popup-child")
+                .preferred(Size::new(50.0, 20.0))
+                .measure_counter(Rc::clone(&popup_child_measures)),
+        ));
+        let mut tree = UiTree::new(Box::new(root));
+        let viewport = Size::new(400.0, 300.0);
+        tree.layout(viewport, &Metrics);
+        assert!(tree.open_popup(Box::new(popup), Rect::new(10.0, 10.0, 100.0, 30.0)));
+        tree.layout(viewport, &Metrics);
+        tree.layout(viewport, &Metrics);
+        assert_eq!(popup_child_measures.get(), 1);
+        let popup_rect = tree.popup_rect("popup").expect("popup rect");
+        let before_rev = tree.effective_revision("popup");
+        tree.dirty.clear();
+
+        assert!(tree.with_popup_state_mut("popup", &mut |widget| {
+            set_audit_selected(widget, true);
+        }));
+        assert!(!tree.layout_requested);
+        assert!(!tree.dirty.is_full());
+        assert_eq!(tree.dirty.len(), 1);
+        assert!(tree.dirty.intersects(popup_rect));
+        assert_eq!(
+            tree.effective_revision("popup"),
+            before_rev + 1,
+            "浮层打开时必须建立 generation 与语义基线，使首次状态变化可推进 revision"
+        );
+        assert_eq!(
+            tree.node_semantics("popup")
+                .expect("popup semantics")
+                .state
+                .get("selected")
+                .and_then(crate::json::Json::as_bool),
+            Some(true)
+        );
+
+        tree.layout(viewport, &Metrics);
+        assert!(tree.layout_stats().skipped);
+        assert_eq!(popup_child_measures.get(), 1);
+        assert_eq!(tree.popup_rect("popup"), Some(popup_rect));
+        assert_eq!(tree.debug_verify_invariants(), Ok(()));
+    }
+
+    #[test]
+    fn with_popup_state_mut_native_popup_falls_back_to_full_dirty() {
+        let mut tree = UiTree::new(Box::new(
+            AuditNode::new("root").preferred(Size::new(200.0, 100.0)),
+        ));
+        tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
+        assert!(tree.open_popup(
+            Box::new(
+                AuditNode::new("native-popup")
+                    .preferred(Size::new(120.0, 60.0))
+                    .selected(false),
+            ),
+            Rect::new(190.0, 90.0, 10.0, 10.0),
+        ));
+        let viewport = Size::new(200.0, 100.0);
+        tree.layout(viewport, &Metrics);
+        assert!(tree.popups()[0].is_native());
+        let before_rev = tree.effective_revision("native-popup");
+        tree.dirty.clear();
+
+        assert!(tree.with_popup_state_mut("native-popup", &mut |widget| {
+            set_audit_selected(widget, true);
+        }));
+        assert!(!tree.layout_requested);
+        assert!(
+            tree.dirty.is_full(),
+            "原生浮层可能位于主窗口视口之外，必须整窗标脏以唤醒宿主帧"
+        );
+        assert_eq!(tree.effective_revision("native-popup"), before_rev + 1);
+        assert_eq!(tree.debug_verify_invariants(), Ok(()));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn with_node_mut_debug_guard_rejects_structural_escape() {
+        let mut tree = simple_tree();
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = tree.with_node_mut("root", &mut |widget| {
+                let root = widget
+                    .as_any_mut()
+                    .and_then(|any| any.downcast_mut::<AuditNode>())
+                    .expect("root node");
+                root.kids.push(Box::new(AuditNode::new("extra")));
+            });
+        }))
+        .expect_err("structural escape through with_node_mut must be rejected");
+        let message = panic_message(panic);
+        assert!(
+            message.contains(
+                "UiTree::with_node_mut callback must not change widget ids or child structure"
+            ),
+            "{message}"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn with_node_state_mut_debug_guard_rejects_layout_and_visibility_escape() {
+        let mut tree = simple_tree();
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = tree.with_node_state_mut("child", &mut |widget| {
+                let child = widget
+                    .as_any_mut()
+                    .and_then(|any| any.downcast_mut::<AuditNode>())
+                    .expect("child node");
+                child.layout_extra += 1;
+            });
+        }))
+        .expect_err("layout-version change through with_node_state_mut must be rejected");
+        let message = panic_message(panic);
+        assert!(
+            message.contains(
+                "UiTree::with_node_state_mut callback must not change widget ids, child structure, \
+                 layout version, or layout/index-affecting attributes"
+            ),
+            "{message}"
+        );
+
+        let mut tree = simple_tree();
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = tree.with_node_state_mut("child", &mut |widget| {
+                let child = widget
+                    .as_any_mut()
+                    .and_then(|any| any.downcast_mut::<AuditNode>())
+                    .expect("child node");
+                child.visibility = Visibility::Hidden;
+            });
+        }))
+        .expect_err("visibility change through with_node_state_mut must be rejected");
+        let message = panic_message(panic);
+        assert!(
+            message.contains("with_node_state_mut callback must not change widget ids"),
+            "{message}"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn with_popup_state_mut_debug_guard_rejects_structural_escape() {
+        let mut tree = UiTree::new(Box::new(AuditNode::new("root")));
+        let viewport = Size::new(400.0, 300.0);
+        tree.layout(viewport, &Metrics);
+        assert!(tree.open_popup(
+            Box::new(AuditNode::new("popup").selected(false)),
+            Rect::new(10.0, 10.0, 80.0, 20.0)
+        ));
+        tree.layout(viewport, &Metrics);
+
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = tree.with_popup_state_mut("popup", &mut |widget| {
+                let popup = widget
+                    .as_any_mut()
+                    .and_then(|any| any.downcast_mut::<AuditNode>())
+                    .expect("popup node");
+                popup.kids.push(Box::new(AuditNode::new("extra")));
+            });
+        }))
+        .expect_err("structural escape through with_popup_state_mut must be rejected");
+        let message = panic_message(panic);
+        assert!(
+            message.contains("UiTree::with_popup_state_mut callback must not change widget ids"),
+            "{message}"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn with_popup_mut_debug_guard_rejects_structural_escape() {
+        let mut tree = UiTree::new(Box::new(AuditNode::new("root")));
+        let viewport = Size::new(400.0, 300.0);
+        tree.layout(viewport, &Metrics);
+        assert!(tree.open_popup(
+            Box::new(AuditNode::new("popup")),
+            Rect::new(10.0, 10.0, 80.0, 20.0)
+        ));
+        tree.layout(viewport, &Metrics);
+
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = tree.with_popup_mut("popup", &mut |widget| {
+                let popup = widget
+                    .as_any_mut()
+                    .and_then(|any| any.downcast_mut::<AuditNode>())
+                    .expect("popup node");
+                popup.kids.push(Box::new(AuditNode::new("extra")));
+            });
+        }))
+        .expect_err("structural escape through with_popup_mut must be rejected");
+        let message = panic_message(panic);
+        assert!(
+            message.contains(
+                "UiTree::with_popup_mut callback must not change widget ids or child structure"
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn debug_verify_invariants_detects_duplicate_ids_and_stale_index() {
+        let mut tree = simple_tree();
+        let capture_path = tree.find_path("child").expect("child path");
+        tree.set_focus(Some("child".to_string()))
+            .expect("focus child");
+        tree.captures.push(CaptureState {
+            owner: CaptureOwner::Main,
+            target: "child".to_string(),
+            path: capture_path,
+            button: None,
+            pointer: PointerId::new(3),
+            kind: PointerKind::Mouse,
+        });
+        assert_eq!(tree.debug_verify_invariants(), Ok(()));
+
+        {
+            let root = tree
+                .root_mut()
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<AuditNode>())
+                .expect("root node");
+            let child = root.kids[0]
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<AuditNode>())
+                .expect("child node");
+            child.rect = Rect::new(5.0, 5.0, 10.0, 10.0);
+        }
+        let errors = tree
+            .debug_verify_invariants()
+            .expect_err("stale node rect must be reported");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("node index rect mismatch for `child`")),
+            "{errors:?}"
+        );
+
+        let mut tree = simple_tree();
+        {
+            let root = tree
+                .root_mut()
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<AuditNode>())
+                .expect("root node");
+            root.kids.push(Box::new(AuditNode::new("child")));
+        }
+        let errors = tree
+            .debug_verify_invariants()
+            .expect_err("duplicate ids must be reported");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("duplicate widget id `child`")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("paint_order length mismatch")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn debug_verify_invariants_detects_bad_focus_and_capture_paths() {
+        let mut tree = simple_tree();
+        tree.focus = Some("ghost".to_string());
+        tree.focus_path = Some(vec![0]);
+        tree.captures.push(CaptureState {
+            owner: CaptureOwner::Main,
+            target: "child".to_string(),
+            path: vec![9],
+            button: None,
+            pointer: PointerId::new(5),
+            kind: PointerKind::Mouse,
+        });
+        let duplicate_capture = tree.captures[0].clone();
+        tree.captures.push(duplicate_capture);
+
+        let errors = tree
+            .debug_verify_invariants()
+            .expect_err("bad focus and captures must be reported");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("focus target `ghost` does not resolve")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("main-tree capture for `child`")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("duplicate pointer capture entry")),
+            "{errors:?}"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_layout_and_dispatch_checks_catch_corruption() {
+        let mut tree = simple_tree();
+        {
+            let root = tree
+                .root_mut()
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<AuditNode>())
+                .expect("root node");
+            root.kids.push(Box::new(AuditNode::new("child")));
+        }
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            tree.layout(Size::new(400.0, 300.0), &Metrics);
+        }))
+        .expect_err("layout debug check must reject duplicate ids");
+        let message = panic_message(panic);
+        assert!(
+            message.contains("UiTree invariant violation during layout"),
+            "{message}"
+        );
+        assert!(message.contains("duplicate widget id `child`"), "{message}");
+
+        let mut tree = simple_tree();
+        {
+            let root = tree
+                .root_mut()
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<AuditNode>())
+                .expect("root node");
+            root.kids.push(Box::new(AuditNode::new("extra")));
+        }
+        tree.focus = Some("ghost".to_string());
+        tree.focus_path = None;
+        tree.captures.push(CaptureState {
+            owner: CaptureOwner::Main,
+            target: "child".to_string(),
+            path: vec![9],
+            button: None,
+            pointer: PointerId::new(11),
+            kind: PointerKind::Mouse,
+        });
+        assert!(!tree.layout_requested);
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = tree.dispatch(&UiEvent::Tick);
+        }))
+        .expect_err("dispatch debug check must reject structural drift");
+        let message = panic_message(panic);
+        assert!(
+            message.contains("UiTree invariant violation during dispatch"),
+            "{message}"
+        );
+        assert!(
+            message.contains("paint_order length mismatch")
+                || message.contains("node index length mismatch"),
+            "{message}"
+        );
+        assert!(
+            message.contains("focus target `ghost` does not resolve"),
+            "{message}"
+        );
+        assert!(
+            message.contains("main-tree capture for `child`"),
+            "{message}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod native_popup_render_scale_tests {
+    use super::*;
+    use crate::layout::LayoutCache;
+    use crate::widget::{Constraints, TextMetrics};
+    use crate::Color;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Metrics {
+        scale: f32,
+    }
+
+    impl TextMetrics for Metrics {
+        fn measure_text(&self, text: &str, _style: &crate::TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &crate::TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            self.scale
+        }
+    }
+
+    struct RecordingCtx {
+        size: Size,
+        scale: f32,
+        fills: Vec<Rect>,
+        clips: Vec<Rect>,
+        animation_progress: f32,
+        accept_layers: bool,
+        layers: Vec<LayerSpec>,
+        layer_pops: usize,
+        layer_depth: usize,
+        transform_pushes: usize,
+    }
+
+    impl RecordingCtx {
+        fn new(width: f32, height: f32, scale: f32) -> Self {
+            Self {
+                size: Size::new(width, height),
+                scale,
+                fills: Vec::new(),
+                clips: Vec::new(),
+                animation_progress: 1.0,
+                accept_layers: false,
+                layers: Vec::new(),
+                layer_pops: 0,
+                layer_depth: 0,
+                transform_pushes: 0,
+            }
+        }
+    }
+
+    impl TextMetrics for RecordingCtx {
+        fn measure_text(&self, text: &str, _style: &crate::TextStyle) -> Size {
+            Size::new(
+                text.chars().count() as f32 * 8.0 * self.scale,
+                16.0 * self.scale,
+            )
+        }
+
+        fn line_height(&self, _style: &crate::TextStyle) -> f32 {
+            16.0 * self.scale
+        }
+
+        fn scale(&self) -> f32 {
+            self.scale
+        }
+    }
+
+    impl RenderCtx for RecordingCtx {
+        fn size(&self) -> Size {
+            self.size
+        }
+
+        fn fill_rect(&mut self, rect: Rect, _color: Color) {
+            self.fills.push(rect);
+        }
+
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+        fn draw_text(&mut self, origin: Pos, _text: &str, _style: &crate::TextStyle) -> f32 {
+            origin.x
+        }
+
+        fn push_clip(&mut self, rect: Rect) {
+            self.clips.push(rect);
+        }
+
+        fn pop_clip(&mut self) {
+            self.clips.pop();
+        }
+
+        fn animation(&self, _key: u64) -> f32 {
+            self.animation_progress
+        }
+
+        fn push_transform(&mut self, _origin: Pos, _scale: f32) {
+            self.transform_pushes += 1;
+        }
+
+        fn push_layer_spec(&mut self, spec: LayerSpec) -> bool {
+            self.layers.push(spec);
+            if self.accept_layers {
+                self.layer_depth += 1;
+                true
+            } else {
+                false
+            }
+        }
+
+        fn pop_layer(&mut self) {
+            self.layer_pops += 1;
+            self.layer_depth = self.layer_depth.saturating_sub(1);
+        }
+    }
+
+    struct FixedRoot {
+        size: Size,
+        rect: Rect,
+    }
+
+    impl Widget for FixedRoot {
+        fn id(&self) -> &str {
+            "root"
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(self.size)
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    struct PopupProbe {
+        size: Size,
+        rect: Rect,
+        scale: f32,
+        rendered: Rc<Cell<Option<(Rect, f32)>>>,
+        arranged: Rc<Cell<Option<(Rect, f32)>>>,
+    }
+
+    impl Widget for PopupProbe {
+        fn id(&self) -> &str {
+            "popup"
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(self.size)
+        }
+
+        fn arrange(&mut self, rect: Rect, metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+            self.scale = metrics.scale();
+            self.arranged.set(Some((rect, self.scale)));
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn render(&mut self, ctx: &mut dyn RenderCtx) {
+            self.rendered.set(Some((self.rect, self.scale)));
+            ctx.fill_rect(self.rect, crate::Color::rgba(0.1, 0.2, 0.3, 1.0));
+        }
+    }
+
+    fn native_popup_tree(
+        rendered: Rc<Cell<Option<(Rect, f32)>>>,
+        arranged: Rc<Cell<Option<(Rect, f32)>>>,
+    ) -> UiTree {
+        let mut tree = UiTree::new(Box::new(FixedRoot {
+            size: Size::new(200.0, 100.0),
+            rect: Rect::ZERO,
+        }));
+        tree.set_popup_hosting(PopupHosting::NativeWhenClipped);
+        let opened = tree.open_popup(
+            Box::new(PopupProbe {
+                size: Size::new(120.0, 60.0),
+                rect: Rect::ZERO,
+                scale: 1.0,
+                rendered,
+                arranged,
+            }),
+            Rect::new(190.0, 90.0, 10.0, 10.0),
+        );
+        assert!(opened, "原生弹层测试夹具必须能打开");
+        tree.layout(Size::new(200.0, 100.0), &Metrics { scale: 1.0 });
+        assert!(tree.popups()[0].is_native(), "越界弹层应被选为原生宿主");
+        tree
+    }
+
+    #[test]
+    fn render_native_popup_uses_full_surface_size_at_surface_scale() {
+        let rendered = Rc::new(Cell::new(None));
+        let arranged = Rc::new(Cell::new(None));
+        let mut tree = native_popup_tree(Rc::clone(&rendered), Rc::clone(&arranged));
+        let global_rect = tree.popup_rect("popup").expect("弹层矩形");
+        assert_eq!(global_rect, Rect::new(190.0, 100.0, 120.0, 60.0));
+        let main_metrics = Metrics { scale: 1.0 };
+
+        let mut ctx = RecordingCtx::new(240.0, 120.0, 2.0);
+        assert!(tree.render_native_popup_with_metrics("popup", &mut ctx, &main_metrics));
+        assert_eq!(
+            rendered.get(),
+            Some((Rect::new(0.0, 0.0, 240.0, 120.0), 2.0)),
+            "独立弹层必须按实际表面物理尺寸和表面 DPI 重排并绘制"
+        );
+        assert_eq!(
+            ctx.fills,
+            vec![Rect::new(0.0, 0.0, 240.0, 120.0)],
+            "弹层背景必须铺满整个目标表面缓冲"
+        );
+        assert_eq!(
+            tree.popups()[0].widget().rect(),
+            global_rect,
+            "渲染后必须恢复主树全局矩形，不能污染命中与语义"
+        );
+        assert_eq!(
+            arranged.get(),
+            Some((global_rect, 1.0)),
+            "渲染后必须用主窗口度量恢复子树布局，下一帧布局缓存不能沿用表面缩放"
+        );
+    }
+
+    #[test]
+    fn render_native_popup_rejects_empty_surface_without_mutation() {
+        let rendered = Rc::new(Cell::new(None));
+        let arranged = Rc::new(Cell::new(None));
+        let mut tree = native_popup_tree(Rc::clone(&rendered), Rc::clone(&arranged));
+        let before = tree.popups()[0].widget().rect();
+        let main_metrics = Metrics { scale: 1.0 };
+        let mut ctx = RecordingCtx::new(0.0, 120.0, 2.0);
+        assert!(!tree.render_native_popup_with_metrics("popup", &mut ctx, &main_metrics));
+        assert_eq!(rendered.get(), None);
+        assert_eq!(tree.popups()[0].widget().rect(), before);
+    }
+
+    #[test]
+    fn render_native_popup_transition_uses_surface_layer_and_anchor() {
+        let rendered = Rc::new(Cell::new(None));
+        let arranged = Rc::new(Cell::new(None));
+        let mut tree = native_popup_tree(Rc::clone(&rendered), Rc::clone(&arranged));
+        let main_metrics = Metrics { scale: 1.0 };
+        let surface = Rect::new(0.0, 0.0, 240.0, 120.0);
+
+        let mut ctx = RecordingCtx::new(240.0, 120.0, 2.0);
+        ctx.animation_progress = 0.5;
+        ctx.accept_layers = true;
+        assert!(tree.render_native_popup_with_metrics("popup", &mut ctx, &main_metrics));
+
+        assert_eq!(ctx.layers.len(), 1, "原生弹层过渡应请求一个隔离图层");
+        let spec = ctx.layers[0];
+        assert_eq!(spec.bounds, surface, "图层边界必须是宿主表面的局域范围");
+        assert_eq!(spec.opacity, 0.5);
+        let expected_scale = 0.8 + 0.2 * 0.5;
+        assert_eq!(
+            spec.transform,
+            Some(Affine2D::uniform_scale_about(
+                Pos::new(surface.x + surface.w * 0.5, surface.y + surface.h * 0.5),
+                expected_scale
+            )),
+            "缩放必须围绕宿主表面中心，与窗口内弹层语义一致"
+        );
+        assert_eq!(ctx.layer_pops, 1, "图层弹出必须配对");
+        assert_eq!(ctx.layer_depth, 0);
+        assert_eq!(ctx.transform_pushes, 0, "图层路径不得叠加旧变换");
+        assert_eq!(ctx.fills, vec![surface], "图层路径不得再叠加旧背景膜");
     }
 }

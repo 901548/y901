@@ -484,11 +484,32 @@ impl WasmState {
         self.ime_value_proxy.set(false);
         self.ime_proxy_kind
             .set(crate::ime_binding::ProxyKind::Input);
+        // 5b) 释放渲染/字体/上屏资源；即使 JS 侧仍持有 WasmRuntime 包装，
+        //     也不保留帧缓冲、字体目录、CPU 场景与 WebGL/2D 句柄。
+        self.soft.release_resources();
+        self.gpu = None;
+        self.present.release_resources();
         // 6) 移除本实例的 ARIA 镜像容器。剪贴板是浏览器全局资源，
         //    不能在这里 reset：同一页面还有别的 runtime 时，会把它刚复制的内容清掉。
         #[cfg(feature = "a11y")]
         if let Some(mut mirror) = self.aria.take() {
             mirror.dispose();
+        }
+        // 7) 归还外层 shell 的注册表条目与槽位。钩子只持弱引用，
+        //    因此本方法从自动关闭或显式 dispose 进入时走的是同一条卸载路径。
+        self.dispose_hook.fire();
+    }
+
+    /// 安装一次性销毁钩子（供 shell 在登记 runtime 时使用）。
+    ///
+    /// 钩子在 [`Self::dispose`] 完成资源释放后恰好触发一次；若状态已经销毁，
+    /// 则立即执行。钩子不得再次借用本 `WasmState`，以免在销毁期间重入借用。
+    #[doc(hidden)]
+    pub fn set_dispose_hook(&mut self, hook: Box<dyn FnOnce()>) {
+        if self.disposed {
+            hook();
+        } else {
+            self.dispose_hook.arm(hook);
         }
     }
 
@@ -530,61 +551,79 @@ impl WasmState {
         // | `SoftBackend::dpi_scale` | dpr | 字号 × dpr ⇒ 物理像素栅格化 |
         // | 指针/滚轮坐标 | CSS 像素 × dpr | 与布局同一坐标系 |
         if self.pending_resize.replace(false) {
-            let dpr = bindings::global_window()
+            let requested_dpr = bindings::global_window()
                 .map(|w| w.device_pixel_ratio() as f32)
                 .unwrap_or(1.0);
-            let (w, h) = crate::present::physical_size(
+            let plan = plan_size_and_scale(
                 self.canvas.client_width(),
                 self.canvas.client_height(),
-                dpr,
+                self.dpr.get(),
+                requested_dpr,
+                |candidate_dpr| match crate::font_registry::prepare_engine_for_scale(
+                    &self.soft,
+                    WASM_BASE_FONT_SIZE_PX,
+                    candidate_dpr,
+                ) {
+                    Ok(candidate) => Some(candidate),
+                    Err(error) => {
+                        crate::bindings::console_log(&format!(
+                            "[y901] DPI 变化后重建字体引擎失败，保留旧 DPR：{error}"
+                        ));
+                        None
+                    }
+                },
             );
-            let scale_changed = (self.dpr.get() - dpr).abs() > 1e-4;
-            let size_changed = w != self.canvas.width() || h != self.canvas.height();
-            if size_changed || scale_changed {
-                self.canvas.set_width(w);
-                self.canvas.set_height(h);
-                let rebuilt = self.soft.resize(w, h);
-                // **DPI 变化会影响字号 ⇒ 布局缓存必须作废**（与换字体同理）。
-                //
-                // 引擎的基准字号在创建时已经物理化（`engine.size_px()` 是物理像素），
-                // 所以只写 `dpi_scale` 不会改变缺省字号的字形与行高：HiDPI 屏上
-                // 文字仍按 1x 尺寸绘制。这里必须用同一批已发布 face 按新 DPR
-                // 重建引擎；显式字体注册表仍持有原始 bytes / face index，因此
-                // 重建不会丢失资源身份或回退链。
-                self.soft.set_dpi_scale(dpr);
-                let scale_rebuild_failed = scale_changed
-                    && !crate::font_registry::rebuild_engine_for_scale(
-                        &mut self.soft,
-                        WASM_BASE_FONT_SIZE_PX,
-                    );
-                if scale_rebuild_failed {
-                    // 引擎重建失败时保留旧引擎；字号停留在旧 DPR 比崩溃/空白更安全，
-                    // 且失败原因已写入 console。
-                }
-                {
-                    let WasmState { soft, tree, .. } = self;
-                    if let Some(tree) = tree.as_mut() {
-                        if rebuilt || scale_changed || size_changed {
-                            tree.clear_layout_cache();
-                        }
-                        tree.layout(Size::new(w as f32, h as f32), soft);
-                        tree.invalidate_all();
+            let size_changed =
+                plan.width != self.canvas.width() || plan.height != self.canvas.height();
+            if size_changed || plan.scale_changed {
+                // 事务提交：候选引擎安装是唯一可能失败的步骤，必须先做；失败则
+                // 画布、软后端 DPR、布局与 `dpr` cell 全部保留旧值，也不上报
+                // ScaleChanged。候选本身已按目标 DPR 物理化字号，见
+                // `font_registry::prepare_engine_for_scale`。
+                let mut engine_committed = true;
+                if let Some(candidate) = plan.candidate {
+                    if let Err(error) = self
+                        .soft
+                        .install_font_engine(candidate.engine, candidate.cell)
+                    {
+                        crate::bindings::console_log(&format!(
+                            "[y901] DPI 变化后字体引擎上下文绑定失败，保留旧状态：{error}"
+                        ));
+                        engine_committed = false;
                     }
                 }
-                // **同步坐标钳制用的画布尺寸**（拉伸后必须更新，否则边缘处会钳错）。
-                self.canvas_w.set(w as f32);
-                self.canvas_h.set(h as f32);
-                self.dpr.set(dpr);
-                // 与 Win32/X11 同语义：字体引擎与软后端都已按新 DPR 生效后才上报。
-                // 重建失败时引擎仍停在旧 DPR，不能对外谎报 scale。
-                if scale_changed && !scale_rebuild_failed {
-                    self.events.borrow_mut().push_back(RawEvent::Window {
-                        event: WindowEvent::ScaleChanged(dpr),
+                if engine_committed {
+                    self.canvas.set_width(plan.width);
+                    self.canvas.set_height(plan.height);
+                    let rebuilt = self.soft.resize(plan.width, plan.height);
+                    if plan.scale_changed {
+                        self.soft.set_dpi_scale(plan.effective_dpr);
+                    }
+                    {
+                        let WasmState { soft, tree, .. } = self;
+                        if let Some(tree) = tree.as_mut() {
+                            if rebuilt || plan.scale_changed || size_changed {
+                                tree.clear_layout_cache();
+                            }
+                            tree.layout(Size::new(plan.width as f32, plan.height as f32), soft);
+                            tree.invalidate_all();
+                        }
+                    }
+                    // **同步坐标钳制用的画布尺寸**（拉伸后必须更新，否则边缘处会钳错）。
+                    self.canvas_w.set(plan.width as f32);
+                    self.canvas_h.set(plan.height as f32);
+                    self.dpr.set(plan.effective_dpr);
+                    // 与 Win32/X11 同语义：字体引擎与软后端都已按新 DPR 生效后才上报。
+                    if plan.scale_changed {
+                        self.events.borrow_mut().push_back(RawEvent::Window {
+                            event: WindowEvent::ScaleChanged(plan.effective_dpr),
+                        });
+                    }
+                    self.events.borrow_mut().push_back(RawEvent::Resize {
+                        w: plan.width,
+                        h: plan.height,
                     });
                 }
-                self.events
-                    .borrow_mut()
-                    .push_back(RawEvent::Resize { w, h });
             }
         }
 
@@ -775,7 +814,10 @@ impl RawEventCounters {
                     self.chars = self.chars.saturating_add(1);
                     "char"
                 }
-                RawEvent::Ime { .. } | RawEvent::ImePreedit { .. } => {
+                RawEvent::Ime { .. }
+                | RawEvent::ImePreedit { .. }
+                | RawEvent::ImeDelete { .. }
+                | RawEvent::ImeReplace { .. } => {
                     self.ime = self.ime.saturating_add(1);
                     "ime"
                 }
@@ -983,6 +1025,24 @@ struct ImeProxySnapshot {
     cursor: usize,
 }
 
+/// 一次性销毁钩子：保存由外层 shell 安装的注册表卸载回调。
+#[derive(Default)]
+struct OneShotDisposeHook {
+    callback: Option<Box<dyn FnOnce()>>,
+}
+
+impl OneShotDisposeHook {
+    fn arm(&mut self, callback: Box<dyn FnOnce()>) {
+        self.callback = Some(callback);
+    }
+
+    fn fire(&mut self) {
+        if let Some(callback) = self.callback.take() {
+            callback();
+        }
+    }
+}
+
 /// 浏览器端的全部可变状态。
 ///
 /// 为什么要 `Rc<RefCell<…>>`：`requestAnimationFrame` 的回调必须 `'static`，
@@ -1030,6 +1090,8 @@ pub struct WasmState {
     /// DOM 回调不直接借用整个 `WasmState`，只置位这个共享单元；下一帧
     /// `WindowBackend::take_system_theme_update` 消费并重新查询。
     pub theme_change_pending: Rc<std::cell::Cell<bool>>,
+    /// runtime 已应用显式主题后永久关闭本窗口的系统跟随。
+    pub theme_follow_suppressed: Rc<std::cell::Cell<bool>>,
     /// UI 树（`run` 时注入）。
     pub tree: Option<UiTree>,
     /// 业务层 host（`run` 时注入）。
@@ -1177,6 +1239,9 @@ pub struct WasmState {
     /// 保守地阻止浏览器默认并留在框架内遍历，不会 panic。
     #[doc(hidden)]
     pub(crate) self_ref: Weak<RefCell<WasmState>>,
+    /// 外层 shell 安装的一次性销毁钩子；只捕获 `Weak<RuntimeEntry>`，
+    /// 不把 `WasmState` 与注册表条目连成强引用环。
+    dispose_hook: OneShotDisposeHook,
     /// `dispose()` 已执行；之后即使调用方仍持有 `WasmRuntime`，也不得再调度帧。
     pub disposed: bool,
 }
@@ -1214,6 +1279,8 @@ pub struct WasmWindow<'a> {
     pub theme_mode: Option<y901_ui::theme::ThemeMode>,
     /// 浏览器主题媒体查询变化的共享待处理标记。
     pub theme_change_pending: &'a Cell<bool>,
+    /// 显式主题请求成功后关闭自动跟随的共享标志。
+    pub theme_follow_suppressed: &'a Cell<bool>,
 }
 
 fn apply_web_window_attributes(attributes: y901_runtime::WindowAttributes) -> Result<(), String> {
@@ -1386,8 +1453,16 @@ impl WindowBackend for WasmWindow<'_> {
         if !self.theme_change_pending.replace(false) {
             return None;
         }
+        if self.theme_follow_suppressed.get() {
+            return None;
+        }
         let current = *self.soft.theme();
         system_theme_update(self.theme_mode, system_theme(), current)
+    }
+
+    fn suppress_system_theme_updates(&mut self) {
+        self.theme_follow_suppressed.set(true);
+        self.theme_change_pending.set(false);
     }
 
     /// 浏览器必须走真正的 Fullscreen API；默认 trait 实现的 `Ok(())` 是
@@ -1478,6 +1553,7 @@ impl WasmState {
             present,
             theme_mode: None,
             theme_change_pending: Rc::new(std::cell::Cell::new(false)),
+            theme_follow_suppressed: Rc::new(std::cell::Cell::new(false)),
             tree: None,
             host: None,
             events: Rc::new(RefCell::new(VecDeque::new())),
@@ -1514,6 +1590,7 @@ impl WasmState {
             raf: Rc::new(RefCell::new(None::<Closure<dyn FnMut(f64)>>)),
             raf_handle: Rc::new(std::cell::Cell::new(0)),
             self_ref: Weak::new(),
+            dispose_hook: OneShotDisposeHook::default(),
             disposed: false,
         })
     }
@@ -2043,9 +2120,67 @@ fn queue_ime_proxy_edit(
                 composition: true,
                 ..
             } | RawEvent::ImePreedit { .. }
+                | RawEvent::ImeDelete { .. }
+                | RawEvent::ImeReplace { .. }
         )
     });
     true
+}
+
+/// Plan one controlled surrounding delete from the focused widget snapshot and
+/// the active hidden proxy's complete DOM value/selection.
+///
+/// The DOM proxy holds the full value while the widget snapshot is bounded;
+/// [`crate::ime_binding::plan_browser_delete`] verifies that the proxy value
+/// matches the snapshot window and that the DOM caret exactly matches the
+/// snapshot selection before producing a revision-bound request.
+#[allow(clippy::too_many_arguments)]
+fn plan_proxy_delete_request(
+    tree: &UiTree,
+    proxy_kind: crate::ime_binding::ProxyKind,
+    epoch: u64,
+    document: &str,
+    start_utf16: usize,
+    end_utf16: usize,
+    direction: crate::ime_binding::SelectionDirection,
+    input_type: &str,
+) -> Option<y901_ui::TextStoreDeleteRequest> {
+    let snapshot =
+        tree.focused_ime_text_store_snapshot(crate::ime_binding::web_delete_capabilities())?;
+    crate::ime_binding::plan_browser_delete(
+        &snapshot,
+        document,
+        proxy_kind,
+        epoch,
+        input_type,
+        start_utf16,
+        end_utf16,
+        direction,
+    )
+}
+
+/// Whether an identical surrounding-delete is already queued for the current
+/// frame.
+///
+/// A second `beforeinput` observed before the next frame still sees the same
+/// widget revision/cursor. Enqueuing a second request would fail at dispatch;
+/// instead the caller must let the browser perform that deletion so the
+/// following `input` full-value snapshot supersedes the queued transaction.
+/// This keeps rapid same-frame Backspace/Delete presses from collapsing into a
+/// single deletion.
+fn duplicate_pending_delete(
+    events: &VecDeque<RawEvent>,
+    request: &y901_ui::TextStoreDeleteRequest,
+) -> bool {
+    events.iter().any(|event| match event {
+        RawEvent::ImeDelete { request: pending } => {
+            pending.revision() == request.revision()
+                && pending.epoch() == request.epoch()
+                && pending.cursor() == request.cursor()
+                && pending.range() == request.range()
+        }
+        _ => false,
+    })
 }
 
 #[cfg(feature = "web-editable-mirror")]
@@ -2089,6 +2224,8 @@ fn queue_editable_mirror_edit(
                 composition: true,
                 ..
             } | RawEvent::ImePreedit { .. }
+                | RawEvent::ImeDelete { .. }
+                | RawEvent::ImeReplace { .. }
         )
     });
     true
@@ -2337,7 +2474,7 @@ fn sync_editable_mirror(
     };
     let mirror_changed = previous
         .as_ref()
-        .map_or(true, |previous| !previous.is_same_node(&target));
+        .is_none_or(|previous| !previous.is_same_node(&target));
     if focus_changed || mirror_changed {
         advance_ime_epoch(bridge.ime_epoch);
         bridge.composing.set(false);
@@ -3022,6 +3159,7 @@ fn frame_once(
         ime_epoch,
         theme_mode,
         theme_change_pending,
+        theme_follow_suppressed,
         ime_focus_id,
         ime_last_committed,
         pending_ime_edit,
@@ -3050,6 +3188,7 @@ fn frame_once(
         ime_epoch,
         theme_mode,
         theme_change_pending,
+        theme_follow_suppressed,
         ime_focus_id,
         ime_last_committed,
         pending_ime_edit,
@@ -3075,6 +3214,7 @@ fn frame_once(
         ime_epoch: ime_epoch.as_ref(),
         theme_mode: *theme_mode,
         theme_change_pending: theme_change_pending.as_ref(),
+        theme_follow_suppressed: theme_follow_suppressed.as_ref(),
     };
     let evs = window.wait_events(0).unwrap_or_default();
     let mut input = RawEventCounters::default();
@@ -3692,6 +3832,76 @@ fn global_window_target() -> bindings::EventTarget {
     win_js.unchecked_into()
 }
 
+/// 一次尺寸/DPR 更新的提交计划。
+///
+/// 只有候选字体引擎准备成功时 `scale_changed` 才为 `true`，`effective_dpr`
+/// 才采用请求的新 DPR；准备失败时保留旧 DPR，并仍允许按旧 DPR 提交纯尺寸
+/// 变化，保证画布、软后端、布局与字体引擎始终处在同一 DPR 上。
+struct SizeAndScalePlan<T> {
+    width: u32,
+    height: u32,
+    effective_dpr: f32,
+    scale_changed: bool,
+    candidate: Option<T>,
+}
+
+/// 计算一次 pending resize 的提交计划，但**不修改任何状态**。
+///
+/// `prepare_scale_engine` 只在 DPR 真的变化时调用一次；返回 `None` 表示候选
+/// 引擎构建失败，此时事务降级为“按旧 DPR 应用尺寸变化”，不会产生半提交的
+/// 新 DPR。非有限或非正 DPR 与 `present::physical_size` 一样退化为 `1.0`。
+fn plan_size_and_scale<T>(
+    css_width: u32,
+    css_height: u32,
+    previous_dpr: f32,
+    requested_dpr: f32,
+    prepare_scale_engine: impl FnOnce(f32) -> Option<T>,
+) -> SizeAndScalePlan<T> {
+    let sanitize = |dpr: f32| {
+        if dpr.is_finite() && dpr > 0.0 {
+            dpr
+        } else {
+            1.0
+        }
+    };
+    let previous_dpr = sanitize(previous_dpr);
+    let requested_dpr = sanitize(requested_dpr);
+    let scale_changed = (previous_dpr - requested_dpr).abs() > 1e-4;
+    let candidate = if scale_changed {
+        prepare_scale_engine(requested_dpr)
+    } else {
+        None
+    };
+    let committed_scale_change = scale_changed && candidate.is_some();
+    let effective_dpr = if scale_changed && !committed_scale_change {
+        previous_dpr
+    } else {
+        requested_dpr
+    };
+    let (width, height) = crate::present::physical_size(css_width, css_height, effective_dpr);
+    SizeAndScalePlan {
+        width,
+        height,
+        effective_dpr,
+        scale_changed: committed_scale_change,
+        candidate,
+    }
+}
+
+/// 用 `document.hasFocus()` 的初始值种入 window active 轴。
+///
+/// 状态初始按“已激活”处理；页面初始未获焦时立即产出一次 `Deactivated`，
+/// 之后的 window focus / blur 继续经由 [`lifecycle_event_transition`] 去重，
+/// 不会重复上报。
+fn initial_active_lifecycle(state: &Cell<bool>, initially_active: bool) -> Option<RawEvent> {
+    lifecycle_event_transition(
+        state,
+        initially_active,
+        LifecycleEvent::Activated,
+        LifecycleEvent::Deactivated,
+    )
+}
+
 /// 在独立状态轴上做去重，并在真实转换时产出一个生命周期事件。
 fn lifecycle_event_transition(
     state: &Cell<bool>,
@@ -3753,6 +3963,13 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
     // 两条独立生命周期轴：window focus/blur 管 active，visibilitychange 管 suspended。
     let lifecycle_active = Rc::new(Cell::new(true));
     let lifecycle_suspended = Rc::new(Cell::new(false));
+    let initially_active = bindings::global_window()
+        .and_then(|window| window.document())
+        .map(|document| document.has_focus())
+        .unwrap_or(true);
+    if let Some(event) = initial_active_lifecycle(&lifecycle_active, initially_active) {
+        events.borrow_mut().push_back(event);
+    }
     // Tab 出口从 canvas 放行一次：keydown 里先 `canvas.focus()`，随后浏览器
     // 的默认动作继续移动焦点；canvas focus 监听器看到这一位时不能又把焦点
     // 抢回隐藏代理。除了 Tab 出口，任何其他 canvas 获焦都应按当前代理转交。
@@ -4772,6 +4989,121 @@ fn install_listeners(state: &mut WasmState) -> Result<(), String> {
             });
         }
 
+        // ---- beforeinput：普通代理的 surrounding-text 删除事务 ----
+        //
+        // 普通 hidden input/textarea 代理持有完整正文与选区，而控件只导出
+        // 以插入符为中心的有界 TextStoreSnapshot。浏览器默认删除（右键菜单、
+        // 移动端虚拟键盘、合成删除等）在 `beforeinput` 阶段同步捕获焦点快照、
+        // epoch 与 DOM 选区，映射成受修订号/世代/字素边界校验的
+        // `TextStoreDeleteRequest` 并排入下一帧的控件事务。只有当请求被完整
+        // 接受时才 `preventDefault()`；任何不支持、过期、组合态、敏感或无法
+        // 证明安全的场景都放行浏览器默认行为，绝不在这里直接写 DOM/TextBuffer。
+        {
+            let evs = Rc::clone(&events);
+            let input_js_for_delete = input_js.clone();
+            let textarea_js_for_delete = textarea_js.clone();
+            let input_element_for_delete = clone_element(input_element);
+            let textarea_element_for_delete = textarea_element.as_ref().map(clone_element);
+            let editable_owner_for_delete = editable_owner.clone();
+            let state_for_delete = state.self_ref.clone();
+            let handler = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
+                let ev: &bindings::Event = val.unchecked_ref();
+                let Ok(target) = ev.target().dyn_into::<bindings::Element>() else {
+                    return;
+                };
+                let active_kind = active_ime_proxy_kind(
+                    &input_element_for_delete,
+                    textarea_element_for_delete.as_ref(),
+                    editable_owner_for_delete.as_deref(),
+                );
+                let Some(active_kind) = active_kind else {
+                    return;
+                };
+                let active_element = match active_kind {
+                    crate::ime_binding::ProxyKind::Input => &input_element_for_delete,
+                    crate::ime_binding::ProxyKind::TextArea => {
+                        let Some(textarea) = textarea_element_for_delete.as_ref() else {
+                            return;
+                        };
+                        textarea
+                    }
+                    _ => return,
+                };
+                if !target.is_same_node(active_element) || ev.is_composing() {
+                    return;
+                }
+                let input_event: &bindings::InputEvent = val.unchecked_ref();
+                let input_type = input_event.input_type();
+                if crate::ime_binding::browser_delete_kind(&input_type).is_none() {
+                    return;
+                }
+
+                let Some(weak) = state_for_delete.upgrade() else {
+                    return;
+                };
+                let Ok(state) = weak.try_borrow() else {
+                    return;
+                };
+                if !crate::ime_binding::proxy_delete_is_eligible(
+                    Some(active_kind),
+                    state.ime_proxy_kind.get(),
+                    state.ime_composing.get(),
+                    state.ime_value_proxy.get(),
+                    state.focus_sensitive.get(),
+                    state.pending_ime_edit.borrow().is_some(),
+                ) {
+                    return;
+                }
+                let Some(tree) = state.tree.as_ref() else {
+                    return;
+                };
+                let Some(proxy) = ime_proxy_from_js(
+                    &input_js_for_delete,
+                    textarea_js_for_delete.as_ref(),
+                    active_kind,
+                ) else {
+                    return;
+                };
+                let document = proxy.value();
+                let (Some(start_utf16), Some(end_utf16)) =
+                    (proxy.selection_start(), proxy.selection_end())
+                else {
+                    return;
+                };
+                let direction =
+                    crate::ime_binding::SelectionDirection::from_dom(&proxy.selection_direction());
+                let epoch = state.ime_epoch.get();
+                let Some(request) = plan_proxy_delete_request(
+                    tree,
+                    active_kind,
+                    epoch,
+                    &document,
+                    start_utf16 as usize,
+                    end_utf16 as usize,
+                    direction,
+                    &input_type,
+                ) else {
+                    return;
+                };
+                if duplicate_pending_delete(&evs.borrow(), &request) {
+                    // Do not queue the same revision-bound request twice and do
+                    // not swallow the browser default: the subsequent `input`
+                    // event captures the full value/selection and removes the
+                    // older pending delete via `queue_ime_proxy_edit`.
+                    return;
+                }
+                evs.borrow_mut().push_back(RawEvent::ImeDelete { request });
+                ev.prevent_default();
+            });
+            let target: bindings::EventTarget = global_window_target();
+            target.add_event_listener("beforeinput", &handler);
+            listeners.push(Listener {
+                target,
+                kind: "beforeinput".to_string(),
+                handler,
+            });
+        }
+
         // ---- experimental editable mirror: plain-text gate ----
         #[cfg(feature = "web-editable-mirror")]
         if let Some(owner) = editable_owner.clone() {
@@ -5251,6 +5583,26 @@ impl y901_runtime::PlatformRuntime for WasmRuntime {
         WasmRuntime::run_with_theme(self, host, build, theme, options.theme_mode_ref())
     }
 
+    fn run_many(
+        &mut self,
+        _options_list: Vec<y901_runtime::Options>,
+        _make: y901_runtime::WindowFactory,
+    ) -> Result<(), String> {
+        Err("run_many: Web 后端是单 page/canvas，不支持多窗口；\
+             请用 create_runtime_on 为每个 canvas 建立独立 runtime"
+            .to_string())
+    }
+
+    fn try_run_many(
+        &mut self,
+        _options_list: Vec<y901_runtime::Options>,
+        _make: y901_runtime::TryWindowFactory,
+    ) -> Result<(), String> {
+        Err("try_run_many: Web 后端是单 page/canvas，不支持多窗口；\
+             请用 create_runtime_on 为每个 canvas 建立独立 runtime"
+            .to_string())
+    }
+
     /// 浏览器只有一个 page/canvas，不提供桌面式运行期多窗口会话。
     ///
     /// 需要多个独立画布时使用 `y901_shell::create_runtime_on` 创建多个
@@ -5275,6 +5627,31 @@ impl y901_runtime::PlatformRuntime for WasmRuntime {
     ) -> Result<(), String> {
         Err(
             "run_session: Web 后端是单 page/canvas，不支持运行期多窗口；\
+             请用 create_runtime_on 为每个 canvas 建立独立 runtime"
+                .to_string(),
+        )
+    }
+
+    fn try_run_session(
+        &mut self,
+        _initial: Vec<y901_runtime::Options>,
+        _make: y901_runtime::session::TrySessionWindowFactory,
+    ) -> Result<(), String> {
+        Err(
+            "try_run_session: Web 后端是单 page/canvas，不支持运行期多窗口；\
+             请用 create_runtime_on 为每个 canvas 建立独立 runtime"
+                .to_string(),
+        )
+    }
+
+    fn try_run_session_with_handle(
+        &mut self,
+        _initial: Vec<y901_runtime::Options>,
+        _make: y901_runtime::session::TrySessionWindowFactory,
+        _on_ready: Box<dyn FnOnce(y901_runtime::session::SessionHandle)>,
+    ) -> Result<(), String> {
+        Err(
+            "try_run_session: Web 后端是单 page/canvas，不支持运行期多窗口；\
              请用 create_runtime_on 为每个 canvas 建立独立 runtime"
                 .to_string(),
         )
@@ -5315,6 +5692,60 @@ mod dispose_after_frame_tests {
     #[test]
     fn ordinary_frame_keeps_the_raf_loop_alive() {
         assert!(!should_dispose_after_frame(&frame(false, false, false)));
+    }
+}
+
+#[cfg(test)]
+mod dispose_hook_tests {
+    use super::OneShotDisposeHook;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[test]
+    fn dispose_hook_fires_exactly_once() {
+        let count = Rc::new(Cell::new(0));
+        let observed = Rc::clone(&count);
+        let mut hook = OneShotDisposeHook::default();
+        hook.arm(Box::new(move || observed.set(observed.get() + 1)));
+
+        hook.fire();
+        hook.fire();
+
+        assert_eq!(count.get(), 1);
+    }
+
+    #[test]
+    fn dispose_releases_render_resources_before_firing_registry_hook() {
+        let src = include_str!("lib.rs");
+        let start = src
+            .find("pub fn dispose(&mut self) {")
+            .expect("WasmState::dispose 存在");
+        let end = src[start..]
+            .find("/// 安装一次性销毁钩子")
+            .map(|offset| start + offset)
+            .expect("set_dispose_hook 边界存在");
+        let body = &src[start..end];
+        let soft = body
+            .find("self.soft.release_resources();")
+            .expect("必须释放 SoftBackend 资源");
+        let gpu = body
+            .find("self.gpu = None;")
+            .expect("必须丢弃持久 GpuScene");
+        let present = body
+            .find("self.present.release_resources();")
+            .expect("必须释放 Present/WebGL 资源");
+        let hook = body
+            .find("self.dispose_hook.fire();")
+            .expect("必须触发外层注册表卸载钩子");
+
+        assert!(
+            soft < gpu && gpu < present && present < hook,
+            "资源必须全部释放后才通知 shell 归还注册表槽位"
+        );
+        assert!(
+            src.contains("pub fn set_dispose_hook(&mut self, hook: Box<dyn FnOnce()>)"),
+            "shell 必须能向 WasmState 安装一次性销毁钩子"
+        );
     }
 }
 
@@ -6602,9 +7033,49 @@ mod fullscreen_error_tests {
 
 #[cfg(test)]
 mod lifecycle_event_tests {
-    use super::lifecycle_event_transition;
+    use super::{initial_active_lifecycle, lifecycle_event_transition};
     use std::cell::Cell;
     use y901_runtime::{LifecycleEvent, RawEvent};
+
+    #[test]
+    fn initial_active_axis_seeds_from_document_focus_and_dedups() {
+        let active = Cell::new(true);
+        assert_eq!(
+            initial_active_lifecycle(&active, true),
+            None,
+            "a focused page starts active without synthesizing Activated"
+        );
+
+        let unfocused = Cell::new(true);
+        assert_eq!(
+            initial_active_lifecycle(&unfocused, false),
+            Some(RawEvent::Lifecycle {
+                event: LifecycleEvent::Deactivated
+            }),
+            "an unfocused page must seed the active axis as inactive"
+        );
+        assert_eq!(
+            lifecycle_event_transition(
+                &unfocused,
+                false,
+                LifecycleEvent::Activated,
+                LifecycleEvent::Deactivated
+            ),
+            None,
+            "a later window blur must not duplicate the initial Deactivated"
+        );
+        assert_eq!(
+            lifecycle_event_transition(
+                &unfocused,
+                true,
+                LifecycleEvent::Activated,
+                LifecycleEvent::Deactivated
+            ),
+            Some(RawEvent::Lifecycle {
+                event: LifecycleEvent::Activated
+            })
+        );
+    }
 
     #[test]
     fn active_axis_deduplicates_window_focus_and_blur() {
@@ -6685,6 +7156,78 @@ mod lifecycle_event_tests {
                 event: LifecycleEvent::Resumed
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod size_and_scale_plan_tests {
+    use super::plan_size_and_scale;
+
+    #[test]
+    fn unchanged_dpr_does_not_prepare_an_engine() {
+        let plan = plan_size_and_scale(200, 100, 1.0, 1.0, |_| -> Option<()> {
+            panic!("engine must not be prepared when dpr is unchanged")
+        });
+        assert_eq!((plan.width, plan.height), (200, 100));
+        assert_eq!(plan.effective_dpr, 1.0);
+        assert!(!plan.scale_changed);
+        assert!(plan.candidate.is_none());
+    }
+
+    #[test]
+    fn successful_scale_change_commits_new_dpr_and_physical_size() {
+        let plan = plan_size_and_scale(200, 100, 1.0, 2.0, |dpr| {
+            assert_eq!(dpr, 2.0);
+            Some("engine")
+        });
+        assert_eq!((plan.width, plan.height), (400, 200));
+        assert_eq!(plan.effective_dpr, 2.0);
+        assert!(plan.scale_changed);
+        assert_eq!(plan.candidate, Some("engine"));
+    }
+
+    #[test]
+    fn failed_scale_prepare_falls_back_to_previous_dpr_without_partial_commit() {
+        let plan = plan_size_and_scale(200, 100, 1.0, 2.0, |_| Option::<()>::None);
+        assert_eq!(
+            plan.effective_dpr, 1.0,
+            "failed rebuild must keep the old dpr"
+        );
+        assert!(
+            !plan.scale_changed,
+            "failed rebuild must not emit ScaleChanged"
+        );
+        assert_eq!(
+            (plan.width, plan.height),
+            (200, 100),
+            "size must be computed at the retained dpr, not the requested one"
+        );
+        assert!(plan.candidate.is_none());
+    }
+
+    #[test]
+    fn invalid_dpr_values_fall_back_to_one() {
+        let plan = plan_size_and_scale(120, 80, 1.0, f32::NAN, |_| Some(()));
+        assert_eq!(plan.effective_dpr, 1.0);
+        assert!(!plan.scale_changed);
+        assert_eq!((plan.width, plan.height), (120, 80));
+
+        let recovered = plan_size_and_scale(120, 80, f32::NAN, 2.0, |dpr| {
+            assert_eq!(dpr, 2.0);
+            Some(())
+        });
+        assert_eq!(recovered.effective_dpr, 2.0);
+        assert!(recovered.scale_changed);
+        assert_eq!((recovered.width, recovered.height), (240, 160));
+    }
+
+    #[test]
+    fn sub_epsilon_dpr_noise_is_not_a_scale_change() {
+        let plan = plan_size_and_scale(120, 80, 1.0, 1.000_05, |_| -> Option<()> {
+            panic!("noise must not trigger engine rebuild")
+        });
+        assert!(!plan.scale_changed);
+        assert!(plan.candidate.is_none());
     }
 }
 
@@ -6954,6 +7497,349 @@ mod editable_mirror_gate_tests {
                 "多行镜像应接受纯文本换行"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proxy_delete_beforeinput_tests {
+    use super::{duplicate_pending_delete, ime_epoch_is_current, plan_proxy_delete_request};
+    use std::collections::VecDeque;
+    use y901_runtime::RawEvent;
+    use y901_ui::layout::LayoutCache;
+    use y901_ui::{
+        Constraints, DocumentSelection, EventCtx, EventResult, InputKind, Rect, RenderCtx, Role,
+        Semantics, Size, TextMetrics, TextStoreRevision, TextStoreSnapshot, UiEvent, UiTree,
+        Widget,
+    };
+
+    struct StoreProbe {
+        text: String,
+        anchor: usize,
+        cursor: usize,
+        sensitive: bool,
+        editable: bool,
+        composing: bool,
+        multiline: bool,
+        revision: u64,
+        rect: Rect,
+    }
+
+    impl StoreProbe {
+        fn new(text: &str, cursor: usize) -> Self {
+            Self {
+                text: text.to_string(),
+                anchor: cursor,
+                cursor,
+                sensitive: false,
+                editable: true,
+                composing: false,
+                multiline: false,
+                revision: 1,
+                rect: Rect::ZERO,
+            }
+        }
+    }
+
+    impl Widget for StoreProbe {
+        fn id(&self) -> &str {
+            "store-probe"
+        }
+
+        fn role(&self) -> Role {
+            Role::TEXT_INPUT
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(160.0, 24.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn focusable(&self) -> bool {
+            true
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, _event: &UiEvent) -> EventResult {
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+                .exposed(true)
+                .value(&self.text)
+                .action_spec("set_text", InputKind::Text)
+                .prop("multiline", self.multiline.to_string())
+                .prop("anchor", self.anchor.to_string())
+                .prop("cursor", self.cursor.to_string())
+                .sensitive(self.sensitive)
+        }
+
+        fn ime_text_store_snapshot(
+            &self,
+            capabilities: y901_ui::TextStoreCapabilities,
+        ) -> Option<TextStoreSnapshot> {
+            if self.sensitive || !self.editable || self.composing {
+                return None;
+            }
+            TextStoreSnapshot::capture(
+                TextStoreRevision::new(self.revision),
+                &self.text,
+                0..self.text.len(),
+                DocumentSelection::new(self.anchor, self.cursor),
+                true,
+                self.composing,
+                capabilities,
+            )
+        }
+    }
+
+    struct NoStoreProbe {
+        rect: Rect,
+    }
+
+    impl Widget for NoStoreProbe {
+        fn id(&self) -> &str {
+            "no-store-probe"
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(80.0, 20.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn focusable(&self) -> bool {
+            true
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, _event: &UiEvent) -> EventResult {
+            EventResult::Ignored
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default().exposed(true)
+        }
+    }
+
+    fn focused_store_tree(probe: StoreProbe) -> UiTree {
+        let mut tree = UiTree::new(Box::new(probe));
+        assert!(tree.set_focus(Some("store-probe".to_string())).is_ok());
+        tree
+    }
+
+    fn utf16(text: &str, byte: usize) -> usize {
+        crate::ime_binding::byte_to_utf16(text, byte).expect("valid byte offset")
+    }
+
+    #[test]
+    fn focused_snapshot_and_proxy_selection_produce_a_controlled_request() {
+        let text = "a👩🏽‍💻b";
+        let tree = focused_store_tree(StoreProbe::new(text, 16));
+        let request = plan_proxy_delete_request(
+            &tree,
+            crate::ime_binding::ProxyKind::Input,
+            9,
+            text,
+            utf16(text, 16),
+            utf16(text, 16),
+            crate::ime_binding::SelectionDirection::None,
+            "deleteContentBackward",
+        )
+        .expect("accepted request");
+        assert_eq!(request.range(), 1..16);
+        assert_eq!(request.cursor(), 16);
+        assert_eq!(request.revision(), TextStoreRevision::new(1));
+        assert_eq!(request.epoch(), 9);
+        assert!(ime_epoch_is_current(9, request.epoch()));
+        assert!(!ime_epoch_is_current(10, request.epoch()));
+
+        // Stale revision: a later widget revision invalidates the request.
+        let mut updated = StoreProbe::new(text, 16);
+        updated.revision = 2;
+        let updated_text = updated.text.clone();
+        let updated_tree = focused_store_tree(updated);
+        let fresh = updated_tree
+            .focused_ime_text_store_snapshot(crate::ime_binding::web_delete_capabilities())
+            .expect("fresh snapshot");
+        assert!(!request.matches_buffer(fresh.revision(), &updated_text, fresh.selection()));
+    }
+
+    #[test]
+    fn proxy_beforeinput_rejects_composing_sensitive_disabled_and_missing_proxy() {
+        let mut disabled = StoreProbe::new("abc", 2);
+        disabled.editable = false;
+        assert!(plan_proxy_delete_request(
+            &focused_store_tree(disabled),
+            crate::ime_binding::ProxyKind::Input,
+            1,
+            "abc",
+            2,
+            2,
+            crate::ime_binding::SelectionDirection::None,
+            "deleteContentBackward",
+        )
+        .is_none());
+
+        let mut sensitive = StoreProbe::new("abc", 2);
+        sensitive.sensitive = true;
+        assert!(plan_proxy_delete_request(
+            &focused_store_tree(sensitive),
+            crate::ime_binding::ProxyKind::Input,
+            1,
+            "abc",
+            2,
+            2,
+            crate::ime_binding::SelectionDirection::None,
+            "deleteContentBackward",
+        )
+        .is_none());
+
+        let mut composing = StoreProbe::new("abc", 2);
+        composing.composing = true;
+        assert!(plan_proxy_delete_request(
+            &focused_store_tree(composing),
+            crate::ime_binding::ProxyKind::Input,
+            1,
+            "abc",
+            2,
+            2,
+            crate::ime_binding::SelectionDirection::None,
+            "deleteContentBackward",
+        )
+        .is_none());
+
+        // A widget that does not export surrounding text, and a tree without
+        // focus, must both fail closed.
+        let mut no_store = UiTree::new(Box::new(NoStoreProbe { rect: Rect::ZERO }));
+        assert!(no_store
+            .set_focus(Some("no-store-probe".to_string()))
+            .is_ok());
+        assert!(plan_proxy_delete_request(
+            &no_store,
+            crate::ime_binding::ProxyKind::Input,
+            1,
+            "abc",
+            2,
+            2,
+            crate::ime_binding::SelectionDirection::None,
+            "deleteContentBackward",
+        )
+        .is_none());
+        assert!(no_store.set_focus(None).is_ok());
+        assert!(plan_proxy_delete_request(
+            &no_store,
+            crate::ime_binding::ProxyKind::Input,
+            1,
+            "abc",
+            2,
+            2,
+            crate::ime_binding::SelectionDirection::None,
+            "deleteContentBackward",
+        )
+        .is_none());
+
+        // DOM value or selection drift must fail closed as well.
+        let tree = focused_store_tree(StoreProbe::new("abc", 2));
+        assert!(plan_proxy_delete_request(
+            &tree,
+            crate::ime_binding::ProxyKind::Input,
+            1,
+            "abd",
+            2,
+            2,
+            crate::ime_binding::SelectionDirection::None,
+            "deleteContentBackward",
+        )
+        .is_none());
+        assert!(plan_proxy_delete_request(
+            &tree,
+            crate::ime_binding::ProxyKind::Input,
+            1,
+            "abc",
+            1,
+            1,
+            crate::ime_binding::SelectionDirection::None,
+            "deleteContentBackward",
+        )
+        .is_none());
+        assert!(plan_proxy_delete_request(
+            &tree,
+            crate::ime_binding::ProxyKind::Mirror,
+            1,
+            "abc",
+            2,
+            2,
+            crate::ime_binding::SelectionDirection::None,
+            "deleteContentBackward",
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn duplicate_pending_delete_is_detected_and_not_queued_twice() {
+        let tree = focused_store_tree(StoreProbe::new("abc", 2));
+        let request = plan_proxy_delete_request(
+            &tree,
+            crate::ime_binding::ProxyKind::Input,
+            5,
+            "abc",
+            2,
+            2,
+            crate::ime_binding::SelectionDirection::None,
+            "deleteContentBackward",
+        )
+        .expect("request");
+        let other = plan_proxy_delete_request(
+            &tree,
+            crate::ime_binding::ProxyKind::Input,
+            6,
+            "abc",
+            2,
+            2,
+            crate::ime_binding::SelectionDirection::None,
+            "deleteContentBackward",
+        )
+        .expect("different epoch request");
+        let mut events = VecDeque::new();
+        assert!(!duplicate_pending_delete(&events, &request));
+        events.push_back(RawEvent::ImeDelete { request });
+        assert!(duplicate_pending_delete(&events, &request));
+        assert!(!duplicate_pending_delete(&events, &other));
+        if !duplicate_pending_delete(&events, &request) {
+            events.push_back(RawEvent::ImeDelete { request });
+        }
+        assert_eq!(
+            events.len(),
+            1,
+            "duplicate beforeinput must not queue twice"
+        );
+        assert_eq!(request.epoch(), 5);
     }
 }
 

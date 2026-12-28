@@ -21,13 +21,15 @@ use super::GlyphBitmap;
 use crate::atlas::SkylinePacker;
 use crate::backend_font::{
     FaceSlot, FaceSlotError, FontContext, FontContextIdentity, FontContextSnapshot, FontResolver,
-    FontSelectionRequest, FontStretch, ResolvedFaceId, VariationKey,
+    FontResourceSnapshot, FontSelectionRequest, FontStretch, ResolvedFaceId, VariationKey,
 };
 use crate::font::{
     ClusterCoverage, ClusterResolution, ContextUnsafeReason, DirtyRect, FontEngine, GlyphCoverage,
     GlyphInfo, MipSlot, ShapingIdentity,
 };
 use crate::text::{GlyphKey, ShapingFace};
+#[cfg(feature = "shaping")]
+use unicode_script::Script;
 
 /// 一次 "按缩放选级" 的结果：实际用的级、字形信息、对应的图集坐标。
 ///
@@ -53,12 +55,29 @@ const PADDING: u32 = 1;
 const PIN_LAST: usize = 512;
 /// 字宽缓存的直映射槽数（2 KB）。碰撞只会退回重新解析，不影响正确性。
 const ADVANCE_CACHE_SLOTS: usize = 256;
+/// `char → GlyphKey` 记忆表的条目上限；到达高水位后整体清空并重新解析。
+const KEY_CACHE_CAPACITY: usize = 4096;
+/// 图集字形元数据缓存条目上限；超限时先按既有 LRU 驱逐，无法驱逐则拒绝新字形。
+const GLYPH_CACHE_MAX_ENTRIES: usize = 16_384;
 /// 最近使用文本的 fallback 解析计划数量上限。
 const FALLBACK_PLAN_CACHE_CAPACITY: usize = 8;
+/// fallback 计划缓存的总保留字节预算。
+const FALLBACK_PLAN_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// 单条 fallback 计划允许缓存的保留字节上限；超限计划仍正常返回但不再缓存。
+const FALLBACK_PLAN_ENTRY_MAX_BYTES: usize = 512 * 1024;
 /// 多码点 cluster 的序列探测缓存上限。
 const SEQUENCE_SUPPORT_CACHE_CAPACITY: usize = 1024;
+/// 单条序列探测键允许保留的 cluster 文本字节上限；超限时不缓存探测结果。
+const SEQUENCE_SUPPORT_KEY_MAX_BYTES: usize = 4 * 1024;
+/// 单个 face 对脚本 OpenType layout 能力的缓存上限。
+#[cfg(feature = "shaping")]
+const SCRIPT_LAYOUT_CACHE_CAPACITY: usize = 256;
 /// 逐调用字体选择请求的候选链缓存上限。键按完整请求值比较，哈希只用于排序/淘汰。
 const STYLED_FACE_CHAIN_CACHE_CAPACITY: usize = 32;
+/// 逐调用候选链缓存的总保留字节预算。
+const STYLED_FACE_CHAIN_CACHE_MAX_BYTES: usize = 1024 * 1024;
+/// 单条候选链请求允许缓存的保留字节上限；超限请求仍正常解析但不缓存。
+const STYLED_FACE_CHAIN_ENTRY_MAX_BYTES: usize = 64 * 1024;
 
 /// 像素字号的缓存量化：至少 1px，非有限值退回 1。
 ///
@@ -85,6 +104,7 @@ struct FontSelectionIdentity {
     family: FontFamily,
     weight: FontWeight,
     style: FontStyle,
+    stretch: FontStretch,
     language: Option<FontLanguage>,
 }
 
@@ -93,6 +113,23 @@ struct SequenceSupportKey {
     face: ResolvedFaceId,
     cluster: String,
     language: Option<FontLanguage>,
+}
+
+impl SequenceSupportKey {
+    fn retained_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(self.cluster.capacity())
+            .saturating_add(
+                self.face
+                    .variation()
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(u32, u32)>()),
+            );
+        if let Some(language) = &self.language {
+            bytes = bytes.saturating_add(language.as_str().len());
+        }
+        bytes
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -110,6 +147,61 @@ struct FallbackPlanEntry {
     plan: Arc<[PlannedFallbackCluster]>,
 }
 
+impl FallbackPlanEntry {
+    fn retained_bytes_for(
+        text: &str,
+        runs: &[(Range<usize>, bool)],
+        faces: &[ResolvedFaceId],
+        language: Option<&FontLanguage>,
+        plan: &Arc<[PlannedFallbackCluster]>,
+    ) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(text.len())
+            .saturating_add(
+                runs.len()
+                    .saturating_mul(std::mem::size_of::<(Range<usize>, bool)>()),
+            )
+            .saturating_add(
+                faces
+                    .len()
+                    .saturating_mul(std::mem::size_of::<ResolvedFaceId>()),
+            )
+            .saturating_add(
+                plan.len()
+                    .saturating_mul(std::mem::size_of::<PlannedFallbackCluster>()),
+            );
+        for face in faces {
+            bytes = bytes.saturating_add(
+                face.variation()
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(u32, u32)>()),
+            );
+        }
+        if let Some(language) = language {
+            bytes = bytes.saturating_add(language.as_str().len());
+        }
+        for cluster in plan.iter() {
+            bytes = bytes.saturating_add(
+                cluster
+                    .resolution
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of::<ClusterResolution>()),
+            );
+        }
+        bytes
+    }
+
+    fn retained_bytes(&self) -> usize {
+        Self::retained_bytes_for(
+            &self.text,
+            &self.runs,
+            &self.faces,
+            self.language.as_ref(),
+            &self.plan,
+        )
+    }
+}
+
 /// 一次选面查询使用的 face 链与语言上下文。
 #[derive(Clone, Copy)]
 struct FaceSelection<'a> {
@@ -124,12 +216,34 @@ struct StyledFaceChainEntry {
     faces: Arc<[Arc<FaceSlot>]>,
 }
 
+impl StyledFaceChainEntry {
+    fn retained_bytes_for(request: &FontSelectionRequest, faces: &Arc<[Arc<FaceSlot>]>) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(request.retained_bytes())
+            .saturating_add(std::mem::size_of_val(faces.as_ref()));
+        for face in faces.iter() {
+            bytes = bytes.saturating_add(
+                face.id()
+                    .variation()
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(u32, u32)>()),
+            );
+        }
+        bytes
+    }
+
+    fn retained_bytes(&self) -> usize {
+        Self::retained_bytes_for(&self.request, &self.faces)
+    }
+}
+
 impl Default for FontSelectionIdentity {
     fn default() -> Self {
         Self {
             family: FontFamily::default(),
             weight: FontWeight::NORMAL,
             style: FontStyle::Normal,
+            stretch: FontStretch::NORMAL,
             language: None,
         }
     }
@@ -174,12 +288,6 @@ pub struct MyFontEngine {
     /// 必须分开存（否则 18px 的字会拿到 16px 的字形）。
     /// 默认字号用 `px_key()`（= 引擎 `size` 取整），**与加该维度前的行为一致**。
     cache: HashMap<GlyphCacheKey, GlyphInfo>,
-    /// `char → glyph id` 的记忆表。
-    ///
-    /// 为什么要它：把字符键统一成 **glyph 键**之后，cell 路径与 shaping 路径才能
-    /// 命中同一条缓存（否则同一个字形会被光栅化两次、占两块图集区域）。
-    /// 解析 cmap 要过一遍 `ttf_parser::Face`，所以按字符记忆，避免每次取字形都解析。
-    gid_cache: HashMap<char, Option<u16>>,
     /// `char → GlyphKey` 的完整记忆表（含回退字体选择）。
     ///
     /// `glyph_at_size` 每画一个字符都要先解析键；只缓存 `gid` 仍会在
@@ -207,6 +315,9 @@ pub struct MyFontEngine {
     fallback_plans: Mutex<Vec<FallbackPlanEntry>>,
     /// 多码点 cluster 的 shaping 序列支持缓存。
     sequence_support_cache: Mutex<HashMap<SequenceSupportKey, bool>>,
+    /// 复杂脚本的 OpenType layout 表/脚本标签能力缓存。
+    #[cfg(feature = "shaping")]
+    script_layout_cache: Mutex<HashMap<(ResolvedFaceId, Script), bool>>,
     /// **不可见格式字符**（当前只有 U+00AD SOFT HYPHEN）的零尺寸字形。
     ///
     /// 字体里可能给 soft hyphen 一个可见连字符轮廓；按 Unicode 语义它只在
@@ -242,6 +353,84 @@ pub fn is_supported_font_data(data: &[u8]) -> bool {
     !data.is_empty() && ttf_parser::Face::parse(data, 0).is_ok()
 }
 
+#[cfg(feature = "shaping")]
+fn script_tag_matches_short_name(tag: ttf_parser::Tag, short_name: &str) -> bool {
+    let bytes = tag.to_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == b' ' {
+        end -= 1;
+    }
+    if end == 0 {
+        return false;
+    }
+    let wanted: Vec<u8> = short_name
+        .bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .collect();
+    let tag: Vec<u8> = bytes[..end]
+        .iter()
+        .map(|byte| byte.to_ascii_lowercase())
+        .collect();
+    wanted.starts_with(&tag)
+}
+
+#[cfg(feature = "shaping")]
+fn language_system_has_active_features(
+    language: Option<ttf_parser::opentype_layout::LanguageSystem<'_>>,
+    table: &ttf_parser::opentype_layout::LayoutTable<'_>,
+) -> bool {
+    let Some(language) = language else {
+        return false;
+    };
+    let required = language
+        .required_feature
+        .and_then(|index| table.features.get(index))
+        .is_some_and(|feature| !feature.lookup_indices.is_empty());
+    required
+        || language
+            .feature_indices
+            .into_iter()
+            .filter_map(|index| table.features.get(index))
+            .any(|feature| !feature.lookup_indices.is_empty())
+}
+
+#[cfg(feature = "shaping")]
+fn script_record_has_active_features(
+    script: ttf_parser::opentype_layout::Script<'_>,
+    table: &ttf_parser::opentype_layout::LayoutTable<'_>,
+) -> bool {
+    if language_system_has_active_features(script.default_language, table) {
+        return true;
+    }
+    (0..script.languages.len())
+        .any(|index| language_system_has_active_features(script.languages.get(index), table))
+}
+
+#[cfg(feature = "shaping")]
+fn face_layout_supports_script(slot: &FaceSlot, script: Script) -> bool {
+    let Ok(face) = ttf_parser::Face::parse(slot.data().as_ref(), slot.face_index()) else {
+        return false;
+    };
+    let short_name = script.short_name();
+    let tables = face.tables();
+    for table in [tables.gsub, tables.gpos].into_iter().flatten() {
+        if table.features.is_empty() || table.lookups.is_empty() {
+            continue;
+        }
+        for index in 0..table.scripts.len() {
+            let Some(record) = table.scripts.get(index) else {
+                continue;
+            };
+            if script_tag_matches_short_name(record.tag, short_name)
+                && script_record_has_active_features(record, &table)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl MyFontEngine {
     /// 这个字符是否必须由字体 cmap 提供一个独立字形。
     ///
@@ -249,23 +438,30 @@ impl MyFontEngine {
     /// 控制符与其他默认 ignorable 字符不要求 cmap —— 它们由 shaper 解释。
     /// cluster 选面与缺字诊断共用这一口径，避免 format 字符被误报缺字。
     pub(crate) fn coverage_requires_glyph(ch: char) -> bool {
-        if ch.is_control() {
+        if ch.is_control() || Self::is_variation_selector(ch) {
             return false;
         }
         !matches!(
             ch as u32,
             0x00AD // soft hyphen
             | 0x061C // Arabic letter mark
-            | 0x180B..=0x180D
-            | 0x180F // Mongolian variation selectors
             | 0x200B..=0x200F // ZWSP..RLM (含 ZWNJ / ZWJ)
             | 0x202A..=0x202E // bidi controls
             | 0x2060..=0x206F // word joiner / invisible operators
-            | 0xFE00..=0xFE0F // VS1..VS16
             | 0xFEFF // BOM
             | 0x1BCA0..=0x1BCA3 // shorthand format controls
             | 0x1D173..=0x1D17A // musical format controls
             | 0xE0000..=0xE0FFF // tags + VS supplement
+        )
+    }
+
+    fn is_variation_selector(ch: char) -> bool {
+        matches!(
+            ch as u32,
+            0x180B..=0x180D // Mongolian free variation selectors
+            | 0x180F // Mongolian free variation selector four
+            | 0xFE00..=0xFE0F // VS1..VS16
+            | 0xE0100..=0xE01EF // VS17..VS256
         )
     }
 
@@ -274,16 +470,32 @@ impl MyFontEngine {
     /// 输入：`data`（TTF/OTF 字节，必须常驻）、`size_px`、`cell`。
     /// 返回：`Err` = 字体解析失败。副作用：无。
     pub fn new(data: Vec<u8>, size_px: f32, cell: Size) -> Result<Self, String> {
+        Self::new_with_face(data, 0, size_px, cell)
+    }
+
+    /// 用 collection 内指定 face 创建引擎。
+    ///
+    /// 与 [`Self::new`] 相同，但允许 TTC/OTC 选择非零 `face_index`；单字体
+    /// 只接受 face 0，越界或集合头损坏会返回错误而不是回退到 face 0。
+    #[doc(hidden)]
+    pub fn new_with_face(
+        data: Vec<u8>,
+        face_index: u32,
+        size_px: f32,
+        cell: Size,
+    ) -> Result<Self, String> {
         let context = FontContextIdentity::allocate()
             .map_err(|error| format!("字体上下文身份分配失败：{error}"))?;
         let ttc = is_ttc(&data);
-        let slot = FaceSlot::from_bytes(context, data, 0, VariationKey::empty()).map_err(|e| {
-            if ttc {
-                format!("字体解析失败（{e}）{TTC_HINT}")
-            } else {
-                format!("字体解析失败：{e}")
-            }
-        })?;
+        let slot = FaceSlot::from_bytes(context, data, face_index, VariationKey::empty()).map_err(
+            |e| {
+                if ttc {
+                    format!("字体解析失败（{e}）{TTC_HINT}")
+                } else {
+                    format!("字体解析失败：{e}")
+                }
+            },
+        )?;
         Self::from_face_slot(Arc::new(slot), size_px, cell)
     }
 
@@ -310,7 +522,6 @@ impl MyFontEngine {
             atlas_size: ATLAS_SIZE,
             packer: SkylinePacker::new(ATLAS_SIZE),
             cache: HashMap::new(),
-            gid_cache: HashMap::new(),
             key_cache: HashMap::new(),
             units_per_em: units,
             advance_cache: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -320,6 +531,8 @@ impl MyFontEngine {
             evicted_last_frame: 0,
             fallback_plans: Mutex::new(Vec::new()),
             sequence_support_cache: Mutex::new(HashMap::new()),
+            #[cfg(feature = "shaping")]
+            script_layout_cache: Mutex::new(HashMap::new()),
             blank: GlyphInfo {
                 width: 0,
                 height: 0,
@@ -333,6 +546,30 @@ impl MyFontEngine {
                 mips: [None, None, None],
             },
         })
+    }
+
+    /// 从共享 face 与不可变字体上下文快照构造引擎。
+    ///
+    /// 与 [`Self::from_face_slot`] 相同地固定初始 face 链，同时保留 catalog 与
+    /// policy 快照，使 styled [`FontSelectionRequest`] 能按发布后的元数据重排
+    /// 候选链。primary 必须属于快照 catalog 的上下文；否则 fail closed。
+    #[doc(hidden)]
+    pub fn from_face_slot_with_snapshot(
+        slot: Arc<FaceSlot>,
+        snapshot: FontContextSnapshot,
+        size_px: f32,
+        cell: Size,
+    ) -> Result<Self, String> {
+        if slot.id().context() != snapshot.catalog().context() {
+            return Err(format!(
+                "font face context {:?} does not match snapshot catalog context {:?}",
+                slot.id().context(),
+                snapshot.catalog().context()
+            ));
+        }
+        let mut engine = Self::from_face_slot(slot, size_px, cell)?;
+        engine.context_snapshot = Some(snapshot);
+        Ok(engine)
     }
 
     /// 从 backend 已发布的 [`FontContext`] 快照构造字体引擎。
@@ -368,7 +605,7 @@ impl MyFontEngine {
     ) -> Result<Self, String> {
         let snapshot = context.snapshot();
         let resolver = FontResolver::new(snapshot.catalog().as_ref(), snapshot.policy());
-        let candidates = resolver.candidates_for_request(request, FontStretch::NORMAL);
+        let candidates = resolver.candidates_for_request(request);
         let Some((primary, fallbacks)) = candidates.split_first() else {
             return Err(format!(
                 "font catalog has no candidate for family '{}'",
@@ -380,6 +617,7 @@ impl MyFontEngine {
             family: request.family().clone(),
             weight: request.weight(),
             style: request.style(),
+            stretch: request.stretch(),
             language: request.language().cloned(),
         };
         engine.context_snapshot = Some(snapshot);
@@ -491,7 +729,7 @@ impl MyFontEngine {
             }
         }
         let resolver = FontResolver::new(snapshot.catalog().as_ref(), snapshot.policy());
-        let candidates = resolver.candidates_for_request(request, FontStretch::NORMAL);
+        let candidates = resolver.candidates_for_request(request);
         if candidates.is_empty() {
             return None;
         }
@@ -507,6 +745,11 @@ impl MyFontEngine {
             })
             .collect::<Vec<_>>()
             .into();
+        let retained_bytes = StyledFaceChainEntry::retained_bytes_for(request, &faces);
+        if retained_bytes > STYLED_FACE_CHAIN_ENTRY_MAX_BYTES.min(STYLED_FACE_CHAIN_CACHE_MAX_BYTES)
+        {
+            return Some(faces);
+        }
         let mut cache = self
             .styled_face_chains
             .lock()
@@ -514,8 +757,15 @@ impl MyFontEngine {
         if let Some(existing) = cache.iter().find(|entry| &entry.request == request) {
             return Some(Arc::clone(&existing.faces));
         }
-        if cache.len() >= STYLED_FACE_CHAIN_CACHE_CAPACITY {
-            cache.remove(0);
+        let mut total_bytes = cache.iter().fold(0usize, |total, entry| {
+            total.saturating_add(entry.retained_bytes())
+        });
+        while !cache.is_empty()
+            && (cache.len() >= STYLED_FACE_CHAIN_CACHE_CAPACITY
+                || total_bytes.saturating_add(retained_bytes) > STYLED_FACE_CHAIN_CACHE_MAX_BYTES)
+        {
+            let removed = cache.remove(0);
+            total_bytes = total_bytes.saturating_sub(removed.retained_bytes());
         }
         cache.push(StyledFaceChainEntry {
             request: request.clone(),
@@ -678,6 +928,31 @@ impl MyFontEngine {
         units
     }
 
+    /// `ch` 实际命中 face 的 `(advance 字体单位, units_per_em)`。
+    ///
+    /// 主 face 命中继续复用无锁原子缓存，且缩放公式保持
+    /// `units * px / primary_upem` 的原始求值顺序，避免亚像素结果位级漂移。
+    /// 主 face 缺字时沿回退链解析，回退面的 advance 必须用该 face 自己的
+    /// `units_per_em` 换算，不能沿用主 face 的比例。
+    fn advance_metrics_of(&self, ch: char) -> Option<(f32, f32)> {
+        if let Some(units) = self.advance_units_of(ch) {
+            return Some((units, self.units_per_em));
+        }
+        let face = self.face_for(ch)?;
+        if face == 0 {
+            return None;
+        }
+        let slot = self.face_slot(face)?;
+        let units = crate::font_engine::glyph_advance_units_in_face_variation(
+            slot.data(),
+            slot.face_index(),
+            ch,
+            slot.id().variation(),
+        )?;
+        let upem = f32::from(slot.metrics().units_per_em().max(1));
+        Some((units, upem))
+    }
+
     /// **预取**：把一批字符的 **phase 0** 字形提前光栅化并入图集。
     ///
     /// 用途：滚动前把"即将进入视口的 1~2 行"热好，避免滚动时现场光栅化造成的顿挫。
@@ -703,23 +978,7 @@ impl MyFontEngine {
         added
     }
 
-    /// 解析字符的字形 id 并记忆（仅主字体；缺字时走替身表，仍无则记 `None`）。
-    ///
-    /// 保留它是为了记住"主字体有没有这个字"，`face_for` 用它做快速判定。
-    #[allow(dead_code)]
-    fn gid_of(&mut self, ch: char) -> Option<u16> {
-        if let Some(hit) = self.gid_cache.get(&ch) {
-            return *hit;
-        }
-        let gid = self.gid_of_in(0, ch);
-        self.gid_cache.insert(ch, gid);
-        gid
-    }
-
     /// **指定字体面**的字形 id（face 0 = 主字体，1.. = 回退链）。
-    ///
-    /// 与 [`Self::gid_of`] 的差别：不做记忆（回退链查询量小，记忆表的键还要加 face，
-    /// 收益不如保持简单）。
     fn gid_of_in(&self, face: u16, ch: char) -> Option<u16> {
         let slot = self.face_slot(face)?;
         crate::font_engine::glyph_id_of_in_face(slot.data(), slot.face_index(), ch)
@@ -1100,6 +1359,15 @@ impl MyFontEngine {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    #[cfg(feature = "shaping")]
+    fn lock_script_layout_cache(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<(ResolvedFaceId, Script), bool>> {
+        self.script_layout_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn plan_entry_matches_faces(entry: &FallbackPlanEntry, faces: &[Arc<FaceSlot>]) -> bool {
         entry.faces.len() == faces.len()
             && entry
@@ -1142,25 +1410,43 @@ impl MyFontEngine {
             }
         }
         let plan = self.build_fallback_plan(selection, text, visual_runs)?;
-        let mut cache = self.lock_fallback_plans();
-        if !cache
+        let faces: Vec<ResolvedFaceId> = selection
+            .faces
             .iter()
-            .any(|entry| Self::plan_entry_matches(entry, selection, text, visual_runs))
-        {
-            if cache.len() >= FALLBACK_PLAN_CACHE_CAPACITY {
-                cache.remove(0);
+            .map(|slot| slot.id().clone())
+            .collect();
+        let retained_bytes = FallbackPlanEntry::retained_bytes_for(
+            text,
+            visual_runs,
+            &faces,
+            selection.language,
+            &plan,
+        );
+        if retained_bytes <= FALLBACK_PLAN_ENTRY_MAX_BYTES.min(FALLBACK_PLAN_CACHE_MAX_BYTES) {
+            let mut cache = self.lock_fallback_plans();
+            if !cache
+                .iter()
+                .any(|entry| Self::plan_entry_matches(entry, selection, text, visual_runs))
+            {
+                let mut total_bytes = cache.iter().fold(0usize, |total, entry| {
+                    total.saturating_add(entry.retained_bytes())
+                });
+                while !cache.is_empty()
+                    && (cache.len() >= FALLBACK_PLAN_CACHE_CAPACITY
+                        || total_bytes.saturating_add(retained_bytes)
+                            > FALLBACK_PLAN_CACHE_MAX_BYTES)
+                {
+                    let removed = cache.remove(0);
+                    total_bytes = total_bytes.saturating_sub(removed.retained_bytes());
+                }
+                cache.push(FallbackPlanEntry {
+                    text: text.to_owned(),
+                    runs: visual_runs.to_vec(),
+                    faces,
+                    language: selection.language.cloned(),
+                    plan: Arc::clone(&plan),
+                });
             }
-            cache.push(FallbackPlanEntry {
-                text: text.to_owned(),
-                runs: visual_runs.to_vec(),
-                faces: selection
-                    .faces
-                    .iter()
-                    .map(|slot| slot.id().clone())
-                    .collect(),
-                language: selection.language.cloned(),
-                plan: Arc::clone(&plan),
-            });
         }
         Some(plan)
     }
@@ -1183,7 +1469,7 @@ impl MyFontEngine {
         for segment in &analysis.segments {
             let complex = matches!(
                 segment.context,
-                FallbackContext::Arabic | FallbackContext::Indic(_)
+                FallbackContext::Joining | FallbackContext::Indic(_)
             );
             let chosen_slot = if complex {
                 self.choose_context_face(selection, text, &analysis.clusters, segment)
@@ -1348,14 +1634,20 @@ impl MyFontEngine {
     }
 
     fn needs_sequence_probe(cluster: &str) -> bool {
-        let mut chars = cluster.chars();
-        let Some(_) = chars.next() else {
+        if cluster.chars().any(Self::is_variation_selector) {
+            return true;
+        }
+        if fallback::is_emoji_sequence_cluster(cluster) {
+            return true;
+        }
+        if Self::required_glyph_chars(cluster).len() > 1 {
+            return true;
+        }
+        let Some(script) = fallback::dominant_script(cluster) else {
             return false;
         };
-        if chars.next().is_none() {
-            return false;
-        }
-        cluster.chars().any(Self::coverage_requires_glyph)
+        crate::text::script::is_joining_script(script)
+            || crate::text::script::is_indic_script(script)
     }
 
     fn sequence_supported(
@@ -1372,15 +1664,23 @@ impl MyFontEngine {
             cluster: cluster.to_owned(),
             language: language.cloned(),
         };
-        if let Some(value) = self.lock_sequence_cache().get(&key).copied() {
+        let cacheable = key.retained_bytes() <= SEQUENCE_SUPPORT_KEY_MAX_BYTES;
+        let cached = if cacheable {
+            self.lock_sequence_cache().get(&key).copied()
+        } else {
+            None
+        };
+        if let Some(value) = cached {
             return value;
         }
         let supported = self.probe_sequence_support(slot, cluster, language);
-        let mut cache = self.lock_sequence_cache();
-        if cache.len() >= SEQUENCE_SUPPORT_CACHE_CAPACITY {
-            cache.clear();
+        if cacheable {
+            let mut cache = self.lock_sequence_cache();
+            if cache.len() >= SEQUENCE_SUPPORT_CACHE_CAPACITY {
+                cache.clear();
+            }
+            cache.insert(key, supported);
         }
-        cache.insert(key, supported);
         supported
     }
 
@@ -1391,24 +1691,195 @@ impl MyFontEngine {
         cluster: &str,
         language: Option<&FontLanguage>,
     ) -> bool {
-        let script = fallback::dominant_script(cluster).unwrap_or(unicode_script::Script::Common);
+        let script = fallback::dominant_script(cluster).unwrap_or(Script::Common);
         let context = crate::text::ShapeContext {
             rtl: fallback::is_rtl_script(script),
             script,
         };
         let face = ShapingFace::with_resolved_face(slot.data(), slot.face_index(), slot.id())
             .with_language(language.map(FontLanguage::as_str));
-        let Ok(run) =
-            crate::text::shape_run_with_shaping_face_context(&face, cluster, 16.0, 0, context)
-        else {
-            return false;
-        };
-        if run.glyphs.is_empty() || run.glyphs.iter().any(|glyph| glyph.key.glyph == 0) {
-            return false;
-        }
-        if !fallback::is_emoji_sequence_cluster(cluster) {
+        if cluster.chars().any(Self::is_variation_selector)
+            && Self::variation_selector_mapping_supported(slot, cluster)
+        {
             return true;
         }
+        if fallback::is_emoji_sequence_cluster(cluster) {
+            let Some(run) = Self::shape_sequence_probe(&face, cluster, context) else {
+                return false;
+            };
+            return Self::emoji_sequence_changes_output(&face, cluster, &run, context);
+        }
+        if cluster.chars().any(Self::is_variation_selector) {
+            let Some(run) = Self::shape_sequence_probe(&face, cluster, context) else {
+                return false;
+            };
+            let joined = Self::without_invisible_glyphs(Self::normalised_glyph_signature(&run));
+            let required = Self::required_glyph_chars(cluster);
+            let Some(independent) = Self::independent_probe_signature(&face, &required, context)
+            else {
+                return false;
+            };
+            let independent = Self::without_invisible_glyphs(independent);
+            return !Self::glyph_signatures_match(&joined, &independent);
+        }
+        if !crate::text::script::is_complex_script(script) {
+            return true;
+        }
+        if !self.sequence_script_layout_supported(slot, script) {
+            return false;
+        }
+        let required = Self::required_glyph_chars(cluster);
+        if required.len() > 1 {
+            let Some(run) = Self::shape_sequence_probe(&face, cluster, context) else {
+                return false;
+            };
+            let joined = Self::normalised_glyph_signature(&run);
+            let Some(independent) = Self::independent_probe_signature(&face, &required, context)
+            else {
+                return true;
+            };
+            return !Self::glyph_signatures_match(&joined, &independent);
+        }
+        let Some(ch) = required.first().copied().or_else(|| cluster.chars().next()) else {
+            return false;
+        };
+        let mut saw_probe = false;
+        let mut check = |chars: &[char]| -> bool {
+            let mut text = String::with_capacity(chars.len() * 4);
+            text.extend(chars.iter().copied());
+            let Some(differs) = Self::probe_context_changes(&face, &text, chars, context) else {
+                return false;
+            };
+            saw_probe = true;
+            differs
+        };
+        if crate::text::script::is_joining_script(script) && check(&[ch, ch]) {
+            return true;
+        }
+        for seed in crate::text::script::probe_seeds(script) {
+            if *seed == ch || !Self::slot_covers_cmap(slot, *seed) {
+                continue;
+            }
+            if check(&[*seed, ch]) || check(&[ch, *seed]) {
+                return true;
+            }
+        }
+        if let Some(virama) = crate::text::script::probe_virama(script) {
+            if virama != ch && Self::slot_covers_cmap(slot, virama) {
+                for seed in crate::text::script::probe_seeds(script) {
+                    if *seed == virama || !Self::slot_covers_cmap(slot, *seed) {
+                        continue;
+                    }
+                    if check(&[ch, virama, *seed]) || check(&[*seed, virama, ch]) {
+                        return true;
+                    }
+                }
+                if check(&[ch, virama, ch]) {
+                    return true;
+                }
+            }
+        }
+        saw_probe
+    }
+
+    #[cfg(feature = "shaping")]
+    fn shape_sequence_probe(
+        face: &ShapingFace<'_>,
+        text: &str,
+        context: crate::text::ShapeContext,
+    ) -> Option<crate::text::ShapedRun> {
+        let run =
+            crate::text::shape_run_with_shaping_face_context(face, text, 16.0, 0, context).ok()?;
+        if run.glyphs.is_empty() || run.glyphs.iter().any(|glyph| glyph.key.glyph == 0) {
+            return None;
+        }
+        Some(run)
+    }
+
+    #[cfg(feature = "shaping")]
+    fn normalised_glyph_signature(run: &crate::text::ShapedRun) -> Vec<(u32, f32, f32, f32)> {
+        let mut pen = 0.0f32;
+        run.glyphs
+            .iter()
+            .map(|glyph| {
+                let offset_x = glyph.x - pen;
+                pen += glyph.advance;
+                (glyph.key.glyph, offset_x, glyph.y, glyph.advance)
+            })
+            .collect()
+    }
+
+    /// 去掉零推进、零偏移且零纵向位移的不可见字形。
+    ///
+    /// 部分字体会为 variation selector / ZWJ 等默认 ignorable 字符提供
+    /// cmap 字形，HarfBuzz 因而可能在 base 字形旁保留一个不可见零宽字形。
+    /// 这类附加字形不构成“序列被字体真实替换”的证据；对 joined 与
+    /// independent 两侧做相同过滤后，只有真正改变可见字形或定位的序列才算支持。
+    #[cfg(feature = "shaping")]
+    fn without_invisible_glyphs(signature: Vec<(u32, f32, f32, f32)>) -> Vec<(u32, f32, f32, f32)> {
+        signature
+            .into_iter()
+            .filter(|(_, offset_x, y, advance)| *offset_x != 0.0 || *y != 0.0 || *advance != 0.0)
+            .collect()
+    }
+
+    #[cfg(feature = "shaping")]
+    fn glyph_signatures_match(
+        left: &[(u32, f32, f32, f32)],
+        right: &[(u32, f32, f32, f32)],
+    ) -> bool {
+        const EPSILON: f32 = 0.01;
+        left.len() == right.len()
+            && left.iter().zip(right).all(|(left, right)| {
+                left.0 == right.0
+                    && (left.1 - right.1).abs() <= EPSILON
+                    && (left.2 - right.2).abs() <= EPSILON
+                    && (left.3 - right.3).abs() <= EPSILON
+            })
+    }
+
+    #[cfg(feature = "shaping")]
+    fn independent_probe_signature(
+        face: &ShapingFace<'_>,
+        chars: &[char],
+        context: crate::text::ShapeContext,
+    ) -> Option<Vec<(u32, f32, f32, f32)>> {
+        let mut signature = Vec::new();
+        for &ch in chars {
+            if !Self::coverage_requires_glyph(ch) {
+                continue;
+            }
+            let mut buf = [0u8; 4];
+            let singleton = ch.encode_utf8(&mut buf);
+            let run = Self::shape_sequence_probe(face, singleton, context)?;
+            signature.extend(Self::normalised_glyph_signature(&run));
+        }
+        if context.rtl {
+            signature.reverse();
+        }
+        Some(signature)
+    }
+
+    #[cfg(feature = "shaping")]
+    fn probe_context_changes(
+        face: &ShapingFace<'_>,
+        text: &str,
+        chars: &[char],
+        context: crate::text::ShapeContext,
+    ) -> Option<bool> {
+        let run = Self::shape_sequence_probe(face, text, context)?;
+        let joined = Self::normalised_glyph_signature(&run);
+        let independent = Self::independent_probe_signature(face, chars, context)?;
+        Some(!Self::glyph_signatures_match(&joined, &independent))
+    }
+
+    #[cfg(feature = "shaping")]
+    fn emoji_sequence_changes_output(
+        face: &ShapingFace<'_>,
+        cluster: &str,
+        run: &crate::text::ShapedRun,
+        context: crate::text::ShapeContext,
+    ) -> bool {
         // Sequence support is more than "every scalar maps to a non-zero
         // glyph": a font without ZWJ/flag/skin-tone/keycap substitutions
         // still emits independent glyphs (HarfBuzz drops default-ignorable
@@ -1421,20 +1892,34 @@ impl MyFontEngine {
         {
             let mut buf = [0u8; 4];
             let singleton = ch.encode_utf8(&mut buf);
-            let Ok(single) = crate::text::shape_run_with_shaping_face_context(
-                &face, singleton, 16.0, 0, context,
-            ) else {
+            let Some(single) = Self::shape_sequence_probe(face, singleton, context) else {
                 return false;
             };
-            if single.glyphs.is_empty() || single.glyphs.iter().any(|glyph| glyph.key.glyph == 0) {
-                return false;
-            }
-            independent.extend(single.glyphs.iter().map(|glyph| glyph.key.glyph));
+            independent.extend(
+                Self::without_invisible_glyphs(Self::normalised_glyph_signature(&single))
+                    .into_iter()
+                    .map(|glyph| glyph.0),
+            );
         }
-        run.glyphs
-            .iter()
-            .map(|glyph| glyph.key.glyph)
+        Self::without_invisible_glyphs(Self::normalised_glyph_signature(run))
+            .into_iter()
+            .map(|glyph| glyph.0)
             .ne(independent)
+    }
+
+    #[cfg(feature = "shaping")]
+    fn sequence_script_layout_supported(&self, slot: &FaceSlot, script: Script) -> bool {
+        let key = (slot.id().clone(), script);
+        if let Some(supported) = self.lock_script_layout_cache().get(&key).copied() {
+            return supported;
+        }
+        let supported = face_layout_supports_script(slot, script);
+        let mut cache = self.lock_script_layout_cache();
+        if cache.len() >= SCRIPT_LAYOUT_CACHE_CAPACITY {
+            cache.clear();
+        }
+        cache.insert(key, supported);
+        supported
     }
 
     #[cfg(not(feature = "shaping"))]
@@ -1470,10 +1955,14 @@ impl MyFontEngine {
 
     fn invalidate_faces(&mut self) {
         // 新面可能覆盖旧缺字：清掉记忆表，让查询重新判定。
-        self.gid_cache.clear();
         self.key_cache.clear();
+        for slot in &self.advance_cache {
+            slot.store(0, Ordering::Relaxed);
+        }
         self.lock_fallback_plans().clear();
         self.lock_sequence_cache().clear();
+        #[cfg(feature = "shaping")]
+        self.lock_script_layout_cache().clear();
         // **图集缓存也要整体作废**：字形缓存的键里带 `face`，而"面号未知时退回主字体"
         // 那条路径会把**主字体的位图**存进 `face = N` 的条目里。一旦 N 号面真的注册进来，
         // 同一个键就会永久命中那张错位图（`cache` 没人清）。清空图集最省事也最安全：
@@ -1493,6 +1982,51 @@ impl MyFontEngine {
         self.push_face_slot(Arc::new(slot)).is_ok()
     }
 
+    /// 追加单个回退字体中的指定 collection face。
+    ///
+    /// 单字体只接受 face 0；TTC/OTC 接受 `0..face_count`。解析失败或
+    /// face index 越界时链保持不变并返回 `false`。
+    #[doc(hidden)]
+    pub fn push_fallback_face(&mut self, data: Vec<u8>, face_index: u32) -> bool {
+        let context = self.font_context_identity();
+        let Ok(slot) = FaceSlot::from_bytes(context, data, face_index, VariationKey::empty())
+        else {
+            return false;
+        };
+        self.push_face_slot(Arc::new(slot)).is_ok()
+    }
+
+    /// 追加一个回退字体文件的全部 collection face，返回成功注册的 face 数。
+    ///
+    /// 单字体与 [`Self::push_fallback`] 一样只注册 face 0；TTC/OTC 按顺序
+    /// 注册 `0..face_count`。所有 face 共享同一份 [`FontResourceSnapshot`]，
+    /// 因此 `ResolvedFaceId` 保留准确资源与 collection face index。
+    #[doc(hidden)]
+    pub fn push_fallback_collection(&mut self, data: Vec<u8>) -> usize {
+        let Ok(resource) = FontResourceSnapshot::from_bytes(data) else {
+            return 0;
+        };
+        let resource = Arc::new(resource);
+        let face_count = ttf_parser::fonts_in_collection(resource.data()).unwrap_or(1);
+        let context = self.font_context_identity();
+        let mut registered = 0usize;
+        for face_index in 0..face_count {
+            let Ok(slot) = FaceSlot::from_resource(
+                context,
+                Arc::clone(&resource),
+                face_index,
+                VariationKey::empty(),
+            ) else {
+                continue;
+            };
+            if self.push_face_slot(Arc::new(slot)).is_err() {
+                break;
+            }
+            registered += 1;
+        }
+        registered
+    }
+
     /// 所有已注册 face 的稳定顺序指纹。
     fn face_set_fingerprint(&self) -> u64 {
         Self::face_set_fingerprint_for(&self.faces)
@@ -1510,20 +2044,22 @@ impl MyFontEngine {
 
     fn request_fingerprint(&self) -> u64 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        "y901-shaping-request-v2".hash(&mut hasher);
+        "y901-shaping-request-v3".hash(&mut hasher);
         self.selection.family.hash(&mut hasher);
         self.selection.weight.hash(&mut hasher);
         self.selection.style.hash(&mut hasher);
+        self.selection.stretch.hash(&mut hasher);
         self.selection.language.hash(&mut hasher);
         hasher.finish()
     }
 
     fn request_fingerprint_for(request: &FontSelectionRequest) -> u64 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        "y901-shaping-request-v3".hash(&mut hasher);
+        "y901-shaping-request-v4".hash(&mut hasher);
         request.family().hash(&mut hasher);
         request.weight().hash(&mut hasher);
         request.style().hash(&mut hasher);
+        request.stretch().hash(&mut hasher);
         request.fallback().hash(&mut hasher);
         request.language().hash(&mut hasher);
         hasher.finish()
@@ -1551,6 +2087,9 @@ impl MyFontEngine {
             self.gid_of_in(face, ch)
                 .map(|gid| GlyphKey::new(face, u32::from(gid)))
         });
+        if self.key_cache.len() >= KEY_CACHE_CAPACITY {
+            self.key_cache.clear();
+        }
         self.key_cache.insert(ch, key);
         key
     }
@@ -1717,12 +2256,15 @@ impl MyFontEngine {
 
     /// 把一张覆盖度位图写进图集，返回字形信息。
     fn insert_into_atlas(&mut self, bmp: &GlyphBitmap, px: f32) -> Option<GlyphInfo> {
+        if self.cache.len() >= GLYPH_CACHE_MAX_ENTRIES && !self.evict_one() {
+            return None;
+        }
         let (w, h) = (bmp.width.max(1), bmp.height.max(1));
         let mut pos = self.packer.insert(w + PADDING, h + PADDING);
         if pos.is_none() {
             // `SkylinePacker` 的空洞不会因为"删掉字形"而消失。先压缩一次回收碎片；
             // 在驱逐前压缩，避免旧实现先盲驱 64 个字形、再做一次压缩的抖动。
-            self.compact_atlas();
+            let _ = self.compact_atlas();
             pos = self.packer.insert(w + PADDING, h + PADDING);
         }
         if pos.is_none() {
@@ -1739,7 +2281,7 @@ impl MyFontEngine {
                 if evicted == 0 {
                     break; // 驱不动了
                 }
-                self.compact_atlas();
+                let _ = self.compact_atlas();
                 pos = self.packer.insert(w + PADDING, h + PADDING);
             }
         }
@@ -1994,6 +2536,7 @@ impl MyFontEngine {
         };
         let face_id = face.id().clone();
         self.insert_mips_upto(&face_id, gk.glyph, &mut info, wanted);
+        info.last_used = self.frame;
         self.cache.insert(key, info);
         true
     }
@@ -2005,19 +2548,201 @@ impl MyFontEngine {
     /// 于是"删了字形却还是插不进新字形"，重试 64 次全部失败，
     /// 最后 `insert_into_atlas` 返回 `None`：文本静默消失。
     ///
-    /// 做法：新建一张全 0 的图集与全新打包器，按"最近使用优先、组内大块优先"
-    /// 重放存活字形，逐个把像素块从旧图集抄过去并更新坐标；放不下的条目不进
-    /// 新缓存（它们本来也装不下）。最近使用优先保证正在显示的小号字形不会先被丢。
+    /// 当前帧已返回过的字形（`last_used == self.frame`）可能已经被调用方把 atlas
+    /// 坐标固化进本帧实例；压缩必须让它们留在原位。做法：先在全新打包器中按原坐标
+    /// `reserve` 当前帧的 L0/mip 槽，再把其余未固定字形按"最近使用优先、组内大块
+    /// 优先"重放。固定槽无法预留时整次压缩放弃，绝不破坏仍被引用的坐标。
     ///
     /// 代价：一次 `O(图集大小)` 的内存与拷贝 + 一次整张上传，只在插入失败时发生。
-    /// mip 槽在移动后坐标失效，这里直接丢弃 —— 渲染侧会回落到 L0，正确性不受影响，
-    /// 需要时 `ensure_mips` 会重建。
-    fn compact_atlas(&mut self) {
-        let asz = self.atlas_size as usize;
-        let mut order: Vec<GlyphCacheKey> = self.cache.keys().cloned().collect();
+    /// 未固定字形的 mip 槽在移动后坐标失效，这里直接丢弃 —— 渲染侧会回落到 L0，
+    /// 正确性不受影响，需要时 `ensure_mips` 会重建。
+    fn compact_atlas(&mut self) -> bool {
+        #[derive(Clone, Copy)]
+        struct CopyRect {
+            x: u32,
+            y: u32,
+            w: u32,
+            h: u32,
+        }
+
+        fn copy_rect(
+            src: &[u8],
+            dst: &mut [u8],
+            size: u32,
+            src_rect: CopyRect,
+            dst_rect: CopyRect,
+        ) -> bool {
+            let Some(stride) = usize::try_from(size)
+                .ok()
+                .and_then(|value| value.checked_mul(4))
+            else {
+                return false;
+            };
+            if src_rect.w != dst_rect.w || src_rect.h != dst_rect.h {
+                return false;
+            }
+            let Some(row_bytes) = usize::try_from(src_rect.w)
+                .ok()
+                .and_then(|value| value.checked_mul(4))
+            else {
+                return false;
+            };
+            let Ok(src_x) = usize::try_from(src_rect.x) else {
+                return false;
+            };
+            let Ok(src_y) = usize::try_from(src_rect.y) else {
+                return false;
+            };
+            let Ok(dst_x) = usize::try_from(dst_rect.x) else {
+                return false;
+            };
+            let Ok(dst_y) = usize::try_from(dst_rect.y) else {
+                return false;
+            };
+            let height = src_rect.h as usize;
+            for row in 0..height {
+                let Some(src_start) = src_y
+                    .checked_add(row)
+                    .and_then(|y| y.checked_mul(stride))
+                    .and_then(|offset| offset.checked_add(src_x.checked_mul(4)?))
+                else {
+                    return false;
+                };
+                let Some(dst_start) = dst_y
+                    .checked_add(row)
+                    .and_then(|y| y.checked_mul(stride))
+                    .and_then(|offset| offset.checked_add(dst_x.checked_mul(4)?))
+                else {
+                    return false;
+                };
+                let (Some(src_end), Some(dst_end)) = (
+                    src_start.checked_add(row_bytes),
+                    dst_start.checked_add(row_bytes),
+                ) else {
+                    return false;
+                };
+                let (Some(src_slice), Some(dst_slice)) =
+                    (src.get(src_start..src_end), dst.get_mut(dst_start..dst_end))
+                else {
+                    return false;
+                };
+                dst_slice.copy_from_slice(src_slice);
+            }
+            true
+        }
+
+        let mut pinned: Vec<GlyphCacheKey> = self
+            .cache
+            .iter()
+            .filter(|(_, glyph)| glyph.last_used == self.frame)
+            .map(|(key, _)| key.clone())
+            .collect();
+        pinned.sort_by_key(|key| {
+            let glyph = &self.cache[key];
+            (
+                glyph.atlas_y,
+                glyph.atlas_x,
+                key.face.resource().get(),
+                key.face.face_index(),
+                key.glyph,
+                key.phase,
+                key.px,
+            )
+        });
+
+        let mut fixed_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for key in &pinned {
+            let Some(glyph) = self.cache.get(key) else {
+                continue;
+            };
+            fixed_rects.push((
+                glyph.atlas_x,
+                glyph.atlas_y,
+                glyph.width + PADDING,
+                glyph.height + PADDING,
+            ));
+            for slot in glyph.mips.iter().flatten() {
+                fixed_rects.push((
+                    slot.atlas_x,
+                    slot.atlas_y,
+                    slot.width + PADDING,
+                    slot.height + PADDING,
+                ));
+            }
+        }
+        fixed_rects.sort_by_key(|(x, y, _, _)| (*y, *x));
+
+        let mut packer = SkylinePacker::new(self.atlas_size);
+        for (x, y, w, h) in fixed_rects {
+            if !packer.reserve(x, y, w, h) {
+                return false;
+            }
+        }
+
+        let mut atlas = vec![0u8; self.atlas.len()];
+        for key in &pinned {
+            let Some(glyph) = self.cache.get(key) else {
+                continue;
+            };
+            if !copy_rect(
+                &self.atlas,
+                &mut atlas,
+                self.atlas_size,
+                CopyRect {
+                    x: glyph.atlas_x,
+                    y: glyph.atlas_y,
+                    w: glyph.width,
+                    h: glyph.height,
+                },
+                CopyRect {
+                    x: glyph.atlas_x,
+                    y: glyph.atlas_y,
+                    w: glyph.width,
+                    h: glyph.height,
+                },
+            ) {
+                return false;
+            }
+            for slot in glyph.mips.iter().flatten() {
+                if !copy_rect(
+                    &self.atlas,
+                    &mut atlas,
+                    self.atlas_size,
+                    CopyRect {
+                        x: slot.atlas_x,
+                        y: slot.atlas_y,
+                        w: slot.width,
+                        h: slot.height,
+                    },
+                    CopyRect {
+                        x: slot.atlas_x,
+                        y: slot.atlas_y,
+                        w: slot.width,
+                        h: slot.height,
+                    },
+                ) {
+                    return false;
+                }
+            }
+        }
+
+        let mut rebuilt: HashMap<GlyphCacheKey, GlyphInfo> =
+            HashMap::with_capacity(self.cache.len());
+        for key in &pinned {
+            if let Some(glyph) = self.cache.get(key) {
+                rebuilt.insert(key.clone(), glyph.clone());
+            }
+        }
+
+        let mut order: Vec<GlyphCacheKey> = self
+            .cache
+            .iter()
+            .filter(|(_, glyph)| glyph.last_used != self.frame)
+            .map(|(key, _)| key.clone())
+            .collect();
         // **最近使用优先，再大块优先**：压缩过程中若总形状仍装不下，会丢弃排在
         // 后面的条目。只按面积排序会把小号但正在显示的字形丢在冷字形之后；
-        // 按最近使用分组后，当前帧的显示集先获得空间，组内再按面积降碎片。
+        // 按最近使用分组后，最近显示的未固定集先获得空间，组内再按面积降碎片。
         order.sort_by_key(|k| {
             let g = &self.cache[k];
             (
@@ -2030,41 +2755,40 @@ impl MyFontEngine {
                 k.px,
             )
         });
-        let mut packer = SkylinePacker::new(self.atlas_size);
-        let mut atlas = vec![0u8; self.atlas.len()];
-        let mut moved: Vec<(GlyphCacheKey, u32, u32)> = Vec::new();
-        let mut dropped: Vec<GlyphCacheKey> = Vec::new();
         for key in order {
-            let (w, h, ox, oy) = {
-                let g = &self.cache[&key];
-                (g.width, g.height, g.atlas_x, g.atlas_y)
+            let Some(old) = self.cache.get(&key).cloned() else {
+                continue;
             };
-            match packer.insert(w + PADDING, h + PADDING) {
-                Some((nx, ny)) => {
-                    for y in 0..h as usize {
-                        let src = ((oy as usize + y) * asz + ox as usize) * 4;
-                        let dst = ((ny as usize + y) * asz + nx as usize) * 4;
-                        let len = (w as usize) * 4;
-                        // 越界保护：图集被换过尺寸/损坏时宁可丢字形也不写越界
-                        if src + len <= self.atlas.len() && dst + len <= atlas.len() {
-                            atlas[dst..dst + len].copy_from_slice(&self.atlas[src..src + len]);
-                        }
-                    }
-                    moved.push((key, nx, ny));
-                }
-                None => dropped.push(key),
+            let Some((nx, ny)) = packer.insert(old.width + PADDING, old.height + PADDING) else {
+                continue;
+            };
+            if !copy_rect(
+                &self.atlas,
+                &mut atlas,
+                self.atlas_size,
+                CopyRect {
+                    x: old.atlas_x,
+                    y: old.atlas_y,
+                    w: old.width,
+                    h: old.height,
+                },
+                CopyRect {
+                    x: nx,
+                    y: ny,
+                    w: old.width,
+                    h: old.height,
+                },
+            ) {
+                continue;
             }
+            let mut moved = old;
+            moved.atlas_x = nx;
+            moved.atlas_y = ny;
+            moved.mips = [None, None, None];
+            rebuilt.insert(key, moved);
         }
-        for key in &dropped {
-            self.cache.remove(key);
-        }
-        for (key, nx, ny) in moved {
-            if let Some(g) = self.cache.get_mut(&key) {
-                g.atlas_x = nx;
-                g.atlas_y = ny;
-                g.mips = [None, None, None];
-            }
-        }
+
+        self.cache = rebuilt;
         self.packer = packer;
         self.atlas = atlas;
         // 整张重建：一次全量上传，比拼几十个互相覆盖的脏区更省事也更安全
@@ -2075,26 +2799,30 @@ impl MyFontEngine {
             width: self.atlas_size,
             height: self.atlas_size,
         });
+        true
     }
 
     /// 驱逐**一个**最久未用的字形（保留热集）。
     ///
     /// 返回：`false` = 没有可驱逐的候选（全在热集保护期内）。
     fn evict_one(&mut self) -> bool {
+        let current = self.frame;
         let cutoff = self.frame.saturating_sub(PIN_LAST as u64);
         // **热集保护不能变成"永不驱逐"**：`frame` 从 0 开始时 `cutoff == 0`，
         // 而 `last_used >= 0` 恒成立，于是前 512 帧里一个都驱不掉 ——
         // 图集一满，字形就永久丢失（会话刚开始、字号动画把图集填满就是这种场景）。
-        // 所以先按"冷集"挑，挑不到就退化为"全表最冷"，至少能腾出空间。
+        // 所以先按"冷集"挑，挑不到就退化为"未固定表最冷"，至少能腾出空间。
+        // 但当前帧的条目可能已被本帧实例引用，绝不能移动或驱逐。
         let victim = self
             .cache
             .iter()
-            .filter(|(_, g)| g.last_used < cutoff)
+            .filter(|(_, g)| g.last_used != current && g.last_used < cutoff)
             .min_by_key(|(_, g)| g.last_used)
             .map(|(c, _)| c.clone())
             .or_else(|| {
                 self.cache
                     .iter()
+                    .filter(|(_, g)| g.last_used != current)
                     .min_by_key(|(_, g)| g.last_used)
                     .map(|(c, _)| c.clone())
             });
@@ -2134,6 +2862,28 @@ impl MyFontEngine {
             return true;
         }
         false
+    }
+
+    #[cfg(feature = "shaping")]
+    fn variation_selector_mapping_supported(slot: &FaceSlot, cluster: &str) -> bool {
+        let Some(face) = super::parse_face(slot.data(), slot.face_index()) else {
+            return false;
+        };
+        let mut previous = None;
+        let mut mapped = false;
+        for ch in cluster.chars() {
+            if Self::is_variation_selector(ch) {
+                let Some(base) = previous else {
+                    return false;
+                };
+                match face.glyph_variation_index(base, ch) {
+                    Some(glyph) if glyph.0 != 0 => mapped = true,
+                    _ => return false,
+                }
+            }
+            previous = Some(ch);
+        }
+        mapped
     }
 
     /// 图集占用率（0..1）。
@@ -2177,6 +2927,63 @@ impl MyFontEngine {
         // 整张图集已清空，逐块脏区不再描述有效增量；由 reset 一次性重建。
         self.dirty.clear();
         self.reset_pending = true;
+    }
+
+    /// 释放字体字节、图集与派生缓存（幂等）。
+    ///
+    /// 仅用于 runtime 终止。释放后保留配置字段，使重复调用与基本查询不会 panic，
+    /// 但该引擎不再用于排版或光栅化。
+    pub fn release_resources(&mut self) {
+        self.faces.clear();
+        self.faces.shrink_to_fit();
+        self.context_snapshot = None;
+        {
+            let mut chains = self
+                .styled_face_chains
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            chains.clear();
+            chains.shrink_to_fit();
+        }
+        self.cache.clear();
+        self.cache.shrink_to_fit();
+        self.key_cache.clear();
+        self.key_cache.shrink_to_fit();
+        for slot in &self.advance_cache {
+            slot.store(0, Ordering::Relaxed);
+        }
+        self.atlas = Vec::new();
+        self.atlas_size = 0;
+        self.packer = SkylinePacker::new(0);
+        self.units_per_em = 0.0;
+        self.dirty = Vec::new();
+        self.reset_pending = false;
+        self.evicted_last_frame = 0;
+        {
+            let mut plans = self
+                .fallback_plans
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            plans.clear();
+            plans.shrink_to_fit();
+        }
+        {
+            let mut support = self
+                .sequence_support_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            support.clear();
+            support.shrink_to_fit();
+        }
+        #[cfg(feature = "shaping")]
+        {
+            let mut scripts = self
+                .script_layout_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            scripts.clear();
+            scripts.shrink_to_fit();
+        }
     }
 
     /// 开始一帧（推进帧号，重置驱逐计数）。
@@ -2256,7 +3063,8 @@ impl FontEngine for MyFontEngine {
 
     /// **真实字宽**（hmtx）：比例字体下 `'i'` 与 `'m'` 宽度不同。
     ///
-    /// 只有在字体有该字形时才用真实值，否则回退到格宽。
+    /// 只有在字体链有该字形时才用真实值，否则回退到格宽；
+    /// 不同字号按**命中 face 的** `px / units_per_em` 线性换算。
     fn advance(&self, ch: char, px: f32) -> f32 {
         // SOFT HYPHEN 在非断行点不可见、不推进；断行处的可见 `-` 由排版层补画。
         if ch == '\u{00AD}' {
@@ -2265,9 +3073,9 @@ impl FontEngine for MyFontEngine {
         let px = px.max(1.0);
         // 缓存的是字体单位：同一字符在不同字号下只差一次线性换算。
         // 公式与 `glyph_advance_px` 保持同序，避免亚像素位置发生位级漂移。
-        if self.units_per_em > 0.0 {
-            if let Some(units) = self.advance_units_of(ch) {
-                let w = units * px / self.units_per_em;
+        if let Some((units, upem)) = self.advance_metrics_of(ch) {
+            if upem > 0.0 {
+                let w = units * px / upem;
                 if w > 0.0 {
                     return w;
                 }
@@ -2312,6 +3120,9 @@ impl FontEngine for MyFontEngine {
     }
     fn begin_frame(&mut self) {
         MyFontEngine::begin_frame(self)
+    }
+    fn release_resources(&mut self) {
+        MyFontEngine::release_resources(self)
     }
     fn frame(&self) -> u64 {
         MyFontEngine::frame(self)
@@ -2764,6 +3575,33 @@ mod glyph_key_tests {
     }
 
     #[test]
+    fn advance_uses_the_resolved_fallback_face_units_per_em() {
+        let mut e = engine();
+        let fallback = crate::test_fonts::cjk();
+        let expected_16 = super::super::glyph_advance_px(&fallback, '父', 16.0)
+            .expect("CJK fixture must have an advance for U+7236");
+        let expected_24 = super::super::glyph_advance_px(&fallback, '父', 24.0)
+            .expect("CJK fixture must have an advance for U+7236 at 24px");
+
+        // 先查询一次，让主字体把“缺字”写入 advance 缓存。
+        assert!(e.face_for('父').is_none());
+        let _ = e.advance('父', 16.0);
+
+        assert!(e.push_fallback(fallback));
+        assert_eq!(e.face_for('父'), Some(1));
+        assert_eq!(
+            e.advance('父', 16.0),
+            expected_16,
+            "回退面 advance 必须使用回退 face 自己的 hmtx / units_per_em"
+        );
+        assert_eq!(
+            e.advance('父', 24.0),
+            expected_24,
+            "回退面在不同字号下必须保持同一比例"
+        );
+    }
+
+    #[test]
     fn face_dimension_separates_the_same_glyph_id() {
         let mut e = engine();
         let data = font();
@@ -3012,6 +3850,45 @@ mod glyph_key_tests {
         assert_eq!(key.face, *fallback.id());
         assert_eq!(key.face.face_index(), 0);
         assert_ne!(key.face.resource(), e.face_slot(0).unwrap().id().resource());
+    }
+
+    #[test]
+    fn legacy_collection_fallback_registers_every_face_and_preserves_face_zero_compat() {
+        let collection = crate::test_fonts::collection();
+        let count = ttf_parser::fonts_in_collection(&collection).expect("collection face count");
+        assert!(count >= 2, "fixture collection must contain multiple faces");
+
+        let mut legacy = engine();
+        assert!(legacy.push_fallback(collection.clone()));
+        assert_eq!(
+            legacy.fallback_count(),
+            1,
+            "旧入口必须保持只注册 face 0 的兼容语义"
+        );
+        assert_eq!(legacy.font_face_index_for(1), Some(0));
+
+        let mut all = engine();
+        assert_eq!(
+            all.push_fallback_collection(collection.clone()),
+            count as usize
+        );
+        assert_eq!(all.fallback_count(), count as usize);
+        for face_index in 0..count {
+            assert_eq!(
+                all.font_face_index_for(1 + face_index as u16),
+                Some(face_index)
+            );
+        }
+        assert_eq!(
+            all.face_slot(1).expect("face 0").id().resource(),
+            all.face_slot(2).expect("face 1").id().resource(),
+            "同一 collection 的各个 face 必须共享资源身份"
+        );
+
+        let before = all.fallback_count();
+        assert_eq!(all.push_fallback_collection(vec![0u8; 32]), 0);
+        assert!(!all.push_fallback_face(collection, count));
+        assert_eq!(all.fallback_count(), before);
     }
 
     #[test]
@@ -3496,6 +4373,30 @@ mod glyph_key_tests {
         }
     }
 
+    #[test]
+    fn new_with_face_uses_requested_collection_face_and_rejects_out_of_range() {
+        let data = crate::test_fonts::collection();
+        let cell = y901_ui::Size::new(8.0, 16.0);
+        let face_zero =
+            MyFontEngine::new_with_face(data.clone(), 0, 16.0, cell).expect("face 0 engine");
+        let face_one =
+            MyFontEngine::new_with_face(data.clone(), 1, 16.0, cell).expect("face 1 engine");
+
+        assert_eq!(face_zero.font_face_index_for(0), Some(0));
+        assert_eq!(face_one.font_face_index_for(0), Some(1));
+        assert_ne!(
+            face_zero.face_slot(0).expect("face 0").id(),
+            face_one.face_slot(0).expect("face 1").id(),
+            "non-zero collection faces must have distinct resolved identities"
+        );
+
+        let Err(error) = MyFontEngine::new_with_face(data, 99, 16.0, cell) else {
+            panic!("out-of-range collection face must fail closed");
+        };
+        assert!(error.contains("out of range"), "{error}");
+        assert!(error.contains("TTC"), "{error}");
+    }
+
     #[cfg(feature = "shaping")]
     #[test]
     fn cff_otc_faces_shape_and_rasterize_with_distinct_outlines() {
@@ -3629,6 +4530,84 @@ mod fallback_resolver_tests {
     }
 
     #[test]
+    fn sequence_probe_targets_only_context_required_scripts_and_clusters() {
+        assert!(!MyFontEngine::needs_sequence_probe("A"));
+        assert!(!MyFontEngine::needs_sequence_probe("\u{05D0}"));
+        assert!(!MyFontEngine::needs_sequence_probe("\u{1F44D}"));
+        assert!(MyFontEngine::needs_sequence_probe("A\u{FE0F}"));
+        assert!(MyFontEngine::needs_sequence_probe("\u{2764}\u{FE0F}"));
+        assert!(MyFontEngine::needs_sequence_probe("\u{845B}\u{E0100}"));
+        assert!(MyFontEngine::needs_sequence_probe("\u{1820}\u{180B}"));
+        assert!(MyFontEngine::needs_sequence_probe("\u{0645}"));
+        assert!(MyFontEngine::needs_sequence_probe("\u{0915}"));
+        assert!(MyFontEngine::needs_sequence_probe("\u{1820}"));
+        assert!(MyFontEngine::needs_sequence_probe("\u{05D0}\u{05B0}"));
+        assert!(MyFontEngine::needs_sequence_probe("A\u{0301}"));
+        assert!(MyFontEngine::needs_sequence_probe(
+            "\u{1F468}\u{200D}\u{1F469}"
+        ));
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn variation_selector_sequences_require_explicit_uvs_or_substitution_evidence() {
+        let plain = engine_with(crate::test_fonts::latin(), []);
+        let primary = plain.face_slot(0).expect("primary").id().clone();
+        let unsupported = plain
+            .resolve_cluster("A\u{FE0F}")
+            .expect("A + VS16 resolution");
+        assert_eq!(
+            unsupported.coverage(),
+            &ClusterCoverage::SequenceUnsupported { face: primary },
+            "非复杂脚本的 VS 序列不能跳过 shaping 探针直接宣称完整覆盖"
+        );
+
+        let emoji = engine_with(crate::test_fonts::cjk(), [crate::test_fonts::emoji()]);
+        let emoji_face = emoji.face_slot(1).expect("emoji fallback").id().clone();
+        let heart = emoji
+            .resolve_cluster("\u{2764}\u{FE0F}")
+            .expect("heart + VS16 resolution");
+        assert_eq!(heart.render_slot(), 1, "基字覆盖应定位到 emoji face");
+        assert_eq!(
+            heart.coverage(),
+            &ClusterCoverage::SequenceUnsupported {
+                face: emoji_face.clone()
+            },
+            "缺少显式 UVS 或真实替换时，不能仅凭基字与零宽 VS 字形宣称完整支持"
+        );
+
+        let text_presentation = emoji
+            .resolve_cluster("\u{2764}\u{FE0E}")
+            .expect("heart + VS15 resolution");
+        assert_eq!(
+            text_presentation.render_slot(),
+            1,
+            "基字覆盖应定位到 emoji face"
+        );
+        assert_eq!(
+            text_presentation.coverage(),
+            &ClusterCoverage::FullyCovered { face: emoji_face },
+            "cmap format-14 默认 UVS 即使不改变 glyph id，也是显式变化序列支持"
+        );
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn sparse_joining_fixtures_pass_self_pair_context_probe() {
+        for (bytes, cluster, name) in [
+            (crate::test_fonts::arabic_meem(), "\u{0645}", "meem"),
+            (crate::test_fonts::arabic_ra(), "\u{0631}", "ra"),
+        ] {
+            let engine = engine_with(bytes, []);
+            let face = engine.face_slot(0).expect("face").id().clone();
+            let resolution = engine
+                .resolve_cluster(cluster)
+                .unwrap_or_else(|| panic!("resolve {name}"));
+            assert_fully_covered_on(&resolution, 0, &face);
+        }
+    }
+
+    #[test]
     fn arabic_joining_context_keeps_one_face_across_partial_primary() {
         let engine = engine_with(
             crate::test_fonts::arabic_meem(),
@@ -3657,10 +4636,15 @@ mod fallback_resolver_tests {
             crate::test_fonts::devanagari_ka(),
             [crate::test_fonts::devanagari()],
         );
-        let primary = engine.face_slot(0).expect("primary").id().clone();
         let fallback = engine.face_slot(1).expect("fallback").id().clone();
         let single = engine.resolve_cluster("क").expect("single ka");
-        assert_fully_covered_on(&single, 0, &primary);
+        #[cfg(feature = "shaping")]
+        assert_fully_covered_on(&single, 1, &fallback);
+        #[cfg(not(feature = "shaping"))]
+        {
+            let primary = engine.face_slot(0).expect("primary").id().clone();
+            assert_fully_covered_on(&single, 0, &primary);
+        }
 
         let text = "कष";
         assert_eq!(text.len(), 6);
@@ -3677,6 +4661,91 @@ mod fallback_resolver_tests {
             .resolve_cluster_in_text(vowel, 0..vowel.len())
             .expect("whole grapheme resolution");
         assert_fully_covered_on(&resolution, 1, &fallback);
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn cmap_only_complex_script_faces_reject_sequence_support_and_fall_back() {
+        let arabic_only = engine_with(crate::test_fonts::arabic_meem_cmap_only(), []);
+        let arabic_primary = arabic_only.face_slot(0).expect("primary").id().clone();
+        let meem = arabic_only.resolve_cluster("\u{0645}").expect("meem");
+        assert_eq!(meem.render_slot(), 0);
+        assert_eq!(meem.render_face(), &arabic_primary);
+        assert_eq!(
+            meem.coverage(),
+            &ClusterCoverage::SequenceUnsupported {
+                face: arabic_primary.clone(),
+            }
+        );
+
+        let arabic_fallback = engine_with(
+            crate::test_fonts::arabic_meem_cmap_only(),
+            [crate::test_fonts::latin()],
+        );
+        let fallback_face = arabic_fallback
+            .face_slot(1)
+            .expect("Arabic fallback")
+            .id()
+            .clone();
+        let meem = arabic_fallback
+            .resolve_cluster("\u{0645}")
+            .expect("meem fallback");
+        assert_fully_covered_on(&meem, 1, &fallback_face);
+        let text = "مر";
+        for range in [0..2, 2..4] {
+            let resolution = arabic_fallback
+                .resolve_cluster_in_text(text, range)
+                .expect("Arabic context fallback");
+            assert_fully_covered_on(&resolution, 1, &fallback_face);
+        }
+
+        let indic_only = engine_with(crate::test_fonts::devanagari_ka_cmap_only(), []);
+        let indic_primary = indic_only.face_slot(0).expect("primary").id().clone();
+        let ka = indic_only.resolve_cluster("क").expect("ka");
+        assert_eq!(ka.render_slot(), 0);
+        assert_eq!(ka.render_face(), &indic_primary);
+        assert_eq!(
+            ka.coverage(),
+            &ClusterCoverage::SequenceUnsupported {
+                face: indic_primary.clone(),
+            }
+        );
+
+        let indic_fallback = engine_with(
+            crate::test_fonts::devanagari_ka_cmap_only(),
+            [crate::test_fonts::devanagari()],
+        );
+        let fallback_face = indic_fallback
+            .face_slot(1)
+            .expect("Devanagari fallback")
+            .id()
+            .clone();
+        let ka = indic_fallback.resolve_cluster("क").expect("ka fallback");
+        assert_fully_covered_on(&ka, 1, &fallback_face);
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn representative_complex_sequences_require_real_context_shaping() {
+        let arabic = engine_with(crate::test_fonts::latin(), []);
+        let arabic_face = arabic.face_slot(0).expect("Arabic face").id().clone();
+        for text in ["بب", "م\u{0651}", "مر"] {
+            let cluster = if text == "مر" { "م" } else { text };
+            let range = 0..cluster.len();
+            let resolution = arabic
+                .resolve_cluster_in_text(text, range)
+                .unwrap_or_else(|| panic!("Arabic sequence resolution for {text:?}"));
+            assert_fully_covered_on(&resolution, 0, &arabic_face);
+        }
+
+        let devanagari = engine_with(crate::test_fonts::devanagari(), []);
+        let indic_face = devanagari.face_slot(0).expect("Indic face").id().clone();
+        for text in ["कि", "क्ष"] {
+            let resolution = devanagari
+                .resolve_cluster(text)
+                .unwrap_or_else(|| panic!("Indic sequence resolution for {text:?}"));
+            assert_fully_covered_on(&resolution, 0, &indic_face);
+        }
     }
 
     #[cfg(feature = "shaping")]
@@ -3880,7 +4949,7 @@ mod fallback_resolver_tests {
 mod context_engine_tests {
     use super::*;
     use crate::backend_font::{FontCatalog, FontContext, FontSelectionRequest, VariationKey};
-    use y901_ui::{FontFallback, FontLanguage, FontPolicy};
+    use y901_ui::{FontFallback, FontLanguage, FontPolicy, FontStretch};
 
     fn fixture_slot(context: &FontContext, bytes: Vec<u8>) -> Arc<FaceSlot> {
         Arc::new(
@@ -4111,6 +5180,121 @@ mod context_engine_tests {
         assert_ne!(localized_report.layout.glyphs[0].glyph, 0);
     }
 
+    #[test]
+    fn request_stretch_selects_width_instance_and_changes_shaping_identity() {
+        let context = FontContext::new().expect("stretch context");
+        let resource = Arc::new(
+            crate::backend_font::FontResourceSnapshot::from_bytes(crate::test_fonts::variable())
+                .expect("variable resource"),
+        );
+        let normal = Arc::new(
+            FaceSlot::from_resource(
+                context.identity(),
+                Arc::clone(&resource),
+                0,
+                VariationKey::new([(*b"wdth", 100.0)]),
+            )
+            .expect("normal width face"),
+        );
+        let condensed = Arc::new(
+            FaceSlot::from_resource(
+                context.identity(),
+                Arc::clone(&resource),
+                0,
+                VariationKey::new([(*b"wdth", 75.0)]),
+            )
+            .expect("condensed width face"),
+        );
+        let family = FontFamily::new("Variable Width");
+        let mut builder = FontCatalog::builder(context.identity());
+        for slot in [&normal, &condensed] {
+            builder
+                .add_face(
+                    family.clone(),
+                    FontWeight::NORMAL,
+                    FontStyle::Normal,
+                    Arc::clone(slot),
+                )
+                .expect("width face");
+        }
+        context
+            .replace_catalog(builder.build())
+            .expect("publish width catalog");
+
+        let (cw, ch) = crate::cell_metrics_for(16.0);
+        let cell = Size::new(cw, ch);
+        let normal_request =
+            FontSelectionRequest::new(family.clone(), FontWeight::NORMAL, FontStyle::Normal)
+                .with_stretch(FontStretch::NORMAL);
+        let condensed_request = normal_request.clone().with_stretch(FontStretch::CONDENSED);
+        let normal_engine =
+            MyFontEngine::from_font_context_with_request(&context, &normal_request, 16.0, cell)
+                .expect("normal width engine");
+        let condensed_engine =
+            MyFontEngine::from_font_context_with_request(&context, &condensed_request, 16.0, cell)
+                .expect("condensed width engine");
+
+        assert_eq!(
+            normal_engine.face_slot(0).expect("normal primary").id(),
+            normal.id()
+        );
+        assert_eq!(
+            condensed_engine
+                .face_slot(0)
+                .expect("condensed primary")
+                .id(),
+            condensed.id()
+        );
+        assert_ne!(
+            normal_engine.shaping_identity().request,
+            condensed_engine.shaping_identity().request,
+            "request stretch must enter shaped cache identity"
+        );
+        assert_ne!(
+            normal_engine.shaping_identity().face_set,
+            condensed_engine.shaping_identity().face_set,
+            "different width instances must expose different resolved face sets"
+        );
+    }
+
+    #[test]
+    fn request_stretch_is_isolated_even_when_resolved_face_set_is_identical() {
+        let (context, slots) =
+            context_with_fixtures(&[("Variable Width", crate::test_fonts::variable())], &[]);
+        let (cw, ch) = crate::cell_metrics_for(16.0);
+        let cell = Size::new(cw, ch);
+        let engine = MyFontEngine::from_font_context(
+            &context,
+            &FontFamily::new("Variable Width"),
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+            16.0,
+            cell,
+        )
+        .expect("single-face engine");
+        let neutral_request = FontSelectionRequest::new(
+            FontFamily::new("Variable Width"),
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+        );
+        let condensed_request = neutral_request.clone().with_stretch(FontStretch::CONDENSED);
+        let neutral = engine.shaping_identity_styled(&neutral_request);
+        let condensed = engine.shaping_identity_styled(&condensed_request);
+
+        assert_eq!(slots.len(), 1);
+        assert_eq!(
+            engine.face_slot(0).expect("primary").id(),
+            slots[0].id(),
+            "test must resolve both requests to the same single face"
+        );
+        assert_eq!(neutral.face_set, condensed.face_set);
+        assert_eq!(neutral.variation, condensed.variation);
+        assert_ne!(
+            neutral.request, condensed.request,
+            "stretch must remain in the shaped request fingerprint even without a width alternative"
+        );
+    }
+
     #[cfg(target_has_atomic = "64")]
     #[test]
     fn language_is_in_request_fingerprint_plan_and_sequence_cache_identity() {
@@ -4276,6 +5460,102 @@ mod context_engine_tests {
             "TRK locl must replace a with b for the Turkish request"
         );
     }
+
+    #[test]
+    fn legacy_context_recovery_keeps_fixed_chain_and_fail_closed_styled_requests() {
+        let (cw, ch) = crate::cell_metrics_for(16.0);
+        let cell = Size::new(cw, ch);
+        let mut engine = MyFontEngine::new_with_face(crate::test_fonts::latin(), 0, 16.0, cell)
+            .expect("legacy engine");
+        assert!(engine.push_fallback(crate::test_fonts::cjk()));
+        let temporary = engine.font_context_identity();
+        assert!(
+            !engine.styled_font_selection_supported(),
+            "legacy path startup must not fabricate a catalog snapshot"
+        );
+        let _ = engine.glyph('A').expect("populate legacy glyph cache");
+
+        let context = FontContext::new().expect("recovery context");
+        engine
+            .rebind_font_context(context.identity())
+            .expect("bind legacy recovery engine");
+        assert_eq!(engine.font_context_identity(), context.identity());
+        assert_ne!(engine.font_context_identity(), temporary);
+        assert!(
+            !engine.styled_font_selection_supported(),
+            "rebind preserves identity but cannot restore an authoritative catalog"
+        );
+        assert!(
+            engine.context_snapshot.is_none(),
+            "legacy recovery must not expose a partial synthetic snapshot"
+        );
+        assert_eq!(engine.glyph_count(), 0, "rebind invalidates glyph cache");
+        assert_eq!(engine.face_for('A'), Some(0));
+        assert_eq!(engine.face_for('中'), Some(1));
+        assert!(engine.face_slot(0).expect("primary").id().context() == context.identity());
+        assert!(engine.face_slot(1).expect("fallback").id().context() == context.identity());
+
+        let request = FontSelectionRequest::new(
+            FontFamily::new("DejaVu Sans"),
+            FontWeight::BOLD,
+            FontStyle::Italic,
+        );
+        assert!(engine.font_selection_faces(&request).is_none());
+        assert_eq!(
+            engine.shaping_identity_styled(&request),
+            ShapingIdentity::default()
+        );
+        assert!(engine.shaping_face_styled(&request, 0).is_none());
+        #[cfg(feature = "shaping")]
+        assert!(engine
+            .resolve_cluster_in_text_directional_styled(
+                &request,
+                "A",
+                y901_ui::TextDirection::Auto,
+                0..1,
+            )
+            .is_none());
+        assert!(
+            engine.resolve_cluster_in_text("中", 0..3).is_some(),
+            "fixed legacy fallback chain must remain usable"
+        );
+    }
+
+    #[cfg(feature = "shaping")]
+    #[test]
+    fn sequence_probe_cache_skips_oversized_cluster_keys() {
+        let (context, _) =
+            context_with_fixtures(&[("DejaVu Sans", crate::test_fonts::latin())], &[]);
+        let (cw, ch) = crate::cell_metrics_for(16.0);
+        let engine = MyFontEngine::from_font_context(
+            &context,
+            &FontFamily::new("DejaVu Sans"),
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+            16.0,
+            Size::new(cw, ch),
+        )
+        .expect("catalog engine");
+        let slot = engine.face_slot(0).expect("primary face");
+
+        let oversized = "A".repeat(SEQUENCE_SUPPORT_KEY_MAX_BYTES + 1);
+        assert!(
+            engine.sequence_supported(slot, &oversized, None),
+            "超限 cluster 仍必须返回正确探测结果"
+        );
+        assert!(
+            engine.lock_sequence_cache().is_empty(),
+            "超过单条字节预算的 cluster key 不得进入探测缓存"
+        );
+
+        let small = "A".repeat(16);
+        assert!(engine.sequence_supported(slot, &small, None));
+        assert_eq!(
+            engine.lock_sequence_cache().len(),
+            1,
+            "预算内的 cluster 仍应正常缓存"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4406,6 +5686,8 @@ mod mip_guard_tests {
             );
         }
 
+        // `A` 刚在本帧被取过；推进一帧后才允许进入 LRU 淘汰候选。
+        e.begin_frame();
         let frame_before = e.frame();
         assert!(e.evict_one(), "只有一个字形时必须能驱逐它");
         assert_eq!(e.evicted_last_frame(), 1);
@@ -4435,6 +5717,175 @@ mod mip_guard_tests {
         e.begin_frame();
         assert_eq!(e.frame(), frame_before + 1);
         assert_eq!(e.evicted_last_frame(), 0, "新帧必须重置驱逐计数");
+    }
+
+    #[test]
+    fn current_frame_glyph_is_pinned_against_eviction_and_compaction() {
+        let mut e = engine_256();
+        e.begin_frame();
+        assert!(e.glyph('A').is_some());
+        let info = e.glyph('A').expect("A").clone();
+        let l0 = MipSlot {
+            atlas_x: info.atlas_x,
+            atlas_y: info.atlas_y,
+            width: info.width,
+            height: info.height,
+            bearing_x: info.bearing_x as f32,
+            bearing_y: info.bearing_y as f32,
+        };
+        let pixels = atlas_coverage(&e, l0);
+        assert!(pixels.iter().any(|pixel| *pixel != 0));
+
+        assert!(
+            !e.evict_one(),
+            "本帧已返回的字形可能已被本帧实例引用，不能在帧内驱逐"
+        );
+        assert!(e.compact_atlas(), "固定槽应能在原坐标预留并完成压缩");
+
+        let after = e.glyph('A').expect("A").clone();
+        assert_eq!(
+            (after.atlas_x, after.atlas_y),
+            (info.atlas_x, info.atlas_y),
+            "当前帧字形的 L0 坐标在压缩后必须保持不变"
+        );
+        assert_eq!(
+            atlas_coverage(&e, l0),
+            pixels,
+            "当前帧字形的图集像素在压缩后必须保持不变"
+        );
+
+        e.begin_frame();
+        assert!(e.evict_one(), "进入下一帧后字形应恢复为可驱逐");
+        assert!(e.cache.is_empty());
+    }
+
+    #[test]
+    fn compaction_pins_current_frame_l0_and_mips() {
+        let mut e = engine_256();
+        e.begin_frame();
+        assert!(e.glyph('W').is_some(), "先放一个下一帧可移动的字形");
+        let older_key = {
+            let glyph_key = e.key_of('W').expect("W key");
+            e.glyph_cache_key_for_glyph_key(glyph_key, 0, e.px_key())
+                .expect("W cache key")
+        };
+        let older_before = e.cache[&older_key].clone();
+        let older_pixels = atlas_coverage(
+            &e,
+            MipSlot {
+                atlas_x: older_before.atlas_x,
+                atlas_y: older_before.atlas_y,
+                width: older_before.width,
+                height: older_before.height,
+                bearing_x: older_before.bearing_x as f32,
+                bearing_y: older_before.bearing_y as f32,
+            },
+        );
+
+        e.begin_frame();
+        assert!(e.glyph('A').is_some());
+        assert!(e.ensure_mips('A'));
+        let pinned_key = {
+            let glyph_key = e.key_of('A').expect("A key");
+            e.glyph_cache_key_for_glyph_key(glyph_key, 0, e.px_key())
+                .expect("A cache key")
+        };
+        let pinned_before = e.cache[&pinned_key].clone();
+        let pinned_l0 = MipSlot {
+            atlas_x: pinned_before.atlas_x,
+            atlas_y: pinned_before.atlas_y,
+            width: pinned_before.width,
+            height: pinned_before.height,
+            bearing_x: pinned_before.bearing_x as f32,
+            bearing_y: pinned_before.bearing_y as f32,
+        };
+        let pinned_l0_pixels = atlas_coverage(&e, pinned_l0);
+        let pinned_mips: Vec<MipSlot> = pinned_before.mips.iter().flatten().copied().collect();
+        assert!(!pinned_mips.is_empty(), "测试前提：A 已有 mip 槽");
+        let pinned_mip_pixels: Vec<Vec<u8>> = pinned_mips
+            .iter()
+            .map(|slot| atlas_coverage(&e, *slot))
+            .collect();
+
+        assert!(e.compact_atlas(), "保留当前帧固定槽的压缩必须成功");
+
+        let pinned_after = e.cache.get(&pinned_key).expect("当前帧字形必须保留");
+        assert_eq!(
+            (pinned_after.atlas_x, pinned_after.atlas_y),
+            (pinned_before.atlas_x, pinned_before.atlas_y),
+            "当前帧 L0 坐标必须原位保留"
+        );
+        assert_eq!(
+            pinned_after.mips, pinned_before.mips,
+            "当前帧 mip 槽位必须原位保留"
+        );
+        assert_eq!(atlas_coverage(&e, pinned_l0), pinned_l0_pixels);
+        for (slot, expected) in pinned_mips.iter().zip(&pinned_mip_pixels) {
+            assert_eq!(
+                &atlas_coverage(&e, *slot),
+                expected,
+                "当前帧 mip 像素必须原位保留: {slot:?}"
+            );
+        }
+
+        let older_after = e.cache.get(&older_key).expect("未固定字形应被重打包保留");
+        let older_after_slot = MipSlot {
+            atlas_x: older_after.atlas_x,
+            atlas_y: older_after.atlas_y,
+            width: older_after.width,
+            height: older_after.height,
+            bearing_x: older_after.bearing_x as f32,
+            bearing_y: older_after.bearing_y as f32,
+        };
+        assert_eq!(
+            atlas_coverage(&e, older_after_slot),
+            older_pixels,
+            "未固定字形即使移动，像素内容也必须完整"
+        );
+    }
+
+    #[test]
+    fn frame_pin_covers_sized_and_shaped_glyph_paths() {
+        let mut e = engine_256();
+        e.begin_frame();
+
+        let legacy_key = {
+            let glyph = e.key_of('A').expect("A key");
+            e.glyph_cache_key_for_glyph_key(glyph, 0, e.px_key())
+                .expect("A cache key")
+        };
+        assert!(e.glyph('A').is_some());
+
+        let sized_key = {
+            let glyph = e.key_of('B').expect("B key");
+            e.glyph_cache_key_for_glyph_key(glyph, 0, quantize_px(18.0))
+                .expect("B cache key")
+        };
+        assert!(e.glyph_at_size('B', 18.0).is_some());
+
+        let shaped_key = {
+            let glyph = e.key_of('C').expect("C key");
+            e.glyph_cache_key_for_glyph_key(glyph, 0, e.px_key())
+                .expect("C cache key")
+        };
+        let shaped_glyph = e.key_of('C').expect("C glyph key");
+        assert!(e.glyph_keyed(shaped_glyph, 0).is_some());
+
+        let before = [legacy_key.clone(), sized_key.clone(), shaped_key.clone()].map(|key| {
+            let glyph = &e.cache[&key];
+            (glyph.atlas_x, glyph.atlas_y)
+        });
+
+        assert!(!e.evict_one(), "三条字形访问路径都应进入当前帧 pin 集");
+        assert!(e.compact_atlas(), "固定槽应能原位保留");
+        for (key, expected) in [legacy_key, sized_key, shaped_key].into_iter().zip(before) {
+            let glyph = e.cache.get(&key).expect("字形必须仍被缓存");
+            assert_eq!(
+                (glyph.atlas_x, glyph.atlas_y),
+                expected,
+                "当前帧字形坐标必须保持不变: {key:?}"
+            );
+        }
     }
 
     #[test]
@@ -4624,6 +6075,132 @@ mod mip_guard_tests {
         let g = e.glyph('B').expect("B").clone();
         assert!(g.mips[0].is_some(), "L1 应生成");
         assert!(g.mips[1].is_some(), "占用率 0.5 时 L2 也应生成");
+    }
+
+    #[test]
+    fn glyph_key_cache_resets_at_capacity_instead_of_growing() {
+        let mut e = engine_256();
+        for offset in 0..KEY_CACHE_CAPACITY {
+            let ch = char::from_u32(0xE000 + offset as u32).expect("private-use char");
+            e.key_cache.insert(ch, None);
+        }
+        assert_eq!(e.key_cache.len(), KEY_CACHE_CAPACITY);
+
+        let key = e.key_of('A').expect("A 应有字形");
+        assert_eq!(key.face, 0);
+        assert_ne!(key.glyph, 0);
+        assert_eq!(
+            e.key_cache.len(),
+            1,
+            "到达高水位后应整体清空并只保留本次解析结果"
+        );
+        assert_eq!(e.key_cache.get(&'A'), Some(&Some(key)));
+    }
+
+    #[test]
+    fn glyph_cache_capacity_rejects_new_glyph_when_all_entries_are_frame_pinned() {
+        let mut e = engine_256();
+        let face = e.face_slot(0).expect("primary face").id().clone();
+        let frame = e.frame;
+        for index in 0..GLYPH_CACHE_MAX_ENTRIES {
+            e.cache.insert(
+                GlyphCacheKey {
+                    face: face.clone(),
+                    glyph: 1000 + index as u32,
+                    phase: 0,
+                    px: 16,
+                },
+                GlyphInfo {
+                    width: 1,
+                    height: 1,
+                    bearing_x: 0,
+                    bearing_y: 0,
+                    advance: 1.0,
+                    atlas_x: 0,
+                    atlas_y: 0,
+                    last_used: frame,
+                    ink: 0.0,
+                    mips: [None; 3],
+                },
+            );
+        }
+        let bitmap = GlyphBitmap {
+            width: 1,
+            height: 1,
+            bearing_x: 0,
+            bearing_y: 1,
+            advance: 1.0,
+            coverage: vec![255],
+        };
+
+        assert!(
+            e.insert_into_atlas(&bitmap, 16.0).is_none(),
+            "容量满且当前帧全部 pinned 时不得越过 16,384 条上限"
+        );
+        assert_eq!(e.cache.len(), GLYPH_CACHE_MAX_ENTRIES);
+
+        let stale_key = GlyphCacheKey {
+            face,
+            glyph: 1000,
+            phase: 0,
+            px: 16,
+        };
+        let stale_frame = if frame == 0 { 1 } else { frame - 1 };
+        e.cache
+            .get_mut(&stale_key)
+            .expect("测试构造的条目")
+            .last_used = stale_frame;
+        assert!(e.insert_into_atlas(&bitmap, 16.0).is_some());
+        assert_eq!(
+            e.cache.len(),
+            GLYPH_CACHE_MAX_ENTRIES - 1,
+            "驱逐一个旧条目后缓存回到上限之下"
+        );
+        assert!(
+            !e.cache.contains_key(&stale_key),
+            "非当前帧的最旧条目应被淘汰"
+        );
+    }
+}
+
+#[cfg(test)]
+mod resource_release_tests {
+    use super::*;
+
+    #[test]
+    fn release_resources_drops_font_atlas_and_caches_idempotently() {
+        let (cw, ch) = crate::cell_metrics_for(15.0);
+        let mut e = MyFontEngine::with_atlas_size(
+            crate::test_fonts::latin(),
+            15.0,
+            y901_ui::Size::new(cw, ch),
+            256,
+        )
+        .expect("engine");
+        assert!(e.push_fallback(crate::test_fonts::cjk()));
+        let _ = e.glyph('A').expect("A");
+        assert!(!e.atlas().is_empty());
+        assert!(e.font_data().is_some());
+        assert!(e.font_data_for(0).is_some());
+        assert!(e.glyph_count() > 0);
+
+        e.release_resources();
+
+        assert!(e.atlas().is_empty());
+        assert_eq!(e.atlas_size(), 0);
+        assert_eq!(e.glyph_count(), 0);
+        assert!(e.font_data().is_none());
+        assert!(e.font_data_for(0).is_none());
+        assert!(e.glyph('A').is_none());
+        assert_eq!(e.pending_dirty_len(), 0);
+        let (reset, dirty) = e.take_dirty();
+        assert!(!reset);
+        assert!(dirty.is_empty());
+
+        e.release_resources();
+        assert!(e.atlas().is_empty());
+        assert_eq!(e.atlas_size(), 0);
+        assert!(e.glyph('A').is_none());
     }
 }
 

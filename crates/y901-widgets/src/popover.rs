@@ -31,6 +31,10 @@ pub struct Popover {
     pressed: bool,
     focused: bool,
     focus_visible: bool,
+    /// 当前由本锚点打开的浮层 id；外部关闭时由 `on_popup_closed` 清除。
+    open_popup_id: Option<String>,
+    /// 运行时禁用时登记，下一次 `Tick` 向框架请求关闭已打开的浮层。
+    pending_close: bool,
 }
 
 impl Popover {
@@ -52,6 +56,8 @@ impl Popover {
             pressed: false,
             focused: false,
             focus_visible: false,
+            open_popup_id: None,
+            pending_close: false,
         }
     }
 
@@ -65,10 +71,7 @@ impl Popover {
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         if disabled {
-            self.hovered = false;
-            self.pressed = false;
-            self.focused = false;
-            self.focus_visible = false;
+            self.clear_interaction_state();
         }
         self
     }
@@ -80,10 +83,10 @@ impl Popover {
         }
         self.disabled = disabled;
         if disabled {
-            self.hovered = false;
-            self.pressed = false;
-            self.focused = false;
-            self.focus_visible = false;
+            self.clear_interaction_state();
+            if self.open_popup_id.is_some() {
+                self.pending_close = true;
+            }
         }
         true
     }
@@ -104,13 +107,39 @@ impl Popover {
 
     fn open(&mut self, ctx: &mut EventCtx) -> EventResult {
         let content = (self.factory)();
+        let popup_id = content.id().to_string();
         let anchor = self.hit_rect();
-        ctx.request_popup(Box::new(move || content), anchor);
+        self.open_popup_id = Some(popup_id);
+        self.pending_close = false;
+        ctx.request_popup_following(Box::new(move || content), self.id.clone(), anchor);
         EventResult::Redraw
+    }
+
+    fn clear_interaction_state(&mut self) {
+        self.hovered = false;
+        self.pressed = false;
+        self.focused = false;
+        self.focus_visible = false;
+    }
+
+    fn flush_pending_close(&mut self, ctx: &mut EventCtx) -> bool {
+        if !self.pending_close {
+            return false;
+        }
+        self.pending_close = false;
+        let Some(popup_id) = self.open_popup_id.take() else {
+            return false;
+        };
+        ctx.request_close_popup(popup_id);
+        true
     }
 }
 
 impl Widget for Popover {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -166,8 +195,24 @@ impl Widget for Popover {
         self.pressed = false;
     }
 
+    fn wants_tick(&self) -> bool {
+        self.pending_close
+    }
+
+    fn on_popup_closed(&mut self, popup_id: &str) {
+        if self.open_popup_id.as_deref() == Some(popup_id) {
+            self.open_popup_id = None;
+            self.pending_close = false;
+            self.pressed = false;
+        }
+    }
+
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        let flushed_close = matches!(event, UiEvent::Tick) && self.flush_pending_close(ctx);
         if let UiEvent::Focus(focused) = event {
+            if self.disabled && *focused {
+                return EventResult::Ignored;
+            }
             let visible = *focused && ctx.is_focus_visible();
             if self.focused == *focused && self.focus_visible == visible {
                 return EventResult::Ignored;
@@ -177,7 +222,14 @@ impl Widget for Popover {
             return EventResult::Redraw;
         }
         if self.disabled {
-            return EventResult::Ignored;
+            return if flushed_close {
+                EventResult::Redraw
+            } else {
+                EventResult::Ignored
+            };
+        }
+        if flushed_close {
+            return EventResult::Redraw;
         }
         // **用布局后的 `self.rect`**（而不是构造期传入的 `anchor`）：
         // 父容器（如 `Flex`）会把子节点拉伸/定位，构造期坐标与实际位置不一致。
@@ -244,6 +296,10 @@ impl Widget for Popover {
                 key: y901_ui::Key::Enter | y901_ui::Key::Char(' '),
                 ..
             } => EventResult::Handled,
+            UiEvent::Action { name, .. } if name == "open" => {
+                ctx.request_focus(self.id.clone());
+                self.open(ctx)
+            }
             _ => EventResult::Ignored,
         }
     }
@@ -275,11 +331,13 @@ impl Widget for Popover {
         } else {
             divider
         };
-        let radius = 6.0 * ctx.scale();
+        let scale = ctx.scale().max(0.0);
+        let radius = tokens.radius.md.max(0.0) * scale;
+        let border_width = tokens.border.width.max(0.0) * scale;
         if self.disabled {
             ctx.push_opacity(tokens.disabled_alpha());
         }
-        ctx.stroke_round_rect(self.rect, border, tokens.border.width.max(1.0), radius);
+        ctx.stroke_round_rect(self.rect, border, border_width, radius);
         if self.focused && self.focus_visible && !self.disabled {
             crate::style::paint_focus_ring(ctx, self.rect, radius);
         }
@@ -289,12 +347,16 @@ impl Widget for Popover {
     }
 
     fn semantics(&self) -> Semantics {
-        Semantics::default()
+        let mut sem = Semantics::default()
             .exposed(true)
             // 锚点本身没有语义内容：**不编名字**，也不念 id。
             // 需要给浮层起名请用使用的子组件（菜单/对话框）自己的语义。
             .label(String::new())
-            .disabled(self.disabled)
+            .disabled(self.disabled);
+        if !self.disabled {
+            sem = sem.action("open");
+        }
+        sem
     }
 }
 
@@ -303,7 +365,7 @@ mod tests {
     use super::*;
     use crate::TextLabel;
     use y901_ui::layout::LayoutCache;
-    use y901_ui::Pos;
+    use y901_ui::{Color, Pos, TextStyle, Theme};
 
     struct Metrics;
     impl TextMetrics for Metrics {
@@ -315,6 +377,45 @@ mod tests {
         }
         fn scale(&self) -> f32 {
             1.0
+        }
+    }
+
+    struct RenderProbe {
+        theme: Theme,
+        scale: f32,
+        strokes: Vec<(Rect, Color, f32, f32)>,
+    }
+
+    impl TextMetrics for RenderProbe {
+        fn measure_text(&self, _text: &str, _style: &TextStyle) -> Size {
+            Size::ZERO
+        }
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            0.0
+        }
+        fn scale(&self) -> f32 {
+            self.scale
+        }
+    }
+
+    impl RenderCtx for RenderProbe {
+        fn size(&self) -> Size {
+            Size::new(400.0, 400.0)
+        }
+        fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+        fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
+            self.strokes.push((rect, color, width, 0.0));
+        }
+        fn stroke_round_rect(&mut self, rect: Rect, color: Color, width: f32, radius: f32) {
+            self.strokes.push((rect, color, width, radius));
+        }
+        fn draw_text(&mut self, _origin: Pos, _text: &str, _style: &TextStyle) -> f32 {
+            0.0
+        }
+        fn push_clip(&mut self, _rect: Rect) {}
+        fn pop_clip(&mut self) {}
+        fn theme(&self) -> &Theme {
+            &self.theme
         }
     }
 
@@ -514,6 +615,60 @@ mod tests {
     }
 
     #[test]
+    fn semantics_expose_open_action_only_when_enabled() {
+        let enabled = trigger().semantics();
+        assert!(!enabled.disabled);
+        assert!(enabled.actions.iter().any(|action| action.name == "open"));
+        assert_eq!(enabled.has_popup, None);
+
+        let mut p = trigger();
+        assert!(p.set_disabled(true));
+        let disabled = p.semantics();
+        assert!(disabled.disabled);
+        assert!(disabled.actions.is_empty());
+    }
+
+    #[test]
+    fn open_action_requests_focus_and_popup() {
+        let mut p = trigger();
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 200.0));
+        assert_eq!(
+            p.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "open".to_string(),
+                    args: y901_ui::Json::Null,
+                },
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(ctx.focus_request.as_deref(), Some("p"));
+        assert_eq!(ctx.popup_requests.len(), 1);
+    }
+
+    #[test]
+    fn render_scales_theme_radius_and_border_width() {
+        let mut tokens = *Theme::DARK.tokens();
+        tokens.radius.md = 5.0;
+        tokens.border.width = 3.0;
+        let theme = Theme::DARK.with_tokens(tokens);
+        let mut p = trigger();
+        let mut probe = RenderProbe {
+            theme,
+            scale: 2.0,
+            strokes: Vec::new(),
+        };
+        let mut cache = LayoutCache::new();
+        p.arrange(Rect::new(10.0, 10.0, 80.0, 24.0), &probe, &mut cache);
+        p.render(&mut probe);
+        assert_eq!(probe.strokes.len(), 1);
+        let (rect, _color, width, radius) = probe.strokes[0];
+        assert_eq!(rect, Rect::new(10.0, 10.0, 80.0, 24.0));
+        assert_eq!(width, 6.0);
+        assert_eq!(radius, 10.0);
+    }
+
+    #[test]
     fn disabled_trigger_rejects_pointer_keyboard_and_semantics() {
         let mut p = trigger();
         assert!(p.set_disabled(true));
@@ -545,9 +700,119 @@ mod tests {
             ),
             EventResult::Ignored
         );
+        assert_eq!(
+            p.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "open".to_string(),
+                    args: y901_ui::Json::Null,
+                },
+            ),
+            EventResult::Ignored
+        );
         assert!(ctx.popup_requests.is_empty());
 
         assert!(p.set_disabled(false));
         assert!(p.focusable());
+    }
+
+    #[test]
+    fn disabling_open_host_closes_popup_on_next_tick_through_tree() {
+        use y901_ui::{EventResult, MouseButton, UiEvent, UiTree};
+
+        let popover = Popover::new("p", Rect::new(10.0, 10.0, 80.0, 24.0), || {
+            Box::new(TextLabel::new("popup.content", "hello")) as Box<dyn Widget>
+        });
+        let mut tree = UiTree::new(Box::new(popover));
+        tree.layout(Size::new(200.0, 200.0), &Metrics);
+        let inside = Pos::new(20.0, 20.0);
+        tree.dispatch(&UiEvent::MouseDown {
+            pos: inside,
+            button: MouseButton::Left,
+            modifiers: Default::default(),
+        });
+        tree.dispatch(&UiEvent::MouseUp {
+            pos: inside,
+            button: MouseButton::Left,
+            modifiers: Default::default(),
+        });
+        assert!(tree.has_popup(), "前置：点击锚点应打开浮层");
+
+        assert!(tree.with_node_mut("p", &mut |widget| {
+            let popover = widget
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<Popover>())
+                .expect("Popover");
+            assert!(popover.set_disabled(true));
+        }));
+        assert!(tree.node_semantics("p").expect("宿主语义").disabled);
+        let result = tree.dispatch(&UiEvent::Tick);
+        assert!(
+            result.needs_redraw(),
+            "禁用已打开宿主后的下一次 Tick 必须请求关闭浮层"
+        );
+        assert!(
+            !tree.has_popup(),
+            "运行时禁用后已打开的 Popover 浮层不得继续停留"
+        );
+        assert_eq!(tree.tick_subscribers(), 0, "关闭请求完成后应退订 Tick");
+        assert_eq!(
+            tree.dispatch_to("p", &UiEvent::Tick),
+            EventResult::Ignored,
+            "禁用宿主不应响应后续 Tick"
+        );
+    }
+
+    #[test]
+    fn disabled_host_rejects_direct_focus_event() {
+        let mut p = trigger();
+        assert!(p.set_disabled(true));
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 200.0));
+        assert_eq!(
+            p.event(&mut ctx, &UiEvent::Focus(true)),
+            EventResult::Ignored
+        );
+        assert!(!p.focused, "禁用控件不得接受直接 Focus(true)");
+        assert!(!p.focus_visible);
+    }
+
+    #[test]
+    fn external_popup_close_clears_tracking_without_a_tick() {
+        let mut p = trigger();
+        let inside = Pos::new(20.0, 20.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 200.0));
+        p.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos: inside,
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        p.event(
+            &mut ctx,
+            &UiEvent::MouseUp {
+                pos: inside,
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert_eq!(p.open_popup_id.as_deref(), Some("t"));
+
+        p.on_popup_closed("unrelated");
+        assert_eq!(
+            p.open_popup_id.as_deref(),
+            Some("t"),
+            "无关 popup 关闭不得清掉本锚点跟踪"
+        );
+        p.on_popup_closed("t");
+        assert!(p.open_popup_id.is_none());
+        assert!(!p.wants_tick());
+
+        assert!(p.set_disabled(true));
+        assert!(
+            !p.wants_tick(),
+            "浮层已外部关闭时，禁用不得再制造待关闭 Tick"
+        );
     }
 }

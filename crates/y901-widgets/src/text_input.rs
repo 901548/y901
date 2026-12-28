@@ -1264,7 +1264,7 @@ pub(crate) fn paint_preedit_composition(
 /// - 分隔符本身映射为空格，长度可能变化（U+0085 2→1，U+2028/9 3→1）；
 /// - CRLF 的中点（落在 CR 与 LF 之间）仍映射到空格之前，跨过 LF 后才算
 ///   跨过整个分隔符。
-fn single_line_offset(text: &str, offset: usize) -> usize {
+pub(crate) fn single_line_offset(text: &str, offset: usize) -> usize {
     let mut limit = offset.min(text.len());
     while limit > 0 && !text.is_char_boundary(limit) {
         limit -= 1;
@@ -1413,7 +1413,7 @@ pub struct TextInputBase<const SEARCH: bool> {
     clipboard: Box<dyn Clipboard>,
     /// 内容版本：文本变化时 +1，供布局缓存判断。
     version: u64,
-    /// IME surrounding-text 快照修订号；正文、选区或组合生命周期变化时递增。
+    /// IME surrounding-text 快照修订号；已提交正文或选区变化时递增，瞬时 preedit 不推进。
     text_store_revision: TextStoreRevision,
     /// 禁用：不参与 Tab，也不接收事件。
     disabled: bool,
@@ -1776,8 +1776,8 @@ impl<const SEARCH: bool> TextInputBase<SEARCH> {
 
     /// 当前只读文本存储修订号。
     ///
-    /// 正文、正文选区或 IME 组合生命周期变化时递增；纯滚动、DPI 与光标闪烁
-    /// 不推进。异步平台回调必须携带并核对该值，过期结果不得写回。
+    /// 已提交正文或正文选区变化时递增；瞬时 preedit 生命周期、纯滚动、DPI 与
+    /// 光标闪烁不推进。异步平台回调必须携带并核对该值，过期结果不得写回。
     pub fn text_store_revision(&self) -> TextStoreRevision {
         self.text_store_revision
     }
@@ -1866,17 +1866,13 @@ impl<const SEARCH: bool> TextInputBase<SEARCH> {
         self.text_store_revision = self.text_store_revision.next();
     }
 
-    /// 事件处理期间会被正文、选区或组合生命周期改变的最小状态。
+    /// 事件处理期间会被已提交正文或选区改变的最小状态。
     ///
     /// 用前后签名补齐导航/鼠标/平台选区等不经过 `touch()` 的路径，避免平台
-    /// 异步 surrounding-text 回调拿旧修订号覆盖新状态。
-    fn text_store_signature(&self) -> (u64, usize, usize, bool) {
-        (
-            self.text_epoch,
-            self.buffer.anchor(),
-            self.buffer.cursor(),
-            self.preedit.is_active(),
-        )
+    /// 异步 surrounding-text 回调拿旧修订号覆盖新状态。瞬时 preedit 生命周期
+    /// 不属于已提交状态，不能推进修订号，否则组合前的删除事务会被错误拒绝。
+    fn text_store_signature(&self) -> (u64, usize, usize) {
+        (self.text_epoch, self.buffer.anchor(), self.buffer.cursor())
     }
 
     fn mark_layout_dirty(&mut self) {
@@ -2935,7 +2931,7 @@ impl<const SEARCH: bool> Widget for TextInputBase<SEARCH> {
     }
 
     fn focusable(&self) -> bool {
-        true
+        !self.disabled
     }
 
     fn is_disabled(&self) -> bool {
@@ -3107,14 +3103,17 @@ impl<const SEARCH: bool> Widget for TextInputBase<SEARCH> {
             if matches!(event, UiEvent::Focus(false)) {
                 let was_focused = self.focused;
                 let was_visible = self.focus_visible;
+                let was_dragging = self.dragging;
                 let had_preedit = self.preedit.clear();
+                self.dragging = false;
+                let released = self.release_own_capture(ctx);
                 self.focused = false;
                 self.focus_visible = false;
                 self.caret_visible = false;
                 self.last_blink = Instant::now();
                 ctx.clear_ime_candidate();
                 self.last_click = None;
-                return if was_focused || was_visible || had_preedit {
+                return if was_focused || was_visible || had_preedit || was_dragging || released {
                     EventResult::Redraw
                 } else {
                     EventResult::Ignored
@@ -3345,6 +3344,68 @@ impl<const SEARCH: bool> Widget for TextInputBase<SEARCH> {
                     let line = self.ime_line_rect(self.ime_anchor_x());
                     ctx.set_ime_candidate(Pos::new(line.x, line.bottom()));
                     EventResult::Redraw
+                }
+                UiEvent::DeleteSurroundingText(request) => {
+                    if !self.focused || self.password {
+                        return EventResult::Ignored;
+                    }
+                    let selection =
+                        DocumentSelection::new(self.buffer.anchor(), self.buffer.cursor());
+                    if !request.matches_buffer(
+                        self.text_store_revision,
+                        self.buffer.text(),
+                        selection,
+                    ) {
+                        return EventResult::Ignored;
+                    }
+                    let had_preedit = self.preedit.is_active();
+                    let changed = self.apply_text_edit(|session| {
+                        if had_preedit {
+                            let _ = session.cancel_composition();
+                        }
+                        session
+                            .delete_absolute_range(request.range())
+                            .text_changed()
+                    });
+                    if changed || had_preedit {
+                        ctx.clear_ime_candidate();
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Ignored
+                    }
+                }
+                UiEvent::ReplaceTextRange(request) => {
+                    if !self.focused || self.password {
+                        return EventResult::Ignored;
+                    }
+                    let replacement = single_line_text(request.replacement().to_owned());
+                    if replacement != request.replacement() {
+                        return EventResult::Ignored;
+                    }
+                    let selection =
+                        DocumentSelection::new(self.buffer.anchor(), self.buffer.cursor());
+                    if !request.matches_buffer(
+                        self.text_store_revision,
+                        self.buffer.text(),
+                        selection,
+                    ) {
+                        return EventResult::Ignored;
+                    }
+                    let had_preedit = self.preedit.is_active();
+                    let changed = self.apply_text_edit(|session| {
+                        if had_preedit {
+                            let _ = session.cancel_composition();
+                        }
+                        session
+                            .replace_absolute_range(request.range(), &replacement)
+                            .text_changed()
+                    });
+                    if changed || had_preedit {
+                        ctx.clear_ime_candidate();
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Ignored
+                    }
                 }
 
                 // ---- 光标闪烁 ----
@@ -3798,7 +3859,7 @@ impl<const SEARCH: bool> Widget for TextInputBase<SEARCH> {
         // "可编辑文本"，用户不知道这个输入框的用途；而密码模式下名字恒为 "password"。
         // 现在没显式给名字就**不编名字**（`password_placeholder.rs` 也要求占位提示
         // 不得进语义），由使用方补 `.label(..)`。
-        let sem = Semantics::default()
+        let mut sem = Semantics::default()
             .exposed(true)
             // **焦点是顶层语义字段**：外部工具/读屏器直接读 `sem.focused`，
             // 而不是去 `props` 里翻字符串。此前只写了 `prop("focused")`，
@@ -3806,8 +3867,6 @@ impl<const SEARCH: bool> Widget for TextInputBase<SEARCH> {
             .focused(self.focused)
             .label(self.a11y_label.clone())
             .value(masked.clone())
-            .action_spec("set_text", y901_ui::InputKind::Text)
-            .action("focus")
             .prop("multiline", "false")
             .prop("cursor", self.buffer.cursor().to_string())
             .prop("anchor", self.buffer.anchor().to_string())
@@ -3821,6 +3880,11 @@ impl<const SEARCH: bool> Widget for TextInputBase<SEARCH> {
             // disabled 是顶层语义字段，不进 state（与 Button 保持一致）
             .disabled(self.disabled)
             .sensitive(self.password);
+        if !self.disabled {
+            sem = sem
+                .action_spec("set_text", y901_ui::InputKind::Text)
+                .action("focus");
+        }
         if self.password {
             sem
         } else {
@@ -6484,6 +6548,25 @@ mod tests {
     }
 
     #[test]
+    fn disabled_input_keeps_state_and_omits_actions() {
+        let enabled = TextInput::new("i").label("Name").semantics();
+        assert!(enabled
+            .actions
+            .iter()
+            .any(|action| action.name == "set_text"));
+        assert!(enabled.actions.iter().any(|action| action.name == "focus"));
+
+        let disabled = TextInput::new("i")
+            .label("Name")
+            .with_text("hi")
+            .disabled(true)
+            .semantics();
+        assert!(disabled.disabled);
+        assert_eq!(disabled.value, "hi");
+        assert!(disabled.actions.is_empty());
+    }
+
+    #[test]
     fn search_field_reports_search_role_while_text_input_stays_text_input() {
         assert_eq!(TextInput::new("input").role(), Role::TEXT_INPUT);
         assert_eq!(SearchField::new("search").role(), Role::SEARCH_INPUT);
@@ -7022,6 +7105,33 @@ mod tests {
             disabled.last_click.is_none(),
             "禁用状态收到迟到的失焦也必须清理双击判定"
         );
+    }
+
+    #[test]
+    fn focus_loss_releases_pointer_capture_and_clears_drag_state() {
+        let mut input = TextInput::new("t").with_text("abcdef");
+        mount_focused(&mut input);
+        let mut down = ctx();
+        input.event(
+            &mut down,
+            &UiEvent::MouseDown {
+                pos: Pos::new(16.0, 12.0),
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert!(input.capture_owned);
+        assert!(input.dragging);
+        input.disabled = true;
+
+        let mut blur = ctx();
+        assert_eq!(
+            input.event(&mut blur, &UiEvent::Focus(false)),
+            EventResult::Redraw
+        );
+        assert_eq!(blur.pointer_capture, Some(y901_ui::PointerCapture::Release));
+        assert!(!input.capture_owned);
+        assert!(!input.dragging);
     }
 
     #[test]
@@ -8647,6 +8757,139 @@ mod tests {
             .with_text("plain");
         mount_focused(&mut disabled);
         assert!(Widget::ime_text_store_snapshot(&disabled, capabilities).is_none());
+    }
+
+    #[test]
+    fn ime_delete_surrounding_text_is_revision_checked_and_undoable() {
+        let mut input = TextInput::new("ime.delete").with_text("a中e\u{0301}x");
+        mount_focused(&mut input);
+        let capabilities =
+            TextStoreCapabilities::READ_ONLY_SURROUNDING.with_delete_surrounding_text(true);
+        let revision = input.text_store_revision();
+        let snapshot = Widget::ime_text_store_snapshot(&input, capabilities)
+            .expect("focused input must expose a writable surrounding snapshot");
+        let cursor = snapshot.selection().cursor();
+        let request = y901_ui::TextStoreDeleteRequest::from_wayland(&snapshot, 17, 1, 0)
+            .expect("deleting the final x is a valid adjacent UTF-8 range");
+
+        let mut event_ctx = ctx();
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::DeleteSurroundingText(request)),
+            EventResult::Redraw
+        );
+        assert_eq!(input.text(), "a中e\u{0301}");
+        assert_eq!(input.cursor(), cursor - 1);
+        assert!(input.text_store_revision() > revision);
+        assert!(input.buffer().can_undo());
+
+        let before_stale = input.text().to_owned();
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::DeleteSurroundingText(request)),
+            EventResult::Ignored,
+            "a request for an older revision must fail closed"
+        );
+        assert_eq!(input.text(), before_stale);
+
+        let next = Widget::ime_text_store_snapshot(&input, capabilities)
+            .expect("post-edit revision has a fresh snapshot");
+        let delete_cluster = y901_ui::TextStoreDeleteRequest::from_wayland(&next, 18, 3, 0)
+            .expect("e + combining acute is one complete grapheme range");
+        let revision_before_composition = input.text_store_revision();
+        let _ = input.event(&mut event_ctx, &UiEvent::Compose("ni".into()));
+        assert_eq!(
+            input.text_store_revision(),
+            revision_before_composition,
+            "preedit lifecycle must not advance the committed revision"
+        );
+        assert_eq!(
+            input.event(
+                &mut event_ctx,
+                &UiEvent::DeleteSurroundingText(delete_cluster)
+            ),
+            EventResult::Redraw,
+            "a pre-composition snapshot remains valid for a surrounding-delete transaction"
+        );
+        assert_eq!(input.text(), "a中");
+        assert_eq!(input.cursor(), 4);
+        assert_eq!(input.preedit(), "");
+        assert!(input.text_store_revision() > revision_before_composition);
+        assert!(input.buffer().can_undo());
+    }
+
+    #[test]
+    fn ime_replace_text_range_is_revision_checked_and_fails_closed_when_invalid() {
+        let mut input = TextInput::new("ime.replace").with_text("a中e\u{0301}x");
+        mount_focused(&mut input);
+        let capabilities =
+            TextStoreCapabilities::READ_ONLY_SURROUNDING.with_delete_surrounding_text(true);
+        let revision = input.text_store_revision();
+        let snapshot = Widget::ime_text_store_snapshot(&input, capabilities)
+            .expect("focused input must expose a writable surrounding snapshot");
+        let request = y901_ui::TextStoreReplaceRequest::from_snapshot(&snapshot, 19, 1..4, "文")
+            .expect("replace a complete CJK cluster");
+
+        let mut event_ctx = ctx();
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::ReplaceTextRange(request.clone())),
+            EventResult::Redraw
+        );
+        assert_eq!(input.text(), "a文e\u{0301}x");
+        assert_eq!(input.cursor(), 8);
+        assert!(input.text_store_revision() > revision);
+        assert_eq!(input.buffer().undo_depth(), 1);
+
+        let before_stale = input.text().to_owned();
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::ReplaceTextRange(request)),
+            EventResult::Ignored
+        );
+        assert_eq!(input.text(), before_stale);
+
+        let fresh = Widget::ime_text_store_snapshot(&input, capabilities)
+            .expect("fresh snapshot after replacement");
+        let newline = y901_ui::TextStoreReplaceRequest::from_snapshot(&fresh, 20, 0..1, "\n")
+            .expect("request itself is range-valid; the single-line widget must reject it");
+        let revision_before_invalid = input.text_store_revision();
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::ReplaceTextRange(newline)),
+            EventResult::Ignored
+        );
+        assert_eq!(input.text(), before_stale);
+        assert_eq!(input.text_store_revision(), revision_before_invalid);
+
+        let cluster = y901_ui::TextStoreReplaceRequest::from_snapshot(&fresh, 21, 4..7, "好")
+            .expect("replace the complete e + combining acute cluster");
+        let revision_before_compose = input.text_store_revision();
+        let _ = input.event(&mut event_ctx, &UiEvent::Compose("ni".into()));
+        assert_eq!(input.text_store_revision(), revision_before_compose);
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::ReplaceTextRange(cluster)),
+            EventResult::Redraw,
+            "a pre-composition snapshot remains valid for an atomic commit"
+        );
+        assert_eq!(input.text(), "a文好x");
+        assert_eq!(input.preedit(), "");
+        assert!(input.text_store_revision() > revision_before_compose);
+        assert_eq!(input.buffer().undo_depth(), 2);
+
+        let mut secret = TextInput::new("ime.replace.secret")
+            .password(true)
+            .with_text("secret");
+        mount_focused(&mut secret);
+        let secret_snapshot = Widget::ime_text_store_snapshot(
+            &input,
+            TextStoreCapabilities::READ_ONLY_SURROUNDING.with_delete_surrounding_text(true),
+        )
+        .expect("base input snapshot");
+        let secret_request =
+            y901_ui::TextStoreReplaceRequest::from_snapshot(&secret_snapshot, 22, 0..1, "x")
+                .expect("base request");
+        assert_eq!(
+            secret.event(&mut event_ctx, &UiEvent::ReplaceTextRange(secret_request)),
+            EventResult::Ignored,
+            "password fields must reject direct IME replacement"
+        );
+        assert_eq!(secret.text(), "secret");
     }
 
     #[test]

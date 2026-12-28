@@ -16,15 +16,17 @@ mod bench {
     use y901::render::soft::SoftBackend;
     use y901::ui::theme::{State, Theme};
     use y901::ui::{
-        Color, Edges, Pos, ProportionalEngine, Rect, RenderCtx, Role, Size, TextBuffer, TextStyle,
-        UiTree,
+        Color, Edges, Modifiers, Pos, ProportionalEngine, Rect, RenderCtx, Role, Size, TextBuffer,
+        TextStyle, UiEvent, UiTree,
     };
-    use y901::widgets::{Button, VerticalList};
+    use y901::widgets::{Button, ListView, VerticalList};
 
     const LATIN: &[u8] = include_bytes!("../../y901-render/testdata/fonts/DejaVuSans.ttf");
     const TEXT: &str = "The quick brown fox jumps over the lazy dog. 0123456789";
     const MIXED: &str = "The quick brown fox — مرحبا بالعالم — नमस्ते — 你好世界";
     const ACCENTED: &str = "ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞß";
+    const FULL_WIDGET_SCALES: &[usize] = &[100, 1_000, 5_000, 10_000, 20_000, 50_000];
+    const SMOKE_WIDGET_SCALES: &[usize] = &[100, 1_000];
 
     fn cell() -> Size {
         Size::new(9.0, 18.0)
@@ -53,6 +55,44 @@ mod bench {
             body();
         }
         report(name, iterations, start.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    fn widget_scales(smoke: bool) -> &'static [usize] {
+        if smoke {
+            SMOKE_WIDGET_SCALES
+        } else {
+            FULL_WIDGET_SCALES
+        }
+    }
+
+    fn scale_budget(count: usize, iterations: u32, warmup: u32) -> (u32, u32) {
+        let (divisor, max_iterations, max_warmup) = match count {
+            0..=100 => (1, u32::MAX, 2),
+            101..=1_000 => (2, 100, 2),
+            1_001..=5_000 => (10, 20, 1),
+            5_001..=10_000 => (20, 10, 1),
+            10_001..=25_000 => (40, 5, 0),
+            _ => (80, 3, 0),
+        };
+        let iterations = (iterations / divisor).max(1).min(max_iterations);
+        (iterations, warmup.min(max_warmup))
+    }
+
+    fn button_tree(count: usize, prefix: &str) -> UiTree {
+        let mut list = VerticalList::new(format!("{prefix}-root"))
+            .padding(Edges::all(8.0))
+            .gap(4.0);
+        for index in 0..count {
+            list = list.push(Box::new(Button::new(
+                format!("{prefix}-{index}"),
+                format!("Button {index}"),
+            )));
+        }
+        UiTree::new(Box::new(list))
+    }
+
+    fn center(rect: Rect) -> Pos {
+        Pos::new(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
     }
 
     fn bench_layout(iterations: u32, warmup: u32) {
@@ -100,6 +140,188 @@ mod bench {
                 black_box(&tree);
             },
         );
+    }
+
+    fn bench_layout_scales(iterations: u32, warmup: u32, smoke: bool) {
+        let metrics = soft_headless(16, 16);
+        let viewport = Size::new(1280.0, 800.0);
+        let alternate = Size::new(1279.0, 800.0);
+        for &count in widget_scales(smoke) {
+            let (iters, warm) = scale_budget(count, iterations, warmup);
+            let mut tree = button_tree(count, "bench-layout");
+            tree.layout(viewport, &metrics);
+
+            run(&format!("ui.layout.{count}.cached"), iters, warm, || {
+                tree.layout(viewport, &metrics);
+                black_box(&tree);
+            });
+            run(&format!("ui.layout.{count}.cold"), iters, warm, || {
+                tree.clear_layout_cache();
+                tree.layout(viewport, &metrics);
+                black_box(&tree);
+            });
+
+            let mut flip = false;
+            run(
+                &format!("ui.layout.{count}.width_change"),
+                iters,
+                warm,
+                || {
+                    flip = !flip;
+                    let next = if flip { alternate } else { viewport };
+                    tree.layout(next, &metrics);
+                    black_box(&tree);
+                },
+            );
+        }
+    }
+
+    fn bench_render_scales(iterations: u32, warmup: u32, smoke: bool) {
+        let viewport = Size::new(512.0, 512.0);
+        let mut soft = soft_headless(512, 512);
+        for &count in widget_scales(smoke) {
+            let (iters, warm) = scale_budget(count, iterations, warmup);
+            let mut tree = button_tree(count, "bench-render");
+            tree.layout(viewport, &soft);
+            tree.invalidate_all();
+            tree.render(&mut soft);
+
+            let target_id = "bench-render-1";
+            let target_rect = tree.rect_of(target_id).expect("benchmark button rect");
+            assert!(
+                !target_rect.is_empty(),
+                "partial-render benchmark target must be visible"
+            );
+
+            run(&format!("ui.render.full.{count}"), iters, warm, || {
+                tree.invalidate_all();
+                tree.render(&mut soft);
+                black_box(soft.pixels()[0]);
+            });
+            run(&format!("ui.render.partial.{count}"), iters, warm, || {
+                tree.invalidate(target_id);
+                tree.render(&mut soft);
+                black_box(soft.pixels()[0]);
+            });
+        }
+    }
+
+    fn bench_update_scales(iterations: u32, warmup: u32, smoke: bool) {
+        let viewport = Size::new(512.0, 512.0);
+        let mut soft = soft_headless(512, 512);
+        for &count in widget_scales(smoke) {
+            let (iters, warm) = scale_budget(count, iterations, warmup);
+            let mut tree = button_tree(count, "bench-update");
+            tree.layout(viewport, &soft);
+            tree.invalidate_all();
+            tree.render(&mut soft);
+
+            let target_id = "bench-update-0";
+            let other_id = "bench-update-1";
+            let target_rect = tree.rect_of(target_id).expect("first button rect");
+            let other_rect = tree.rect_of(other_id).expect("second button rect");
+            let positions = [center(target_rect), center(other_rect)];
+            let mut flip = false;
+            run(
+                &format!("ui.event.pointer_move.{count}"),
+                iters,
+                warm,
+                || {
+                    flip = !flip;
+                    let pos = positions[usize::from(flip)];
+                    let outcome = tree.dispatch_event(&UiEvent::MouseMove { pos });
+                    black_box(outcome);
+                },
+            );
+
+            tree.invalidate_all();
+            tree.render(&mut soft);
+            let mut selected = false;
+            run(
+                &format!("ui.update.single_state.{count}"),
+                iters,
+                warm,
+                || {
+                    selected = !selected;
+                    let on = selected;
+                    tree.with_node_state_mut(target_id, &mut |node| {
+                        if let Some(any) = node.as_any_mut() {
+                            if let Some(button) = any.downcast_mut::<Button>() {
+                                button.set_selected(on);
+                            }
+                        }
+                    });
+                    tree.render(&mut soft);
+                    black_box(soft.pixels()[0]);
+                },
+            );
+
+            let batch = count.min(100);
+            let ids: Vec<String> = (0..batch)
+                .map(|index| format!("bench-update-{index}"))
+                .collect();
+            let mut bulk_on = false;
+            run(
+                &format!("ui.update.bulk_{batch}.{count}"),
+                iters,
+                warm,
+                || {
+                    bulk_on = !bulk_on;
+                    let on = bulk_on;
+                    for id in &ids {
+                        tree.with_node_state_mut(id, &mut |node| {
+                            if let Some(any) = node.as_any_mut() {
+                                if let Some(button) = any.downcast_mut::<Button>() {
+                                    button.set_selected(on);
+                                }
+                            }
+                        });
+                    }
+                    tree.render(&mut soft);
+                    black_box(soft.pixels()[0]);
+                },
+            );
+        }
+    }
+
+    fn bench_scroll_list(iterations: u32, warmup: u32, smoke: bool) {
+        let viewport = Size::new(512.0, 512.0);
+        let mut soft = soft_headless(512, 512);
+        let row_counts: &[usize] = if smoke { &[1_000] } else { &[10_000, 100_000] };
+        for &rows in row_counts {
+            let (iters, warm) = if smoke {
+                (iterations, warmup)
+            } else if rows >= 100_000 {
+                ((iterations / 20).max(1), warmup.min(1))
+            } else {
+                ((iterations / 10).max(1), warmup.min(2))
+            };
+            let list = ListView::new("bench-scroll", 24.0)
+                .label("Benchmark virtual list")
+                .len(rows)
+                .painter(|index, rect, ctx| {
+                    let shade = 0.18 + (index % 5) as f32 * 0.03;
+                    ctx.fill_rect(rect, Color::rgba(shade, 0.34, 0.62, 0.8));
+                });
+            let mut tree = UiTree::new(Box::new(list));
+            tree.layout(viewport, &soft);
+            tree.invalidate_all();
+            tree.render(&mut soft);
+            let mut direction = -1.0f32;
+            run(&format!("ui.scroll.list_{rows}_rows"), iters, warm, || {
+                let event = UiEvent::Wheel {
+                    delta: direction * 120.0,
+                    pos: Pos::new(256.0, 256.0),
+                    mods: Modifiers::default(),
+                };
+                let outcome = tree.dispatch_event(&event);
+                tree.layout(viewport, &soft);
+                tree.render(&mut soft);
+                direction = -direction;
+                black_box(outcome);
+                black_box(soft.pixels()[0]);
+            });
+        }
     }
 
     fn bench_text_edit(iterations: u32, warmup: u32) {
@@ -206,6 +428,21 @@ mod bench {
         });
     }
 
+    fn bench_soft_long_text(iterations: u32, warmup: u32) {
+        let mut soft = soft_headless(512, 256);
+        let style = TextStyle {
+            fg: Color::WHITE,
+            size: Some(16.0),
+            ..TextStyle::default()
+        };
+        let long_text = TEXT.repeat(8);
+        run("render.soft.draw_text_long", iterations, warmup, || {
+            soft.clear();
+            let advance = soft.draw_text(Pos::new(4.0, 4.0), &long_text, &style);
+            black_box(advance);
+        });
+    }
+
     fn bench_soft_frames(iterations: u32, warmup: u32) {
         let mut soft = soft_headless(512, 512);
         let style = TextStyle {
@@ -280,6 +517,28 @@ mod bench {
                     let y = (index / 16) as f32 * 32.0;
                     canvas.fill_rect(Rect::new(x, y, 28.0, 28.0), color);
                 }
+            }
+            let meta = scene.finish(soft.font_engine_mut());
+            black_box(meta.instance_count);
+        });
+    }
+
+    fn bench_gpu_scene_text(iterations: u32, warmup: u32) {
+        let mut soft = soft_headless(512, 512);
+        let style = TextStyle {
+            fg: Color::WHITE,
+            size: Some(16.0),
+            ..TextStyle::default()
+        };
+        let long_text = TEXT.repeat(4);
+        let mut scene = GpuScene::new(None);
+        scene.set_viewport(512, 512);
+        run("render.gpu_scene.text_long", iterations, warmup, || {
+            scene.begin_frame();
+            {
+                let mut canvas = GpuCanvas::new(&mut soft, &mut scene);
+                canvas.begin_frame();
+                canvas.draw_text(Pos::new(8.0, 8.0), &long_text, &style);
             }
             let meta = scene.finish(soft.font_engine_mut());
             black_box(meta.instance_count);
@@ -446,15 +705,21 @@ mod bench {
         println!("benchmark\titerations\ttotal_ms\tus_per_op");
         bench_layout(iterations, warmup);
         bench_layout_reflow(iterations, warmup);
+        bench_layout_scales(iterations, warmup, smoke);
         bench_text_edit(iterations, warmup);
         bench_tree_update(iterations, warmup);
+        bench_render_scales(iterations, warmup, smoke);
+        bench_update_scales(iterations, warmup, smoke);
+        bench_scroll_list(iterations, warmup, smoke);
         bench_glyph_raster(iterations, warmup);
         bench_glyph_cache(iterations, warmup);
         bench_soft_primitives(iterations, warmup);
         bench_soft_text(iterations, warmup);
+        bench_soft_long_text(iterations, warmup);
         bench_soft_frames(iterations, warmup);
         bench_text_layout_cache(iterations, warmup);
         bench_gpu_scene(iterations, warmup);
+        bench_gpu_scene_text(iterations, warmup);
         bench_gpu_upload_stage(iterations, warmup);
         bench_theme(iterations, warmup);
         bench_shaping(iterations, warmup);

@@ -364,7 +364,7 @@ impl Widget for Tabs {
     }
 
     fn focusable(&self) -> bool {
-        true
+        !self.disabled
     }
 
     fn is_disabled(&self) -> bool {
@@ -526,14 +526,13 @@ impl Widget for Tabs {
                 }
             }
             UiEvent::Action { name, args } if name == "select" => {
-                let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
-                if index < 0.0 || index as usize >= self.items.len() {
+                let Some(index) = crate::action_arg_index(args, self.items.len()) else {
                     return EventResult::Ignored;
-                }
+                };
                 // 虚拟页签与鼠标点击同路径：读屏器选中后焦点回到标签栏，
                 // 焦点代理的活动后代才能稳定指向新页签。
                 ctx.request_focus(self.id.clone());
-                if self.select_from_input(ctx, index as usize) {
+                if self.select_from_input(ctx, index) {
                     EventResult::Redraw
                 } else {
                     EventResult::Handled
@@ -662,7 +661,7 @@ impl Widget for Tabs {
     }
 
     fn semantics(&self) -> Semantics {
-        Semantics::default()
+        let mut sem = Semantics::default()
             .exposed(true)
             // **名字不再借用第一个标签的标题**：旧实现把 `items[selected]` 当容器名，
             // 于是读屏器把"标签栏"念成某一个标签的名字（如"一"），
@@ -671,12 +670,15 @@ impl Widget for Tabs {
             .value(self.selected().to_string())
             // 处理器读取 `args.index`；声明必须与真实契约一致，否则 Web 调试入口会
             // 先放行一个无参 select，最后只得到 Ignored。
-            .action_spec_named("select", y901_ui::InputKind::Number, "index")
             .prop("count", self.items.len().to_string())
             .prop("selected", self.selected().to_string())
             .disabled(self.disabled)
             // 活动后代 = 当前选中的标签（键盘移动时读屏器跟着念）
-            .active_descendant(format!("{}#tab{}", self.id, self.selected()))
+            .active_descendant(format!("{}#tab{}", self.id, self.selected()));
+        if !self.disabled && !self.items.is_empty() {
+            sem = sem.action_spec_named("select", y901_ui::InputKind::Number, "index");
+        }
+        sem
     }
 
     /// 每个标签导出成一个 `tab` 节点（读屏器要能逐个数出来、并知道哪个选中）。
@@ -689,6 +691,15 @@ impl Widget for Tabs {
             .map(|i| {
                 let r = self.tab_rect(i, scale);
                 let sel = i == self.selected();
+                let mut sem = y901_ui::Semantics::default()
+                    .exposed(true)
+                    .label(self.items[i].clone())
+                    .selected(sel)
+                    .prop("index", i.to_string())
+                    .disabled(self.disabled);
+                if !self.disabled {
+                    sem = sem.action("select");
+                }
                 y901_ui::NodeInfo {
                     id: format!("{}#tab{i}", self.id),
                     rect: r,
@@ -697,13 +708,7 @@ impl Widget for Tabs {
                     // 标签本身不是 input：`Role::TAB` 已经由角色常量的主题别名管理配色。
                     children: Vec::new(),
                     active_descendant: None,
-                    semantics: y901_ui::Semantics::default()
-                        .exposed(true)
-                        .label(self.items[i].clone())
-                        .selected(sel)
-                        .action("select")
-                        .prop("index", i.to_string())
-                        .disabled(self.disabled),
+                    semantics: sem,
                 }
             })
             .collect()
@@ -714,12 +719,17 @@ impl Widget for Tabs {
     }
 
     fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
+        if self.disabled {
+            return None;
+        }
         let index = self.virtual_tab(target)?;
         match event {
-            UiEvent::Action { name, .. } if name == "click" => Some(UiEvent::Action {
-                name: "select".to_string(),
-                args: y901_ui::Json::obj().set("index", index as i32),
-            }),
+            UiEvent::Action { name, .. } if name == "click" || name == "select" => {
+                Some(UiEvent::Action {
+                    name: "select".to_string(),
+                    args: y901_ui::Json::obj().set("index", index as i32),
+                })
+            }
             _ => None,
         }
     }
@@ -728,11 +738,12 @@ impl Widget for Tabs {
 impl Tabs {
     /// 解析合成标签 id（`<id>#tab<index>`）。
     fn virtual_tab(&self, target: &str) -> Option<usize> {
-        target
+        let index: usize = target
             .strip_prefix(self.id.as_str())?
             .strip_prefix("#tab")?
             .parse()
-            .ok()
+            .ok()?;
+        (index < self.items.len()).then_some(index)
     }
 }
 
@@ -1033,6 +1044,111 @@ mod tests {
         assert!(!tabs.select(1), "同值程序化选择不重复通知");
         assert_eq!(*changes.borrow(), vec![1]);
         assert!(!tabs.select(99), "越界程序化选择被忽略");
+    }
+
+    #[test]
+    fn virtual_actions_and_strict_indices_match_root_semantics() {
+        let (mut tabs, selected, changes) = build();
+        assert!(tabs
+            .semantics()
+            .actions
+            .iter()
+            .any(|action| action.name == "select"));
+        assert!(tabs.a11y_virtual_children()[0]
+            .semantics
+            .actions
+            .iter()
+            .any(|action| action.name == "select"));
+
+        let click = tabs
+            .a11y_virtual_event(
+                "tabs#tab2",
+                &UiEvent::Action {
+                    name: "click".to_string(),
+                    args: y901_ui::Json::Null,
+                },
+            )
+            .expect("click must map to select");
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(tabs.event(&mut ctx, &click), EventResult::Redraw);
+        assert_eq!(selected.get(), 2);
+
+        let select = tabs
+            .a11y_virtual_event(
+                "tabs#tab1",
+                &UiEvent::Action {
+                    name: "select".to_string(),
+                    args: y901_ui::Json::Null,
+                },
+            )
+            .expect("canonical select must map to parent index");
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(tabs.event(&mut ctx, &select), EventResult::Redraw);
+        assert_eq!(selected.get(), 1);
+        assert_eq!(*changes.borrow(), vec![2, 1]);
+
+        assert_eq!(
+            tabs.a11y_virtual_parent("tabs#tab2").as_deref(),
+            Some("tabs")
+        );
+        for target in ["tabs#tab3", "tabs#tab99", "tabs2#tab0"] {
+            assert_eq!(
+                tabs.a11y_virtual_parent(target),
+                None,
+                "{target} 不在当前虚拟子节点集合中"
+            );
+            assert!(
+                tabs.a11y_virtual_event(
+                    target,
+                    &UiEvent::Action {
+                        name: "click".to_string(),
+                        args: y901_ui::Json::Null,
+                    },
+                )
+                .is_none(),
+                "{target} 不得翻译为越界或无归属动作"
+            );
+        }
+
+        for value in [
+            y901_ui::Json::from(1.5),
+            y901_ui::Json::from(f64::NAN),
+            y901_ui::Json::from(f64::INFINITY),
+            y901_ui::Json::from(-1.0),
+            y901_ui::Json::from("1"),
+            y901_ui::Json::from(3.0),
+        ] {
+            let mut invalid_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+            assert_eq!(
+                tabs.event(
+                    &mut invalid_ctx,
+                    &UiEvent::Action {
+                        name: "select".to_string(),
+                        args: y901_ui::Json::obj().set("index", value),
+                    }
+                ),
+                EventResult::Ignored
+            );
+            assert!(invalid_ctx.focus_request.is_none());
+            assert!(invalid_ctx.commands.is_empty());
+            assert_eq!(selected.get(), 1);
+        }
+
+        let disabled = tabs.disabled(true);
+        assert!(disabled.semantics().actions.is_empty());
+        assert!(disabled.a11y_virtual_children()[0]
+            .semantics
+            .actions
+            .is_empty());
+        assert!(disabled
+            .a11y_virtual_event(
+                "tabs#tab0",
+                &UiEvent::Action {
+                    name: "click".to_string(),
+                    args: y901_ui::Json::Null,
+                }
+            )
+            .is_none());
     }
 
     #[test]

@@ -17,20 +17,30 @@ use y901_ui::theme::Theme;
 #[cfg(feature = "shaping")]
 use y901_ui::TextGlyph;
 use y901_ui::{
-    Color, Edges, FontGeneration, FontMetrics, Pos, Rect, RenderCtx, ShapedLineLayout,
-    ShapedLineMetrics, Size, TextDirection, TextMetrics, TextRun, TextStyle, TypographyStyle,
+    Affine2D, BlendMode, Color, Edges, FontGeneration, FontMetrics, LayerMask, LayerSpec, Pos,
+    Rect, RenderCtx, ShapedLineLayout, ShapedLineMetrics, Size, TextDirection, TextMetrics,
+    TextRun, TextStyle, TypographyStyle,
 };
 
 #[cfg(feature = "shaping")]
 use crate::backend_font::FontSelectionRequest;
-use crate::backend_font::{FaceSlotError, FontContext};
+use crate::backend_font::{FaceSlotError, FontCatalog, FontContext};
+use crate::composite::{
+    composite_premultiplied, expand_gaussian_blur_bounds, layer_geometry, mask_factor,
+};
 use crate::font::{FontEngine, GlyphCoverage};
+use crate::gaussian::gaussian_kernel;
 
 /// 每个字体配置最多输出的缺字诊断行数。
 ///
 /// 计数表仍保留全部字符与出现次数；上限只约束 stderr，避免粘贴一大段
 /// 互异缺字码点时把日志刷爆。
 const MAX_MISSING_GLYPH_LOGS: usize = 64;
+
+/// `char → GlyphCoverage` 纯缓存条目上限；到高水位后整体清空并重新查询。
+///
+/// 该表不承载缺字计数或日志语义，清空只会增加一次 cmap 查询。
+const COVERAGE_CACHE_CAPACITY: usize = 4096;
 
 /// 离屏 layer 的最大嵌套深度。
 ///
@@ -98,9 +108,149 @@ fn blend(dst: Px, src: Px) -> Px {
     (a << 24) | (rb(16) << 16) | (rb(8) << 8) | rb(0)
 }
 
+/// 预乘 alpha 的逐通道相加（`ONE / ONE`）在直通 alpha 缓冲上的等价结果。
+///
+/// 先把目标与源都转换到预乘空间相加并钳制到 1，再按相加后的 alpha 转回直通
+/// alpha 存储。RGB 与 alpha 同时相加；源 alpha 为 0 时保持目标不变。
+#[inline]
+fn blend_add(dst: Px, src: Px) -> Px {
+    let sa = (src >> 24) & 0xff;
+    if sa == 0 {
+        return dst;
+    }
+    let da = (dst >> 24) & 0xff;
+    let out_a = (da + sa).min(255);
+    if out_a == 0 {
+        return 0;
+    }
+    let rb = |shift: u32| -> u32 {
+        let s = (src >> shift) & 0xff;
+        let d = (dst >> shift) & 0xff;
+        let premul = (d * da + s * sa).min(255 * 255);
+        ((premul + out_a / 2) / out_a).min(255)
+    };
+    (out_a << 24) | (rb(16) << 16) | (rb(8) << 8) | rb(0)
+}
+
+/// straight-alpha `Px` 转预乘浮点 RGBA（各通道 `[0, 1]`）。
+#[inline]
+fn premul_from_px(px: Px) -> [f32; 4] {
+    let a = ((px >> 24) & 0xff) as f32 / 255.0;
+    let r = ((px >> 16) & 0xff) as f32 / 255.0;
+    let g = ((px >> 8) & 0xff) as f32 / 255.0;
+    let b = (px & 0xff) as f32 / 255.0;
+    [r * a, g * a, b * a, a]
+}
+
+/// 预乘浮点 RGBA 转 straight-alpha `Px`；alpha 量化到 0 时返回透明黑。
+#[inline]
+fn px_from_premul(premul: [f32; 4]) -> Px {
+    let a = if premul[3].is_finite() {
+        premul[3].clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let a8 = (a * 255.0).round().clamp(0.0, 255.0) as u32;
+    if a8 == 0 {
+        return 0;
+    }
+    let channel = |value: f32| -> u32 {
+        let value = if value.is_finite() {
+            value.clamp(0.0, a)
+        } else {
+            0.0
+        };
+        ((value / a) * 255.0).round().clamp(0.0, 255.0) as u32
+    };
+    (a8 << 24) | (channel(premul[0]) << 16) | (channel(premul[1]) << 8) | channel(premul[2])
+}
+
+/// 在预乘 RGBA 区域上做双线性采样，区域外按透明黑处理。
+///
+/// 坐标 `sx/sy` 是连续像素坐标：区域第 `i` 个 texel 的中心位于 `i + 0.5`。
+fn sample_premul_region(
+    data: &[[f32; 4]],
+    width: usize,
+    height: usize,
+    sx: f32,
+    sy: f32,
+) -> [f32; 4] {
+    if width == 0 || height == 0 || !sx.is_finite() || !sy.is_finite() {
+        return [0.0; 4];
+    }
+    let fx = sx - 0.5;
+    let fy = sy - 0.5;
+    if !fx.is_finite() || !fy.is_finite() {
+        return [0.0; 4];
+    }
+    let x0 = fx.floor();
+    let y0 = fy.floor();
+    let tx = fx - x0;
+    let ty = fy - y0;
+    let xi = x0 as i64;
+    let yi = y0 as i64;
+    let at = |x: i64, y: i64| -> [f32; 4] {
+        if x < 0 || y < 0 || x >= width as i64 || y >= height as i64 {
+            [0.0; 4]
+        } else {
+            data[y as usize * width + x as usize]
+        }
+    };
+    let p00 = at(xi, yi);
+    let p10 = at(xi + 1, yi);
+    let p01 = at(xi, yi + 1);
+    let p11 = at(xi + 1, yi + 1);
+    let mut out = [0.0f32; 4];
+    for channel in 0..4 {
+        let top = p00[channel] * (1.0 - tx) + p10[channel] * tx;
+        let bottom = p01[channel] * (1.0 - tx) + p11[channel] * tx;
+        out[channel] = top * (1.0 - ty) + bottom * ty;
+    }
+    out
+}
+
+/// 在 straight-alpha `Px` 图层缓冲上做预乘双线性采样。
+///
+/// 坐标约定与 [`sample_premul_region`] 相同；区域外按透明黑处理。返回值为
+/// straight-alpha `Px`，供后续按既有整数或 W3C 公式合成。
+fn sample_layer_px(data: &[Px], width: usize, height: usize, sx: f32, sy: f32) -> Px {
+    if width == 0 || height == 0 || !sx.is_finite() || !sy.is_finite() {
+        return 0;
+    }
+    let fx = sx - 0.5;
+    let fy = sy - 0.5;
+    if !fx.is_finite() || !fy.is_finite() {
+        return 0;
+    }
+    let x0 = fx.floor();
+    let y0 = fy.floor();
+    let tx = fx - x0;
+    let ty = fy - y0;
+    let xi = x0 as i64;
+    let yi = y0 as i64;
+    let at = |x: i64, y: i64| -> [f32; 4] {
+        if x < 0 || y < 0 || x >= width as i64 || y >= height as i64 {
+            [0.0; 4]
+        } else {
+            premul_from_px(data[y as usize * width + x as usize])
+        }
+    };
+    let p00 = at(xi, yi);
+    let p10 = at(xi + 1, yi);
+    let p01 = at(xi, yi + 1);
+    let p11 = at(xi + 1, yi + 1);
+    let mut out = [0.0f32; 4];
+    for channel in 0..4 {
+        let top = p00[channel] * (1.0 - tx) + p10[channel] * tx;
+        let bottom = p01[channel] * (1.0 - tx) + p11[channel] * tx;
+        out[channel] = top * (1.0 - ty) + bottom * ty;
+    }
+    px_from_premul(out)
+}
+
 #[cfg(test)]
 mod blend_tests {
-    use super::blend;
+    use super::{blend, blend_add};
 
     #[test]
     fn opaque_destination_keeps_the_fast_path_pixels() {
@@ -117,6 +267,34 @@ mod blend_tests {
     fn translucent_over_translucent_uses_straight_alpha_source_over() {
         // 手工按 out_c = (s*sa + d*da*(1-sa)) / out_a 逐项算出的期望值。
         assert_eq!(blend(0x8040_6080, 0x80C0_2040), 0xC095_3555);
+    }
+
+    #[test]
+    fn add_clamps_premultiplied_channels_and_alpha() {
+        // dst premul (128,64,32)，src premul (128,128,128)；相加后 alpha
+        // 钳制为 255，premul RGB 钳制为 (255,192,160)。
+        assert_eq!(blend_add(0xFF80_4020, 0x80FF_FFFF), 0xFFFF_C0A0);
+        // 两个 64 alpha 的红色相加：out alpha=128，premul 红=128 -> straight 红=255。
+        assert_eq!(blend_add(0x40FF_0000, 0x40FF_0000), 0x80FF_0000);
+    }
+
+    #[test]
+    fn add_handles_translucent_straight_alpha_and_zero_source() {
+        // (64,96,128)@128 + (192,32,64)@128 -> alpha 钳制 255，
+        // 直通 RGB = (129,64,96)。
+        assert_eq!(blend_add(0x8040_6080, 0x80C0_2040), 0xFF81_4060);
+        assert_eq!(blend_add(0x8040_6080, 0x00FF_FFFF), 0x8040_6080);
+        assert_eq!(blend_add(0x0000_0000, 0x0000_0000), 0);
+    }
+
+    #[test]
+    fn add_into_transparent_destination_ignores_destination_rgb() {
+        assert_eq!(blend_add(0x0000_0000, 0x8040_2010), 0x8040_2010);
+        assert_eq!(
+            blend_add(0x00FF_FFFF, 0x8040_2010),
+            0x8040_2010,
+            "直通 alpha 目标 alpha=0 时，残留 RGB 不得泄漏进预乘相加"
+        );
     }
 }
 
@@ -137,8 +315,15 @@ fn round_sdf(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f3
 struct SoftLayer {
     /// 父缓冲；`None` 表示过深嵌套的占位层，从未换出父缓冲。
     previous_buf: Option<Vec<Px>>,
-    bounds: Rect,
+    /// 图层内容录制与局部裁剪使用的设备像素边界。
+    local_bounds: Rect,
+    /// 合成到父目标时允许写入的设备像素边界。
+    output_bounds: Rect,
     opacity: f32,
+    blend: BlendMode,
+    mask: Option<LayerMask>,
+    transform: Option<Affine2D>,
+    blur_sigma: f32,
     clip_depth: usize,
     transform_depth: usize,
     opacity_depth: usize,
@@ -158,7 +343,7 @@ pub struct SoftBackend {
     ///
     /// 为何不存 L0：存一份就多占 `w*h*4` 字节，而 `level == 0` 的路径**必须**和改造前
     /// 逐字节相同（否则的哈希门禁会报“渲染回归”但实际上什么都没变）。
-    mips: std::collections::HashMap<y901_ui::image::TextureId, Vec<(u32, u32, Vec<u8>)>>,
+    mips: std::collections::HashMap<y901_ui::image::TextureId, Vec<crate::mip::RgbaMipLevel>>,
     next_texture: u64,
     text: Box<dyn super::font::FontEngine>,
     cell: Size,
@@ -210,6 +395,9 @@ pub struct SoftBackend {
     /// shaping 后的行布局缓存。布局只取决于文本与最终字号，和原点/颜色/裁剪无关。
     #[cfg(feature = "shaping")]
     shaped_layouts: std::sync::Mutex<Vec<Option<std::sync::Arc<CachedShapedLayout>>>>,
+    /// shaped-layout 缓存 LRU 时钟；只在缓存锁内更新。
+    #[cfg(feature = "shaping")]
+    shaped_layout_clock: std::sync::atomic::AtomicU64,
     /// 离屏 layer 栈（[`RenderCtx::push_layer`]）；参考实现使用视口等大缓冲。
     layers: Vec<SoftLayer>,
 }
@@ -473,6 +661,43 @@ struct CachedShapedLayout {
     layout: std::sync::Arc<crate::text::ShapedLayout>,
     visual_carets: Vec<y901_ui::VisualCaretStop>,
     report: Option<std::sync::Arc<y901_ui::TextLayoutReport>>,
+    last_used: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(feature = "shaping")]
+impl CachedShapedLayout {
+    fn touch(&self, tick: u64) {
+        self.last_used
+            .store(tick, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn last_used(&self) -> u64 {
+        self.last_used.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn retained_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>().saturating_add(self.text.capacity());
+        if let Some(runs) = &self.runs {
+            bytes = bytes.saturating_add(
+                runs.capacity()
+                    .saturating_mul(std::mem::size_of::<crate::text::ShapingRun>()),
+            );
+        }
+        if let Some(request) = &self.request {
+            bytes = bytes.saturating_add(request.retained_bytes());
+        }
+        bytes = bytes
+            .saturating_add(self.layout.retained_bytes())
+            .saturating_add(
+                self.visual_carets
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<y901_ui::VisualCaretStop>()),
+            );
+        if let Some(report) = &self.report {
+            bytes = bytes.saturating_add(report.retained_bytes());
+        }
+        bytes
+    }
 }
 
 #[cfg(feature = "shaping")]
@@ -507,13 +732,38 @@ fn insert_shaped_layout(
     cache: &mut [Option<std::sync::Arc<CachedShapedLayout>>],
     slot: usize,
     entry: std::sync::Arc<CachedShapedLayout>,
-) {
+    max_entry_bytes: usize,
+    max_total_bytes: usize,
+) -> bool {
+    let entry_bytes = entry.retained_bytes();
+    if entry_bytes > max_entry_bytes || entry_bytes > max_total_bytes {
+        return false;
+    }
+    loop {
+        let total_bytes = cache.iter().flatten().fold(0usize, |total, entry| {
+            total.saturating_add(entry.retained_bytes())
+        });
+        if total_bytes.saturating_add(entry_bytes) <= max_total_bytes {
+            break;
+        }
+        let oldest = cache
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| entry.as_ref().map(|entry| (index, entry.last_used())))
+            .min_by_key(|(_, last_used)| *last_used)
+            .map(|(index, _)| index);
+        let Some(index) = oldest else {
+            break;
+        };
+        cache[index] = None;
+    }
     let target = if cache[slot].is_none() {
         slot
     } else {
         cache.iter().position(Option::is_none).unwrap_or(slot)
     };
     cache[target] = Some(entry);
+    true
 }
 
 #[cfg(feature = "shaping")]
@@ -564,6 +814,7 @@ fn runs_cover_text_exactly(text: &str, runs: &[TextRun]) -> bool {
 #[cfg(feature = "shaping")]
 pub(crate) fn typography_font_request(style: &TypographyStyle) -> FontSelectionRequest {
     FontSelectionRequest::new(style.family().clone(), style.weight(), style.style())
+        .with_stretch(style.stretch())
         .with_fallback(style.fallback().clone())
         .with_language(style.language().cloned())
 }
@@ -854,6 +1105,9 @@ impl SoftBackend {
                 Some(coverage) => *coverage,
                 None => {
                     let coverage = self.text.glyph_coverage(ch);
+                    if self.coverage_cache.len() >= COVERAGE_CACHE_CAPACITY {
+                        self.coverage_cache.clear();
+                    }
                     self.coverage_cache.insert(ch, coverage);
                     coverage
                 }
@@ -975,6 +1229,8 @@ impl SoftBackend {
             substituted_glyph_counts: BTreeMap::new(),
             #[cfg(feature = "shaping")]
             shaped_layouts: std::sync::Mutex::new((0..SHAPED_LAYOUT_SLOTS).map(|_| None).collect()),
+            #[cfg(feature = "shaping")]
+            shaped_layout_clock: std::sync::atomic::AtomicU64::new(0),
             layers: Vec::new(),
         })
     }
@@ -1070,13 +1326,37 @@ impl SoftBackend {
     #[doc(hidden)]
     pub fn install_font_engine(
         &mut self,
+        engine: Box<dyn FontEngine>,
+        cell: Size,
+    ) -> Result<(), FaceSlotError> {
+        self.install_font_engine_impl(engine, cell, true)
+    }
+
+    /// 安装只更新字体上下文快照、未改变资源/face 链的字体引擎。
+    ///
+    /// catalog-only 元数据更新会递增 `FontContextRevision` 并清空依赖字体内容的
+    /// 缓存，但不需要改变 legacy `font_revision`（例如只改了 family/weight 标签）。
+    #[doc(hidden)]
+    pub fn install_font_engine_snapshot(
+        &mut self,
+        engine: Box<dyn FontEngine>,
+        cell: Size,
+    ) -> Result<(), FaceSlotError> {
+        self.install_font_engine_impl(engine, cell, false)
+    }
+
+    fn install_font_engine_impl(
+        &mut self,
         mut engine: Box<dyn FontEngine>,
         cell: Size,
+        bump_legacy_revision: bool,
     ) -> Result<(), FaceSlotError> {
         engine.rebind_font_context(self.font_context.identity())?;
         self.text = engine;
         self.cell = cell;
-        self.font_revision = self.font_revision.wrapping_add(1);
+        if bump_legacy_revision {
+            self.font_revision = self.font_revision.wrapping_add(1);
+        }
         self.clear_font_caches();
         Ok(())
     }
@@ -1088,10 +1368,49 @@ impl SoftBackend {
         self.missing_glyph_log_capped = false;
         self.substituted_glyph_counts.clear();
         #[cfg(feature = "shaping")]
-        self.shaped_layouts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .fill(None);
+        {
+            self.shaped_layouts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .fill(None);
+            self.shaped_layout_clock
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// 释放后端持有的像素缓冲、纹理、图集与字体上下文（幂等）。
+    ///
+    /// 仅用于 runtime 终止；调用后该后端不再用于绘制。先恢复未配对的 layer，
+    /// 再丢弃大块缓冲与字体资源，避免已销毁的实例继续占用内存。
+    pub fn release_resources(&mut self) {
+        self.abort_layers();
+        self.layers = Vec::new();
+        self.buf = Vec::new();
+        self.width = 0;
+        self.height = 0;
+        self.textures = std::collections::HashMap::new();
+        self.mips = std::collections::HashMap::new();
+        self.next_texture = 0;
+        self.grad_lut = Vec::new();
+        self.text_lut = [0; 256];
+        self.text_lut_key = [u32::MAX; 5];
+        self.clear_font_caches();
+        self.text.release_resources();
+        self.state.clear_frame_stacks();
+        self.state.set_hovered(None);
+        let identity = self.font_context.identity();
+        // 保留上下文身份与单调递增的 revision，只发布空目录以释放字体字节。
+        if self
+            .font_context
+            .replace_catalog(FontCatalog::empty(identity))
+            .is_err()
+        {
+            // revision 极端耗尽时退回同身份的全新空上下文，仍须释放旧目录。
+            let policy = self.font_context.policy();
+            if let Ok(empty) = FontContext::with_identity(identity, policy) {
+                self.font_context = empty;
+            }
+        }
     }
 
     /// 当前字体上下文（身份、revision 与上下文级策略）。
@@ -1518,101 +1837,88 @@ impl SoftBackend {
 /// 不同契约：layer 内图元仍按当时已有的透明度栈绘制，layer 自己的 opacity 只在
 /// 弹栈合成时乘到 straight-alpha 的 alpha 上一次。
 impl SoftBackend {
-    /// 计算设备空间有效 layer 边界。
-    ///
-    /// 非有限、空矩形、视口外以及与当前 clip 交集为空都返回 `None`（fail closed）。
-    fn layer_device_bounds(&self, bounds: Rect) -> Option<Rect> {
-        let finite = bounds.x.is_finite()
-            && bounds.y.is_finite()
-            && bounds.w.is_finite()
-            && bounds.h.is_finite()
-            && bounds.right().is_finite()
-            && bounds.bottom().is_finite();
-        if !finite || bounds.is_empty() {
-            return None;
-        }
-
-        let viewport = Rect::new(0.0, 0.0, self.width as f32, self.height as f32);
-        let mut effective = bounds.intersect(viewport);
-        if let Some(clip) = self.state.current_clip() {
-            effective = effective.intersect(clip);
-        }
-        let effective_finite = effective.x.is_finite()
-            && effective.y.is_finite()
-            && effective.w.is_finite()
-            && effective.h.is_finite()
-            && effective.right().is_finite()
-            && effective.bottom().is_finite();
-        (effective_finite && !effective.is_empty()).then_some(effective)
-    }
-
     /// 压入一个离屏 layer（[`RenderCtx::push_layer`] 的实现）。
     ///
-    /// 返回 `false` 表示 bounds 无效或嵌套超过 [`MAX_LAYER_DEPTH`]；调用方仍必须
-    /// 配对调用 [`Self::pop_layer_impl`]，无效 layer 的内容会被完整丢弃。
-    fn push_layer_impl(&mut self, bounds: Rect, opacity: f32) -> bool {
+    /// 完整遵循 [`LayerSpec`]：遮罩、仿射变换与高斯模糊在弹栈合成阶段统一
+    /// 应用。返回 `false` 表示规格无效、遮罩纹理缺失或嵌套超过
+    /// [`MAX_LAYER_DEPTH`]；调用方仍必须配对调用 [`Self::pop_layer_impl`]，
+    /// 无效 layer 的内容会被完整丢弃。
+    fn push_layer_spec_impl(&mut self, spec: LayerSpec) -> bool {
         let clip_depth = self.state.clips().len();
         let transform_depth = self.state.transforms().len();
         let opacity_depth = self.state.opacity_depth();
-
-        if self.layers.len() >= MAX_LAYER_DEPTH {
-            // 超深嵌套不再分配缓冲：压入空 clip 与占位层，内容全部丢弃但保持配对。
+        let viewport = Rect::new(0.0, 0.0, self.width as f32, self.height as f32);
+        let mask_ready = match spec.mask {
+            Some(mask) => self
+                .textures
+                .get(&mask.texture)
+                .is_some_and(|texture| texture.0 > 0 && texture.1 > 0),
+            None => true,
+        };
+        let geometry = if self.layers.len() < MAX_LAYER_DEPTH && mask_ready {
+            layer_geometry(&spec, viewport, self.state.current_clip())
+        } else {
+            None
+        };
+        let Some(geometry) = geometry else {
+            // 超深嵌套或无效规格不再分配缓冲：压入空 clip 与占位层，内容全部
+            // 丢弃但保持配对。
             self.state.push_clip(Rect::ZERO);
             self.layers.push(SoftLayer {
                 previous_buf: None,
-                bounds: Rect::ZERO,
+                local_bounds: Rect::ZERO,
+                output_bounds: Rect::ZERO,
                 opacity: 0.0,
+                blend: BlendMode::Normal,
+                mask: None,
+                transform: None,
+                blur_sigma: 0.0,
                 clip_depth,
                 transform_depth,
                 opacity_depth,
                 valid: false,
             });
             return false;
-        }
+        };
 
-        let effective = self.layer_device_bounds(bounds);
         // 与视口等大的透明缓冲让所有既有绘制函数继续使用同一设备像素坐标。
         let buffer_len = self.buf.len();
         let previous_buf = std::mem::replace(&mut self.buf, vec![0; buffer_len]);
-        if let Some(effective) = effective {
-            self.state.push_clip(effective);
-        } else {
-            // 空 clip 保证无效 layer 即使被继续绘制也不会留下任何像素。
-            self.state.push_clip(Rect::ZERO);
-        }
+        self.state.push_clip(geometry.local_bounds);
         self.layers.push(SoftLayer {
             previous_buf: Some(previous_buf),
-            bounds: effective.unwrap_or(Rect::ZERO),
-            opacity: if opacity.is_finite() {
-                opacity.clamp(0.0, 1.0)
-            } else {
-                0.0
-            },
+            local_bounds: geometry.local_bounds,
+            output_bounds: geometry.output_bounds,
+            opacity: geometry.opacity,
+            blend: spec.blend,
+            mask: spec.mask,
+            transform: spec.transform,
+            blur_sigma: spec.gaussian_blur,
             clip_depth,
             transform_depth,
             opacity_depth,
-            valid: effective.is_some(),
+            valid: true,
         });
-        effective.is_some()
+        true
     }
 
     /// 弹出并合成顶层 layer（[`RenderCtx::pop_layer`] 的实现）。
     ///
     /// 弹栈时先把调用方可能遗留在 layer 内的 clip/transform/opacity 全部恢复，
-    /// 再把 layer 缓冲以 group opacity 一次性 source-over 到父缓冲。
+    /// 再按 [`LayerSpec`] 对 layer 缓冲做模糊/仿射/遮罩/混合合成。
     fn pop_layer_impl(&mut self) {
-        let Some(layer) = self.layers.pop() else {
+        let Some(mut layer) = self.layers.pop() else {
             return;
         };
-        let Some(previous_buf) = layer.previous_buf else {
+        let Some(previous_buf) = layer.previous_buf.take() else {
             // 超深嵌套占位层：从未换出父缓冲，只需恢复调用方遗留的状态栈。
             self.restore_layer_state(layer.clip_depth, layer.transform_depth, layer.opacity_depth);
             return;
         };
-        let layer_pixels = std::mem::replace(&mut self.buf, previous_buf);
+        let mut layer_pixels = std::mem::replace(&mut self.buf, previous_buf);
         self.restore_layer_state(layer.clip_depth, layer.transform_depth, layer.opacity_depth);
         if layer.valid {
-            self.composite_layer(&layer_pixels, layer.bounds, layer.opacity);
+            self.composite_layer_spec(&mut layer_pixels, &layer);
         }
     }
 
@@ -1658,11 +1964,17 @@ impl SoftBackend {
 
     /// 将 straight-alpha layer 像素按 group opacity 合成到当前父缓冲。
     ///
-    /// 只缩放 alpha，不预乘 RGB；随后复用既有 straight-alpha [`blend`]。
-    fn composite_layer(&mut self, src: &[Px], bounds: Rect, opacity: f32) {
+    /// 只缩放 alpha，不预乘 RGB；随后按 `blend_mode` 复用 straight-alpha 的
+    /// [`blend`] 或 [`blend_add`]。
+    fn composite_layer(&mut self, src: &[Px], bounds: Rect, opacity: f32, blend_mode: BlendMode) {
         if !opacity.is_finite() || opacity <= 0.0 || bounds.is_empty() {
             return;
         }
+        let composite = match blend_mode {
+            BlendMode::Normal => blend,
+            BlendMode::Add => blend_add,
+            _ => return,
+        };
         let opacity = opacity.clamp(0.0, 1.0);
         let width = self.width as i32;
         let height = self.height as i32;
@@ -1691,11 +2003,308 @@ impl SoftBackend {
                 }
                 let scaled = (scaled_alpha << 24) | (source & 0x00FF_FFFF);
                 if let Some(destination) = self.buf.get_mut(index) {
-                    *destination = blend(*destination, scaled);
+                    *destination = composite(*destination, scaled);
                 }
             }
         }
     }
+
+    /// 对给定的局部影响区域执行预乘可分离高斯模糊。
+    ///
+    /// `bounds` 已按核截断半径外扩；缓冲仍是全视口大小，但只有 `bounds`
+    /// 覆盖的像素会被读取和写回，区域外按透明黑处理；这样既复用全视口
+    /// 坐标，也不会为模糊额外分配整屏缓冲。
+    fn blur_layer_pixels(&self, pixels: &mut [Px], bounds: Rect, sigma: f32) {
+        let Some(kernel) = gaussian_kernel(sigma) else {
+            return;
+        };
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let x0 = (bounds.x.floor() as i64).clamp(0, width as i64) as usize;
+        let x1 = (bounds.right().ceil() as i64).clamp(0, width as i64) as usize;
+        let y0 = (bounds.y.floor() as i64).clamp(0, height as i64) as usize;
+        let y1 = (bounds.bottom().ceil() as i64).clamp(0, height as i64) as usize;
+        if x0 >= x1 || y0 >= y1 || width == 0 || height == 0 {
+            return;
+        }
+        let region_w = x1 - x0;
+        let region_h = y1 - y0;
+        if pixels.len() < width.saturating_mul(height) {
+            return;
+        }
+        let mut source = vec![[0.0f32; 4]; region_w * region_h];
+        for y in 0..region_h {
+            let row = (y0 + y) * width;
+            for x in 0..region_w {
+                source[y * region_w + x] = premul_from_px(pixels[row + x0 + x]);
+            }
+        }
+        let mut horizontal = vec![[0.0f32; 4]; region_w * region_h];
+        let radius = crate::gaussian::GAUSSIAN_SAMPLES_PER_SIDE as isize;
+        for y in 0..region_h {
+            let center_y = y as f32 + 0.5;
+            for x in 0..region_w {
+                let center_x = x as f32 + 0.5;
+                let mut accum = [0.0f32; 4];
+                for (tap, weight) in kernel.weights.iter().enumerate() {
+                    let offset = (tap as isize - radius) as f32 * kernel.step;
+                    let sample = sample_premul_region(
+                        &source,
+                        region_w,
+                        region_h,
+                        center_x + offset,
+                        center_y,
+                    );
+                    for channel in 0..4 {
+                        accum[channel] += sample[channel] * weight;
+                    }
+                }
+                horizontal[y * region_w + x] = accum;
+            }
+        }
+        for y in 0..region_h {
+            let center_y = y as f32 + 0.5;
+            for x in 0..region_w {
+                let center_x = x as f32 + 0.5;
+                let mut accum = [0.0f32; 4];
+                for (tap, weight) in kernel.weights.iter().enumerate() {
+                    let offset = (tap as isize - radius) as f32 * kernel.step;
+                    let sample = sample_premul_region(
+                        &horizontal,
+                        region_w,
+                        region_h,
+                        center_x,
+                        center_y + offset,
+                    );
+                    for channel in 0..4 {
+                        accum[channel] += sample[channel] * weight;
+                    }
+                }
+                source[y * region_w + x] = accum;
+            }
+        }
+        for y in 0..region_h {
+            let row = (y0 + y) * width;
+            for x in 0..region_w {
+                pixels[row + x0 + x] = px_from_premul(source[y * region_w + x]);
+            }
+        }
+    }
+
+    /// 按完整 [`LayerSpec`] 把 layer 像素合成到当前父缓冲。
+    fn composite_layer_spec(&mut self, layer_pixels: &mut [Px], layer: &SoftLayer) {
+        if !layer.opacity.is_finite() || layer.opacity <= 0.0 || layer.output_bounds.is_empty() {
+            return;
+        }
+        if layer.blur_sigma > 0.0 {
+            if let Some(blur_bounds) =
+                expand_gaussian_blur_bounds(layer.local_bounds, layer.blur_sigma)
+            {
+                self.blur_layer_pixels(layer_pixels, blur_bounds, layer.blur_sigma);
+            }
+        }
+        let plain_normal_or_add =
+            layer.mask.is_none() && layer.transform.is_none() && !needs_w3c_blend(layer.blend);
+        if plain_normal_or_add {
+            self.composite_layer(
+                layer_pixels,
+                layer.output_bounds,
+                layer.opacity,
+                layer.blend,
+            );
+            return;
+        }
+
+        let inverse = match layer.transform {
+            Some(transform) => match transform.inverse() {
+                Some(inverse) => Some(inverse),
+                None => return,
+            },
+            None => None,
+        };
+        let width = self.width as usize;
+        let height = self.height as usize;
+        if width == 0 || height == 0 || self.buf.len() < width.saturating_mul(height) {
+            return;
+        }
+        let bounds = layer.output_bounds;
+        let x0 = (bounds.x.floor() as i64).clamp(0, width as i64) as usize;
+        let x1 = (bounds.right().ceil() as i64).clamp(0, width as i64) as usize;
+        let y0 = (bounds.y.floor() as i64).clamp(0, height as i64) as usize;
+        let y1 = (bounds.bottom().ceil() as i64).clamp(0, height as i64) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let opacity = layer.opacity.clamp(0.0, 1.0);
+        let textures = &self.textures;
+        let buffer = &mut self.buf;
+        for y in y0..y1 {
+            let row = y * width;
+            let py = y as f32 + 0.5;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let index = row + x;
+                let Some(&destination) = buffer.get(index) else {
+                    continue;
+                };
+                let mut source = match inverse {
+                    Some(inverse) => {
+                        let local = inverse.transform_point(Pos::new(px, py));
+                        sample_layer_px(layer_pixels, width, height, local.x, local.y)
+                    }
+                    None => layer_pixels.get(index).copied().unwrap_or(0),
+                };
+                let alpha = source >> 24;
+                if alpha == 0 {
+                    continue;
+                }
+                let scaled_alpha = ((alpha as f32 * opacity).round() as u32).min(255);
+                if scaled_alpha == 0 {
+                    continue;
+                }
+                source = (scaled_alpha << 24) | (source & 0x00FF_FFFF);
+                if let Some(mask) = layer.mask {
+                    let factor = mask_coverage_at(textures, mask, px, py);
+                    if factor <= 0.0 {
+                        continue;
+                    }
+                    let masked_alpha = ((scaled_alpha as f32 * factor).round() as u32).min(255);
+                    if masked_alpha == 0 {
+                        continue;
+                    }
+                    source = (masked_alpha << 24) | (source & 0x00FF_FFFF);
+                }
+                let blended = if needs_w3c_blend(layer.blend) {
+                    let result = composite_premultiplied(
+                        layer.blend,
+                        premul_from_px(destination),
+                        premul_from_px(source),
+                    );
+                    px_from_premul(result)
+                } else if layer.blend == BlendMode::Add {
+                    blend_add(destination, source)
+                } else {
+                    blend(destination, source)
+                };
+                if let Some(target) = buffer.get_mut(index) {
+                    *target = blended;
+                }
+            }
+        }
+    }
+}
+
+// 在设备坐标中填充抗锯圆角矩形（调用方已完成变换映射与半径缩放）。
+impl SoftBackend {
+    fn fill_round_rect_device(&mut self, rect: Rect, color: Color, radius: f32) {
+        let r = radius.clamp(0.0, rect.w.min(rect.h) * 0.5);
+        if r <= 0.5 {
+            self.fill_rect_device(rect, color);
+            return;
+        }
+        let area = self.clip_rect(rect);
+        if area.w <= 0.0 || area.h <= 0.0 {
+            return;
+        }
+        let cx = rect.x + rect.w * 0.5;
+        let cy = rect.y + rect.h * 0.5;
+        let hw = rect.w * 0.5;
+        let hh = rect.h * 0.5;
+        // 抗锯：1px 过渡带，与 GPU 侧 `soft = 1.0` 一致
+        let soft = 1.0;
+        let y0 = area.y.floor() as i32;
+        let y1 = area.bottom().ceil() as i32;
+        let x0 = area.x.floor() as i32;
+        let x1 = area.right().ceil() as i32;
+        let opacity = self.state.current_opacity();
+        // **"确定内部"快路**：中间带（`|py-cy| <= hh - r`，没有圆角曲率）里，
+        // 像素中心离边界 ≥0.5px 的那些点覆盖率恒为 1，于是**整段一次 pack + 逐像素 blend**，
+        // 不必每个像素算一次 SDF（`rounded_rect_distance` 里有 sqrt）。
+        //
+        // 为什么覆盖率恒为 1：`cov = (0.5 - d)` 且 d 是"到圆角矩形边界的有符号距离"，
+        // 内部为负；`d <= -0.5` ⇔ 在"内缩 0.5px 的圆角矩形"里。中间带的截面是直线，
+        // 内缩后左右边界就是 `cx ± (hw - 0.5)`，所以区间可以直接算出来，无需开方。
+        let cov1_px = pack(color, 1.0, opacity);
+        let band_top = cy - (hh - r);
+        let band_bottom = cy + (hh - r);
+        let full_left = cx - (hw - 0.5);
+        let full_right = cx + (hw - 0.5);
+        for y in y0..y1 {
+            let row = (y as u32 * self.width) as usize;
+            let py = y as f32 + 0.5;
+            let in_band = py >= band_top && py <= band_bottom;
+            // 确定内部的 x 区间（像素中心落在 `[full_left, full_right]` 内）
+            let (fx0, fx1) = if in_band && hw > 0.5 && r > 0.5 {
+                let a = (full_left - 0.5).ceil() as i32;
+                let b = (full_right - 0.5).floor() as i32;
+                (a.max(x0), (b + 1).min(x1))
+            } else {
+                (x0, x0)
+            };
+            for x in x0..fx0 {
+                let cov =
+                    (0.5 - round_sdf(x as f32 + 0.5, py, cx, cy, hw, hh, r) / soft).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let px = pack(color, cov, opacity);
+                if let Some(dst) = self.buf.get_mut(row + x as usize) {
+                    *dst = blend(*dst, px);
+                }
+            }
+            if fx1 > fx0 {
+                let start = row + fx0 as usize;
+                let end = row + fx1 as usize;
+                if let Some(dst) = self.buf.get_mut(start..end) {
+                    for d in dst {
+                        *d = blend(*d, cov1_px);
+                    }
+                }
+            }
+            for x in fx1.max(fx0)..x1 {
+                let cov =
+                    (0.5 - round_sdf(x as f32 + 0.5, py, cx, cy, hw, hh, r) / soft).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let px = pack(color, cov, opacity);
+                if let Some(dst) = self.buf.get_mut(row + x as usize) {
+                    *dst = blend(*dst, px);
+                }
+            }
+        }
+    }
+}
+
+/// 是否需要走 W3C 浮点合成（`Normal`/`Add` 保留既有整数快速公式）。
+fn needs_w3c_blend(blend: BlendMode) -> bool {
+    !matches!(blend, BlendMode::Normal | BlendMode::Add)
+}
+
+/// 采样遮罩纹理在父设备坐标 `(px, py)` 处的最终遮罩系数。
+fn mask_coverage_at(
+    textures: &std::collections::HashMap<y901_ui::image::TextureId, (u32, u32, Vec<u8>, u32)>,
+    mask: LayerMask,
+    px: f32,
+    py: f32,
+) -> f32 {
+    let Some((texture_width, texture_height, data, _)) = textures.get(&mask.texture) else {
+        return 0.0;
+    };
+    if *texture_width == 0 || *texture_height == 0 {
+        return 0.0;
+    }
+    let u = (px - mask.rect.x) / mask.rect.w;
+    let v = (py - mask.rect.y) / mask.rect.h;
+    if !u.is_finite() || !v.is_finite() || !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+        return if mask.invert { 1.0 } else { 0.0 };
+    }
+    let rgba = SoftBackend::sample_bilinear_tex(
+        (data.as_slice(), *texture_width, *texture_height),
+        u * *texture_width as f32,
+        v * *texture_height as f32,
+    );
+    mask_factor(mask.mode, rgba, mask.invert)
 }
 
 impl TextMetrics for SoftBackend {
@@ -2365,6 +2974,53 @@ impl SoftBackend {
         self.text.font_context_identity().is_some()
     }
 
+    #[cfg(feature = "shaping")]
+    fn next_shaped_layout_tick(&self) -> u64 {
+        self.shaped_layout_clock
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1)
+    }
+
+    #[cfg(feature = "shaping")]
+    fn find_shaped_layout(
+        &self,
+        matches: &impl Fn(&CachedShapedLayout) -> bool,
+    ) -> Option<std::sync::Arc<CachedShapedLayout>> {
+        let cache = self
+            .shaped_layouts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = cache.iter().flatten().find(|entry| matches(entry))?;
+        entry.touch(self.next_shaped_layout_tick());
+        Some(std::sync::Arc::clone(entry))
+    }
+
+    #[cfg(feature = "shaping")]
+    fn commit_shaped_layout(
+        &self,
+        slot: usize,
+        matches: &impl Fn(&CachedShapedLayout) -> bool,
+        entry: std::sync::Arc<CachedShapedLayout>,
+    ) -> std::sync::Arc<CachedShapedLayout> {
+        let mut cache = self
+            .shaped_layouts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = cache.iter().flatten().find(|entry| matches(entry)) {
+            existing.touch(self.next_shaped_layout_tick());
+            return std::sync::Arc::clone(existing);
+        }
+        entry.touch(self.next_shaped_layout_tick());
+        insert_shaped_layout(
+            &mut cache,
+            slot,
+            std::sync::Arc::clone(&entry),
+            crate::text::SHAPED_LAYOUT_CACHE_ENTRY_MAX_BYTES,
+            crate::text::SHAPED_LAYOUT_CACHE_MAX_BYTES,
+        );
+        entry
+    }
+
     /// **按字号绘制文本**（per-text 字号）。
     ///
     /// 组合方式（**字号与变换缩放的关系**）：
@@ -2417,14 +3073,8 @@ impl SoftBackend {
                 && entry.request.is_none()
                 && entry.text == text
         };
-        {
-            let cache = self
-                .shaped_layouts
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(entry) = cache.iter().flatten().find(|entry| matches(entry)) {
-                return Some(std::sync::Arc::clone(entry));
-            }
+        if let Some(entry) = self.find_shaped_layout(&matches) {
+            return Some(entry);
         }
 
         let report = self.build_shaped_layout_report_directional(text, px, direction)?;
@@ -2439,16 +3089,9 @@ impl SoftBackend {
             layout: std::sync::Arc::new(report.layout),
             visual_carets: Vec::new(),
             report: report.report,
+            last_used: std::sync::atomic::AtomicU64::new(0),
         });
-        let mut cache = self
-            .shaped_layouts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = cache.iter().flatten().find(|entry| matches(entry)) {
-            return Some(std::sync::Arc::clone(existing));
-        }
-        insert_shaped_layout(&mut cache, slot, std::sync::Arc::clone(&entry));
-        Some(entry)
+        Some(self.commit_shaped_layout(slot, &matches, entry))
     }
 
     #[cfg(feature = "shaping")]
@@ -2496,14 +3139,8 @@ impl SoftBackend {
                 && entry.request.is_none()
                 && entry.text == text
         };
-        {
-            let cache = self
-                .shaped_layouts
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(entry) = cache.iter().flatten().find(|entry| matches(entry)) {
-                return Some(std::sync::Arc::clone(entry));
-            }
+        if let Some(entry) = self.find_shaped_layout(&matches) {
+            return Some(entry);
         }
 
         let report = self.build_shaped_layout_report_with_runs(text, px, runs)?;
@@ -2529,16 +3166,9 @@ impl SoftBackend {
             layout: std::sync::Arc::new(report.layout),
             visual_carets,
             report: report.report,
+            last_used: std::sync::atomic::AtomicU64::new(0),
         });
-        let mut cache = self
-            .shaped_layouts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = cache.iter().flatten().find(|entry| matches(entry)) {
-            return Some(std::sync::Arc::clone(existing));
-        }
-        insert_shaped_layout(&mut cache, slot, std::sync::Arc::clone(&entry));
-        Some(entry)
+        Some(self.commit_shaped_layout(slot, &matches, entry))
     }
 
     /// 当前引擎是否具备逐调用请求选面能力（必须同时启用 `shaping`）。
@@ -2573,14 +3203,8 @@ impl SoftBackend {
                 && entry.request.as_ref() == Some(request)
                 && entry.text == text
         };
-        {
-            let cache = self
-                .shaped_layouts
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(entry) = cache.iter().flatten().find(|entry| matches(entry)) {
-                return Some(std::sync::Arc::clone(entry));
-            }
+        if let Some(entry) = self.find_shaped_layout(&matches) {
+            return Some(entry);
         }
 
         let (layout, visual_carets, report) = match runs {
@@ -2621,16 +3245,9 @@ impl SoftBackend {
             layout: std::sync::Arc::new(layout),
             visual_carets,
             report,
+            last_used: std::sync::atomic::AtomicU64::new(0),
         });
-        let mut cache = self
-            .shaped_layouts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = cache.iter().flatten().find(|entry| matches(entry)) {
-            return Some(std::sync::Arc::clone(existing));
-        }
-        insert_shaped_layout(&mut cache, slot, std::sync::Arc::clone(&entry));
-        Some(entry)
+        Some(self.commit_shaped_layout(slot, &matches, entry))
     }
 
     #[cfg(feature = "shaping")]
@@ -3314,11 +3931,11 @@ impl RenderCtx for SoftBackend {
         let bytes = rgba[..need].to_vec();
         // 上传即拥有一次引用（创建者）
         self.textures.insert(id, (width, height, bytes, 1));
-        // 静态图片：就地建 mip 链（L1 起）。
+        // 静态图片：就地建完整 mip 链（L1 起直到 1×1）。
         //
-        // 存储成本：L0 + L1 + L2 = 1 + 1/4 + 1/16 = **1.3125×**（三级有限链）。
-        // 注意 1.333 是无穷级数列 1+1/4+1/16+… 的极限，三级链拿不到那个值。
-        let levels = box_levels_rgba(&self.textures[&id].2, width, height, 2);
+        // 与 GPU 后端共用 `mip::full_rgba_mip_levels` 的确定性 CPU 降采样结果，
+        // 保证奇数尺寸和 8 位舍入一致。完整链的总存储不超过 L0 的约 4/3。
+        let levels = crate::mip::full_rgba_mip_levels(width, height, &self.textures[&id].2);
         if !levels.is_empty() {
             self.mips.insert(id, levels);
         }
@@ -3394,19 +4011,17 @@ impl RenderCtx for SoftBackend {
             return;
         }
 
-        // 预算 uv：`u0/v0` 是目标区域左上角在源图里的归一化坐标，`du/dv` 是每像素增量
-        let sx0 = src.x + (area.x - dst.x) / dst.w * src.w;
-        let sy0 = src.y + (area.y - dst.y) / dst.h * src.h;
-        let du = src.w / dst.w;
-        let dv = src.h / dst.h;
+        // 归一化源坐标：裁剪不改变原图映射，LOD 级切换也不需要重算相位。
+        let u0 = (src.x + (area.x - dst.x) / dst.w * src.w) / tw as f32;
+        let v0 = (src.y + (area.y - dst.y) / dst.h * src.h) / th as f32;
+        let du = (src.w / dst.w) / tw as f32;
+        let dv = (src.h / dst.h) / th as f32;
 
         // **零拷贝**：只借用 `self.textures` 这一个字段。
         //
         // 为什么这样能编译：`self.textures` 与下面要写的 `self.buf` 是**不相交字段**，
         // Rust 允许同时存在它们的不可变/可变借用；旧实现先把整个 `self` 借了一轮，
         // 才不得不拷整张纹理（`1024²` → 4 MiB/帧，实测见 `perf_texture_alloc`）。
-        // ---- mip 选级（本步骤**强制 level = 0**，只验证映射逻辑不改变渲染）----
-        //
         // 实际绘制倍率 = 目标子矩形 / 源子矩形（每 1 源像素占多少屏幕像素）。
         // 两个方向取 **min**：取更细的那个会让缩小较多的轴采样不足而走样，
         // 而走样是**错误**；取更粗的一个只是让另一轴略模糊，是**取舍**。
@@ -3414,35 +4029,24 @@ impl RenderCtx for SoftBackend {
         let scale_y = dst.h / src.h;
         let draw_scale = scale_x.min(scale_y);
         let max_level = self.mips.get(&texture).map(|m| m.len()).unwrap_or(0);
-        let computed_level = crate::mip::level_for_image(draw_scale, max_level);
-        // 第一步先不开启选级：只证明"选级与坐标映射的引入本身不改变渲染"。
-        // 第 2 步：打开选级。`s >= 1` 时 `level_for_image` 返回 0，
-        // 因此 s=1.0 的像素必须与第 1 步（强制 level=0）逐字节相同。
-        let level = computed_level;
-        let shift = 1u32 << level;
-        // src 是 L0 像素坐标；选中的级坐标 = src / 2^level。dst 始终是屏幕坐标。
+        let level = crate::mip::level_for_image(draw_scale, max_level);
 
-        // L0 字节：仅当 level == 0 时使用（保证与改造前逐字节相同）。
-        // **坐标映射**：`sx0/sy0/du/dv` 之前是用 **L0 坐标** 算的，
-        // 但下面要从选中的级采样，那张图只有 ·/2^level 的尺寸。
-        // 不除的话，坐标会超出级图宽度 → 读到错词的像素（实测 MAD 高达 0.37）。
-        let sx0 = sx0 / shift as f32;
-        let sy0 = sy0 / shift as f32;
-        let du = du / shift as f32;
-        let dv = dv / shift as f32;
-
-        let tex_bytes = self
+        let base_bytes = self
             .textures
             .get(&texture)
             .map(|t| t.2.as_slice())
             .unwrap_or(&[]);
-        let (tw, th, tex_bytes) = match self
-            .mips
-            .get(&texture)
-            .and_then(|m| m.get(level.wrapping_sub(1)))
-        {
-            Some(lv) if level > 0 => (lv.0, lv.1, lv.2.as_slice()),
-            _ => (tw / shift, th / shift, tex_bytes),
+        let (tw, th, tex_bytes) = if level > 0 {
+            match self
+                .mips
+                .get(&texture)
+                .and_then(|levels| levels.get(level - 1))
+            {
+                Some(selected) => (selected.width, selected.height, selected.rgba.as_slice()),
+                None => (tw, th, base_bytes),
+            }
+        } else {
+            (tw, th, base_bytes)
         };
 
         let x0 = area.x.floor() as i32;
@@ -3457,7 +4061,7 @@ impl RenderCtx for SoftBackend {
             if py < area.y || py >= area.bottom() {
                 continue;
             }
-            let sy = sy0 + (py - area.y) * dv;
+            let v = v0 + (py - area.y) * dv;
             for x in x0..x1 {
                 if x < 0 || x >= self.width as i32 {
                     continue;
@@ -3466,8 +4070,9 @@ impl RenderCtx for SoftBackend {
                 if px < area.x || px >= area.right() {
                     continue;
                 }
-                let sx = sx0 + (px - area.x) * du;
-                let mut c = Self::sample_bilinear_tex((tex_bytes, tw, th), sx, sy);
+                let u = u0 + (px - area.x) * du;
+                let mut c =
+                    Self::sample_bilinear_tex((tex_bytes, tw, th), u * tw as f32, v * th as f32);
                 if let Some(t) = style.tint {
                     c[0] *= t.r;
                     c[1] *= t.g;
@@ -3557,11 +4162,17 @@ impl RenderCtx for SoftBackend {
         if !width.is_finite() || width <= 0.0 || rect.is_empty() {
             return;
         }
-        let w = width.max(1.0);
-        self.fill_rect(Rect::new(rect.x, rect.y, rect.w, w), color);
-        self.fill_rect(Rect::new(rect.x, rect.bottom() - w, rect.w, w), color);
-        self.fill_rect(Rect::new(rect.x, rect.y, w, rect.h), color);
-        self.fill_rect(Rect::new(rect.right() - w, rect.y, w, rect.h), color);
+        let band = width.max(1.0).min(rect.w * 0.5).min(rect.h * 0.5);
+        let inner_h = (rect.h - band * 2.0).max(0.0);
+        self.fill_rect(Rect::new(rect.x, rect.y, rect.w, band), color);
+        if inner_h > 0.0 {
+            self.fill_rect(Rect::new(rect.x, rect.y + band, band, inner_h), color);
+            self.fill_rect(
+                Rect::new(rect.right() - band, rect.y + band, band, inner_h),
+                color,
+            );
+        }
+        self.fill_rect(Rect::new(rect.x, rect.bottom() - band, rect.w, band), color);
     }
 
     fn draw_text(&mut self, origin: Pos, text: &str, style: &TextStyle) -> f32 {
@@ -3588,6 +4199,7 @@ impl RenderCtx for SoftBackend {
         let origin = Pos::new(mapped.x, mapped.y);
         // 变换栈的缩放乘积：决定选哪一级 mip，也决定字形末尺寸
         let scale = self.map_scale();
+        let decoration = crate::font::legacy_text_geometry(self.cell.h, scale);
         self.observe_text_coverage(text);
         let mut pen_x = origin.x;
         let start = pen_x;
@@ -3612,7 +4224,7 @@ impl RenderCtx for SoftBackend {
             let base_px = self.text.size_px();
             let adv = self.advance_of(ch, base_px, cell_w) * scale;
             if style.bg.a > 0.0 {
-                self.fill_rect_device(Rect::new(pen_x, origin.y, adv, self.cell.h), style.bg);
+                self.fill_rect_device(Rect::new(pen_x, origin.y, adv, decoration.cell_h), style.bg);
             }
             if ch != ' ' {
                 // 按当前缩放选一级字形（level 0 = L0，与不缩放时逐像素相同）
@@ -3713,7 +4325,12 @@ impl RenderCtx for SoftBackend {
                             // x 上，先推进就会整体右移一格。
                             if style.underline && visible {
                                 self.fill_rect_device(
-                                    Rect::new(pen_x, origin.y + self.cell.h - 2.0, adv, 1.0),
+                                    Rect::new(
+                                        pen_x,
+                                        origin.y + decoration.underline_offset,
+                                        adv,
+                                        decoration.thickness,
+                                    ),
                                     style.fg,
                                 );
                             }
@@ -3721,9 +4338,9 @@ impl RenderCtx for SoftBackend {
                                 self.fill_rect_device(
                                     Rect::new(
                                         pen_x,
-                                        origin.y + strike_through_y(self.cell.h),
+                                        origin.y + decoration.strike_offset,
                                         adv,
-                                        1.0,
+                                        decoration.thickness,
                                     ),
                                     style.fg,
                                 );
@@ -3799,13 +4416,23 @@ impl RenderCtx for SoftBackend {
             }
             if style.underline && visible {
                 self.fill_rect_device(
-                    Rect::new(pen_x, origin.y + self.cell.h - 2.0, adv, 1.0),
+                    Rect::new(
+                        pen_x,
+                        origin.y + decoration.underline_offset,
+                        adv,
+                        decoration.thickness,
+                    ),
                     style.fg,
                 );
             }
             if style.strike_through && visible {
                 self.fill_rect_device(
-                    Rect::new(pen_x, origin.y + strike_through_y(self.cell.h), adv, 1.0),
+                    Rect::new(
+                        pen_x,
+                        origin.y + decoration.strike_offset,
+                        adv,
+                        decoration.thickness,
+                    ),
                     style.fg,
                 );
             }
@@ -3961,7 +4588,15 @@ impl RenderCtx for SoftBackend {
 
     /// 压入一个离屏 layer（图层隔离 + 组透明度，参考实现）。
     fn push_layer(&mut self, bounds: Rect, opacity: f32) -> bool {
-        self.push_layer_impl(bounds, opacity)
+        self.push_layer_spec_impl(LayerSpec::new(bounds, opacity))
+    }
+
+    fn push_layer_with_blend(&mut self, bounds: Rect, opacity: f32, mode: BlendMode) -> bool {
+        self.push_layer_spec_impl(LayerSpec::new(bounds, opacity).with_blend(mode))
+    }
+
+    fn push_layer_spec(&mut self, spec: LayerSpec) -> bool {
+        self.push_layer_spec_impl(spec)
     }
 
     /// 弹出栈顶 layer 并按组透明度合成到父缓冲。
@@ -3988,82 +4623,7 @@ impl RenderCtx for SoftBackend {
         // 若半径不乘，缩放动画（弹层 0.8）里填充的圆角与描边的圆角就不一致 ——
         // `stroke_round_rect` / `fill_gradient_round_rect` 都乘了，这里漏了。
         let radius = radius * self.map_scale();
-        let r = radius.clamp(0.0, rect.w.min(rect.h) * 0.5);
-        if r <= 0.5 {
-            self.fill_rect_device(rect, color);
-            return;
-        }
-        let area = self.clip_rect(rect);
-        if area.w <= 0.0 || area.h <= 0.0 {
-            return;
-        }
-        let cx = rect.x + rect.w * 0.5;
-        let cy = rect.y + rect.h * 0.5;
-        let hw = rect.w * 0.5;
-        let hh = rect.h * 0.5;
-        // 抗锯：1px 过渡带，与 GPU 侧 `soft = 1.0` 一致
-        let soft = 1.0;
-        let y0 = area.y.floor() as i32;
-        let y1 = area.bottom().ceil() as i32;
-        let x0 = area.x.floor() as i32;
-        let x1 = area.right().ceil() as i32;
-        let opacity = self.state.current_opacity();
-        // **"确定内部"快路**：中间带（`|py-cy| <= hh - r`，没有圆角曲率）里，
-        // 像素中心离边界 ≥0.5px 的那些点覆盖率恒为 1，于是**整段一次 pack + 逐像素 blend**，
-        // 不必每个像素算一次 SDF（`rounded_rect_distance` 里有 sqrt）。
-        //
-        // 为什么覆盖率恒为 1：`cov = (0.5 - d)` 且 d 是"到圆角矩形边界的有符号距离"，
-        // 内部为负；`d <= -0.5` ⇔ 在"内缩 0.5px 的圆角矩形"里。中间带的截面是直线，
-        // 内缩后左右边界就是 `cx ± (hw - 0.5)`，所以区间可以直接算出来，无需开方。
-        let cov1_px = pack(color, 1.0, opacity);
-        let band_top = cy - (hh - r);
-        let band_bottom = cy + (hh - r);
-        let full_left = cx - (hw - 0.5);
-        let full_right = cx + (hw - 0.5);
-        for y in y0..y1 {
-            let row = (y as u32 * self.width) as usize;
-            let py = y as f32 + 0.5;
-            let in_band = py >= band_top && py <= band_bottom;
-            // 确定内部的 x 区间（像素中心落在 `[full_left, full_right]` 内）
-            let (fx0, fx1) = if in_band && hw > 0.5 && r > 0.5 {
-                let a = (full_left - 0.5).ceil() as i32;
-                let b = (full_right - 0.5).floor() as i32;
-                (a.max(x0), (b + 1).min(x1))
-            } else {
-                (x0, x0)
-            };
-            for x in x0..fx0 {
-                let cov =
-                    (0.5 - round_sdf(x as f32 + 0.5, py, cx, cy, hw, hh, r) / soft).clamp(0.0, 1.0);
-                if cov <= 0.0 {
-                    continue;
-                }
-                let px = pack(color, cov, opacity);
-                if let Some(dst) = self.buf.get_mut(row + x as usize) {
-                    *dst = blend(*dst, px);
-                }
-            }
-            if fx1 > fx0 {
-                let start = row + fx0 as usize;
-                let end = row + fx1 as usize;
-                if let Some(dst) = self.buf.get_mut(start..end) {
-                    for d in dst {
-                        *d = blend(*d, cov1_px);
-                    }
-                }
-            }
-            for x in fx1.max(fx0)..x1 {
-                let cov =
-                    (0.5 - round_sdf(x as f32 + 0.5, py, cx, cy, hw, hh, r) / soft).clamp(0.0, 1.0);
-                if cov <= 0.0 {
-                    continue;
-                }
-                let px = pack(color, cov, opacity);
-                if let Some(dst) = self.buf.get_mut(row + x as usize) {
-                    *dst = blend(*dst, px);
-                }
-            }
-        }
+        self.fill_round_rect_device(rect, color, radius);
     }
 
     fn fill_gradient_rect_dir(&mut self, rect: Rect, from: Color, to: Color, dir: (f32, f32)) {
@@ -4178,13 +4738,14 @@ impl RenderCtx for SoftBackend {
         }
     }
 
-    fn fill_shadow(
+    fn fill_shadow_with_spread(
         &mut self,
         rect: Rect,
         color: Color,
         radius: f32,
         offset: (f32, f32),
         blur: f32,
+        spread: f32,
     ) {
         if !rect.x.is_finite()
             || !rect.y.is_finite()
@@ -4202,6 +4763,7 @@ impl RenderCtx for SoftBackend {
             || !offset.1.is_finite()
             || !blur.is_finite()
             || blur < 0.0
+            || !spread.is_finite()
         {
             return;
         }
@@ -4216,23 +4778,34 @@ impl RenderCtx for SoftBackend {
         );
         let radius = radius.max(0.0) * scale;
         let blur = blur * scale;
+        let spread = spread * scale;
         let expansion = blur + 1.0;
-        let visible = Rect::new(
-            shape.x - expansion,
-            shape.y - expansion,
-            shape.w + 2.0 * expansion,
-            shape.h + 2.0 * expansion,
-        );
         if !shape.x.is_finite()
             || !shape.y.is_finite()
             || !shape.w.is_finite()
             || !shape.h.is_finite()
-            || !visible.x.is_finite()
+            || !radius.is_finite()
+            || !blur.is_finite()
+            || !spread.is_finite()
+        {
+            return;
+        }
+        let Some((half, radius)) =
+            crate::sdf::outer_shadow_geometry((shape.w * 0.5, shape.h * 0.5), radius, spread)
+        else {
+            return;
+        };
+        let center = (shape.x + shape.w * 0.5, shape.y + shape.h * 0.5);
+        let visible = Rect::new(
+            center.0 - half.0 - expansion,
+            center.1 - half.1 - expansion,
+            2.0 * (half.0 + expansion),
+            2.0 * (half.1 + expansion),
+        );
+        if !visible.x.is_finite()
             || !visible.y.is_finite()
             || !visible.w.is_finite()
             || !visible.h.is_finite()
-            || !radius.is_finite()
-            || !blur.is_finite()
         {
             return;
         }
@@ -4245,9 +4818,6 @@ impl RenderCtx for SoftBackend {
             return;
         }
 
-        let half = (shape.w * 0.5, shape.h * 0.5);
-        let center = (shape.x + half.0, shape.y + half.1);
-        let radius = radius.clamp(0.0, half.0.min(half.1));
         let x0 = area.x.floor() as i32;
         let x1 = area.right().ceil() as i32;
         let y0 = area.y.floor() as i32;
@@ -4272,13 +4842,99 @@ impl RenderCtx for SoftBackend {
         }
     }
 
-    fn fill_inner_shadow(
+    fn fill_gaussian_shadow_with_spread(
+        &mut self,
+        rect: Rect,
+        color: Color,
+        radius: f32,
+        offset: (f32, f32),
+        sigma: f32,
+        spread: f32,
+    ) {
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.w.is_finite()
+            || !rect.h.is_finite()
+            || rect.w <= 0.0
+            || rect.h <= 0.0
+            || !color.r.is_finite()
+            || !color.g.is_finite()
+            || !color.b.is_finite()
+            || !color.a.is_finite()
+            || color.a <= 0.0
+            || !radius.is_finite()
+            || !offset.0.is_finite()
+            || !offset.1.is_finite()
+            || !sigma.is_finite()
+            || sigma < 0.0
+            || !spread.is_finite()
+        {
+            return;
+        }
+
+        let rect = self.map_rect(rect);
+        let scale = self.map_scale();
+        let sigma = sigma * scale;
+        let spread = spread * scale;
+        if !scale.is_finite()
+            || !sigma.is_finite()
+            || sigma < 0.0
+            || !spread.is_finite()
+            || !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.w.is_finite()
+            || !rect.h.is_finite()
+        {
+            return;
+        }
+        let shape = Rect::new(
+            rect.x + offset.0 * scale - spread,
+            rect.y + offset.1 * scale - spread,
+            rect.w + 2.0 * spread,
+            rect.h + 2.0 * spread,
+        );
+        if !shape.x.is_finite()
+            || !shape.y.is_finite()
+            || !shape.w.is_finite()
+            || !shape.h.is_finite()
+            || shape.is_empty()
+        {
+            return;
+        }
+        let base_radius = (radius.max(0.0) * scale).clamp(0.0, rect.w.min(rect.h) * 0.5);
+        let shape_radius = (base_radius + spread).clamp(0.0, shape.w.min(shape.h) * 0.5);
+        if sigma <= 0.0 {
+            self.fill_round_rect_device(shape, color, shape_radius);
+            return;
+        }
+        let Some(kernel) = crate::gaussian::gaussian_kernel(sigma) else {
+            return;
+        };
+        let blur_radius = kernel.step * crate::gaussian::GAUSSIAN_SAMPLES_PER_SIDE as f32;
+        let pad = blur_radius.ceil() + 1.0;
+        let layer_bounds = Rect::new(
+            shape.x - pad,
+            shape.y - pad,
+            shape.w + 2.0 * pad,
+            shape.h + 2.0 * pad,
+        );
+        let spec = LayerSpec::new(layer_bounds, 1.0).with_gaussian_blur(sigma);
+        if !self.push_layer_spec_impl(spec) {
+            self.pop_layer_impl();
+            return;
+        }
+        self.fill_round_rect_device(shape, color, shape_radius);
+        self.pop_layer_impl();
+    }
+
+    fn fill_inner_shadow_with_spread(
         &mut self,
         rect: Rect,
         color: Color,
         radius: f32,
         offset: (f32, f32),
         blur: f32,
+        spread: f32,
     ) {
         if !rect.x.is_finite()
             || !rect.y.is_finite()
@@ -4296,6 +4952,7 @@ impl RenderCtx for SoftBackend {
             || !offset.1.is_finite()
             || !blur.is_finite()
             || blur < 0.0
+            || !spread.is_finite()
         {
             return;
         }
@@ -4305,12 +4962,14 @@ impl RenderCtx for SoftBackend {
         let radius = radius.max(0.0) * scale;
         let (offset_x, offset_y) = (offset.0 * scale, offset.1 * scale);
         let blur = blur * scale;
+        let spread = spread * scale;
         if !rect.x.is_finite()
             || !rect.y.is_finite()
             || !rect.w.is_finite()
             || !rect.h.is_finite()
             || !radius.is_finite()
             || !blur.is_finite()
+            || !spread.is_finite()
             || !offset_x.is_finite()
             || !offset_y.is_finite()
         {
@@ -4328,7 +4987,8 @@ impl RenderCtx for SoftBackend {
         let half = (rect.w * 0.5, rect.h * 0.5);
         let center = (rect.x + half.0, rect.y + half.1);
         let shifted_center = (center.0 + offset_x, center.1 + offset_y);
-        let radius = radius.clamp(0.0, half.0.min(half.1));
+        let inside_radius = radius.clamp(0.0, half.0.min(half.1));
+        let hole = crate::sdf::inner_shadow_geometry(half, radius, spread);
         let x0 = area.x.floor() as i32;
         let x1 = area.right().ceil() as i32;
         let y0 = area.y.floor() as i32;
@@ -4338,14 +4998,22 @@ impl RenderCtx for SoftBackend {
             let py = y as f32 + 0.5;
             for x in x0..x1 {
                 let px = x as f32 + 0.5;
-                let inside_d =
-                    crate::sdf::rounded_rect_distance((px - center.0, py - center.1), half, radius);
-                let shifted_d = crate::sdf::rounded_rect_distance(
-                    (px - shifted_center.0, py - shifted_center.1),
+                let inside_d = crate::sdf::rounded_rect_distance(
+                    (px - center.0, py - center.1),
                     half,
-                    radius,
+                    inside_radius,
                 );
-                let cov = crate::sdf::inner_shadow_coverage(inside_d, shifted_d, blur);
+                let cov = match hole {
+                    Some((hole_half, hole_radius)) => {
+                        let shifted_d = crate::sdf::rounded_rect_distance(
+                            (px - shifted_center.0, py - shifted_center.1),
+                            hole_half,
+                            hole_radius,
+                        );
+                        crate::sdf::inner_shadow_coverage(inside_d, shifted_d, blur)
+                    }
+                    None => (0.5 - inside_d).clamp(0.0, 1.0),
+                };
                 if cov <= 0.0 {
                     continue;
                 }
@@ -4364,65 +5032,6 @@ impl RenderCtx for SoftBackend {
 // 归类：编译见证 —— `_unused` 证明 Edges 被使用
 #[allow(dead_code)]
 fn _unused(_e: Edges) {}
-
-/// 对 RGBA 位图做 box 降采样，生成 L1..L`levels`（**不含 L0**）。
-///
-/// 为何不复用 `mip::MipChain`：它的 `MipLevel` 是**单通道 coverage**（字形用），
-/// 而图片是交错的 RGBA；对交错字节做平均会**把颜色通道混在一起**。
-/// 所以这里按 4 个通道分别求平均。
-fn box_levels_rgba(base: &[u8], w: u32, h: u32, levels: usize) -> Vec<(u32, u32, Vec<u8>)> {
-    // **零拷贝**：每一级直接读"上一级已经存进 `out` 的那份"或原始 L0，不再克隆。
-    //
-    // 旧实现有两处多余的全量拷贝（大图约 15 MB/次）：
-    // 1. `let mut cur = base.to_vec();` —— 把整张 L0 复制一份，只为让第一轮有个 `&[u8]`；
-    // 2. `out.push((nw, nh, next.clone())); cur = next;` —— 每一级都克隆一次，
-    //    因为 `next` 既要做下一级的输入、又要交给调用方。
-    //
-    // 现在把顺序倒过来：先算出 `next`（读 `out.last()` 或 `base`），再整体 `push` 进 `out`，
-    // 下一轮直接借 `out.last()`。分配次数从 `1 + 2×levels` 降到 `levels`，
-    // 且每次分配都是**最终产物**本身，没有任何临时全量缓冲。
-    let mut out: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(levels);
-    let (mut cw, mut ch) = (w, h);
-    for _ in 0..levels {
-        if cw <= 1 && ch <= 1 {
-            break;
-        }
-        let (nw, nh) = ((cw / 2).max(1), (ch / 2).max(1));
-        let mut next = vec![0u8; (nw * nh * 4) as usize];
-        // 源：第一级是调用方的 L0，之后是上一级（上一轮 push 进 `out` 的那份）。
-        let src: &[u8] = match out.last() {
-            Some((_, _, v)) => v,
-            None => base,
-        };
-        for y in 0..nh {
-            for x in 0..nw {
-                let mut acc = [0u32; 4];
-                let mut n = 0u32;
-                for dy in 0..2 {
-                    for dx in 0..2 {
-                        let sx = (x * 2 + dx).min(cw - 1);
-                        let sy = (y * 2 + dy).min(ch - 1);
-                        let si = ((sy * cw + sx) * 4) as usize;
-                        if si + 4 <= src.len() {
-                            for c in 0..4 {
-                                acc[c] += src[si + c] as u32;
-                            }
-                            n += 1;
-                        }
-                    }
-                }
-                let di = ((y * nw + x) * 4) as usize;
-                for c in 0..4 {
-                    next[di + c] = (acc[c] / n.max(1)) as u8;
-                }
-            }
-        }
-        out.push((nw, nh, next));
-        cw = nw;
-        ch = nh;
-    }
-    out
-}
 
 /// 把方向向量投影到矩形范围并归一化到 `0..=1`，与 GPU 的
 /// `GpuInstance::gradient_rect` 使用同一套数学定义。
@@ -4898,6 +5507,96 @@ mod shaped_text_tests {
         );
     }
 
+    fn take_cached_shaped_layout(
+        backend: &SoftBackend,
+        text: &str,
+        px: f32,
+    ) -> std::sync::Arc<CachedShapedLayout> {
+        let returned = backend
+            .cached_shaped_layout(text, px)
+            .expect("fixture shaped layout");
+        let mut slots = backend
+            .shaped_layouts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for slot in slots.iter_mut() {
+            if slot
+                .as_ref()
+                .is_some_and(|entry| std::sync::Arc::ptr_eq(entry, &returned))
+            {
+                return slot.take().expect("entry present");
+            }
+        }
+        drop(slots);
+        returned
+    }
+
+    #[test]
+    fn shaped_layout_cache_budget_rejects_oversized_entry_and_evicts_oldest() {
+        let backend = fixture_backend(240, 48);
+        let first = take_cached_shaped_layout(&backend, "e\u{301}", 16.0);
+        let second = take_cached_shaped_layout(&backend, "مرحبا", 16.0);
+        let third = take_cached_shaped_layout(&backend, "שלום", 16.0);
+
+        let first_bytes = first.retained_bytes();
+        let second_bytes = second.retained_bytes();
+        let third_bytes = third.retained_bytes();
+        assert!(first_bytes > std::mem::size_of::<CachedShapedLayout>());
+
+        let mut slots: Vec<Option<std::sync::Arc<CachedShapedLayout>>> =
+            (0..SHAPED_LAYOUT_SLOTS).map(|_| None).collect();
+        assert!(
+            !insert_shaped_layout(
+                &mut slots,
+                2,
+                std::sync::Arc::clone(&first),
+                first_bytes - 1,
+                crate::text::SHAPED_LAYOUT_CACHE_MAX_BYTES,
+            ),
+            "单条超过 max_entry_bytes 必须拒绝缓存"
+        );
+        assert!(slots.iter().all(Option::is_none));
+
+        first.touch(10);
+        second.touch(20);
+        slots[1] = Some(std::sync::Arc::clone(&first));
+        slots[4] = Some(std::sync::Arc::clone(&second));
+        let max_entry = first_bytes.max(second_bytes).max(third_bytes);
+        let total_budget = first_bytes + second_bytes + third_bytes - 1;
+        assert!(insert_shaped_layout(
+            &mut slots,
+            7,
+            std::sync::Arc::clone(&third),
+            max_entry,
+            total_budget,
+        ));
+        assert!(slots[1].is_none(), "应淘汰 last_used 最旧的条目");
+        assert!(slots[4]
+            .as_ref()
+            .is_some_and(|entry| std::sync::Arc::ptr_eq(entry, &second)));
+        assert!(slots[7]
+            .as_ref()
+            .is_some_and(|entry| std::sync::Arc::ptr_eq(entry, &third)));
+    }
+
+    #[test]
+    fn coverage_cache_clears_at_high_water_mark() {
+        let mut backend = fixture_backend(240, 48);
+        for offset in 0..COVERAGE_CACHE_CAPACITY {
+            let ch = char::from_u32(0xE000 + offset as u32).expect("private-use char");
+            backend.coverage_cache.insert(ch, GlyphCoverage::Present);
+        }
+        assert_eq!(backend.coverage_cache.len(), COVERAGE_CACHE_CAPACITY);
+
+        backend.observe_text_coverage("A");
+        assert_eq!(
+            backend.coverage_cache.len(),
+            1,
+            "到达高水位后应清空并只缓存本次新查询"
+        );
+        assert!(backend.coverage_cache.contains_key(&'A'));
+    }
+
     #[test]
     fn shaped_decorations_do_not_paint_whitespace_only_lines() {
         let style = TextStyle::fg(y901_ui::Color::rgba(1.0, 1.0, 1.0, 1.0))
@@ -5297,7 +5996,7 @@ mod shaped_text_tests {
 
         let neutral_same_storage = backend
             .cached_shaped_layout_directional_styled(
-                &"a".to_owned(),
+                "a",
                 16.0,
                 TextDirection::Auto,
                 &neutral_request,
@@ -5305,7 +6004,7 @@ mod shaped_text_tests {
             .expect("same-content neutral hit");
         let turkish_same_storage = backend
             .cached_shaped_layout_directional_styled(
-                &"a".to_owned(),
+                "a",
                 16.0,
                 TextDirection::Auto,
                 &turkish_request,
@@ -7209,7 +7908,7 @@ mod render_contract_tests {
     use y901_ui::image::ImageStyle;
     use y901_ui::{Color, Pos, Rect, RenderCtx, Size, TextStyle};
 
-    use super::{SoftBackend, MAX_LAYER_DEPTH};
+    use super::{BlendMode, SoftBackend, MAX_LAYER_DEPTH};
 
     const BLACK: u32 = 0xFF00_0000;
     const WHITE: u32 = 0xFFFF_FFFF;
@@ -7254,6 +7953,39 @@ mod render_contract_tests {
         assert_eq!(backend.pixel(2, 2), Some(GREEN));
         assert_eq!(backend.pixel(5, 4), Some(GREEN));
         assert_eq!(backend.pixel(10, 2), Some(BLACK));
+    }
+
+    #[test]
+    fn legacy_scaled_text_decorations_follow_the_scaled_cell_height() {
+        let bg = Color::rgb(0.2, 0.4, 0.6);
+        let plain = TextStyle::fg(Color::WHITE).with_bg(bg);
+        let decorated = TextStyle::fg(Color::WHITE)
+            .with_bg(bg)
+            .underline()
+            .strike_through();
+        let render = |style: &TextStyle| {
+            let mut backend = black_background(48, 64);
+            backend.push_transform(Pos::new(0.0, 0.0), 2.0);
+            backend.draw_text(Pos::new(2.0, 2.0), "a", style);
+            backend.pop_transform();
+            backend
+        };
+        let plain = render(&plain);
+        let decorated = render(&decorated);
+
+        let mut changed_rows = Vec::new();
+        for y in 0..decorated.height() {
+            let row_start = y as usize * decorated.width() as usize * 4;
+            let row_end = row_start + decorated.width() as usize * 4;
+            if decorated.pixels()[row_start..row_end] != plain.pixels()[row_start..row_end] {
+                changed_rows.push(y);
+            }
+        }
+        assert_eq!(
+            changed_rows,
+            vec![20, 21, 30, 31],
+            "2× 变换下删除线应位于 y=20..22，下划线应位于 y=30..32"
+        );
     }
 
     #[test]
@@ -7331,6 +8063,31 @@ mod render_contract_tests {
         backend.stroke_rect(Rect::new(0.0, 0.0, 4.0, 4.0), Color::WHITE, -1.0);
         assert_eq!(backend.pixel(10, 2), Some(BLACK));
         assert_eq!(backend.pixel(0, 0), Some(BLACK));
+    }
+
+    #[test]
+    fn translucent_stroke_corners_are_composited_once() {
+        let mut backend = black_background(16, 16);
+        let stroke = Color::rgba(1.0, 1.0, 1.0, 0.5);
+        backend.stroke_rect(Rect::new(2.0, 2.0, 8.0, 8.0), stroke, 2.0);
+        let edge = backend.pixel(6, 2).expect("top edge within viewport");
+        let corner = backend.pixel(3, 3).expect("corner within viewport");
+        assert_eq!(
+            corner, edge,
+            "corner must not composite the translucent stroke twice"
+        );
+        assert_eq!(corner, 0xFF80_8080);
+        assert_eq!(backend.pixel(5, 5), Some(BLACK));
+
+        let mut oversized = black_background(8, 8);
+        oversized.stroke_rect(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::rgba(1.0, 1.0, 1.0, 0.5),
+            20.0,
+        );
+        assert_eq!(oversized.pixel(0, 0), Some(0xFF80_8080));
+        assert_eq!(oversized.pixel(7, 7), Some(0xFF80_8080));
+        assert_eq!(oversized.pixel(4, 4), Some(0xFF80_8080));
     }
 
     #[test]
@@ -7635,6 +8392,50 @@ mod render_contract_tests {
     }
 
     #[test]
+    fn shadow_spread_expands_shape_and_scales_under_transform() {
+        let mut backend = black_background(32, 32);
+        backend.fill_shadow_with_spread(
+            Rect::new(8.0, 8.0, 16.0, 16.0),
+            Color::WHITE,
+            4.0,
+            (0.0, 0.0),
+            4.0,
+            4.0,
+        );
+        // 原形状四边外扩 4px、半径 4→8：左边界由 x=8 移到 x=4。
+        assert_eq!(backend.pixel(3, 16), Some(0xFF70_7070));
+        assert_eq!(backend.pixel(4, 16), Some(0xFF8F_8F8F));
+        assert_eq!(backend.pixel(2, 16), Some(0xFF50_5050));
+        assert_eq!(backend.pixel(1, 16), Some(0xFF30_3030));
+        assert_eq!(backend.pixel(0, 16), Some(0xFF10_1010));
+
+        let mut collapsed = black_background(32, 32);
+        collapsed.fill_shadow_with_spread(
+            Rect::new(8.0, 8.0, 16.0, 16.0),
+            Color::WHITE,
+            4.0,
+            (0.0, 0.0),
+            4.0,
+            -8.0,
+        );
+        assert_eq!(collapsed.pixel(16, 16), Some(BLACK));
+
+        let mut scaled = black_background(32, 32);
+        scaled.push_transform(Pos::new(0.0, 0.0), 2.0);
+        scaled.fill_shadow_with_spread(
+            Rect::new(4.0, 4.0, 4.0, 4.0),
+            Color::WHITE,
+            1.0,
+            (1.0, 0.0),
+            2.0,
+            1.0,
+        );
+        // rect→[8,8,8,8]；offset→2；spread→2；扩展形状左边界 x=8。
+        assert_eq!(scaled.pixel(7, 12), Some(0xFF70_7070));
+        assert_eq!(scaled.pixel(8, 12), Some(0xFF8F_8F8F));
+    }
+
+    #[test]
     fn shadow_clip_preserves_original_sdf_shape_and_rejects_invalid() {
         let mut backend = black_background(32, 32);
         backend.push_clip(Rect::new(10.0, 10.0, 4.0, 4.0));
@@ -7701,6 +8502,22 @@ mod render_contract_tests {
             2.0,
             (0.0, 0.0),
             f32::NAN,
+        );
+        invalid.fill_shadow_with_spread(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::WHITE,
+            2.0,
+            (0.0, 0.0),
+            2.0,
+            f32::NAN,
+        );
+        invalid.fill_shadow_with_spread(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::WHITE,
+            2.0,
+            (0.0, 0.0),
+            2.0,
+            -4.0,
         );
         assert_eq!(invalid.frame_hash(), before);
     }
@@ -7782,6 +8599,42 @@ mod render_contract_tests {
     }
 
     #[test]
+    fn inner_shadow_spread_shrinks_the_hole_but_keeps_original_clip() {
+        let mut backend = black_background(32, 32);
+        backend.fill_inner_shadow_with_spread(
+            Rect::new(8.0, 8.0, 16.0, 16.0),
+            Color::WHITE,
+            4.0,
+            (0.0, 0.0),
+            4.0,
+            4.0,
+        );
+        // 未阴影孔洞由 16×16 缩为 8×8（[12,12,8,8]），左边界移到 x=12。
+        assert_eq!(backend.pixel(8, 16), Some(0xFFEF_EFEF));
+        assert_eq!(backend.pixel(9, 16), Some(0xFFCF_CFCF));
+        assert_eq!(backend.pixel(10, 16), Some(0xFFAF_AFAF));
+        assert_eq!(backend.pixel(11, 16), Some(0xFF8F_8F8F));
+        assert_eq!(backend.pixel(12, 16), Some(0xFF70_7070));
+        assert_eq!(backend.pixel(8, 8), Some(BLACK));
+        assert_eq!(backend.pixel(7, 16), Some(BLACK));
+
+        let mut closed = black_background(32, 32);
+        closed.fill_inner_shadow_with_spread(
+            Rect::new(8.0, 8.0, 16.0, 16.0),
+            Color::WHITE,
+            4.0,
+            (0.0, 0.0),
+            4.0,
+            8.0,
+        );
+        // spread=8 把孔洞完全收空：原形状内部为纯投影，外部圆角仍被裁剪。
+        assert_eq!(closed.pixel(8, 16), Some(WHITE));
+        assert_eq!(closed.pixel(15, 15), Some(WHITE));
+        assert_eq!(closed.pixel(8, 8), Some(BLACK));
+        assert_eq!(closed.pixel(7, 16), Some(BLACK));
+    }
+
+    #[test]
     fn inner_shadow_rejects_invalid_inputs() {
         let mut backend = black_background(16, 16);
         let before = backend.frame_hash();
@@ -7834,6 +8687,14 @@ mod render_contract_tests {
             (0.0, 0.0),
             f32::NAN,
         );
+        backend.fill_inner_shadow_with_spread(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::WHITE,
+            2.0,
+            (0.0, 0.0),
+            2.0,
+            f32::INFINITY,
+        );
         assert_eq!(backend.frame_hash(), before);
     }
 
@@ -7884,6 +8745,61 @@ mod render_contract_tests {
         assert!(!backend
             .upload_texture(u32::MAX, u32::MAX, &[0; 4])
             .is_valid());
+    }
+
+    #[test]
+    fn image_mips_match_gpu_chain_and_downsample_each_channel() {
+        let mut texels = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                let color = match (x < 2, y < 2) {
+                    (true, true) => [255, 0, 0, 255],
+                    (false, true) => [0, 255, 0, 255],
+                    (true, false) => [0, 0, 255, 255],
+                    (false, false) => [255, 255, 255, 255],
+                };
+                let index = (y * 4 + x) * 4;
+                texels[index..index + 4].copy_from_slice(&color);
+            }
+        }
+
+        let mut backend = black_background(8, 4);
+        let texture = backend.upload_texture(4, 4, &texels);
+        assert!(texture.is_valid());
+        let levels = backend.mips.get(&texture).expect("4×4 图片应有 mip 链");
+        assert_eq!(
+            levels
+                .iter()
+                .map(|level| (level.width, level.height))
+                .collect::<Vec<_>>(),
+            vec![(2, 2), (1, 1)]
+        );
+        assert_eq!(
+            levels[0].rgba,
+            [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]
+        );
+        assert_eq!(levels[1].rgba, vec![128, 128, 128, 255]);
+
+        backend.draw_image(
+            Rect::new(0.0, 0.0, 2.0, 2.0),
+            texture,
+            ImageStyle::default(),
+        );
+        assert_eq!(backend.pixel(0, 0), Some(RED));
+        assert_eq!(backend.pixel(1, 0), Some(GREEN));
+        assert_eq!(backend.pixel(0, 1), Some(BLUE));
+        assert_eq!(backend.pixel(1, 1), Some(WHITE));
+
+        backend.draw_image(
+            Rect::new(4.0, 0.0, 1.0, 1.0),
+            texture,
+            ImageStyle::default(),
+        );
+        assert_eq!(
+            backend.pixel(4, 0),
+            Some(0xFF80_8080),
+            "1/4 缩放必须采样与 GPU 上传相同的 1×1 末级"
+        );
     }
 
     #[test]
@@ -8206,6 +9122,108 @@ mod render_contract_tests {
     }
 
     #[test]
+    fn soft_add_layer_distinguishes_premultiplied_add_from_normal_over() {
+        let mut add = black_background(4, 2);
+        add.fill_rect(Rect::new(0.0, 0.0, 4.0, 2.0), Color::rgb(0.25, 0.25, 0.25));
+        assert!(add.push_layer_with_blend(Rect::new(0.0, 0.0, 4.0, 2.0), 1.0, BlendMode::Add));
+        add.fill_rect(Rect::new(0.0, 0.0, 4.0, 2.0), Color::rgb(0.5, 0.1, 0.2));
+        add.pop_layer();
+        assert_eq!(add.pixel(0, 0), Some(0xFFC0_5A73));
+
+        let mut normal = black_background(4, 2);
+        normal.fill_rect(Rect::new(0.0, 0.0, 4.0, 2.0), Color::rgb(0.25, 0.25, 0.25));
+        assert!(normal.push_layer(Rect::new(0.0, 0.0, 4.0, 2.0), 1.0));
+        normal.fill_rect(Rect::new(0.0, 0.0, 4.0, 2.0), Color::rgb(0.5, 0.1, 0.2));
+        normal.pop_layer();
+        assert_eq!(normal.pixel(0, 0), Some(0xFF80_1A33));
+        assert_ne!(add.pixel(0, 0), normal.pixel(0, 0));
+    }
+
+    #[test]
+    fn soft_add_layer_isolates_overlaps_and_applies_group_opacity_once() {
+        let mut backend = black_background(4, 2);
+        backend.fill_rect(Rect::new(0.0, 0.0, 4.0, 2.0), Color::rgb(0.25, 0.25, 0.25));
+        assert!(backend.push_layer_with_blend(Rect::new(0.0, 0.0, 4.0, 2.0), 0.5, BlendMode::Add));
+        backend.fill_rect(
+            Rect::new(0.0, 0.0, 4.0, 2.0),
+            Color::rgba(1.0, 0.0, 0.0, 0.5),
+        );
+        backend.fill_rect(
+            Rect::new(0.0, 0.0, 4.0, 2.0),
+            Color::rgba(0.0, 0.0, 1.0, 0.5),
+        );
+        backend.pop_layer();
+        // 层内直通像素 0xC05500AA -> 组 alpha 乘 0.5 -> 0x605500AA；
+        // 以预乘 Add 叠加到 0xFF404040，得到 0xFF604080。
+        assert_eq!(backend.pixel(0, 0), Some(0xFF60_4080));
+
+        let mut zero = black_background(4, 2);
+        zero.fill_rect(Rect::new(0.0, 0.0, 4.0, 2.0), Color::rgb(0.25, 0.25, 0.25));
+        assert!(zero.push_layer_with_blend(Rect::new(0.0, 0.0, 4.0, 2.0), 0.0, BlendMode::Add));
+        zero.fill_rect(Rect::new(0.0, 0.0, 4.0, 2.0), Color::WHITE);
+        zero.pop_layer();
+        assert_eq!(zero.pixel(0, 0), Some(0xFF40_4040));
+    }
+
+    #[test]
+    fn soft_nested_add_and_normal_layers_preserve_parent_composition_order() {
+        let mut backend = black_background(4, 2);
+        let bounds = Rect::new(0.0, 0.0, 4.0, 2.0);
+        assert!(backend.push_layer(bounds, 0.5));
+        backend.fill_rect(bounds, Color::rgb(0.25, 0.25, 0.25));
+        assert!(backend.push_layer_with_blend(bounds, 1.0, BlendMode::Add));
+        backend.fill_rect(bounds, Color::rgb(0.5, 0.5, 0.5));
+        backend.pop_layer();
+        backend.pop_layer();
+        // Add 在父层内得到 0xFFC0C0C0，父层再以 Normal 50% 合成到黑底。
+        assert_eq!(backend.pixel(0, 0), Some(0xFF60_6060));
+    }
+
+    #[test]
+    fn soft_add_layer_into_transparent_parent_respects_clip_and_opacity() {
+        let mut backend = black_background(4, 2);
+        let bounds = Rect::new(0.0, 0.0, 4.0, 2.0);
+        assert!(backend.push_layer(bounds, 1.0));
+        backend.push_clip(Rect::new(0.0, 0.0, 2.0, 2.0));
+        assert!(backend.push_layer_with_blend(bounds, 0.5, BlendMode::Add));
+        backend.fill_rect(bounds, Color::rgb(1.0, 0.0, 0.0));
+        backend.pop_layer();
+        backend.pop_clip();
+        backend.pop_layer();
+
+        assert_eq!(backend.pixel(0, 0), Some(0xFF80_0000));
+        assert_eq!(backend.pixel(1, 1), Some(0xFF80_0000));
+        assert_eq!(backend.pixel(2, 0), Some(BLACK));
+        assert_eq!(backend.pixel(3, 1), Some(BLACK));
+    }
+
+    #[test]
+    fn soft_add_layer_invalid_bounds_and_depth_fail_closed() {
+        let mut backend = black_background(4, 2);
+        let bounds = Rect::new(0.0, 0.0, 4.0, 2.0);
+        assert!(!backend.push_layer_with_blend(
+            Rect::new(f32::NAN, 0.0, 4.0, 2.0),
+            1.0,
+            BlendMode::Add
+        ));
+        backend.fill_rect(bounds, Color::WHITE);
+        backend.pop_layer();
+        assert_eq!(backend.pixel(0, 0), Some(BLACK));
+
+        for _ in 0..MAX_LAYER_DEPTH {
+            assert!(backend.push_layer_with_blend(bounds, 1.0, BlendMode::Add));
+        }
+        assert!(!backend.push_layer_with_blend(bounds, 1.0, BlendMode::Add));
+        backend.fill_rect(bounds, Color::WHITE);
+        backend.pop_layer();
+        for _ in 0..MAX_LAYER_DEPTH {
+            backend.pop_layer();
+        }
+        assert_eq!(backend.layer_depth(), 0);
+        assert_eq!(backend.pixel(0, 0), Some(BLACK));
+    }
+
+    #[test]
     fn soft_begin_frame_discards_unpaired_layers_and_restores_parent_buffer() {
         let mut backend = black_background(4, 2);
         assert!(backend.push_layer(Rect::new(0.0, 0.0, 4.0, 2.0), 1.0));
@@ -8225,5 +9243,552 @@ mod render_contract_tests {
         );
         backend.fill_rect(Rect::new(0.0, 0.0, 4.0, 2.0), Color::rgb(0.0, 1.0, 0.0));
         assert_eq!(backend.pixel(0, 0), Some(GREEN));
+    }
+}
+
+#[cfg(test)]
+mod layer_spec_tests {
+    use y901_ui::image::TextureId;
+    use y901_ui::{
+        Affine2D, BlendMode, Color, LayerMask, LayerSpec, MaskMode, Pos, Rect, RenderCtx, Size,
+    };
+
+    use super::{blend, blend_add, premul_from_px, px_from_premul, SoftBackend, MAX_LAYER_DEPTH};
+
+    const BLACK: u32 = 0xFF00_0000;
+    const WHITE: u32 = 0xFFFF_FFFF;
+    const RED: u32 = 0xFFFF_0000;
+    const BLUE: u32 = 0xFF00_00FF;
+
+    fn backend(width: u32, height: u32) -> SoftBackend {
+        let (cw, ch) = crate::cell_metrics_for(15.0);
+        let engine = crate::MyFontEngine::new(crate::test_fonts::latin(), 15.0, Size::new(cw, ch))
+            .expect("fixture latin font");
+        SoftBackend::new_headless(width, height, Box::new(engine), Size::new(cw, ch))
+            .expect("headless soft backend")
+    }
+
+    fn black(width: u32, height: u32) -> SoftBackend {
+        let mut backend = backend(width, height);
+        backend.clear();
+        backend.fill_rect(
+            Rect::new(0.0, 0.0, width as f32, height as f32),
+            Color::rgb(0.0, 0.0, 0.0),
+        );
+        backend
+    }
+
+    #[test]
+    fn layer_mask_alpha_luminance_invert_and_missing_texture() {
+        let bounds = Rect::new(0.0, 0.0, 4.0, 2.0);
+
+        let mut alpha = black(4, 2);
+        let texture = alpha.upload_texture(1, 1, &[255, 255, 255, 128]);
+        assert!(texture.is_valid());
+        let mask = LayerMask::new(texture, MaskMode::Alpha, false, bounds);
+        assert!(alpha.push_layer_with_mask(bounds, 1.0, mask));
+        alpha.fill_rect(bounds, Color::rgb(1.0, 0.0, 0.0));
+        alpha.pop_layer();
+        assert_eq!(alpha.pixel(0, 0), Some(0xFF80_0000));
+
+        let mut inverted = black(4, 2);
+        let texture = inverted.upload_texture(1, 1, &[255, 255, 255, 128]);
+        let mask = LayerMask::new(texture, MaskMode::Alpha, true, bounds);
+        assert!(inverted.push_layer_with_mask(bounds, 1.0, mask));
+        inverted.fill_rect(bounds, Color::rgb(1.0, 0.0, 0.0));
+        inverted.pop_layer();
+        assert_eq!(inverted.pixel(0, 0), Some(0xFF7F_0000));
+
+        let mut luminance = black(4, 2);
+        let texture = luminance.upload_texture(1, 1, &[255, 255, 0, 255]);
+        let mask = LayerMask::new(texture, MaskMode::Luminance, false, bounds);
+        assert!(luminance.push_layer_with_mask(bounds, 1.0, mask));
+        luminance.fill_rect(bounds, Color::rgb(1.0, 0.0, 0.0));
+        luminance.pop_layer();
+        // 0.2126 + 0.7152 = 0.9278; 0.9278 * 255 = 236.6 -> 237 (0xED).
+        assert_eq!(luminance.pixel(0, 0), Some(0xFFED_0000));
+
+        let rect = Rect::new(0.0, 0.0, 2.0, 2.0);
+        let mut outside = black(4, 2);
+        let texture = outside.upload_texture(1, 1, &[255, 255, 255, 255]);
+        let mask = LayerMask::new(texture, MaskMode::Alpha, false, rect);
+        assert!(outside.push_layer_with_mask(bounds, 1.0, mask));
+        outside.fill_rect(bounds, Color::rgb(1.0, 0.0, 0.0));
+        outside.pop_layer();
+        assert_eq!(outside.pixel(0, 0), Some(RED));
+        assert_eq!(outside.pixel(3, 0), Some(BLACK), "rect 外遮罩值为 0");
+
+        let mut outside_inverted = black(4, 2);
+        let texture = outside_inverted.upload_texture(1, 1, &[255, 255, 255, 255]);
+        let mask = LayerMask::new(texture, MaskMode::Alpha, true, rect);
+        assert!(outside_inverted.push_layer_with_mask(bounds, 1.0, mask));
+        outside_inverted.fill_rect(bounds, Color::rgb(1.0, 0.0, 0.0));
+        outside_inverted.pop_layer();
+        assert_eq!(
+            outside_inverted.pixel(0, 0),
+            Some(BLACK),
+            "rect 内 1 取反后为 0"
+        );
+        assert_eq!(
+            outside_inverted.pixel(3, 0),
+            Some(RED),
+            "rect 外 0 取反后为 1"
+        );
+
+        let mut missing = black(4, 2);
+        let mask = LayerMask::new(TextureId(9_999), MaskMode::Alpha, false, bounds);
+        assert!(
+            !missing.push_layer_spec(LayerSpec::new(bounds, 1.0).with_mask(mask)),
+            "未上传的遮罩纹理必须 fail closed"
+        );
+        missing.fill_rect(bounds, Color::rgb(0.0, 1.0, 0.0));
+        missing.pop_layer();
+        assert_eq!(missing.pixel(0, 0), Some(BLACK));
+    }
+
+    #[test]
+    fn layer_w3c_blend_modes_match_composite_oracle() {
+        let modes = [
+            BlendMode::Multiply,
+            BlendMode::Screen,
+            BlendMode::Overlay,
+            BlendMode::Darken,
+            BlendMode::Lighten,
+            BlendMode::ColorDodge,
+            BlendMode::ColorBurn,
+            BlendMode::HardLight,
+            BlendMode::SoftLight,
+            BlendMode::Difference,
+            BlendMode::Exclusion,
+            BlendMode::Hue,
+            BlendMode::Saturation,
+            BlendMode::Color,
+            BlendMode::Luminosity,
+        ];
+        let backdrop_px = 0xFF40_80C0;
+        let source_px = 0xBFC8_6432;
+        let bounds = Rect::new(0.0, 0.0, 2.0, 2.0);
+        let mut outputs = std::collections::BTreeSet::new();
+        for mode in modes {
+            let mut backend = black(2, 2);
+            backend.fill_rect(
+                bounds,
+                Color::rgb(64.0 / 255.0, 128.0 / 255.0, 192.0 / 255.0),
+            );
+            assert!(backend.push_layer_with_blend(bounds, 1.0, mode));
+            backend.fill_rect(
+                bounds,
+                Color::rgba(200.0 / 255.0, 100.0 / 255.0, 50.0 / 255.0, 191.0 / 255.0),
+            );
+            backend.pop_layer();
+            let expected = px_from_premul(crate::composite::composite_premultiplied(
+                mode,
+                premul_from_px(backdrop_px),
+                premul_from_px(source_px),
+            ));
+            assert_eq!(
+                backend.pixel(0, 0),
+                Some(expected),
+                "blend {mode:?} 必须走 W3C 合成路径"
+            );
+            outputs.insert(expected);
+        }
+        assert!(outputs.len() >= 10, "不同 W3C 模式不得退化为同一结果");
+
+        for mode in [BlendMode::Normal, BlendMode::Add] {
+            let mut backend = black(2, 2);
+            backend.fill_rect(
+                bounds,
+                Color::rgb(64.0 / 255.0, 128.0 / 255.0, 192.0 / 255.0),
+            );
+            assert!(backend.push_layer_with_blend(bounds, 1.0, mode));
+            backend.fill_rect(
+                bounds,
+                Color::rgba(200.0 / 255.0, 100.0 / 255.0, 50.0 / 255.0, 191.0 / 255.0),
+            );
+            backend.pop_layer();
+            let expected = if mode == BlendMode::Add {
+                blend_add(backdrop_px, source_px)
+            } else {
+                blend(backdrop_px, source_px)
+            };
+            assert_eq!(backend.pixel(0, 0), Some(expected));
+        }
+    }
+
+    #[test]
+    fn layer_affine_identity_translation_rotation_scale_and_singular() {
+        let bounds = Rect::new(1.0, 1.0, 2.0, 2.0);
+
+        let mut plain = black(8, 8);
+        assert!(plain.push_layer(bounds, 1.0));
+        plain.fill_rect(bounds, Color::WHITE);
+        plain.pop_layer();
+        let mut identity = black(8, 8);
+        assert!(identity.push_layer_with_affine(bounds, Affine2D::IDENTITY, 1.0));
+        identity.fill_rect(bounds, Color::WHITE);
+        identity.pop_layer();
+        assert_eq!(plain.pixels(), identity.pixels());
+
+        let mut moved = black(8, 8);
+        assert!(moved.push_layer_with_affine(bounds, Affine2D::translation(3.0, 2.0), 1.0));
+        moved.fill_rect(bounds, Color::WHITE);
+        moved.pop_layer();
+        for y in 0..8u32 {
+            for x in 0..8u32 {
+                let inside = (4..6).contains(&x) && (3..5).contains(&y);
+                assert_eq!(
+                    moved.pixel(x, y),
+                    Some(if inside { WHITE } else { BLACK }),
+                    "translation ({x},{y})"
+                );
+            }
+        }
+
+        let big = Rect::new(2.0, 2.0, 4.0, 4.0);
+        let mut scaled = black(8, 8);
+        assert!(scaled.push_layer_with_affine(
+            big,
+            Affine2D::uniform_scale_about(Pos::new(4.0, 4.0), 0.5),
+            1.0
+        ));
+        scaled.fill_rect(big, Color::WHITE);
+        scaled.pop_layer();
+        for y in 0..8u32 {
+            for x in 0..8u32 {
+                let inside = (3..5).contains(&x) && (3..5).contains(&y);
+                assert_eq!(
+                    scaled.pixel(x, y),
+                    Some(if inside { WHITE } else { BLACK }),
+                    "scale ({x},{y})"
+                );
+            }
+        }
+
+        let quad = Rect::new(0.0, 0.0, 4.0, 4.0);
+        let mut rotated = black(8, 8);
+        assert!(
+            rotated.push_layer_spec(LayerSpec::new(quad, 1.0).with_transform(
+                Affine2D::rotation_about(std::f32::consts::FRAC_PI_2, Pos::new(2.0, 2.0))
+            ))
+        );
+        rotated.fill_rect(Rect::new(0.0, 0.0, 2.0, 4.0), Color::rgb(1.0, 0.0, 0.0));
+        rotated.fill_rect(Rect::new(2.0, 0.0, 2.0, 4.0), Color::rgb(0.0, 0.0, 1.0));
+        rotated.pop_layer();
+        assert_eq!(rotated.pixel(1, 1), Some(RED));
+        assert_eq!(rotated.pixel(1, 3), Some(BLUE));
+        assert_eq!(rotated.pixel(0, 3), Some(BLUE));
+        assert_eq!(rotated.pixel(6, 6), Some(BLACK));
+
+        let mut singular = black(4, 4);
+        assert!(!singular.push_layer_spec(
+            LayerSpec::new(Rect::new(0.0, 0.0, 4.0, 4.0), 1.0)
+                .with_transform(Affine2D::new(1.0, 0.0, 2.0, 0.0, 0.0, 0.0))
+        ));
+        singular.fill_rect(Rect::new(0.0, 0.0, 4.0, 4.0), Color::WHITE);
+        singular.pop_layer();
+        assert!(singular
+            .pixels()
+            .chunks_exact(4)
+            .all(|pixel| pixel == [0, 0, 0, 255]));
+    }
+
+    #[test]
+    fn layer_gaussian_blur_is_symmetric_and_conserves_energy() {
+        let mut backend = backend(64, 32);
+        assert!(backend.push_layer_spec(
+            LayerSpec::new(Rect::new(4.0, 0.0, 56.0, 32.0), 1.0).with_gaussian_blur(3.0)
+        ));
+        backend.fill_rect(Rect::new(24.0, 8.0, 16.0, 16.0), Color::WHITE);
+        backend.pop_layer();
+
+        let mut alpha_sum = 0u64;
+        for y in 0..32u32 {
+            for x in 0..64u32 {
+                let pixel = backend.pixel(x, y).expect("in bounds");
+                alpha_sum += (pixel >> 24) as u64;
+                assert_eq!(
+                    pixel,
+                    backend.pixel(63 - x, 31 - y).expect("mirror"),
+                    "blur 必须关于中心对称 ({x},{y})"
+                );
+            }
+        }
+        assert!(
+            (alpha_sum as i64 - 16 * 16 * 255).abs() <= 800,
+            "subpixel blur 总 alpha 应近似守恒: {alpha_sum}"
+        );
+        let center = backend.pixel(31, 15).expect("center") >> 24;
+        assert!(center >= 248, "中心应接近完全不透明: {center}");
+        let near_edge = backend.pixel(22, 16).expect("edge") >> 24;
+        assert!(
+            (40..=140).contains(&near_edge),
+            "边缘外应有衰减: {near_edge}"
+        );
+        assert_eq!(
+            backend.pixel(8, 16),
+            Some(0),
+            "超过 3σ 的远处不应有模糊残留"
+        );
+    }
+
+    #[test]
+    fn gaussian_shadow_matches_layer_blur_and_sigma_zero_round_rect() {
+        let color = Color::rgba(1.0, 0.5, 0.25, 0.75);
+        let mut shadow = black(24, 24);
+        shadow.fill_gaussian_shadow(Rect::new(4.0, 4.0, 16.0, 16.0), color, 4.0, (0.0, 0.0), 0.0);
+        let mut plain = black(24, 24);
+        plain.fill_round_rect(Rect::new(4.0, 4.0, 16.0, 16.0), color, 4.0);
+        assert_eq!(
+            shadow.pixels(),
+            plain.pixels(),
+            "sigma <= 0 必须退化为普通圆角填充"
+        );
+
+        let mut blurred = backend(48, 48);
+        blurred.fill_gaussian_shadow(
+            Rect::new(16.0, 16.0, 16.0, 16.0),
+            Color::WHITE,
+            0.0,
+            (0.0, 0.0),
+            3.0,
+        );
+        for y in 0..48u32 {
+            for x in 0..48u32 {
+                assert_eq!(
+                    blurred.pixel(x, y),
+                    blurred.pixel(47 - x, 47 - y),
+                    "shadow 必须对称 ({x},{y})"
+                );
+            }
+        }
+        let center = blurred.pixel(23, 23).expect("center") >> 24;
+        let edge = blurred.pixel(15, 23).expect("edge") >> 24;
+        assert!(center >= 248, "shadow 中心 alpha={center}");
+        assert!(
+            edge > 0 && edge < center,
+            "shadow 边界应部分覆盖: edge={edge}, center={center}"
+        );
+        assert_eq!(blurred.pixel(0, 0), Some(0));
+
+        let rect = Rect::new(18.0, 18.0, 12.0, 12.0);
+        let mut tight = backend(48, 48);
+        tight.fill_gaussian_shadow(rect, Color::WHITE, 0.0, (0.0, 0.0), 1.0);
+        let mut spread = backend(48, 48);
+        spread.fill_gaussian_shadow_with_spread(rect, Color::WHITE, 0.0, (0.0, 0.0), 1.0, 4.0);
+        assert_eq!(tight.pixel(13, 23).expect("tight") >> 24, 0);
+        assert!(
+            (spread.pixel(13, 23).expect("spread") >> 24) > 20,
+            "正 spread 必须把投影轮廓向外扩展"
+        );
+    }
+
+    #[test]
+    fn layer_blur_defers_outer_clip_until_composite() {
+        let mut backend = black(16, 16);
+        backend.push_clip(Rect::new(8.0, 0.0, 8.0, 16.0));
+        assert!(backend.push_layer_spec(
+            LayerSpec::new(Rect::new(2.0, 2.0, 12.0, 12.0), 1.0).with_gaussian_blur(1.0)
+        ));
+        backend.fill_rect(Rect::new(2.0, 2.0, 12.0, 12.0), Color::WHITE);
+        backend.pop_layer();
+        backend.pop_clip();
+
+        assert_eq!(
+            backend.pixel(8, 8),
+            Some(WHITE),
+            "外层 clip 必须延后到合成阶段，不能在模糊前截断边缘"
+        );
+        assert_eq!(backend.pixel(7, 8), Some(BLACK));
+        assert_eq!(backend.pixel(10, 8), Some(WHITE));
+        for x in [14, 15] {
+            let pixel = backend.pixel(x, 8).expect("in bounds");
+            let halo = (pixel >> 16) & 0xff;
+            assert!(
+                halo > 0 && halo < 255,
+                "原始 rect 外的光晕应在 clip 内可见: x={x}, pixel={pixel:#010x}"
+            );
+        }
+    }
+
+    #[test]
+    fn layer_blur_halo_extends_outside_original_bounds() {
+        let mut backend = backend(32, 32);
+        let bounds = Rect::new(8.0, 8.0, 16.0, 16.0);
+        assert!(backend.push_layer_spec(LayerSpec::new(bounds, 1.0).with_gaussian_blur(1.5)));
+        backend.fill_rect(bounds, Color::WHITE);
+        backend.pop_layer();
+
+        assert_eq!(backend.pixel(16, 16), Some(WHITE));
+        for (x, y) in [(24, 16), (25, 16), (16, 24), (16, 25), (7, 16), (16, 7)] {
+            assert_ne!(
+                backend.pixel(x, y).expect("in bounds"),
+                0,
+                "模糊光晕必须越过原始 rect: ({x},{y})"
+            );
+        }
+        assert_eq!(backend.pixel(0, 0), Some(0));
+        assert_eq!(
+            backend.pixel(30, 16),
+            Some(0),
+            "超过 3σ 截断半径后不应再有光晕"
+        );
+    }
+
+    #[test]
+    fn layer_blur_halo_is_clipped_by_outer_clip_after_blur() {
+        let mut backend = backend(32, 32);
+        backend.push_clip(Rect::new(12.0, 0.0, 20.0, 32.0));
+        let bounds = Rect::new(8.0, 8.0, 16.0, 16.0);
+        assert!(backend.push_layer_spec(LayerSpec::new(bounds, 1.0).with_gaussian_blur(2.0)));
+        backend.fill_rect(bounds, Color::WHITE);
+        backend.pop_layer();
+        backend.pop_clip();
+
+        assert_eq!(
+            backend.pixel(15, 16),
+            Some(WHITE),
+            "外层 clip 必须延后到合成阶段，不能先截断内容再模糊"
+        );
+        let halo = backend.pixel(25, 16).expect("clip 内原始 rect 外");
+        assert!(
+            halo != 0 && halo != WHITE,
+            "clip 内的外扩光晕应可见: {halo:#010x}"
+        );
+        assert_eq!(backend.pixel(6, 16), Some(0), "clip 外的左侧光晕必须被裁掉");
+        assert_eq!(
+            backend.pixel(11, 16),
+            Some(0),
+            "clip 外的原始内容同样不能写入"
+        );
+        assert_eq!(
+            backend.pixel(30, 16),
+            Some(0),
+            "clip 内超过 3σ 截断半径后不应有光晕"
+        );
+    }
+
+    #[test]
+    fn layer_blur_sigma_zero_does_not_expand_bounds() {
+        let mut backend = backend(32, 32);
+        let bounds = Rect::new(8.0, 8.0, 16.0, 16.0);
+        assert!(backend.push_layer_spec(LayerSpec::new(bounds, 1.0).with_gaussian_blur(0.0)));
+        backend.fill_rect(bounds, Color::WHITE);
+        backend.pop_layer();
+
+        assert_eq!(backend.pixel(16, 16), Some(WHITE));
+        assert_eq!(backend.pixel(23, 16), Some(WHITE));
+        assert_eq!(backend.pixel(24, 16), Some(0));
+    }
+
+    #[test]
+    fn layer_spec_invalid_inputs_fail_closed_with_pairing() {
+        let mut backend = black(8, 8);
+        let bounds = Rect::new(0.0, 0.0, 8.0, 8.0);
+        for spec in [
+            LayerSpec::new(bounds, 1.0).with_gaussian_blur(-1.0),
+            LayerSpec::new(bounds, 1.0).with_gaussian_blur(f32::NAN),
+            LayerSpec::new(bounds, 1.0).with_gaussian_blur(f32::INFINITY),
+            LayerSpec::new(bounds, 1.0).with_gaussian_blur(f32::MAX),
+            LayerSpec::new(bounds, 1.0).with_transform(Affine2D::scale(0.0, 1.0)),
+        ] {
+            assert!(!backend.push_layer_spec(spec));
+            backend.fill_rect(bounds, Color::WHITE);
+            backend.pop_layer();
+        }
+        assert_eq!(backend.layer_depth(), 0);
+        assert!(backend
+            .pixels()
+            .chunks_exact(4)
+            .all(|pixel| pixel == [0, 0, 0, 255]));
+
+        // 深度上限对带扩展能力的新规格同样生效且保持配对。
+        for depth in 0..MAX_LAYER_DEPTH {
+            assert!(backend.push_layer_spec(LayerSpec::new(bounds, 1.0).with_gaussian_blur(0.5)));
+            assert_eq!(backend.layer_depth(), depth + 1);
+        }
+        assert!(!backend.push_layer_spec(LayerSpec::new(bounds, 1.0).with_gaussian_blur(0.5)));
+        backend.fill_rect(bounds, Color::WHITE);
+        backend.pop_layer();
+        for _ in 0..MAX_LAYER_DEPTH {
+            backend.pop_layer();
+        }
+        assert_eq!(backend.layer_depth(), 0);
+        assert_eq!(backend.pixel(0, 0), Some(BLACK));
+    }
+}
+
+#[cfg(test)]
+mod resource_release_tests {
+    use super::*;
+    use crate::backend_font::{FaceSlot, FontCatalog, VariationKey};
+    use y901_ui::{FontFamily, FontStyle, FontWeight};
+
+    #[test]
+    fn release_resources_frees_buffers_font_state_and_is_idempotent() {
+        let (cw, ch) = crate::cell_metrics_for(16.0);
+        let engine = crate::MyFontEngine::new(crate::test_fonts::latin(), 16.0, Size::new(cw, ch))
+            .expect("engine");
+        let mut backend =
+            SoftBackend::new_headless(64, 32, Box::new(engine), Size::new(cw, ch)).expect("soft");
+        let identity = backend.font_context().identity();
+        let slot = std::sync::Arc::new(
+            FaceSlot::from_bytes(
+                identity,
+                crate::test_fonts::latin(),
+                0,
+                VariationKey::empty(),
+            )
+            .expect("face slot"),
+        );
+        let mut builder = FontCatalog::builder(identity);
+        builder
+            .add_face(
+                FontFamily::new("Y901 Release Test"),
+                FontWeight::NORMAL,
+                FontStyle::Normal,
+                slot,
+            )
+            .expect("catalog face");
+        let revision_before = backend
+            .font_context()
+            .replace_catalog(builder.build())
+            .expect("publish catalog");
+
+        assert_eq!(backend.pixels().len(), 64 * 32 * 4);
+        assert!(backend.upload_texture(2, 2, &[255; 16]).is_valid());
+        assert!(backend.font_engine_mut().glyph('A').is_some());
+        assert!(!backend.font_engine().atlas().is_empty());
+        assert!(!backend.font_context().catalog().is_empty());
+        // 留下未配对的 layer，确认释放路径先恢复父缓冲再丢弃全部缓冲。
+        assert!(backend.push_layer(Rect::new(0.0, 0.0, 32.0, 16.0), 0.5));
+
+        backend.release_resources();
+
+        assert_eq!(backend.width(), 0);
+        assert_eq!(backend.height(), 0);
+        assert!(backend.pixels().is_empty());
+        assert!(backend.textures.is_empty());
+        assert!(backend.mips.is_empty());
+        assert!(backend.layers.is_empty());
+        assert!(backend.grad_lut.is_empty());
+        assert!(backend.font_engine().atlas().is_empty());
+        assert_eq!(backend.font_engine().atlas_size(), 0);
+        assert_eq!(backend.font_context().identity(), identity);
+        assert!(backend.font_context().catalog().is_empty());
+        assert!(
+            backend.font_context().revision() >= revision_before,
+            "释放不得让上下文 revision 倒退"
+        );
+        assert!(backend.state.clips().is_empty());
+        assert!(backend.state.transforms().is_empty());
+        assert_eq!(backend.state.opacity_depth(), 0);
+
+        backend.release_resources();
+
+        assert!(backend.pixels().is_empty());
+        assert!(backend.textures.is_empty());
+        assert!(backend.font_engine().atlas().is_empty());
+        assert_eq!(backend.width(), 0);
     }
 }

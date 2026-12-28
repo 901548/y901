@@ -121,13 +121,13 @@ impl Skeleton {
     }
 
     /// 总高度。
-    fn content_height(&self) -> f32 {
+    fn content_height(&self, scale: f32) -> f32 {
         let n = self.shapes.len();
         if n == 0 {
             return 0.0;
         }
         let sum: f32 = self.shapes.iter().map(|s| s.height()).sum();
-        sum + self.gap * (n - 1) as f32
+        (sum + self.gap * (n - 1) as f32) * scale
     }
 }
 
@@ -146,8 +146,8 @@ impl Widget for Skeleton {
         c: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        self.scale = m.scale();
-        c.constrain(Size::new(c.max.w, self.content_height()))
+        self.scale = m.scale().max(0.0);
+        c.constrain(Size::new(c.max.w, self.content_height(self.scale)))
     }
 
     fn arrange(
@@ -163,10 +163,9 @@ impl Widget for Skeleton {
         self.item
     }
 
-    /// **声明需要每帧 `Tick`**：框架只给 `wants_tick() == true` 的节点发 Tick
-    /// （`tree.rs` 的广播门控），否则轮转/脉冲类组件永远不会动。
+    /// 脉冲态按帧请求 `Tick`；静态占位不请求，避免无意义地占用动画循环。
     fn wants_tick(&self) -> bool {
-        true
+        self.pulse
     }
 
     fn rect(&self) -> Rect {
@@ -203,13 +202,16 @@ impl Widget for Skeleton {
             0.35 + 0.20 * t
         };
         let color = Color::rgba(base.r, base.g, base.b, alpha);
+        let scale = self.scale.max(0.0);
+        let gap = self.gap * scale;
 
         let mut y = self.rect.y;
         for shape in &self.shapes {
             match *shape {
                 SkeletonShape::Text { width, height } => {
+                    let height = height * scale;
                     let w = match width {
-                        Dimension::Px(v) => v * self.scale,
+                        Dimension::Px(v) => v * scale,
                         Dimension::Flex(_) => self.rect.w,
                         _ => self.rect.w * 0.7,
                     };
@@ -221,6 +223,7 @@ impl Widget for Skeleton {
                     y += height;
                 }
                 SkeletonShape::Circle { size } => {
+                    let size = size * scale;
                     ctx.fill_round_rect(Rect::new(self.rect.x, y, size, size), color, size * 0.5);
                     y += size;
                 }
@@ -229,20 +232,21 @@ impl Widget for Skeleton {
                     height,
                     radius,
                 } => {
+                    let height = height * scale;
                     let w = match width {
-                        Dimension::Px(v) => v * self.scale,
+                        Dimension::Px(v) => v * scale,
                         Dimension::Flex(_) => self.rect.w,
                         _ => self.rect.w,
                     };
                     ctx.fill_round_rect(
                         Rect::new(self.rect.x, y, w.min(self.rect.w), height),
                         color,
-                        radius,
+                        radius * scale,
                     );
                     y += height;
                 }
             }
-            y += self.gap;
+            y += gap;
         }
     }
 
@@ -260,8 +264,9 @@ impl Widget for Skeleton {
 mod tests {
     use super::*;
     use y901_ui::layout::LayoutCache;
+    use y901_ui::{Color, Pos, TextStyle};
 
-    struct Metrics;
+    struct Metrics(f32);
     impl TextMetrics for Metrics {
         fn measure_text(&self, _t: &str, _s: &y901_ui::TextStyle) -> Size {
             Size::new(0.0, 14.0)
@@ -270,8 +275,78 @@ mod tests {
             14.0
         }
         fn scale(&self) -> f32 {
-            1.0
+            self.0
         }
+    }
+
+    struct Recorder {
+        fills: Vec<(Rect, Color, f32)>,
+    }
+    impl TextMetrics for Recorder {
+        fn measure_text(&self, _t: &str, _s: &TextStyle) -> Size {
+            Size::ZERO
+        }
+        fn line_height(&self, _s: &TextStyle) -> f32 {
+            0.0
+        }
+        fn scale(&self) -> f32 {
+            2.0
+        }
+    }
+    impl RenderCtx for Recorder {
+        fn size(&self) -> Size {
+            Size::new(300.0, 300.0)
+        }
+        fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+        fn fill_round_rect(&mut self, rect: Rect, color: Color, radius: f32) {
+            self.fills.push((rect, color, radius));
+        }
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+        fn draw_text(&mut self, _origin: Pos, _text: &str, _style: &TextStyle) -> f32 {
+            0.0
+        }
+        fn push_clip(&mut self, _rect: Rect) {}
+        fn pop_clip(&mut self) {}
+    }
+
+    #[test]
+    fn pulse_only_requests_ticks_when_enabled() {
+        assert!(Skeleton::new("animated").wants_tick());
+        assert!(!Skeleton::new("static").static_placeholder().wants_tick());
+    }
+
+    #[test]
+    fn scaled_layout_and_paint_use_physical_pixels() {
+        let mut sk = Skeleton::new("scaled")
+            .circle(10.0)
+            .gap(2.0)
+            .text(Dimension::Px(20.0), 4.0)
+            .gap(2.0)
+            .rect(Dimension::Px(16.0), 6.0, 3.0);
+        let mut cache = LayoutCache::new();
+        let size = sk.measure(
+            &Metrics(2.0),
+            Constraints::loose(Size::new(300.0, 300.0)),
+            &mut cache,
+        );
+        assert_eq!(size.h, 48.0);
+
+        sk.arrange(Rect::new(5.0, 7.0, 200.0, 100.0), &Metrics(2.0), &mut cache);
+        let mut recorder = Recorder { fills: Vec::new() };
+        sk.render(&mut recorder);
+        let painted: Vec<(Rect, f32)> = recorder
+            .fills
+            .iter()
+            .map(|(rect, _color, radius)| (*rect, *radius))
+            .collect();
+        assert_eq!(
+            painted,
+            vec![
+                (Rect::new(5.0, 7.0, 20.0, 20.0), 10.0),
+                (Rect::new(5.0, 31.0, 40.0, 8.0), 4.0),
+                (Rect::new(5.0, 43.0, 32.0, 12.0), 6.0),
+            ]
+        );
     }
 
     #[test]
@@ -283,7 +358,7 @@ mod tests {
             .gap(8.0);
         let mut cache = LayoutCache::new();
         let c = Constraints::loose(Size::new(300.0, 300.0));
-        let size = sk.measure(&Metrics, c, &mut cache);
+        let size = sk.measure(&Metrics(1.0), c, &mut cache);
         // 32 + 14 + 20 + 2 * 8
         assert_eq!(size.h, 82.0);
     }
@@ -293,7 +368,7 @@ mod tests {
         let mut sk = Skeleton::new("s");
         let mut cache = LayoutCache::new();
         let size = sk.measure(
-            &Metrics,
+            &Metrics(1.0),
             Constraints::loose(Size::new(100.0, 100.0)),
             &mut cache,
         );

@@ -22,8 +22,8 @@ use crate::color::TextStyle;
 use crate::geometry::{Pos, Rect, Size};
 use crate::text_bidi::{clip_line_runs, shape_line_runs_outcome, BidiParagraph, ShapingFailure};
 use crate::text_layout::{
-    line_index_at_y, CaretRect, LaidOutText, LineBox, LineBoxGeometry, LineHeight, TextAlign,
-    TextLayoutEngine, TextMeasurement,
+    laid_out_text_retained_bytes, line_index_at_y, CaretRect, LaidOutText, LineBox,
+    LineBoxGeometry, LineHeight, TextAlign, TextLayoutEngine, TextMeasurement,
 };
 use crate::typography::{FontGeneration, TypographyMetrics, TypographyStyle};
 use crate::widget::{
@@ -33,6 +33,8 @@ use crate::widget::{
 use crate::wrap::WrapMode;
 
 const DEFAULT_CACHE_CAPACITY: usize = 64;
+const DEFAULT_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CACHED_LAYOUT_BYTES: usize = 1024 * 1024;
 
 /// 折行候选探测策略。
 ///
@@ -279,8 +281,7 @@ impl<'a, M: TextMetrics + ?Sized> ProportionalEngine<'a, M> {
     /// 清空布局缓存。
     pub fn clear_layout_cache(&self) {
         let mut cache = self.cache();
-        cache.entries.clear();
-        cache.len = 0;
+        cache.clear();
     }
 
     /// 返回缓存中的共享排版结果。
@@ -1994,23 +1995,40 @@ struct CacheEntry {
     key: LayoutKey,
     layout: Arc<LaidOutText>,
     last_used: u64,
+    bytes: usize,
 }
 
 struct LayoutCache {
     capacity: usize,
+    max_bytes: usize,
+    max_entry_bytes: usize,
     clock: u64,
     len: usize,
+    bytes: usize,
     entries: HashMap<u64, Vec<CacheEntry>>,
 }
 
 impl LayoutCache {
     fn new(capacity: usize) -> Self {
+        Self::with_budgets(capacity, DEFAULT_CACHE_MAX_BYTES, MAX_CACHED_LAYOUT_BYTES)
+    }
+
+    fn with_budgets(capacity: usize, max_bytes: usize, max_entry_bytes: usize) -> Self {
         Self {
             capacity,
+            max_bytes,
+            max_entry_bytes,
             clock: 0,
             len: 0,
+            bytes: 0,
             entries: HashMap::new(),
         }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.len = 0;
+        self.bytes = 0;
     }
 
     fn get(&mut self, hash: u64, query: &LayoutQuery<'_>) -> Option<Arc<LaidOutText>> {
@@ -2026,49 +2044,90 @@ impl LayoutCache {
     }
 
     fn insert(&mut self, hash: u64, key: LayoutKey, layout: Arc<LaidOutText>) {
-        if self.capacity == 0 {
+        if self.capacity == 0 || self.max_bytes == 0 || self.max_entry_bytes == 0 {
+            return;
+        }
+        let retained_bytes = std::mem::size_of::<CacheEntry>()
+            .saturating_add(key.text.len())
+            .saturating_add(laid_out_text_retained_bytes(&layout));
+        if retained_bytes > self.max_entry_bytes || retained_bytes > self.max_bytes {
             return;
         }
         self.clock = self.clock.wrapping_add(1);
         let clock = self.clock;
-        if let Some(entry) = self
+        let existing = self
             .entries
-            .get_mut(&hash)
-            .and_then(|bucket| bucket.iter_mut().find(|entry| entry.key == key))
-        {
+            .get(&hash)
+            .and_then(|bucket| bucket.iter().position(|entry| entry.key == key));
+        if let Some(index) = existing {
+            let bucket = self
+                .entries
+                .get_mut(&hash)
+                .expect("bucket is present while replacing");
+            let entry = &mut bucket[index];
+            let previous_bytes = entry.bytes;
             entry.layout = layout;
             entry.last_used = clock;
-            return;
-        }
-        if self.len >= self.capacity {
-            let oldest = self
-                .entries
-                .iter()
-                .flat_map(|(bucket_hash, bucket)| {
-                    bucket
-                        .iter()
-                        .enumerate()
-                        .map(move |(index, entry)| (*bucket_hash, index, entry.last_used))
-                })
-                .min_by_key(|(_, _, last_used)| *last_used);
-            if let Some((bucket_hash, index, _)) = oldest {
-                let bucket = self
-                    .entries
-                    .get_mut(&bucket_hash)
-                    .expect("bucket is present while evicting");
-                bucket.swap_remove(index);
-                self.len -= 1;
-                if bucket.is_empty() {
-                    self.entries.remove(&bucket_hash);
+            entry.bytes = retained_bytes;
+            self.bytes = self
+                .bytes
+                .saturating_sub(previous_bytes)
+                .saturating_add(retained_bytes);
+            while self.bytes > self.max_bytes {
+                if !self.evict_oldest() {
+                    break;
                 }
             }
+            return;
+        }
+        while self.len >= self.capacity
+            || self.bytes.saturating_add(retained_bytes) > self.max_bytes
+        {
+            if !self.evict_oldest() {
+                break;
+            }
+        }
+        if self.len >= self.capacity || self.bytes.saturating_add(retained_bytes) > self.max_bytes {
+            return;
         }
         self.entries.entry(hash).or_default().push(CacheEntry {
             key,
             layout,
             last_used: clock,
+            bytes: retained_bytes,
         });
         self.len += 1;
+        self.bytes = self.bytes.saturating_add(retained_bytes);
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        let oldest = self
+            .entries
+            .iter()
+            .flat_map(|(bucket_hash, bucket)| {
+                bucket
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, entry)| (*bucket_hash, index, entry.last_used))
+            })
+            .min_by_key(|(_, _, last_used)| *last_used);
+        let Some((bucket_hash, index, _)) = oldest else {
+            return false;
+        };
+        let (removed, bucket_empty) = {
+            let bucket = self
+                .entries
+                .get_mut(&bucket_hash)
+                .expect("bucket is present while evicting");
+            let removed = bucket.swap_remove(index);
+            (removed, bucket.is_empty())
+        };
+        self.len -= 1;
+        self.bytes = self.bytes.saturating_sub(removed.bytes);
+        if bucket_empty {
+            self.entries.remove(&bucket_hash);
+        }
+        true
     }
 }
 
@@ -2578,6 +2637,116 @@ mod tests {
         assert_eq!(metrics.calls.get(), calls, "最近命中的 one 不应被淘汰");
         engine.layout_shared("two", &style(), 100.0);
         assert!(metrics.calls.get() > calls, "最久未用的 two 应被淘汰");
+    }
+
+    #[test]
+    fn layout_cache_enforces_byte_budget_and_skips_oversized_entries() {
+        let metrics = FakeMetrics::default();
+        let uncached = ProportionalEngine::new(&metrics).with_cache_capacity(0);
+        let one = uncached.layout_shared("one", &style(), 100.0);
+        let two = uncached.layout_shared("two", &style(), 100.0);
+        let three = uncached.layout_shared("three", &style(), 100.0);
+
+        let (hash_one, key_one) = layout_cache_test_key("one");
+        let (hash_two, key_two) = layout_cache_test_key("two");
+        let (hash_three, key_three) = layout_cache_test_key("three");
+        let one_bytes = layout_cache_test_entry_bytes(&key_one, &one);
+        let two_bytes = layout_cache_test_entry_bytes(&key_two, &two);
+        let three_bytes = layout_cache_test_entry_bytes(&key_three, &three);
+        let max_entry = one_bytes.max(two_bytes).max(three_bytes);
+        let total_budget = one_bytes + two_bytes + three_bytes - 1;
+
+        let mut cache = LayoutCache::with_budgets(8, total_budget, max_entry);
+        cache.insert(hash_one, key_one.clone(), Arc::clone(&one));
+        cache.insert(hash_two, key_two, Arc::clone(&two));
+        assert_eq!(cache.len, 2);
+        assert_eq!(cache.bytes, one_bytes + two_bytes);
+
+        cache.insert(hash_three, key_three, Arc::clone(&three));
+        assert_eq!(cache.len, 2, "总字节预算超限时必须淘汰最旧条目");
+        let keys: Vec<&str> = cache
+            .entries
+            .values()
+            .flatten()
+            .map(|entry| entry.key.text.as_ref())
+            .collect();
+        assert!(keys.contains(&"two"));
+        assert!(keys.contains(&"three"));
+        assert!(!keys.contains(&"one"), "最久未用条目应被淘汰");
+        assert_eq!(cache.bytes, two_bytes + three_bytes);
+
+        let mut tiny_entry_cache = LayoutCache::with_budgets(8, usize::MAX, one_bytes - 1);
+        tiny_entry_cache.insert(hash_one, key_one, Arc::clone(&one));
+        assert_eq!(tiny_entry_cache.len, 0);
+        assert_eq!(tiny_entry_cache.bytes, 0, "单条超限时不得增长字节账本");
+
+        cache.clear();
+        assert_eq!(cache.len, 0);
+        assert_eq!(cache.bytes, 0, "clear 必须同步清零字节账本");
+    }
+
+    fn layout_cache_test_key(text: &str) -> (u64, LayoutKey) {
+        let query = LayoutQuery::new(
+            text,
+            &style(),
+            100.0,
+            LineHeight::Normal,
+            LineBoxGeometry::Legacy,
+            TextDirection::Auto,
+            WrapProbeStrategy::Linear,
+            WrapMode::Word,
+            TextAlign::Left,
+            0.0,
+            0.0,
+            1.0,
+            FontGeneration::legacy(0),
+        );
+        (layout_hash(&query), LayoutKey::from_query(query))
+    }
+
+    fn layout_cache_test_entry_bytes(key: &LayoutKey, layout: &Arc<LaidOutText>) -> usize {
+        std::mem::size_of::<CacheEntry>()
+            .saturating_add(key.text.len())
+            .saturating_add(laid_out_text_retained_bytes(layout))
+    }
+
+    #[test]
+    fn layout_cache_replacement_rechecks_total_byte_budget() {
+        let metrics = FakeMetrics::default();
+        let uncached = ProportionalEngine::new(&metrics).with_cache_capacity(0);
+        let first = uncached.layout_shared("aa", &style(), 100.0);
+        let second = uncached.layout_shared("bb", &style(), 100.0);
+        let large_text = "wrap ".repeat(200);
+        let large = uncached.layout_shared(&large_text, &style(), 40.0);
+
+        let (hash_first, key_first) = layout_cache_test_key("aa");
+        let (hash_second, key_second) = layout_cache_test_key("bb");
+        let first_bytes = layout_cache_test_entry_bytes(&key_first, &first);
+        let second_bytes = layout_cache_test_entry_bytes(&key_second, &second);
+        let large_bytes = layout_cache_test_entry_bytes(&key_first, &large);
+        assert!(
+            large_bytes > first_bytes + second_bytes,
+            "测试前提：替换后的布局必须显著大于两条旧缓存项"
+        );
+
+        let mut cache = LayoutCache::with_budgets(8, large_bytes, large_bytes);
+        cache.insert(hash_first, key_first.clone(), Arc::clone(&first));
+        cache.insert(hash_second, key_second, Arc::clone(&second));
+        assert_eq!(cache.len, 2);
+        assert_eq!(cache.bytes, first_bytes + second_bytes);
+
+        cache.insert(hash_first, key_first, Arc::clone(&large));
+        assert_eq!(cache.len, 1, "替换后总字节超预算时必须淘汰其他最旧条目");
+        assert!(
+            cache
+                .entries
+                .values()
+                .flatten()
+                .any(|entry| entry.key.text.as_ref() == "aa"),
+            "被替换的条目本身必须保留"
+        );
+        assert_eq!(cache.bytes, large_bytes, "替换后的字节账本必须重新收敛");
+        assert!(cache.bytes <= cache.max_bytes);
     }
 
     #[test]

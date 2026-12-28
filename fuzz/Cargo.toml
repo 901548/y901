@@ -16,11 +16,16 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
-y901-ui = { path = "../crates/y901-ui" }
+y901-extras = { path = "../crates/y901-extras" }
 y901-render = { path = "../crates/y901-render", features = ["shaping"] }
+y901-ui = { path = "../crates/y901-ui" }
+y901-widgets = { path = "../crates/y901-widgets" }
 # Only pulled in behind the `fuzzing` feature so the deterministic smoke tests
 # build on stable Windows without libFuzzer or a sanitizer toolchain.
 libfuzzer-sys = { version = "0.4", optional = true }
+
+[dev-dependencies]
+png = "0.18"
 
 [features]
 default = []
@@ -69,6 +74,22 @@ required-features = ["fuzzing"]
 [[bin]]
 name = "reconcile_widget"
 path = "fuzz_targets/reconcile_widget.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "png_decode"
+path = "fuzz_targets/png_decode.rs"
+test = false
+doc = false
+bench = false
+required-features = ["fuzzing"]
+
+[[bin]]
+name = "vt_paste"
+path = "fuzz_targets/vt_paste.rs"
 test = false
 doc = false
 bench = false

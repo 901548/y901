@@ -14,8 +14,9 @@ use std::sync::Arc;
 use y901_ui::image::{ImageStyle, TextureId};
 use y901_ui::theme::Theme;
 use y901_ui::{
-    Color, FontGeneration, FontMetrics, Pos, Rect, RenderCtx, ShapedLineLayout, ShapedLineMetrics,
-    Size, TextDirection, TextLayoutReportLookup, TextMetrics, TextRun, TextStyle, TypographyStyle,
+    Affine2D, BlendMode, Color, FontGeneration, FontMetrics, LayerMask, LayerSpec, Pos, Rect,
+    RenderCtx, ShapedLineLayout, ShapedLineMetrics, Size, TextDirection, TextLayoutReportLookup,
+    TextMetrics, TextRun, TextStyle, TypographyStyle,
 };
 
 #[cfg(feature = "shaping")]
@@ -96,6 +97,8 @@ precision highp float;
 
 uniform sampler2D u_atlas;
 uniform sampler2D u_image;
+uniform sampler2D u_backdrop;
+uniform sampler2D u_mask;
 uniform float u_gamma;
 uniform int u_image_mode;
 
@@ -112,11 +115,240 @@ in float v_solid;
 
 out vec4 out_color;
 
+float blend_luminosity(vec3 color) {
+    return 0.3 * color.r + 0.59 * color.g + 0.11 * color.b;
+}
+
+float blend_saturation(vec3 color) {
+    return max(color.r, max(color.g, color.b)) -
+        min(color.r, min(color.g, color.b));
+}
+
+vec3 blend_clip_color(vec3 color) {
+    float l = blend_luminosity(color);
+    float n = min(color.r, min(color.g, color.b));
+    float x = max(color.r, max(color.g, color.b));
+    if (n < 0.0) {
+        float denom = l - n;
+        if (abs(denom) > 1e-7) {
+            color = vec3(l) + (color - vec3(l)) * l / denom;
+        }
+    }
+    if (x > 1.0) {
+        float denom = x - l;
+        if (abs(denom) > 1e-7) {
+            color = vec3(l) + (color - vec3(l)) * (1.0 - l) / denom;
+        }
+    }
+    return clamp(color, 0.0, 1.0);
+}
+
+vec3 blend_set_luminosity(vec3 color, float lum) {
+    return blend_clip_color(color + vec3(lum - blend_luminosity(color)));
+}
+
+vec3 blend_set_saturation(vec3 color, float sat) {
+    float mn = min(color.r, min(color.g, color.b));
+    float mx = max(color.r, max(color.g, color.b));
+    if (mx <= mn) {
+        return vec3(0.0);
+    }
+    float md = max(min(color.r, color.g), min(max(color.r, color.g), color.b));
+    float mid = (md - mn) * sat / (mx - mn);
+    vec3 out_color = vec3(0.0);
+    out_color.r = color.r == mx ? sat : (color.r == mn ? 0.0 : mid);
+    out_color.g = color.g == mx ? sat : (color.g == mn ? 0.0 : mid);
+    out_color.b = color.b == mx ? sat : (color.b == mn ? 0.0 : mid);
+    return out_color;
+}
+
+float blend_channel(int mode, float cb, float cs) {
+    float value = cs;
+    if (mode == 2) {
+        value = cb * cs;
+    } else if (mode == 3) {
+        value = cb + cs - cb * cs;
+    } else if (mode == 4) {
+        value = cb <= 0.5
+            ? 2.0 * cb * cs
+            : 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs);
+    } else if (mode == 5) {
+        value = min(cb, cs);
+    } else if (mode == 6) {
+        value = max(cb, cs);
+    } else if (mode == 7) {
+        if (cb <= 0.0) {
+            value = 0.0;
+        } else if (cs >= 1.0) {
+            value = 1.0;
+        } else {
+            value = min(cb / (1.0 - cs), 1.0);
+        }
+    } else if (mode == 8) {
+        if (cb >= 1.0) {
+            value = 1.0;
+        } else if (cs <= 0.0) {
+            value = 0.0;
+        } else {
+            value = 1.0 - min((1.0 - cb) / cs, 1.0);
+        }
+    } else if (mode == 9) {
+        value = cs <= 0.5
+            ? 2.0 * cb * cs
+            : 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs);
+    } else if (mode == 10) {
+        if (cs <= 0.5) {
+            value = cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb);
+        } else {
+            float d = cb <= 0.25
+                ? ((16.0 * cb - 12.0) * cb + 4.0) * cb
+                : sqrt(cb);
+            value = cb + (2.0 * cs - 1.0) * (d - cb);
+        }
+    } else if (mode == 11) {
+        value = abs(cb - cs);
+    } else if (mode == 12) {
+        value = cb + cs - 2.0 * cb * cs;
+    }
+    return clamp(value, 0.0, 1.0);
+}
+
+vec3 blend_unpremultiplied(int mode, vec3 cb, vec3 cs) {
+    if (mode == 1) {
+        return clamp(cb + cs, 0.0, 1.0);
+    }
+    if (mode == 13) {
+        return blend_set_luminosity(
+            blend_set_saturation(cs, blend_saturation(cb)),
+            blend_luminosity(cb)
+        );
+    }
+    if (mode == 14) {
+        return blend_set_luminosity(
+            blend_set_saturation(cb, blend_saturation(cs)),
+            blend_luminosity(cb)
+        );
+    }
+    if (mode == 15) {
+        return blend_set_luminosity(cs, blend_luminosity(cb));
+    }
+    if (mode == 16) {
+        return blend_set_luminosity(cb, blend_luminosity(cs));
+    }
+    return vec3(
+        blend_channel(mode, cb.r, cs.r),
+        blend_channel(mode, cb.g, cs.g),
+        blend_channel(mode, cb.b, cs.b)
+    );
+}
+
+vec4 composite_premultiplied(int mode, vec4 dst, vec4 src) {
+    dst = clamp(dst, 0.0, 1.0);
+    src = clamp(src, 0.0, 1.0);
+    float sa = src.a;
+    if (sa <= 0.0) {
+        return dst;
+    }
+    float da = dst.a;
+    if (mode == 0) {
+        float inv_sa = 1.0 - sa;
+        return clamp(src + dst * inv_sa, 0.0, 1.0);
+    }
+    if (mode == 1) {
+        return clamp(dst + src, 0.0, 1.0);
+    }
+    vec3 cs = src.rgb / sa;
+    vec3 cb = da > 0.0 ? dst.rgb / da : vec3(0.0);
+    vec3 blended = blend_unpremultiplied(mode, cb, cs);
+    vec3 out_rgb = sa * (1.0 - da) * cs
+        + sa * da * blended
+        + (1.0 - sa) * da * cb;
+    return vec4(clamp(out_rgb, 0.0, 1.0), clamp(sa + da * (1.0 - sa), 0.0, 1.0));
+}
+
 void main() {
     // mode 2 = composite a premultiplied offscreen layer. The source already
     // carries premultiplied RGB, so group opacity scales all four channels once.
     if (u_image_mode == 2) {
         out_color = texture(u_image, v_uv) * v_params.w;
+        return;
+    }
+    // mode 4 = one separable 65-tap Gaussian pass over an offscreen target.
+    // gradient = (dir_x, dir_y, sigma, step), uv = top-down target rect.
+    if (u_image_mode == 4) {
+        vec2 pixel = v_uv * u_viewport;
+        vec2 dir = v_gradient.xy;
+        float sigma = max(v_gradient.z, 1e-6);
+        float step_px = v_gradient.w;
+        vec4 accum = vec4(0.0);
+        float weight_sum = 0.0;
+        for (int tap = 0; tap < 65; ++tap) {
+            float offset = (float(tap) - 32.0) * step_px;
+            vec2 sample_pixel = pixel + dir * offset;
+            vec2 sample_uv = vec2(
+                sample_pixel.x / u_viewport.x,
+                1.0 - sample_pixel.y / u_viewport.y
+            );
+            vec4 sample_color = vec4(0.0);
+            if (all(greaterThanEqual(sample_uv, vec2(0.0))) &&
+                all(lessThanEqual(sample_uv, vec2(1.0)))) {
+                sample_color = texture(u_image, sample_uv);
+            }
+            float weight = exp(-0.5 * offset * offset / (sigma * sigma));
+            accum += sample_color * weight;
+            weight_sum += weight;
+        }
+        out_color = accum / max(weight_sum, 1e-12);
+        return;
+    }
+    // mode 3 = full layer composite (mask, affine, W3C blend).
+    // color = inverse linear matrix (a,b,c,d),
+    // gradient = (tx, ty, blend_code, mask_mode), color_end = mask rect,
+    // params = (unused, invert, unused, opacity).
+    if (u_image_mode == 3) {
+        vec2 pixel = v_uv * u_viewport;
+        vec4 inv = v_color;
+        vec2 local = vec2(
+            inv.x * pixel.x + inv.z * pixel.y + v_gradient.x,
+            inv.y * pixel.x + inv.w * pixel.y + v_gradient.y
+        );
+        vec2 layer_uv = vec2(
+            local.x / u_viewport.x,
+            1.0 - local.y / u_viewport.y
+        );
+        vec4 source = vec4(0.0);
+        if (all(greaterThanEqual(layer_uv, vec2(0.0))) &&
+            all(lessThanEqual(layer_uv, vec2(1.0)))) {
+            source = texture(u_image, layer_uv);
+        }
+        source *= clamp(v_params.w, 0.0, 1.0);
+
+        int mask_mode = int(floor(v_gradient.w + 0.5));
+        if (mask_mode >= 0) {
+            vec2 mask_uv = (pixel - v_color_end.xy) / v_color_end.zw;
+            vec4 mask_sample = vec4(0.0);
+            if (all(greaterThanEqual(mask_uv, vec2(0.0))) &&
+                all(lessThanEqual(mask_uv, vec2(1.0)))) {
+                mask_sample = clamp(texture(u_mask, mask_uv), 0.0, 1.0);
+            }
+            float mask_value = mask_sample.a;
+            if (mask_mode == 1) {
+                mask_value = dot(mask_sample.rgb, vec3(0.2126, 0.7152, 0.0722))
+                    * mask_sample.a;
+            }
+            mask_value = clamp(mask_value, 0.0, 1.0);
+            if (v_params.y > 0.5) {
+                mask_value = 1.0 - mask_value;
+            }
+            source *= mask_value;
+        }
+
+        vec4 backdrop = texture(
+            u_backdrop,
+            vec2(pixel.x / u_viewport.x, 1.0 - pixel.y / u_viewport.y)
+        );
+        int blend_code = int(floor(v_gradient.z + 0.5));
+        out_color = composite_premultiplied(blend_code, backdrop, source);
         return;
     }
     float sdf_cov = 1.0;
@@ -126,19 +358,41 @@ void main() {
         vec2 half_size = v_shape_size * 0.5;
         vec2 p = v_shape_local - half_size;
         float r = clamp(v_params.x, 0.0, min(half_size.x, half_size.y));
-        vec2 q = abs(p) - half_size + r;
-        float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
         float soft = max(v_params.y, 0.001);
         if (v_params.z > 0.0) {
+            vec2 q = abs(p) - half_size + r;
+            float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
             float w = v_params.z;
             sdf_cov = clamp(0.5 - (abs(d) - w * 0.5) / soft, 0.0, 1.0);
         } else if (v_gradient.z > 4.5 && v_gradient.z < 5.5) {
+            vec2 q = abs(p) - half_size + r;
+            float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
             float inside_cov = clamp(0.5 - d, 0.0, 1.0);
-            vec2 ps = v_shape_local - v_gradient.xy - half_size;
-            vec2 qs = abs(ps) - half_size + r;
-            float sd = min(max(qs.x, qs.y), 0.0) + length(max(qs, 0.0)) - r;
-            sdf_cov = inside_cov * clamp(0.5 + sd / soft, 0.0, 1.0);
+            float spread = v_gradient.w;
+            vec2 hole_half = half_size - vec2(spread);
+            if (hole_half.x > 0.0 && hole_half.y > 0.0) {
+                float hole_r = clamp(r - spread, 0.0, min(hole_half.x, hole_half.y));
+                vec2 ps = v_shape_local - v_gradient.xy - half_size;
+                vec2 qs = abs(ps) - hole_half + hole_r;
+                float sd = min(max(qs.x, qs.y), 0.0) + length(max(qs, 0.0)) - hole_r;
+                sdf_cov = inside_cov * clamp(0.5 + sd / soft, 0.0, 1.0);
+            } else {
+                // 正 spread 把未阴影孔洞收紧为空：原形状内部全部进入投影。
+                sdf_cov = inside_cov;
+            }
+        } else if (v_gradient.z > 1.5 && v_gradient.z < 2.5) {
+            float spread = v_gradient.w;
+            vec2 shadow_half = half_size + vec2(spread);
+            if (shadow_half.x <= 0.0 || shadow_half.y <= 0.0) {
+                discard;
+            }
+            float shadow_r = clamp(r + spread, 0.0, min(shadow_half.x, shadow_half.y));
+            vec2 qs = abs(p) - shadow_half + shadow_r;
+            float sd = min(max(qs.x, qs.y), 0.0) + length(max(qs, 0.0)) - shadow_r;
+            sdf_cov = clamp(0.5 - sd / soft, 0.0, 1.0);
         } else {
+            vec2 q = abs(p) - half_size + r;
+            float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
             sdf_cov = clamp(0.5 - d / soft, 0.0, 1.0);
         }
         if (sdf_cov <= 0.0) {
@@ -147,7 +401,7 @@ void main() {
     }
 
     if (u_image_mode != 0) {
-        vec4 tex = texture(u_image, v_uv);
+        vec4 tex = textureLod(u_image, v_uv, v_gradient.x);
         float a = v_color.a * tex.a;
         out_color = vec4(v_color.rgb * tex.rgb * a, a) * v_params.w;
         return;
@@ -211,11 +465,14 @@ pub struct GpuInstance {
     /// 渐变终点色。
     pub color_end: [f32; 4],
     /// `(a, b, mode, c)`：mode=0 纯色/字形；mode=1 线性渐变
-    /// `(gx, gy, 1, bias)`；mode=2 线性衰减外阴影；mode=3 径向渐变
+    /// `(gx, gy, 1, bias)`；mode=2 线性衰减外阴影
+    /// `(0, 0, 2, spread)`；mode=3 径向渐变
     /// `(center_x_local, center_y_local, 3, radius)`；mode=4 锥形渐变
     /// `(center_x_local, center_y_local, 4, start_angle)`；mode=5 线性衰减内阴影
-    /// `(offset_x, offset_y, 5, 0)`，偏移以原形状局部设备像素为单位。局部坐标
-    /// 以可见裁剪四边形左上角为原点，使裁剪不改变原有渐变相位或 SDF 基准。
+    /// `(offset_x, offset_y, 5, spread)`，偏移以原形状局部设备像素为单位。
+    /// 图片批次把离散 mip LOD 编码在 `gradient.x`，其余分量保持 0。
+    /// 阴影的 `spread` 是设备像素下的投射形状扩展量；局部坐标以可见裁剪四边形
+    /// 左上角为原点，使裁剪不改变原有渐变相位或 SDF 基准。
     pub gradient: [f32; 4],
     /// `(radius, softness, stroke_width, opacity)`；外/内阴影使用
     /// `stroke_width=0` 且 `softness=max(2*blur, 1)`。
@@ -339,6 +596,7 @@ impl GpuInstance {
 
     /// 线性衰减外阴影实例：`pos/size` 是裁剪后的可见四边形，
     /// `shape_pos/shape_size` 是平移后的原始圆角矩形 SDF 形状。
+    #[allow(clippy::too_many_arguments)]
     fn shadow_with_bounds(
         pos: [f32; 2],
         size: [f32; 2],
@@ -347,6 +605,7 @@ impl GpuInstance {
         color: [f32; 4],
         radius: f32,
         softness: f32,
+        spread: f32,
     ) -> Self {
         let r = radius.clamp(0.0, shape_size[0].min(shape_size[1]) * 0.5);
         let uv = shape_metadata(pos, shape_pos, shape_size, true);
@@ -356,7 +615,7 @@ impl GpuInstance {
             uv_rect: uv,
             color,
             color_end: color,
-            gradient: [0.0, 0.0, 2.0, 0.0],
+            gradient: [0.0, 0.0, 2.0, spread],
             params: [r, softness.max(0.001), 0.0, 1.0],
         }
     }
@@ -374,6 +633,7 @@ impl GpuInstance {
         radius: f32,
         offset: [f32; 2],
         softness: f32,
+        spread: f32,
     ) -> Self {
         let r = radius.clamp(0.0, shape_size[0].min(shape_size[1]) * 0.5);
         let uv = shape_metadata(pos, shape_pos, shape_size, true);
@@ -383,7 +643,7 @@ impl GpuInstance {
             uv_rect: uv,
             color,
             color_end: color,
-            gradient: [offset[0], offset[1], 5.0, 0.0],
+            gradient: [offset[0], offset[1], 5.0, spread],
             params: [r, softness.max(0.001), 0.0, 1.0],
         }
     }
@@ -711,6 +971,37 @@ pub struct GpuLayer {
     pub depth: u16,
 }
 
+/// 离屏图层弹栈时使用的完整合成参数。
+///
+/// 不含组透明度：透明度仍保存在 [`GpuLayer::opacity`]，避免与图层区间和
+/// 深度信息重复。`output_bounds` 是父目标设备像素下最终允许写入的边界，
+/// 已经过当前裁剪链；`mask.rect` 同样使用父目标设备像素坐标。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuLayerComposite {
+    /// 合成到父目标时使用的 W3C 混合模式。
+    pub blend: BlendMode,
+    /// 可选遮罩；其纹理必须已经存在于当前场景的图片纹理表中。
+    pub mask: Option<LayerMask>,
+    /// 可选仿射变换，将图层局部设备坐标映射到父设备坐标。
+    pub transform: Option<Affine2D>,
+    /// 最终合成到父目标时允许写入的设备像素边界。
+    pub output_bounds: Rect,
+    /// 合成前在图层局部空间中执行的 σ 高斯模糊；`0.0` 表示不模糊。
+    pub blur: f32,
+}
+
+impl GpuLayerComposite {
+    fn legacy_normal(layer: &GpuLayer) -> Self {
+        Self {
+            blend: BlendMode::Normal,
+            mask: None,
+            transform: None,
+            output_bounds: layer.bounds,
+            blur: 0.0,
+        }
+    }
+}
+
 /// GPU 后端执行图层隔离所需的顺序绘制指令。
 ///
 /// 指令流保证 `BeginLayer`/`EndLayer` 严格嵌套；`Draw` 批次的区间不会跨越
@@ -721,8 +1012,19 @@ pub enum GpuRenderOp {
     BeginLayer(GpuLayer),
     /// 将给定实例批次画到当前目标。
     Draw(GpuBatch),
-    /// 将栈顶图层按组透明度合成回父目标。
+    /// 将栈顶图层按组透明度和 `Normal` 模式合成回父目标。
     EndLayer(GpuLayer),
+    /// 将栈顶图层按组透明度和指定混合模式合成回父目标。
+    ///
+    /// `Normal` 仍使用 [`GpuRenderOp::EndLayer`]；该变体用于 `Add` 等非默认
+    /// 模式。层隔离、实例区间和区间闭合规则与 `EndLayer` 相同。
+    EndLayerWithBlend(GpuLayer, BlendMode),
+    /// 将栈顶图层按遮罩、仿射、模糊、完整 W3C 混合模式合成回父目标。
+    ///
+    /// 无扩展能力且为 `Normal`/`Add` 的图层继续使用 [`GpuRenderOp::EndLayer`]
+    /// 或 [`GpuRenderOp::EndLayerWithBlend`] 的既有快路径；只有真正需要通用
+    /// 合成时才使用本变体。
+    EndLayerWithComposite(GpuLayer, GpuLayerComposite),
 }
 
 /// 把实例批次与嵌套图层区间整理成可顺序执行的绘制指令。
@@ -733,6 +1035,15 @@ pub fn plan_gpu_render_ops(
     instance_count: usize,
     batches: &[GpuBatch],
     layers: &[GpuLayer],
+) -> Vec<GpuRenderOp> {
+    plan_gpu_render_ops_impl(instance_count, batches, layers, &[])
+}
+
+fn plan_gpu_render_ops_impl(
+    instance_count: usize,
+    batches: &[GpuBatch],
+    layers: &[GpuLayer],
+    composites: &[GpuLayerComposite],
 ) -> Vec<GpuRenderOp> {
     if instance_count == 0 {
         return Vec::new();
@@ -779,20 +1090,27 @@ pub fn plan_gpu_render_ops(
         }
     }
 
-    let spans: Vec<GpuLayer> = layers
-        .iter()
-        .filter_map(|layer| {
-            let start = (layer.start as usize).min(instance_count);
-            let end = (layer.end as usize).min(instance_count);
-            (start < end).then_some(GpuLayer {
+    let mut spans = Vec::with_capacity(layers.len());
+    let mut span_composites = Vec::with_capacity(layers.len());
+    for (index, layer) in layers.iter().enumerate() {
+        let start = (layer.start as usize).min(instance_count);
+        let end = (layer.end as usize).min(instance_count);
+        if start < end {
+            spans.push(GpuLayer {
                 start: start as u32,
                 end: end as u32,
                 bounds: layer.bounds,
                 opacity: layer.opacity,
                 depth: layer.depth,
-            })
-        })
-        .collect();
+            });
+            span_composites.push(
+                composites
+                    .get(index)
+                    .copied()
+                    .unwrap_or_else(|| GpuLayerComposite::legacy_normal(layer)),
+            );
+        }
+    }
     if spans.is_empty() {
         return base_batches.into_iter().map(GpuRenderOp::Draw).collect();
     }
@@ -814,10 +1132,27 @@ pub fn plan_gpu_render_ops(
     let mut start_index = 0usize;
     let mut end_index = 0usize;
     let mut cursor = 0usize;
+    let end_op = |span_index: usize| {
+        let layer = spans[span_index];
+        let composite = span_composites[span_index];
+        let legacy_fast = composite.mask.is_none()
+            && composite.transform.is_none()
+            && composite.blur == 0.0
+            && composite.output_bounds == layer.bounds;
+        if !legacy_fast {
+            GpuRenderOp::EndLayerWithComposite(layer, composite)
+        } else {
+            match composite.blend {
+                BlendMode::Normal => GpuRenderOp::EndLayer(layer),
+                BlendMode::Add => GpuRenderOp::EndLayerWithBlend(layer, composite.blend),
+                _ => GpuRenderOp::EndLayerWithComposite(layer, composite),
+            }
+        }
+    };
 
     while cursor < instance_count {
         while end_index < ends.len() && spans[ends[end_index]].end as usize == cursor {
-            ops.push(GpuRenderOp::EndLayer(spans[ends[end_index]]));
+            ops.push(end_op(ends[end_index]));
             end_index += 1;
         }
         while start_index < starts.len() && spans[starts[start_index]].start as usize == cursor {
@@ -873,10 +1208,51 @@ pub fn plan_gpu_render_ops(
     }
 
     while end_index < ends.len() {
-        ops.push(GpuRenderOp::EndLayer(spans[ends[end_index]]));
+        ops.push(end_op(ends[end_index]));
         end_index += 1;
     }
     ops
+}
+
+/// 在 [`plan_gpu_render_ops`] 的基础上为每层附加合成混合模式。
+///
+/// `blend_modes` 与 `layers` 按下标一一对应（即 [`GpuScene::layers`] 的记录
+/// 顺序）。`Normal` 仍生成 [`GpuRenderOp::EndLayer`]；非 `Normal` 生成
+/// [`GpuRenderOp::EndLayerWithBlend`]。缺少对应项的层按 `Normal` 处理，保证
+/// 旧调用方的指令流不因尾随缺省而中断。
+pub fn plan_gpu_render_ops_with_blends(
+    instance_count: usize,
+    batches: &[GpuBatch],
+    layers: &[GpuLayer],
+    blend_modes: &[BlendMode],
+) -> Vec<GpuRenderOp> {
+    let composites: Vec<_> = layers
+        .iter()
+        .enumerate()
+        .map(|(index, layer)| GpuLayerComposite {
+            blend: blend_modes.get(index).copied().unwrap_or(BlendMode::Normal),
+            mask: None,
+            transform: None,
+            output_bounds: layer.bounds,
+            blur: 0.0,
+        })
+        .collect();
+    plan_gpu_render_ops_impl(instance_count, batches, layers, &composites)
+}
+
+/// 在 [`plan_gpu_render_ops`] 的基础上为每层附加完整合成参数。
+///
+/// `composites` 与 `layers` 按下标一一对应（即 [`GpuScene::layers`] 的记录
+/// 顺序）。缺少对应项的层按无遮罩、无变换、无模糊的 `Normal` 处理。普通图层
+/// 继续使用旧 `EndLayer`/`EndLayerWithBlend`，仅扩展合成或完整 W3C 模式生成
+/// [`GpuRenderOp::EndLayerWithComposite`]。
+pub fn plan_gpu_render_ops_with_composites(
+    instance_count: usize,
+    batches: &[GpuBatch],
+    layers: &[GpuLayer],
+    composites: &[GpuLayerComposite],
+) -> Vec<GpuRenderOp> {
+    plan_gpu_render_ops_impl(instance_count, batches, layers, composites)
 }
 
 struct ImageTexture {
@@ -888,14 +1264,158 @@ struct ImageTexture {
 
 const MAX_LAYER_DEPTH: usize = 8;
 
+fn layer_rect_bounds_valid(bounds: Rect, width: f32, height: f32) -> bool {
+    let right = bounds.x + bounds.w;
+    let bottom = bounds.y + bounds.h;
+    bounds.x.is_finite()
+        && bounds.y.is_finite()
+        && bounds.w.is_finite()
+        && bounds.h.is_finite()
+        && bounds.w > 0.0
+        && bounds.h > 0.0
+        && right.is_finite()
+        && bottom.is_finite()
+        && bounds.x >= -0.001
+        && bounds.y >= -0.001
+        && right <= width + 0.001
+        && bottom <= height + 0.001
+}
+
+fn layer_composite_valid(composite: &GpuLayerComposite, width: f32, height: f32) -> bool {
+    crate::composite::blend_mode_code(composite.blend).is_some()
+        && layer_rect_bounds_valid(composite.output_bounds, width, height)
+        && composite.blur.is_finite()
+        && composite.blur >= 0.0
+        && (composite.blur == 0.0 || crate::gaussian::gaussian_kernel(composite.blur).is_some())
+        && composite
+            .transform
+            .is_none_or(|transform| transform.is_finite() && transform.inverse().is_some())
+        && composite.mask.is_none_or(|mask| mask.is_valid())
+}
+
+/// 校验 GPU 图层指令流，供各后端在修改任何渲染目标之前统一 fail closed。
+///
+/// 成功时返回执行该指令流所需的离屏图层目标数量。`mask_available` 用于确认
+/// 通用合成引用的遮罩纹理已经在当前后端就绪；只有带遮罩的
+/// [`GpuRenderOp::EndLayerWithComposite`] 会查询它。
+#[doc(hidden)]
+pub fn validate_gpu_layer_ops(
+    instance_count: usize,
+    ops: &[GpuRenderOp],
+    width: f32,
+    height: f32,
+    mask_available: impl Fn(u64) -> bool,
+) -> Result<usize, &'static str> {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return Err("视口尺寸无效");
+    }
+    if ops.is_empty() {
+        return if instance_count == 0 {
+            Ok(0)
+        } else {
+            Err("绘制指令未覆盖全部实例")
+        };
+    }
+
+    let mut active: Vec<GpuLayer> = Vec::with_capacity(MAX_LAYER_DEPTH);
+    let mut cursor = 0usize;
+    let mut max_depth = 0usize;
+    for op in ops {
+        match *op {
+            GpuRenderOp::BeginLayer(layer) => {
+                let depth = usize::from(layer.depth);
+                if depth >= MAX_LAYER_DEPTH {
+                    return Err("图层深度超过上限");
+                }
+                if depth != active.len() {
+                    return Err("图层开始深度与嵌套栈不一致");
+                }
+                if !layer_rect_bounds_valid(layer.bounds, width, height) {
+                    return Err("图层边界无效或越出视口");
+                }
+                let start = layer.start as usize;
+                let end = layer.end as usize;
+                if start < cursor || start >= end || end > instance_count {
+                    return Err("图层实例区间越界或顺序错误");
+                }
+                if let Some(parent) = active.last() {
+                    if start < parent.start as usize || end > parent.end as usize {
+                        return Err("图层区间未严格嵌套");
+                    }
+                }
+                max_depth = max_depth.max(depth + 1);
+                active.push(layer);
+            }
+            GpuRenderOp::Draw(batch) => {
+                if batch.count == 0 {
+                    continue;
+                }
+                let start = batch.start as usize;
+                let end = start
+                    .checked_add(batch.count as usize)
+                    .ok_or("绘制批次越界")?;
+                if start != cursor || end > instance_count {
+                    return Err("绘制批次未连续覆盖实例流");
+                }
+                cursor = end;
+            }
+            GpuRenderOp::EndLayer(layer) => {
+                validate_gpu_layer_end(&mut active, layer, cursor)?;
+            }
+            GpuRenderOp::EndLayerWithBlend(layer, blend) => {
+                if !matches!(blend, BlendMode::Normal | BlendMode::Add) {
+                    return Err("图层混合模式不受支持");
+                }
+                validate_gpu_layer_end(&mut active, layer, cursor)?;
+            }
+            GpuRenderOp::EndLayerWithComposite(layer, composite) => {
+                if !layer_composite_valid(&composite, width, height) {
+                    return Err("图层通用合成参数无效");
+                }
+                if let Some(mask) = composite.mask {
+                    if !mask_available(mask.texture.0) {
+                        return Err("图层遮罩纹理缺失");
+                    }
+                }
+                validate_gpu_layer_end(&mut active, layer, cursor)?;
+            }
+        }
+    }
+    if !active.is_empty() {
+        return Err("图层指令在帧末仍未闭合");
+    }
+    if cursor != instance_count {
+        return Err("绘制指令未覆盖全部实例");
+    }
+    Ok(max_depth)
+}
+
+fn validate_gpu_layer_end(
+    active: &mut Vec<GpuLayer>,
+    layer: GpuLayer,
+    cursor: usize,
+) -> Result<(), &'static str> {
+    let Some(opened) = active.pop() else {
+        return Err("图层结束指令缺少开始指令");
+    };
+    if opened != layer {
+        return Err("图层结束指令与栈顶不匹配");
+    }
+    if cursor != layer.end as usize {
+        return Err("图层结束位置与已绘制实例不一致");
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 struct PendingLayer {
     start: usize,
     clip_depth: usize,
     transform_depth: usize,
     opacity_depth: usize,
-    bounds: Rect,
+    local_bounds: Rect,
     opacity: f32,
+    composite: GpuLayerComposite,
     depth: u16,
     valid: bool,
 }
@@ -912,6 +1432,7 @@ pub struct GpuScene {
     force_reupload: bool,
     state: RenderState,
     layers: Vec<GpuLayer>,
+    layer_composites: Vec<GpuLayerComposite>,
     layer_stack: Vec<PendingLayer>,
     suppressed_layers: usize,
     clear_color: Color,
@@ -932,6 +1453,7 @@ impl GpuScene {
             force_reupload: false,
             state: RenderState::new(theme.unwrap_or(Theme::DARK)),
             layers: Vec::new(),
+            layer_composites: Vec::new(),
             layer_stack: Vec::new(),
             suppressed_layers: 0,
             clear_color: Color::rgba(0.02, 0.02, 0.03, 1.0),
@@ -974,6 +1496,11 @@ impl GpuScene {
         &self.layers
     }
 
+    /// 本帧已完成录制的图层合成参数，与 [`Self::layers`] 按下标对应。
+    pub fn layer_composites(&self) -> &[GpuLayerComposite] {
+        &self.layer_composites
+    }
+
     /// 本帧是否录入了任何有效图层。
     pub fn has_layers(&self) -> bool {
         !self.layers.is_empty()
@@ -984,7 +1511,12 @@ impl GpuScene {
     /// 没有图层时可直接使用 `batches_iter()` 的无分配快路径；需要执行图层
     /// 隔离的后端应使用本方法产出的指令流。
     pub fn render_ops(&self) -> Vec<GpuRenderOp> {
-        plan_gpu_render_ops(self.instances.len(), &self.batches(), &self.layers)
+        plan_gpu_render_ops_with_composites(
+            self.instances.len(),
+            &self.batches(),
+            &self.layers,
+            &self.layer_composites,
+        )
     }
 
     /// 按图片纹理切分的绘制批次；调用方必须按顺序提交，不能重排。
@@ -1074,6 +1606,7 @@ impl GpuScene {
         self.instances.clear();
         self.image_marks.clear();
         self.layers.clear();
+        self.layer_composites.clear();
         self.layer_stack.clear();
         self.suppressed_layers = 0;
         self.state.clear_frame_stacks();
@@ -1104,21 +1637,6 @@ impl GpuScene {
         self.image_marks.push((start, 1, image));
     }
 
-    /// 计算设备空间的有效图层边界；与 `SoftBackend` 同口径 fail closed。
-    fn layer_device_bounds(&self, bounds: Rect) -> Option<Rect> {
-        let bounds = crate::render_state::finite_rect(bounds)?;
-        if bounds.is_empty() {
-            return None;
-        }
-        let viewport = Rect::new(0.0, 0.0, self.viewport.w, self.viewport.h);
-        let mut effective = bounds.intersect(viewport);
-        if let Some(clip) = self.state.current_clip() {
-            effective = effective.intersect(clip);
-        }
-        let effective = crate::render_state::finite_rect(effective)?;
-        (!effective.is_empty()).then_some(effective)
-    }
-
     /// 把裁剪/变换/透明度栈恢复到压入图层前捕获的深度。
     fn restore_layer_state(
         &mut self,
@@ -1142,23 +1660,47 @@ impl GpuScene {
 
     /// 压入离屏图层；invalid/过深时仍压入占位栈并丢弃后续实例。
     fn push_layer(&mut self, bounds: Rect, opacity: f32) -> bool {
+        self.push_layer_spec(LayerSpec::new(bounds, opacity))
+    }
+
+    fn push_layer_with_blend(&mut self, bounds: Rect, opacity: f32, blend: BlendMode) -> bool {
+        self.push_layer_spec(LayerSpec::new(bounds, opacity).with_blend(blend))
+    }
+
+    fn push_layer_spec(&mut self, spec: LayerSpec) -> bool {
         let clip_depth = self.state.clips().len();
         let transform_depth = self.state.transforms().len();
         let opacity_depth = self.state.opacity_depth();
         let depth = self.layer_stack.len().min(u16::MAX as usize) as u16;
-
-        let effective = (self.layer_stack.len() < MAX_LAYER_DEPTH)
-            .then(|| self.layer_device_bounds(bounds))
-            .flatten();
-        let Some(effective) = effective else {
+        let mask_ready = match spec.mask {
+            Some(mask) => self
+                .images
+                .get(&mask.texture.0)
+                .is_some_and(|texture| texture.width > 0 && texture.height > 0),
+            None => true,
+        };
+        let viewport = Rect::new(0.0, 0.0, self.viewport.w, self.viewport.h);
+        let geometry = if mask_ready && self.layer_stack.len() < MAX_LAYER_DEPTH {
+            crate::composite::layer_geometry(&spec, viewport, self.state.current_clip())
+        } else {
+            None
+        };
+        let Some(geometry) = geometry else {
             self.state.push_clip(Rect::ZERO);
             self.layer_stack.push(PendingLayer {
                 start: self.instances.len(),
                 clip_depth,
                 transform_depth,
                 opacity_depth,
-                bounds: Rect::ZERO,
+                local_bounds: Rect::ZERO,
                 opacity: 0.0,
+                composite: GpuLayerComposite {
+                    blend: BlendMode::Normal,
+                    mask: None,
+                    transform: None,
+                    output_bounds: Rect::ZERO,
+                    blur: 0.0,
+                },
                 depth,
                 valid: false,
             });
@@ -1166,19 +1708,21 @@ impl GpuScene {
             return false;
         };
 
-        let opacity = if opacity.is_finite() {
-            opacity.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        self.state.push_clip(effective);
+        self.state.push_clip(geometry.local_bounds);
         self.layer_stack.push(PendingLayer {
             start: self.instances.len(),
             clip_depth,
             transform_depth,
             opacity_depth,
-            bounds: effective,
-            opacity,
+            local_bounds: geometry.local_bounds,
+            opacity: geometry.opacity,
+            composite: GpuLayerComposite {
+                blend: spec.blend,
+                mask: spec.mask,
+                transform: spec.transform,
+                output_bounds: geometry.output_bounds,
+                blur: spec.gaussian_blur,
+            },
             depth,
             valid: true,
         });
@@ -1199,10 +1743,11 @@ impl GpuScene {
             self.layers.push(GpuLayer {
                 start: frame.start as u32,
                 end: end as u32,
-                bounds: frame.bounds,
+                bounds: frame.local_bounds,
                 opacity: frame.opacity,
                 depth: frame.depth,
             });
+            self.layer_composites.push(frame.composite);
         }
     }
 
@@ -1226,6 +1771,7 @@ impl GpuScene {
             *count > 0
         });
         self.layers.retain(|layer| (layer.end as usize) <= cutoff);
+        self.layer_composites.truncate(self.layers.len());
         while let Some(frame) = self.layer_stack.pop() {
             if !frame.valid {
                 self.suppressed_layers = self.suppressed_layers.saturating_sub(1);
@@ -1395,6 +1941,27 @@ impl<'a> GpuCanvas<'a> {
             [0.0; 4],
             [color.r, color.g, color.b, color.a],
         ));
+    }
+
+    fn push_round_rect_device(&mut self, rect: Rect, color: Color, radius: f32) {
+        let r = self.clip_rect(rect);
+        if r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
+        let radius = radius.clamp(0.0, rect.w.min(rect.h) * 0.5);
+        if radius <= 0.5 {
+            self.fill_rect_device(rect, color);
+            return;
+        }
+        self.scene
+            .push_instance(GpuInstance::round_rect_with_bounds(
+                [r.x, r.y],
+                [r.w, r.h],
+                [rect.x, rect.y],
+                [rect.w, rect.h],
+                [color.r, color.g, color.b, color.a],
+                radius,
+            ));
     }
 
     fn push_glyph_sized(&mut self, glyph: SizedGlyph<'_>) {
@@ -2194,15 +2761,17 @@ impl RenderCtx for GpuCanvas<'_> {
         let (fw, fh) = (tw.max(1) as f32, th.max(1) as f32);
         let uv = [sx0 / fw, sy0 / fh, sx1 / fw, sy1 / fh];
         let tint = style.tint.unwrap_or(Color::WHITE);
-        self.scene.push_image_instance(
-            GpuInstance::solid(
-                [area.x, area.y],
-                [area.w, area.h],
-                uv,
-                [tint.r, tint.g, tint.b, tint.a],
-            ),
-            texture.0,
+        let draw_scale = (dst.w / src.w).min(dst.h / src.h);
+        let max_level = crate::mip::max_image_mip_level(tw, th);
+        let lod = crate::mip::level_for_image(draw_scale, max_level);
+        let mut instance = GpuInstance::solid(
+            [area.x, area.y],
+            [area.w, area.h],
+            uv,
+            [tint.r, tint.g, tint.b, tint.a],
         );
+        instance.gradient[0] = lod as f32;
+        self.scene.push_image_instance(instance, texture.0);
     }
 
     fn retain_texture(&mut self, id: TextureId) {
@@ -2246,17 +2815,17 @@ impl RenderCtx for GpuCanvas<'_> {
         if !width.is_finite() || width <= 0.0 || rect.is_empty() {
             return;
         }
-        let width = width.max(1.0);
-        self.fill_rect(Rect::new(rect.x, rect.y, rect.w, width), color);
-        self.fill_rect(
-            Rect::new(rect.x, rect.bottom() - width, rect.w, width),
-            color,
-        );
-        self.fill_rect(Rect::new(rect.x, rect.y, width, rect.h), color);
-        self.fill_rect(
-            Rect::new(rect.right() - width, rect.y, width, rect.h),
-            color,
-        );
+        let band = width.max(1.0).min(rect.w * 0.5).min(rect.h * 0.5);
+        let inner_h = (rect.h - band * 2.0).max(0.0);
+        self.fill_rect(Rect::new(rect.x, rect.y, rect.w, band), color);
+        if inner_h > 0.0 {
+            self.fill_rect(Rect::new(rect.x, rect.y + band, band, inner_h), color);
+            self.fill_rect(
+                Rect::new(rect.right() - band, rect.y + band, band, inner_h),
+                color,
+            );
+        }
+        self.fill_rect(Rect::new(rect.x, rect.bottom() - band, rect.w, band), color);
     }
 
     fn draw_text(&mut self, origin: Pos, text: &str, style: &TextStyle) -> f32 {
@@ -2274,8 +2843,8 @@ impl RenderCtx for GpuCanvas<'_> {
         }
         let origin = self.map_point(origin);
         let scale = self.current_scale();
+        let decoration = crate::font::legacy_text_geometry(self.soft.cell_size().h, scale);
         let cell_w = self.soft.cell_size().w;
-        let cell_h = self.soft.cell_size().h;
         let base_px = self.soft.text_size_px();
         let visible_end = text.trim_end().len();
         let mut pen_x = origin.x;
@@ -2285,20 +2854,30 @@ impl RenderCtx for GpuCanvas<'_> {
             let span = self.soft.text_cell_span(ch) as f32;
             let adv = self.soft.text_advance_for(ch, base_px, cell_w) * scale;
             if style.bg.a > 0.0 {
-                self.fill_rect_device(Rect::new(pen_x, origin.y, adv, cell_h), style.bg);
+                self.fill_rect_device(Rect::new(pen_x, origin.y, adv, decoration.cell_h), style.bg);
             }
             if ch != ' ' {
                 self.push_glyph(pen_x, origin.y, span, ch, style.fg, style.bold);
             }
             if style.underline && visible {
                 self.fill_rect_device(
-                    Rect::new(pen_x, origin.y + cell_h - 2.0, adv, 1.0),
+                    Rect::new(
+                        pen_x,
+                        origin.y + decoration.underline_offset,
+                        adv,
+                        decoration.thickness,
+                    ),
                     style.fg,
                 );
             }
             if style.strike_through && visible {
                 self.fill_rect_device(
-                    Rect::new(pen_x, origin.y + strike_through_y(cell_h), adv, 1.0),
+                    Rect::new(
+                        pen_x,
+                        origin.y + decoration.strike_offset,
+                        adv,
+                        decoration.thickness,
+                    ),
                     style.fg,
                 );
             }
@@ -2471,13 +3050,14 @@ impl RenderCtx for GpuCanvas<'_> {
         self.scene.push_instance(inst);
     }
 
-    fn fill_shadow(
+    fn fill_shadow_with_spread(
         &mut self,
         rect: Rect,
         color: Color,
         radius: f32,
         offset: (f32, f32),
         blur: f32,
+        spread: f32,
     ) {
         if !rect.x.is_finite()
             || !rect.y.is_finite()
@@ -2495,6 +3075,7 @@ impl RenderCtx for GpuCanvas<'_> {
             || !offset.1.is_finite()
             || !blur.is_finite()
             || blur < 0.0
+            || !spread.is_finite()
         {
             return;
         }
@@ -2505,12 +3086,24 @@ impl RenderCtx for GpuCanvas<'_> {
         let shape_size = [rect.w, rect.h];
         let radius = radius.max(0.0) * scale;
         let blur = blur * scale;
+        let spread = spread * scale;
         let expansion = blur + 1.0;
+        let center = [
+            shape_pos[0] + shape_size[0] * 0.5,
+            shape_pos[1] + shape_size[1] * 0.5,
+        ];
+        let Some((shadow_half, _)) = crate::sdf::outer_shadow_geometry(
+            (shape_size[0] * 0.5, shape_size[1] * 0.5),
+            radius,
+            spread,
+        ) else {
+            return;
+        };
         let visible = Rect::new(
-            shape_pos[0] - expansion,
-            shape_pos[1] - expansion,
-            shape_size[0] + 2.0 * expansion,
-            shape_size[1] + 2.0 * expansion,
+            center[0] - shadow_half.0 - expansion,
+            center[1] - shadow_half.1 - expansion,
+            2.0 * (shadow_half.0 + expansion),
+            2.0 * (shadow_half.1 + expansion),
         );
         if !visible.x.is_finite()
             || !visible.y.is_finite()
@@ -2533,17 +3126,104 @@ impl RenderCtx for GpuCanvas<'_> {
             [color.r, color.g, color.b, color.a],
             radius,
             crate::sdf::shadow_softness(blur),
+            spread,
         );
         self.scene.push_instance(instance);
     }
 
-    fn fill_inner_shadow(
+    fn fill_gaussian_shadow_with_spread(
+        &mut self,
+        rect: Rect,
+        color: Color,
+        radius: f32,
+        offset: (f32, f32),
+        sigma: f32,
+        spread: f32,
+    ) {
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.w.is_finite()
+            || !rect.h.is_finite()
+            || rect.w <= 0.0
+            || rect.h <= 0.0
+            || !color.r.is_finite()
+            || !color.g.is_finite()
+            || !color.b.is_finite()
+            || !color.a.is_finite()
+            || color.a <= 0.0
+            || !radius.is_finite()
+            || !offset.0.is_finite()
+            || !offset.1.is_finite()
+            || !sigma.is_finite()
+            || sigma < 0.0
+            || !spread.is_finite()
+        {
+            return;
+        }
+
+        let rect = self.map_rect(rect);
+        let scale = self.current_scale();
+        let sigma = sigma * scale;
+        let spread = spread * scale;
+        if !scale.is_finite()
+            || !sigma.is_finite()
+            || sigma < 0.0
+            || !spread.is_finite()
+            || !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.w.is_finite()
+            || !rect.h.is_finite()
+        {
+            return;
+        }
+        let shape = Rect::new(
+            rect.x + offset.0 * scale - spread,
+            rect.y + offset.1 * scale - spread,
+            rect.w + 2.0 * spread,
+            rect.h + 2.0 * spread,
+        );
+        if !shape.x.is_finite()
+            || !shape.y.is_finite()
+            || !shape.w.is_finite()
+            || !shape.h.is_finite()
+            || shape.is_empty()
+        {
+            return;
+        }
+        let base_radius = (radius.max(0.0) * scale).clamp(0.0, rect.w.min(rect.h) * 0.5);
+        let shape_radius = (base_radius + spread).clamp(0.0, shape.w.min(shape.h) * 0.5);
+        if sigma <= 0.0 {
+            self.push_round_rect_device(shape, color, shape_radius);
+            return;
+        }
+        let Some(kernel) = crate::gaussian::gaussian_kernel(sigma) else {
+            return;
+        };
+        let blur_radius = kernel.step * crate::gaussian::GAUSSIAN_SAMPLES_PER_SIDE as f32;
+        let pad = blur_radius.ceil() + 1.0;
+        let layer_bounds = Rect::new(
+            shape.x - pad,
+            shape.y - pad,
+            shape.w + 2.0 * pad,
+            shape.h + 2.0 * pad,
+        );
+        let spec = LayerSpec::new(layer_bounds, 1.0).with_gaussian_blur(sigma);
+        if !self.scene.push_layer_spec(spec) {
+            self.scene.pop_layer();
+            return;
+        }
+        self.push_round_rect_device(shape, color, shape_radius);
+        self.scene.pop_layer();
+    }
+
+    fn fill_inner_shadow_with_spread(
         &mut self,
         rect: Rect,
         color: Color,
         radius: f32,
         offset: (f32, f32),
         blur: f32,
+        spread: f32,
     ) {
         if !finite_gradient_rect(rect)
             || !finite_gradient_color(color)
@@ -2553,6 +3233,7 @@ impl RenderCtx for GpuCanvas<'_> {
             || !offset.1.is_finite()
             || !blur.is_finite()
             || blur < 0.0
+            || !spread.is_finite()
         {
             return;
         }
@@ -2562,6 +3243,7 @@ impl RenderCtx for GpuCanvas<'_> {
         let radius = radius.max(0.0) * scale;
         let blur = blur * scale;
         let offset = [offset.0 * scale, offset.1 * scale];
+        let spread = spread * scale;
         if !rect.x.is_finite()
             || !rect.y.is_finite()
             || !rect.w.is_finite()
@@ -2570,6 +3252,7 @@ impl RenderCtx for GpuCanvas<'_> {
             || rect.h <= 0.0
             || !radius.is_finite()
             || !blur.is_finite()
+            || !spread.is_finite()
             || !offset[0].is_finite()
             || !offset[1].is_finite()
         {
@@ -2588,6 +3271,7 @@ impl RenderCtx for GpuCanvas<'_> {
             radius,
             offset,
             crate::sdf::shadow_softness(blur),
+            spread,
         );
         self.scene.push_instance(instance);
     }
@@ -2741,6 +3425,14 @@ impl RenderCtx for GpuCanvas<'_> {
         self.scene.push_layer(bounds, opacity)
     }
 
+    fn push_layer_with_blend(&mut self, bounds: Rect, opacity: f32, mode: BlendMode) -> bool {
+        self.scene.push_layer_with_blend(bounds, opacity, mode)
+    }
+
+    fn push_layer_spec(&mut self, spec: LayerSpec) -> bool {
+        self.scene.push_layer_spec(spec)
+    }
+
     fn pop_layer(&mut self) {
         self.scene.pop_layer();
     }
@@ -2833,7 +3525,7 @@ fn glyph_offset(span: f32, cell_w: f32, advance: f32, proportional: bool) -> f32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use y901_ui::image::TextureId;
+    use y901_ui::{image::TextureId, BlendMode, MaskMode};
 
     struct EmptyFont;
 
@@ -3120,6 +3812,206 @@ mod tests {
             );
         }
         assert!(instances_as_bytes(&[]).is_empty());
+    }
+
+    fn validation_layer(start: u32, end: u32, depth: u16, bounds: Rect) -> GpuLayer {
+        GpuLayer {
+            start,
+            end,
+            bounds,
+            opacity: 0.75,
+            depth,
+        }
+    }
+
+    fn valid_layer_validation_ops() -> Vec<GpuRenderOp> {
+        let outer = validation_layer(1, 4, 0, Rect::new(10.0, 10.0, 100.0, 100.0));
+        let inner = validation_layer(2, 3, 1, Rect::new(50.0, 50.0, 60.0, 60.0));
+        vec![
+            GpuRenderOp::Draw(GpuBatch {
+                start: 0,
+                count: 1,
+                image: None,
+            }),
+            GpuRenderOp::BeginLayer(outer),
+            GpuRenderOp::Draw(GpuBatch {
+                start: 1,
+                count: 1,
+                image: None,
+            }),
+            GpuRenderOp::BeginLayer(inner),
+            GpuRenderOp::Draw(GpuBatch {
+                start: 2,
+                count: 1,
+                image: None,
+            }),
+            GpuRenderOp::EndLayer(inner),
+            GpuRenderOp::Draw(GpuBatch {
+                start: 3,
+                count: 1,
+                image: None,
+            }),
+            GpuRenderOp::EndLayer(outer),
+        ]
+    }
+
+    #[test]
+    fn shared_layer_validation_accepts_nested_ops_and_rejects_malformed_streams() {
+        let ops = valid_layer_validation_ops();
+        assert_eq!(
+            validate_gpu_layer_ops(4, &ops, 320.0, 200.0, |_| true),
+            Ok(2)
+        );
+        assert_eq!(
+            validate_gpu_layer_ops(0, &[], 320.0, 200.0, |_| true),
+            Ok(0)
+        );
+        assert_eq!(
+            validate_gpu_layer_ops(1, &[], 320.0, 200.0, |_| true),
+            Err("绘制指令未覆盖全部实例")
+        );
+        assert_eq!(
+            validate_gpu_layer_ops(4, &ops, f32::NAN, 200.0, |_| true),
+            Err("视口尺寸无效")
+        );
+
+        let mut bad_depth = ops.clone();
+        bad_depth[1] = GpuRenderOp::BeginLayer(validation_layer(
+            1,
+            4,
+            1,
+            Rect::new(10.0, 10.0, 100.0, 100.0),
+        ));
+        assert_eq!(
+            validate_gpu_layer_ops(4, &bad_depth, 320.0, 200.0, |_| true),
+            Err("图层开始深度与嵌套栈不一致")
+        );
+
+        let missing_end = &ops[..ops.len() - 1];
+        assert_eq!(
+            validate_gpu_layer_ops(4, missing_end, 320.0, 200.0, |_| true),
+            Err("图层指令在帧末仍未闭合")
+        );
+
+        let mut mismatched_end = ops.clone();
+        mismatched_end[5] = GpuRenderOp::EndLayer(validation_layer(
+            1,
+            4,
+            0,
+            Rect::new(10.0, 10.0, 100.0, 100.0),
+        ));
+        assert_eq!(
+            validate_gpu_layer_ops(4, &mismatched_end, 320.0, 200.0, |_| true),
+            Err("图层结束指令与栈顶不匹配")
+        );
+
+        let mut outside = ops.clone();
+        outside[1] =
+            GpuRenderOp::BeginLayer(validation_layer(1, 4, 0, Rect::new(310.0, 0.0, 20.0, 10.0)));
+        assert_eq!(
+            validate_gpu_layer_ops(4, &outside, 320.0, 200.0, |_| true),
+            Err("图层边界无效或越出视口")
+        );
+
+        let gap = vec![GpuRenderOp::Draw(GpuBatch {
+            start: 1,
+            count: 1,
+            image: None,
+        })];
+        assert_eq!(
+            validate_gpu_layer_ops(2, &gap, 320.0, 200.0, |_| true),
+            Err("绘制批次未连续覆盖实例流")
+        );
+
+        let too_deep = vec![GpuRenderOp::BeginLayer(validation_layer(
+            0,
+            1,
+            MAX_LAYER_DEPTH as u16,
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+        ))];
+        assert_eq!(
+            validate_gpu_layer_ops(1, &too_deep, 320.0, 200.0, |_| true),
+            Err("图层深度超过上限")
+        );
+    }
+
+    #[test]
+    fn shared_layer_validation_checks_composites_masks_and_blur_before_draw() {
+        let layer = validation_layer(2, 3, 1, Rect::new(50.0, 50.0, 60.0, 60.0));
+        let valid = GpuLayerComposite {
+            blend: BlendMode::Screen,
+            mask: None,
+            transform: None,
+            output_bounds: Rect::new(50.0, 50.0, 60.0, 60.0),
+            blur: 2.0,
+        };
+        let mut ops = valid_layer_validation_ops();
+        ops[5] = GpuRenderOp::EndLayerWithComposite(layer, valid);
+        assert_eq!(
+            validate_gpu_layer_ops(4, &ops, 320.0, 200.0, |_| true),
+            Ok(2)
+        );
+
+        let masked = GpuLayerComposite {
+            mask: Some(LayerMask::new(
+                TextureId(7),
+                MaskMode::Luminance,
+                false,
+                Rect::new(50.0, 50.0, 20.0, 20.0),
+            )),
+            ..valid
+        };
+        ops[5] = GpuRenderOp::EndLayerWithComposite(layer, masked);
+        assert_eq!(
+            validate_gpu_layer_ops(4, &ops, 320.0, 200.0, |_| false),
+            Err("图层遮罩纹理缺失")
+        );
+        assert_eq!(
+            validate_gpu_layer_ops(4, &ops, 320.0, 200.0, |id| id == 7),
+            Ok(2)
+        );
+
+        let bad_composites = [
+            GpuLayerComposite {
+                blur: f32::NAN,
+                ..valid
+            },
+            GpuLayerComposite {
+                blur: f32::MAX,
+                ..valid
+            },
+            GpuLayerComposite {
+                transform: Some(Affine2D::scale(0.0, 1.0)),
+                ..valid
+            },
+            GpuLayerComposite {
+                output_bounds: Rect::new(320.0, 0.0, 10.0, 10.0),
+                ..valid
+            },
+            GpuLayerComposite {
+                mask: Some(LayerMask::new(
+                    TextureId(7),
+                    MaskMode::Alpha,
+                    false,
+                    Rect::ZERO,
+                )),
+                ..valid
+            },
+        ];
+        for bad in bad_composites {
+            ops[5] = GpuRenderOp::EndLayerWithComposite(layer, bad);
+            assert_eq!(
+                validate_gpu_layer_ops(4, &ops, 320.0, 200.0, |_| true),
+                Err("图层通用合成参数无效")
+            );
+        }
+
+        let mut unsupported_blend = valid_layer_validation_ops();
+        unsupported_blend[5] = GpuRenderOp::EndLayerWithBlend(layer, BlendMode::Multiply);
+        assert_eq!(
+            validate_gpu_layer_ops(4, &unsupported_blend, 320.0, 200.0, |_| true),
+            Err("图层混合模式不受支持")
+        );
     }
 
     #[test]
@@ -3622,6 +4514,345 @@ mod tests {
     }
 
     #[test]
+    fn render_op_planner_attaches_blends_in_layer_recording_order() {
+        let outer = GpuLayer {
+            start: 0,
+            end: 4,
+            bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
+            opacity: 1.0,
+            depth: 0,
+        };
+        let inner = GpuLayer {
+            start: 1,
+            end: 3,
+            bounds: Rect::new(10.0, 10.0, 50.0, 50.0),
+            opacity: 0.5,
+            depth: 1,
+        };
+        assert_eq!(
+            plan_gpu_render_ops_with_blends(
+                5,
+                &[GpuBatch {
+                    start: 0,
+                    count: 5,
+                    image: None,
+                }],
+                &[inner, outer],
+                &[BlendMode::Add, BlendMode::Normal],
+            ),
+            vec![
+                GpuRenderOp::BeginLayer(outer),
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 0,
+                    count: 1,
+                    image: None,
+                }),
+                GpuRenderOp::BeginLayer(inner),
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 1,
+                    count: 2,
+                    image: None,
+                }),
+                GpuRenderOp::EndLayerWithBlend(inner, BlendMode::Add),
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 3,
+                    count: 1,
+                    image: None,
+                }),
+                GpuRenderOp::EndLayer(outer),
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 4,
+                    count: 1,
+                    image: None,
+                }),
+            ],
+            "Normal 必须保持 EndLayer，只有非默认模式切换为 EndLayerWithBlend"
+        );
+    }
+
+    #[test]
+    fn render_op_planner_defaults_missing_blend_entries_to_normal() {
+        let layer = GpuLayer {
+            start: 0,
+            end: 1,
+            bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
+            opacity: 0.5,
+            depth: 0,
+        };
+        assert_eq!(
+            plan_gpu_render_ops_with_blends(1, &[], &[layer], &[]),
+            vec![
+                GpuRenderOp::BeginLayer(layer),
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 0,
+                    count: 1,
+                    image: None,
+                }),
+                GpuRenderOp::EndLayer(layer),
+            ]
+        );
+    }
+
+    #[test]
+    fn render_op_planner_skips_blend_entries_for_empty_layers() {
+        let empty = GpuLayer {
+            start: 0,
+            end: 0,
+            bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
+            opacity: 1.0,
+            depth: 0,
+        };
+        let valid = GpuLayer {
+            start: 0,
+            end: 1,
+            ..empty
+        };
+        assert_eq!(
+            plan_gpu_render_ops_with_blends(
+                1,
+                &[],
+                &[empty, valid],
+                &[BlendMode::Normal, BlendMode::Add],
+            ),
+            vec![
+                GpuRenderOp::BeginLayer(valid),
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 0,
+                    count: 1,
+                    image: None,
+                }),
+                GpuRenderOp::EndLayerWithBlend(valid, BlendMode::Add),
+            ],
+            "空区间图层被忽略时，其混合模式条目也必须一并跳过"
+        );
+    }
+
+    #[test]
+    fn gpu_canvas_records_add_layer_composite_mode() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            assert!(c.push_layer_with_blend(
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+                0.5,
+                BlendMode::Add,
+            ));
+            c.fill_rect(Rect::new(0.0, 0.0, 10.0, 10.0), Color::WHITE);
+            c.pop_layer();
+        }
+        assert_eq!(
+            scene.render_ops().last(),
+            Some(&GpuRenderOp::EndLayerWithBlend(
+                GpuLayer {
+                    start: 0,
+                    end: 1,
+                    bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
+                    opacity: 0.5,
+                    depth: 0,
+                },
+                BlendMode::Add,
+            ))
+        );
+    }
+
+    #[test]
+    fn gpu_canvas_records_full_layer_composite_and_clips_output_only() {
+        use y901_ui::MaskMode;
+
+        let (mut soft, mut scene) = canvas();
+        let mask = scene.upload_texture(2, 2, &[255; 16]);
+        let mask = LayerMask::new(
+            mask,
+            MaskMode::Luminance,
+            true,
+            Rect::new(10.0, 5.0, 80.0, 50.0),
+        );
+        let transform = Affine2D::translation(5.0, 10.0);
+        let spec = LayerSpec::new(Rect::new(20.0, 10.0, 60.0, 40.0), 0.75)
+            .with_blend(BlendMode::Multiply)
+            .with_mask(mask)
+            .with_transform(transform)
+            .with_gaussian_blur(2.5);
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.push_clip(Rect::new(30.0, 20.0, 40.0, 20.0));
+            assert!(c.push_layer_spec(spec));
+            c.fill_rect(Rect::new(20.0, 10.0, 60.0, 40.0), Color::WHITE);
+            c.pop_layer();
+            c.pop_clip();
+        }
+
+        assert_eq!(scene.instances().len(), 1);
+        assert_eq!(scene.instances()[0].pos, [20.0, 10.0]);
+        assert_eq!(
+            scene.instances()[0].size,
+            [60.0, 40.0],
+            "扩展图层必须在局部边界内完整录制，不能先被外层裁剪截断"
+        );
+        let layer = GpuLayer {
+            start: 0,
+            end: 1,
+            bounds: Rect::new(20.0, 10.0, 60.0, 40.0),
+            opacity: 0.75,
+            depth: 0,
+        };
+        assert_eq!(scene.layers(), &[layer]);
+        let composite = GpuLayerComposite {
+            blend: BlendMode::Multiply,
+            mask: Some(mask),
+            transform: Some(transform),
+            output_bounds: Rect::new(30.0, 20.0, 40.0, 20.0),
+            blur: 2.5,
+        };
+        assert_eq!(scene.layer_composites(), &[composite]);
+        assert_eq!(
+            scene.render_ops().last(),
+            Some(&GpuRenderOp::EndLayerWithComposite(layer, composite)),
+            "完整图层参数必须进入通用合成弹栈指令"
+        );
+    }
+
+    #[test]
+    fn gpu_canvas_blur_expands_output_bounds_in_local_space_and_clips() {
+        let (mut soft, mut scene) = canvas();
+        let bounds = Rect::new(50.0, 50.0, 40.0, 40.0);
+        let transform = Affine2D::scale(2.0, 2.0);
+        let spec = LayerSpec::new(bounds, 1.0)
+            .with_transform(transform)
+            .with_gaussian_blur(2.0);
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.push_clip(Rect::new(90.0, 90.0, 100.0, 100.0));
+            assert!(c.push_layer_spec(spec));
+            c.fill_rect(bounds, Color::WHITE);
+            c.pop_layer();
+            c.pop_clip();
+        }
+
+        assert_eq!(scene.instances().len(), 1);
+        assert_eq!(scene.instances()[0].pos, [50.0, 50.0]);
+        assert_eq!(scene.instances()[0].size, [40.0, 40.0]);
+        let layer = GpuLayer {
+            start: 0,
+            end: 1,
+            bounds,
+            opacity: 1.0,
+            depth: 0,
+        };
+        assert_eq!(scene.layers(), &[layer]);
+        let composite = GpuLayerComposite {
+            blend: BlendMode::Normal,
+            mask: None,
+            transform: Some(transform),
+            output_bounds: Rect::new(90.0, 90.0, 100.0, 100.0),
+            blur: 2.0,
+        };
+        assert_eq!(scene.layer_composites(), &[composite]);
+        assert_eq!(
+            scene.render_ops().last(),
+            Some(&GpuRenderOp::EndLayerWithComposite(layer, composite))
+        );
+    }
+
+    #[test]
+    fn gpu_canvas_blur_output_bounds_clamp_to_viewport_without_zero_expansion() {
+        let (mut soft, mut scene) = canvas();
+        let edge_bounds = Rect::new(290.0, 170.0, 40.0, 40.0);
+        let zero_bounds = Rect::new(20.0, 20.0, 30.0, 30.0);
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            assert!(c.push_layer_spec(LayerSpec::new(edge_bounds, 1.0).with_gaussian_blur(2.0)));
+            c.fill_rect(edge_bounds, Color::WHITE);
+            c.pop_layer();
+            assert!(c.push_layer_spec(LayerSpec::new(zero_bounds, 1.0).with_gaussian_blur(0.0)));
+            c.fill_rect(zero_bounds, Color::WHITE);
+            c.pop_layer();
+            assert!(
+                !c.push_layer_spec(LayerSpec::new(zero_bounds, 1.0).with_gaussian_blur(f32::NAN))
+            );
+            c.pop_layer();
+        }
+
+        assert_eq!(scene.layers().len(), 2);
+        assert_eq!(
+            scene.layers()[0].bounds,
+            Rect::new(290.0, 170.0, 30.0, 30.0),
+            "局部录制区仍是 bounds ∩ viewport"
+        );
+        assert_eq!(
+            scene.layer_composites()[0].output_bounds,
+            Rect::new(284.0, 164.0, 36.0, 36.0),
+            "局部外扩 6px 后必须被视口裁回"
+        );
+        assert_eq!(scene.layers()[1].bounds, zero_bounds);
+        assert_eq!(
+            scene.layer_composites()[1].output_bounds,
+            zero_bounds,
+            "sigma=0 不得外扩输出边界"
+        );
+    }
+
+    #[test]
+    fn gpu_canvas_fails_closed_for_missing_mask_and_keeps_layer_pairing() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.push_clip(Rect::new(10.0, 10.0, 20.0, 20.0));
+            assert!(c.push_layer(Rect::new(0.0, 0.0, 100.0, 100.0), 0.5));
+            c.fill_rect(Rect::new(0.0, 0.0, 100.0, 100.0), Color::WHITE);
+            assert!(!c.push_layer_spec(
+                LayerSpec::new(Rect::new(0.0, 0.0, 100.0, 100.0), 1.0).with_mask(LayerMask::new(
+                    TextureId(999),
+                    MaskMode::Alpha,
+                    false,
+                    Rect::new(0.0, 0.0, 100.0, 100.0),
+                ))
+            ));
+            c.fill_rect(Rect::new(0.0, 0.0, 100.0, 100.0), Color::WHITE);
+            c.pop_layer();
+            c.fill_rect(Rect::new(0.0, 0.0, 100.0, 100.0), Color::WHITE);
+            c.pop_layer();
+            c.pop_clip();
+        }
+
+        let instances = scene.instances();
+        assert_eq!(
+            instances.len(),
+            2,
+            "缺失遮罩的嵌套层内容必须被抑制，且不能破坏父子层的压栈配对"
+        );
+        for instance in instances {
+            assert_eq!(instance.pos, [10.0, 10.0]);
+            assert_eq!(instance.size, [20.0, 20.0]);
+        }
+        let layer = GpuLayer {
+            start: 0,
+            end: 2,
+            bounds: Rect::new(10.0, 10.0, 20.0, 20.0),
+            opacity: 0.5,
+            depth: 0,
+        };
+        assert_eq!(scene.layers(), &[layer]);
+        assert_eq!(
+            scene.render_ops(),
+            vec![
+                GpuRenderOp::BeginLayer(layer),
+                GpuRenderOp::Draw(GpuBatch {
+                    start: 0,
+                    count: 2,
+                    image: None,
+                }),
+                GpuRenderOp::EndLayer(layer),
+            ]
+        );
+    }
+
+    #[test]
     fn clips_rectangles_before_emitting() {
         let (mut soft, mut scene) = canvas();
         {
@@ -3633,6 +4864,55 @@ mod tests {
         let i = scene.instances()[0];
         assert_eq!(i.pos, [10.0, 10.0]);
         assert_eq!(i.size, [20.0, 20.0]);
+    }
+
+    #[test]
+    fn stroke_rect_emits_non_overlapping_bands() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.stroke_rect(
+                Rect::new(2.0, 2.0, 10.0, 10.0),
+                Color::rgba(1.0, 1.0, 1.0, 0.5),
+                2.0,
+            );
+        }
+        let geometry = scene
+            .instances()
+            .iter()
+            .map(|instance| (instance.pos, instance.size))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            geometry,
+            vec![
+                ([2.0, 2.0], [10.0, 2.0]),
+                ([2.0, 4.0], [2.0, 6.0]),
+                ([10.0, 4.0], [2.0, 6.0]),
+                ([2.0, 10.0], [10.0, 2.0]),
+            ]
+        );
+
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.stroke_rect(
+                Rect::new(0.0, 0.0, 8.0, 8.0),
+                Color::rgba(1.0, 1.0, 1.0, 0.5),
+                20.0,
+            );
+        }
+        let geometry = scene
+            .instances()
+            .iter()
+            .map(|instance| (instance.pos, instance.size))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            geometry,
+            vec![([0.0, 0.0], [8.0, 4.0]), ([0.0, 4.0], [8.0, 4.0])],
+            "oversized strokes fill the rect exactly once"
+        );
     }
 
     #[test]
@@ -3882,14 +5162,23 @@ mod tests {
     }
 
     fn shader_shadow_coverage(instance: &GpuInstance, x: f32, y: f32) -> f32 {
-        let half = [instance.uv_rect[2] * 0.5, instance.uv_rect[3] * 0.5];
+        let base_half = [instance.uv_rect[2] * 0.5, instance.uv_rect[3] * 0.5];
+        let spread = instance.gradient[3];
+        let half = [base_half[0] + spread, base_half[1] + spread];
+        if half[0] <= 0.0 || half[1] <= 0.0 {
+            return 0.0;
+        }
         let p = [
-            x - instance.pos[0] + instance.uv_rect[0] - half[0],
-            y - instance.pos[1] + instance.uv_rect[1] - half[1],
+            x - instance.pos[0] + instance.uv_rect[0] - base_half[0],
+            y - instance.pos[1] + instance.uv_rect[1] - base_half[1],
         ];
-        let radius = instance.params[0].clamp(0.0, half[0].min(half[1]));
-        let q = [p[0].abs() - half[0] + radius, p[1].abs() - half[1] + radius];
-        let distance = q[0].max(q[1]).min(0.0) + q[0].max(0.0).hypot(q[1].max(0.0)) - radius;
+        let radius = instance.params[0].clamp(0.0, base_half[0].min(base_half[1]));
+        let shadow_radius = (radius + spread).clamp(0.0, half[0].min(half[1]));
+        let q = [
+            p[0].abs() - half[0] + shadow_radius,
+            p[1].abs() - half[1] + shadow_radius,
+        ];
+        let distance = q[0].max(q[1]).min(0.0) + q[0].max(0.0).hypot(q[1].max(0.0)) - shadow_radius;
         (0.5 - distance / instance.params[1].max(0.001)).clamp(0.0, 1.0)
     }
 
@@ -3964,6 +5253,64 @@ mod tests {
     }
 
     #[test]
+    fn shadow_spread_encodes_device_pixels_and_expands_visible_bounds() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.push_transform(Pos::new(10.0, 10.0), 2.0);
+            c.push_opacity(0.5);
+            c.fill_shadow_with_spread(
+                Rect::new(15.0, 15.0, 10.0, 10.0),
+                Color::WHITE,
+                5.0,
+                (3.0, 4.0),
+                4.0,
+                2.0,
+            );
+        }
+        assert_eq!(scene.instances().len(), 1);
+        let inst = scene.instances()[0];
+        // rect→[20,20,20,20]；offset*2→(6,8)；radius→10；blur→8；
+        // spread→4；扩展后半尺寸 14、可见外扩 9，因此 [13,15,46,46]。
+        assert_eq!(inst.pos, [13.0, 15.0]);
+        assert_eq!(inst.size, [46.0, 46.0]);
+        assert_eq!(inst.uv_rect, [-13.0, -13.0, 20.0, 20.0]);
+        assert_eq!(inst.gradient, [0.0, 0.0, 2.0, 4.0]);
+        assert_eq!(inst.params, [10.0, 16.0, 0.0, 0.5]);
+    }
+
+    #[test]
+    fn shadow_spread_changes_sdf_extent_without_rebasing_clip() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.fill_shadow_with_spread(
+                Rect::new(10.0, 10.0, 100.0, 60.0),
+                Color::BLACK,
+                20.0,
+                (4.0, 6.0),
+                8.0,
+                5.0,
+            );
+        }
+        let inst = scene.instances()[0];
+        assert_eq!(inst.pos, [0.0, 2.0]);
+        assert_eq!(inst.size, [128.0, 88.0]);
+        assert_eq!(inst.uv_rect, [-14.0, -14.0, 100.0, 60.0]);
+        assert_eq!(inst.gradient, [0.0, 0.0, 2.0, 5.0]);
+
+        // 平移形状 [14,16,100,60] 四周扩 5px：左边界 x=9，y=46。
+        assert!((shader_shadow_coverage(&inst, 9.0, 46.0) - 0.5).abs() < 1e-6);
+        assert!((shader_shadow_coverage(&inst, 5.0, 46.0) - 0.25).abs() < 1e-6);
+        assert_eq!(shader_shadow_coverage(&inst, 1.0, 46.0), 0.0);
+        assert!(GLSL_SCENE_FRAGMENT.contains("float spread = v_gradient.w;"));
+        assert!(GLSL_SCENE_FRAGMENT.contains("vec2 hole_half = half_size - vec2(spread);"));
+        assert!(GLSL_SCENE_FRAGMENT.contains("float shadow_r = clamp(r + spread"));
+    }
+
+    #[test]
     fn shadow_rejects_invalid_or_invisible_inputs() {
         let (mut soft, mut scene) = canvas();
         {
@@ -4018,6 +5365,22 @@ mod tests {
                 (0.0, 0.0),
                 f32::NAN,
             );
+            c.fill_shadow_with_spread(
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                Color::WHITE,
+                2.0,
+                (0.0, 0.0),
+                4.0,
+                f32::NAN,
+            );
+            c.fill_shadow_with_spread(
+                Rect::new(0.0, 0.0, 8.0, 8.0),
+                Color::WHITE,
+                2.0,
+                (0.0, 0.0),
+                4.0,
+                -4.0,
+            );
         }
         assert!(scene.instances().is_empty());
     }
@@ -4029,15 +5392,24 @@ mod tests {
             y - instance.pos[1] + instance.uv_rect[1],
         ];
         let radius = instance.params[0].clamp(0.0, half[0].min(half[1]));
-        let sdf = |px: f32, py: f32| {
-            let qx = px.abs() - half[0] + radius;
-            let qy = py.abs() - half[1] + radius;
-            qx.max(qy).min(0.0) + qx.max(0.0).hypot(qy.max(0.0)) - radius
+        let sdf = |px: f32, py: f32, sdf_half: [f32; 2], sdf_radius: f32| {
+            let qx = px.abs() - sdf_half[0] + sdf_radius;
+            let qy = py.abs() - sdf_half[1] + sdf_radius;
+            qx.max(qy).min(0.0) + qx.max(0.0).hypot(qy.max(0.0)) - sdf_radius
         };
-        let inside = (0.5 - sdf(local[0] - half[0], local[1] - half[1])).clamp(0.0, 1.0);
+        let inside =
+            (0.5 - sdf(local[0] - half[0], local[1] - half[1], half, radius)).clamp(0.0, 1.0);
+        let spread = instance.gradient[3];
+        let hole_half = [half[0] - spread, half[1] - spread];
+        if hole_half[0] <= 0.0 || hole_half[1] <= 0.0 {
+            return inside;
+        }
+        let hole_radius = (radius - spread).clamp(0.0, hole_half[0].min(hole_half[1]));
         let shifted = sdf(
             local[0] - instance.gradient[0] - half[0],
             local[1] - instance.gradient[1] - half[1],
+            hole_half,
+            hole_radius,
         );
         inside * (0.5 + shifted / instance.params[1].max(0.001)).clamp(0.0, 1.0)
     }
@@ -4115,6 +5487,68 @@ mod tests {
     }
 
     #[test]
+    fn inner_shadow_spread_encodes_and_closes_the_hole() {
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.push_transform(Pos::new(10.0, 10.0), 2.0);
+            c.push_opacity(0.5);
+            c.fill_inner_shadow_with_spread(
+                Rect::new(15.0, 15.0, 10.0, 10.0),
+                Color::WHITE,
+                5.0,
+                (3.0, 4.0),
+                4.0,
+                2.0,
+            );
+        }
+        let inst = scene.instances()[0];
+        assert_eq!(inst.pos, [20.0, 20.0]);
+        assert_eq!(inst.size, [20.0, 20.0]);
+        assert_eq!(inst.uv_rect, [0.0, 0.0, 20.0, 20.0]);
+        assert_eq!(inst.gradient, [6.0, 8.0, 5.0, 4.0]);
+        assert_eq!(inst.params, [10.0, 16.0, 0.0, 0.5]);
+
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.fill_inner_shadow_with_spread(
+                Rect::new(10.0, 10.0, 100.0, 60.0),
+                Color::BLACK,
+                20.0,
+                (8.0, 0.0),
+                8.0,
+                10.0,
+            );
+        }
+        let inst = scene.instances()[0];
+        // spread=10 将 100×60 孔洞缩为 80×40，并把左边界从 x=18 推到 x=28。
+        assert!((shader_inner_shadow_coverage(&inst, 30.5, 40.0) - 0.34375).abs() < 1e-5);
+        // 原形状左上角仍由原始 SDF 裁剪，不能被扩大的阴影带填满。
+        assert_eq!(shader_inner_shadow_coverage(&inst, 10.0, 10.0), 0.0);
+
+        let (mut soft, mut scene) = canvas();
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.fill_inner_shadow_with_spread(
+                Rect::new(10.0, 10.0, 20.0, 20.0),
+                Color::BLACK,
+                4.0,
+                (0.0, 0.0),
+                4.0,
+                10.0,
+            );
+        }
+        let inst = scene.instances()[0];
+        let inside = (0.5 - (-0.25) / 1.0_f32).clamp(0.0, 1.0);
+        // 孔洞为空时 falloff 固定为 1，只保留原形状内部覆盖率。
+        assert!((shader_inner_shadow_coverage(&inst, 10.25, 20.0) - inside).abs() < 1e-6);
+    }
+
+    #[test]
     fn inner_shadow_rejects_invalid_or_invisible_inputs() {
         let (mut soft, mut scene) = canvas();
         {
@@ -4168,6 +5602,14 @@ mod tests {
                 2.0,
                 (0.0, 0.0),
                 f32::NAN,
+            );
+            c.fill_inner_shadow_with_spread(
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                Color::WHITE,
+                2.0,
+                (0.0, 0.0),
+                4.0,
+                f32::INFINITY,
             );
         }
         assert!(scene.instances().is_empty());
@@ -4384,6 +5826,37 @@ mod tests {
         assert_eq!(scene.batch_instances(batches[0]).len(), 2);
     }
 
+    #[test]
+    fn image_instances_encode_shared_discrete_mip_lod() {
+        let (mut soft, mut scene) = canvas();
+        let id = scene.upload_texture(4, 4, &[255; 64]);
+        {
+            let mut c = GpuCanvas::new(&mut soft, &mut scene);
+            c.begin_frame();
+            c.draw_image(Rect::new(0.0, 0.0, 8.0, 8.0), id, ImageStyle::default());
+            c.draw_image(Rect::new(0.0, 0.0, 4.0, 4.0), id, ImageStyle::default());
+            c.draw_image(Rect::new(0.0, 0.0, 2.0, 2.0), id, ImageStyle::default());
+            c.draw_image(Rect::new(0.0, 0.0, 1.0, 1.0), id, ImageStyle::default());
+        }
+        let lods: Vec<f32> = scene
+            .instances()
+            .iter()
+            .map(|instance| instance.gradient[0])
+            .collect();
+        assert_eq!(
+            lods,
+            vec![0.0, 0.0, 1.0, 2.0],
+            "图片 LOD 必须与 Soft 使用同一离散规则并钳制到完整链末级"
+        );
+        assert_eq!(crate::mip::max_image_mip_level(4, 4), 2);
+    }
+
+    #[test]
+    fn image_shader_uses_explicit_lod_while_layers_keep_direct_sampling() {
+        assert!(GLSL_SCENE_FRAGMENT.contains("vec4 tex = textureLod(u_image, v_uv, v_gradient.x);"));
+        assert!(GLSL_SCENE_FRAGMENT.contains("out_color = texture(u_image, v_uv) * v_params.w;"));
+    }
+
     fn first_glyph_x(style: &TextStyle) -> f32 {
         let (mut soft, mut scene) = glyph_canvas();
         {
@@ -4412,6 +5885,39 @@ mod tests {
             (x - 80.0).abs() <= 1.0,
             "cell 文本应落在设备坐标 x≈80，实际 {x}"
         );
+    }
+
+    #[test]
+    fn legacy_scaled_text_scales_background_and_decorations_with_glyphs() {
+        let (mut soft, mut scene) = glyph_canvas();
+        let bg = Color::rgba(0.2, 0.4, 0.6, 1.0);
+        let fg = Color::rgba(1.0, 1.0, 1.0, 1.0);
+        let style = TextStyle::fg(fg).with_bg(bg).underline().strike_through();
+        {
+            let mut canvas = GpuCanvas::new(&mut soft, &mut scene);
+            canvas.begin_frame();
+            canvas.push_transform(Pos::new(0.0, 0.0), 2.0);
+            canvas.draw_text(Pos::new(10.0, 5.0), "a", &style);
+            canvas.pop_transform();
+        }
+
+        let instances = scene.instances();
+        let background = instances
+            .iter()
+            .find(|instance| instance.uv_rect == [0.0; 4] && instance.color == [0.2, 0.4, 0.6, 1.0])
+            .expect("scaled background instance");
+        assert_eq!(background.pos, [20.0, 10.0]);
+        assert_eq!(background.size, [16.0, 32.0]);
+
+        let decorations: Vec<_> = instances
+            .iter()
+            .filter(|instance| instance.uv_rect == [0.0; 4] && instance.color == [1.0; 4])
+            .collect();
+        assert_eq!(decorations.len(), 2, "应有下划线与删除线两条实心矩形");
+        assert_eq!(decorations[0].pos, [20.0, 38.0], "下划线随 2× 变换缩放");
+        assert_eq!(decorations[0].size, [16.0, 2.0]);
+        assert_eq!(decorations[1].pos, [20.0, 26.0], "删除线随 2× 变换缩放");
+        assert_eq!(decorations[1].size, [16.0, 2.0]);
     }
 
     fn assert_bold_shifted_pass_is_reclipped(instances: &[GpuInstance]) {

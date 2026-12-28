@@ -1,5 +1,10 @@
 # 平台支持矩阵
 
+> 版本基线 / Version baseline: `0.16.0`
+>
+> 本文对应当前源码工作树（`0.16.0` 已发布基线加未提交变更）；未提交实现不属于
+> 已发布包承诺，发布状态见 [STATUS.md](STATUS.md)。
+
 本文区分**支持层级**、**本轮自动化验证**与**真实设备/读屏器验收**。编译通过
 不等于正式支持；历史 `v0.14.0` 的设备证据不能冒充当前版本的验收结果。
 
@@ -9,7 +14,7 @@
 |---|---|---|---|---|---|---|
 | T1 | Windows 10/11 x86_64 | Win32 + D3D11/WARP + 软件路径 | Windows CI 全 workspace check/clippy/tests | 单元、集成、golden、鲁棒性、shaping、UIA 功能单测与真实 HWND UIA 冒烟 | 真实 UIA 树/动作冒烟通过；真机/GPU/Narrator 未验收（NOT VERIFIED） | 参考平台，发布阻断 |
 | T2 | Linux x86_64 + X11 | X11 协议 + 可选 EGL/GLES3 + 软件上屏 | Linux CI check/clippy/tests | 单元、特征组合、零 C、wasm 同步检查、私有总线 AT-SPI 树/动作冒烟、Xvfb XInput2 触控协商/翻译/取消测试 | Xvfb/AT-SPI 自动化冒烟与 XInput2 触控测试通过；真实桌面/Orca/多屏/真实触摸硬件未验证（NOT VERIFIED） | 尽力支持 |
-| Experimental | Linux x86_64 + 原生 Wayland | `xdg-shell` + 基础原生 `xdg_popup` 弹层（positioner 锚定、configure/ack、`wl_shm` 上屏、`popup_done`、失败闭合回退 InWindow；无 grab）+ `wl_shm` + `wl_seat`（指针/键盘/`wl_touch`、私有 XKB keymap/keysym/Compose）+ 机会式 `wp_cursor_shape_v1`（不可用时回退 `wl_pointer.set_cursor`：Xcursor 主题 + 6 内置形状）+ UTF-8 文本剪贴板（可选 feature）+ `wp_presentation` 反馈诊断（不参与调度）+ 可选实验性主窗口 AT-SPI（`a11y`） | Linux 目标 check/clippy；默认 feature 不引入 | crate 单元测试（含 `wl_touch` 映射、`wp_cursor_shape_v1` 枚举映射与 AT-SPI 适配器）+ Weston 首帧/presentation feedback/原生单弹层与双弹层栈/seat/双窗口剪贴板/六形状光标回退/German keymap 冒烟 | Weston German QWERTZ/AltGr/CapsLock/dead-key、首帧 presentation feedback、原生 `xdg_popup` 单/双弹层栈与非法锚点回退冒烟通过；剪贴板仅 UTF-8 文本；原生弹层无 `grab`、真实桌面（GNOME/KDE）多弹层交互与外部点击/键盘焦点转移自动 dismiss 未验收；真实触摸硬件/手势、支持 `wp_cursor_shape_v1` 的 compositor 路径、真实桌面 Xcursor 主题视觉、高 DPI/fractional 光标渲染未验证；完整 IME、非 Latin 布局、真实桌面多布局切换、分数缩放、自适应帧调度、真实桌面 AT-SPI/Orca、多输出未验证（NOT VERIFIED） | 仅实验，不承诺 |
+| Experimental | Linux x86_64 + 原生 Wayland | `xdg-shell` + 原生 `xdg_popup` 弹层（positioner 锚定、按锚点包含关系推导的嵌套父链、configure/ack、`wl_shm` 上屏、`popup_done`、v3+ 同尺寸 `reposition` 与旧 compositor 重建回退、每弹层独立 fractional/output scale、主表面兄弟层与显式嵌套层 `grab` 安全策略且 `grab` 仅在首次映射前发送、失败闭合回退 InWindow）+ `wl_shm` + `wl_seat`（指针/键盘/`wl_touch`、私有 XKB keymap/keysym/Compose）+ 机会式 `wp_cursor_shape_v1`（不可用时回退 `wl_pointer.set_cursor`：Xcursor 主题 + 6 内置形状）+ UTF-8 文本剪贴板（可选 feature）+ Copy-only 接收端文件 DnD 动作协商 + `wp_presentation` 反馈诊断（不参与调度）+ 可选实验性主窗口与原生弹层独立 AT-SPI 根（`a11y`） | Linux 目标 check/clippy；默认 feature 不引入 | crate 单元测试（含 `wl_touch` 映射、`wp_cursor_shape_v1` 枚举映射、每弹层 scale、嵌套父链/几何、reposition/grab 策略、DnD 动作/版本协商与 AT-SPI 独立根适配器）+ Weston 首帧/presentation feedback/原生单弹层/双弹层栈/嵌套弹层/seat/双窗口剪贴板/六形状光标回退/German keymap/嵌套 grab 共 9 项冒烟 | Weston German QWERTZ/AltGr/CapsLock/dead-key、首帧 presentation feedback、原生 `xdg_popup` 单/双弹层栈、两层嵌套父链、非法锚点回退与两层嵌套 grab 冒烟通过；剪贴板仅 UTF-8 文本；DnD 接收端仅 Copy、无发送端 API；已映射/重定位后按协议禁止补发 grab（`invalid_grab`，需销毁重建），真实 v3 重定位 compositor、真实桌面（GNOME/KDE）多弹层交互/外部点击/键盘焦点转移自动 dismiss 未验收；真实触摸硬件/手势、支持 `wp_cursor_shape_v1` 的 compositor 路径、真实桌面 Xcursor 主题视觉、高 DPI/fractional 光标渲染未验证；完整 IME、非 Latin 布局、真实桌面多布局切换、分数缩放、自适应帧调度、真实桌面 AT-SPI/Orca、多输出未验证（NOT VERIFIED） | 仅实验，不承诺 |
 | T3 | Web / wasm32 | Canvas 2D 或可选 WebGL2 | wasm32 CI 编译 + feature 矩阵 + release bundle 预算 | 宿主端单元测试、导出检查、体积门禁、无头 Chrome dev 冒烟脚本 | 无头 Chrome CPU 2D 与 WebGL2/SwiftShader 启动/首帧通过；真实 GPU/IME/输入/读屏器未验证（NOT VERIFIED） | 演示与触达 |
 | 不支持 | macOS | 无后端 | 不编译 | 无 | 未实现 | 不承诺（见设计说明） |
 | 不支持 | Android / iOS | 无后端 | 不编译 | 无 | 未实现 | 不承诺 |
@@ -38,11 +43,15 @@ XWayland 使用 T2 的 X11 后端；原生 Wayland 是独立的实验性后端�
   自研引擎路径（shaped D3D、`Y901_FONT=self`、forced-soft、原生弹层与 DPI 重建）
   使用 `DirectWriteFontLocator` 构建并发布仅含请求字族与 `FontPolicy` 回退字族的
   catalog，失败时回退旧的 `resolve_font_path` / `platform_fallback_paths` 路径。
+  生产目录刷新在独立暂存缓存中重读命中的字体文件；size/last-write-time 只用于
+  同一次构建内的文件去重，重读字节未变时保留原 `FontResourceId`，内容变化才
+  分配新身份，因此同长度且恢复 last-write-time 的替换也不会绕过字节复核。
   `Y901_FONT=legacy` 与未启用 `shaping` 的默认 D3D 路径保持 DirectWrite
   `TextEngine`。
 - 系统字体 `WM_FONTCHANGE` 走 150ms 去抖合并，只在帧边界重建字体后端；失败保留
-  旧后端并按 250ms/500ms 有界重试。去抖、帧边界替换与失败回滚单测通过；真实
-  系统字体安装/移除交互仍为 **NOT VERIFIED**。
+  旧后端并按 250ms/500ms 有界重试，热刷新同样执行上述文件字节复核。去抖、帧
+  边界替换、同元数据强制重读与失败回滚单测通过；真实系统字体安装/移除交互仍为
+  **NOT VERIFIED**。
 - 触控/手写笔通过 `WM_POINTER*` 接入统一 pointer 事件：`PT_TOUCH`/`PT_PEN`、
   多指独立身份、捕获丢失/取消、弹层 owner 客户区坐标、次键一致映射与笔悬停
   移动/取消；不启用 `EnableMouseInPointer`，传统鼠标捕获/滚轮路径保持不变。
@@ -65,8 +74,9 @@ XWayland 使用 T2 的 X11 后端；原生 Wayland 是独立的实验性后端�
   `Y901_FORCE_SOFT` 与 WSL Mesa D3D12 安全守卫直接禁用 GPU 重试；真实驱动恢复尚未
   在本轮验证（**NOT VERIFIED**）。
 - 需要可连接的 X server（无桌面环境可用 Xvfb）。剪贴板使用 X11 selection；
-  文件拖放仅接收端 copy；键盘支持 Shift / AltGr / CapsLock、Unicode 与 legacy
-  keysym、数字键盘、死键/Compose（系统 Compose 表与内置西欧后备）及 IBus 路径；
+  文件拖放仅接收端 copy（主窗口与原生弹层目标）；键盘支持 Shift / AltGr /
+  CapsLock、Unicode 与 legacy keysym、数字键盘、死键/Compose（系统 Compose 表与
+  内置西欧后备）及 IBus 路径；
   通过私有 XKB 协议子集（`XkbUseExtension`/`XkbSelectEvents`/`XkbGetMap`）读取
   key types 与多 group keysyms，按 core `state` 的 group 位选择布局，并把
   `XkbMapNotify`/`XkbNewKeyboardNotify` 归一化为 `MappingNotify` 触发重拉映射。
@@ -78,10 +88,19 @@ XWayland 使用 T2 的 X11 后端；原生 Wayland 是独立的实验性后端�
   （**NOT VERIFIED**）。
 - 生产软后端启动时通过 `LinuxFontLocator`（`fontdb`）构建只含请求字族与策略
   回退字族的 catalog；弹层与 DPI 缩放重建复用已枚举 face 和字体快照缓存。
+  资源快照与系统字体签名在 Unix 上同时比较
+  `dev/ino/ctime/ctime_nsec`，因此同长度且恢复 mtime 的文件替换不会复用
+  旧字节或旧 `FontResourceId`；时间戳粒度极粗的文件系统上仍是 best-effort
+  检测。
   目录失败时回退旧字体路径。系统字体热刷新通过精确结构化签名轮询、严格重扫与
   尺寸/主题/缩放校验后原子替换实现；运行期 `set_font` 与
   `Host::take_font_request` 也已接线，失败均保留旧后端。真实 X11 桌面运行与
   系统字体安装/移除交互仍为 **NOT VERIFIED**。
+- 实验性原生弹层（`Options::native_popups(true)`）：每个弹层使用独立 X 连接上的
+  `override-redirect` 表面，事件换算回主树坐标并复用同一棵 `UiTree`，支持按需
+  键盘焦点/grab、`a11y` 下独立 AT-SPI 根与 XDND 文件拖放目标；Xvfb 已覆盖建面、
+  重排/层级、焦点恢复、外部销毁回退与 XDND 握手/取消。真实桌面窗口管理器组合、
+  多弹层嵌套 grab 与读屏器整体验收仍未完成（**NOT VERIFIED**）。
 - 触控：支持 XInput2（XI2）2.2+ 主窗口触控闭环（`XIQueryVersion` 协商后以
   `XISelectEvents` 在 `XIAllMasterDevices` 上选择 TouchBegin/Update/End）。
   解码后的触点映射为统一 `RawEvent::Pointer*`（`PointerKind::Touch`、
@@ -105,17 +124,26 @@ XWayland 使用 T2 的 X11 后端；原生 Wayland 是独立的实验性后端�
 - 后端选择：`Y901_BACKEND=wayland` 显式指定；仅当 `WAYLAND_DISPLAY` 存在且
   `DISPLAY` 不存在时才自动选择。`DISPLAY` 与 `WAYLAND_DISPLAY` 同时存在时保持
   X11/XWayland 历史行为。显式请求未编译的 Wayland 或未知值会 fail closed。
-- 已实现：`xdg-shell` 顶层生命周期、`wl_shm` CPU 上屏、基础原生 `xdg_popup`
+- 已实现：`xdg-shell` 顶层生命周期（`xdg_wm_base` v1..=6；从
+  `xdg_toplevel.configure` 解析并去重 `activated`/`suspended` 两轴，映射为
+  `RawEvent::Lifecycle`）、`wl_shm` CPU 上屏、基础原生 `xdg_popup`
   弹层（连续原生后缀的 `xdg_positioner`/`xdg_popup` 创建、configure 尺寸校验与
   ack、双缓冲 `wl_shm` 上屏、`popup_done` 关闭、多弹层按栈顺序复用与逆序销毁、
+  同尺寸几何移动在 `xdg_popup` v3+ 且已映射时原地 `reposition`，旧版本或未映射
+  层回退销毁重建；按锚点包含关系选择最近更早原生层作为直接父 `xdg_surface`，
+  父层未映射时延迟创建子层；
   非法栈或锚点失败闭合回退 `InWindow`；输入原点固定在树内自然摆放矩形，不随
-  compositor 调整漂移；**未实现 `xdg_popup.grab`**）、`wl_seat` 指针/键盘/
+  compositor 调整漂移；`xdg_popup.grab` 在首次映射前安全接入：主表面兄弟层要求
+  无其他 grabbing 弹层，嵌套层要求父层存活、身份匹配、已显式 grab 且为最顶层
+  grabbing 弹层；已映射/重定位后按协议禁止补发 grab（`invalid_grab`），需要新
+  grab 时必须销毁并重建）、`wl_seat` 指针/键盘/
   `wl_touch` 触摸事件（多触点独立身份、物理坐标换算、重复/未配对/错误 surface
   拒绝与稳定顺序 cancel）、
   私有纯 Rust XKB keymap 解析（keycodes/types/symbols、别名、最多 8 group 与
   type map/preserve）、Shift/AltGr/CapsLock 与 dead-key/Compose 状态机、客户端按键
   重复、`wp_viewporter`、机会式 `wp_fractional_scale_v1` / `zwp_text_input_v3` /
-  `wl_data_device` UTF-8 文本剪贴板（路由到当前焦点窗口）与文件拖放（URI 接收），
+  `wl_data_device` UTF-8 文本剪贴板（路由到当前焦点窗口）与文件拖放（URI 接收；
+  v3+ 仅协商 Copy，缺少 Copy 或非 Copy 动作保守取消，v1/v2 不发送 v3 `finish`），
   以及机会式 `wp_cursor_shape_manager_v1` / `wp_cursor_shape_device_v1.set_shape`
   枚举光标（按 `wl_pointer.enter` serial 提交 v1 六种形状，由 compositor 处理
   主题与缩放；协议缺失或没有 per-pointer device 时回退客户端侧
@@ -123,28 +151,45 @@ XWayland 使用 T2 的 X11 后端；原生 Wayland 是独立的实验性后端�
   buffer scale 与热点）；`wp_presentation` v1..=2 记录
   `clock_id`、presented/discarded 计数、刷新周期与提交到呈现延迟，但只做统计/
   诊断，帧调度仍使用 `wl_surface.frame` callback；同时启用 `wayland,a11y` 时
-  接入实验性主窗口 AT-SPI 适配器，根 bounds 为 surface-local 物理像素，键盘
-  焦点来自 `wl_keyboard`，动作经最近一次 `NodeIdMap` 回派；原生弹层没有独立
-  AT-SPI 根，适配失败不影响窗口生命周期。
+  接入实验性主窗口与每个原生弹层的独立 AT-SPI 根，根 bounds 为 surface-local
+  物理像素，键盘焦点来自 `wl_keyboard` 并按 `keyboard_surface` 归属，各根用
+  独立的最近 `NodeIdMap` 回派动作；独立根未激活或快照失败时主树 fail-open，
+  适配失败不影响窗口生命周期。
+- 字体：软渲染通过私有 `WaylandFontLocator` / `WaylandFontSystem` 接入
+  `FontContext`、`fontdb` 目录、`FontPolicy` 回退字族与
+  `SoftBackend::new_with_font_context`；styled family/weight/style/stretch 与
+  language 选择沿用 X11 的同一套身份与缓存契约。文件快照按长度、mtime 与
+  Unix `dev/ino/ctime/ctime_nsec` 识别，同长度且恢复 mtime 的替换会重读字节并
+  分配新 `FontResourceId`。真实 GNOME/KDE/Weston 字体目录与系统字体替换仍为
+  **NOT VERIFIED**。
 - 真实运行验证：Weston 9 headless 首帧与 frame callback 验证
   `wp_presentation` 的 `clock_id`、`presented`、刷新周期、延迟、`discarded=0`
   与待定 feedback 清理；headless 原生弹层冒烟验证 `xdg_popup` 建面、
   configure/ack、首帧呈现、`popup_done` 与非法锚点回退 `InWindow`，以及双弹层栈
-  同时创建、关闭栈顶后保留底层 surface 与计数；Weston X11 后端
+  同时创建、关闭栈顶后保留底层 surface 与计数，以及锚点位于父层矩形内的
+  `submenu` 成为嵌套 `xdg_popup`、父表面坐标换算、关闭重开子层不重建父层；
+  Weston X11 后端
   `seat=true pointer=true keyboard=true`；双窗口跨连接 UTF-8 文本剪贴板往返与
   `wl_data_source` cancelled 清理；Weston 9 不实现 `wp_cursor_shape_v1`，回退路径下
   `xdotool` 注入六区域验证六种内置光标形状的 24×24 表面与热点；`setxkbmap de`
   注入 German 布局后验证物理 Z/Y、AltGr+E=`€`、
-  `dead_acute`+e=`é`、CapsLock/AltGr 组合与关闭 CapsLock 后恢复。七项都由当前工作树
+  `dead_acute`+e=`é`、CapsLock/AltGr 组合与关闭 CapsLock 后恢复；父层由主表面
+  pointer click serial 显式 grab 后，嵌套子层消费 `keydown` 产生的新 keyboard
+  serial，关闭子层保留父层 grab。九项都由当前工作树
   的 ignored 测试在临时 compositor 下执行，不依赖系统已安装输入法或桌面。
 - 明确缺口：完整 IME、非 Latin 布局、GNOME/KDE 等真实桌面多 group/多布局切换、
   XKB options 与非文本扩展字段仍未验收；剪贴板仅支持 UTF-8 文本，不处理图像/
-  富文本/PRIMARY，真实桌面应用与输入法互操作未验收；分数缩放与多输出迁移未验证
-  （每-surface 整数 scale 已按 `wl_surface.enter` / `leave` 跟踪并由 crate 单测覆盖）；
+  富文本/PRIMARY，真实桌面应用与输入法互操作未验收；真实 fractional compositor
+  与多输出迁移未验证（主表面与每个原生弹层已各自创建 `wp_fractional_scale_v1`
+  并按 `wl_surface.enter` / `leave` 跟踪自身输出整数 scale，弹层 scale 变化原地
+  重建软渲染目标/物理缓冲，已由 crate 单测覆盖）；
   支持 `wp_cursor_shape_v1` 的真实 compositor 路径、真实桌面 Xcursor 主题视觉与
   高 DPI/fractional 光标渲染未验证；无自适应帧调度、presentation queue 或多输出刷新预测；
-  原生弹层未实现 `xdg_popup.grab`，真实桌面多弹层交互、外部点击/键盘焦点转移
-  自动 dismiss 与每弹层独立分数缩放/IME 未验收；无 GPU/dmabuf；
+  真实 GNOME/KDE 激活/遮挡/锁屏生命周期时序未验收；原生弹层已覆盖主表面兄弟层
+  与“父层显式 grabbing 且为最顶层”的嵌套 grab，Weston 9 真实冒烟验证到两层，
+  但三层以上真实交互、真实 v3 重定位 compositor、真实
+  桌面多弹层交互、外部点击/键盘焦点转移自动 dismiss 与独立 IME 未验收；DnD 无发送端 API；
+  无 GPU/dmabuf；
   `wl_touch` 已作基础映射但真实触摸屏/compositor 注入、多指手势、
   手掌拒绝与 shape/orientation 未验收；AT-SPI 适配器尚未在真实 GNOME/KDE/Orca 验收
   （**NOT VERIFIED**）；平台文件对话框/通知仍为

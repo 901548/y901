@@ -33,7 +33,7 @@ fontdb = { version = "0.24", default-features = false, features = ["std", "fs"] 
 
 [features]
 # 给窗口挂 AT-SPI 无障碍树（Orca 等读屏器可读）。
-a11y = ["y901-a11y/unix-atspi"]
+a11y = ["dep:y901-a11y", "y901-a11y/unix-atspi"]
 # 复杂文本走 y901-render 的 shaped 路径（Arabic / Hebrew / Devanagari 等）。
 shaping = ["y901-render/shaping"]
 # 原生桌面开发者诊断入口的窗口接线（转发 runtime 的按需统计 probe）。

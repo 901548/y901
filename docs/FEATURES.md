@@ -1,5 +1,7 @@
 # Feature 矩阵与依赖边界
 
+> 版本基线 / Version baseline: `0.16.0`
+
 > 当前事实基线：crates.io 最新已发布版本为 `0.16.0`（上一版 `0.15.0`）。本文描述当前 `0.16.0` 的 feature 合同；
 > 发布状态见 [STATUS.md](STATUS.md)，API 稳定性规则见
 > [API_STABILITY.md](API_STABILITY.md)。
@@ -30,14 +32,16 @@ Y901 的可选能力全部采用显式 feature。默认构建只保留通用 GUI
 |---|---|---|---|
 | `default` | 所有 `y901*` crate | 空 feature 集；不启用 shaping、a11y、terminal、WebGL 或 Web 可编辑镜像 | 开启（空） |
 | `shaping` | `y901`、`y901-shell`、`y901-render`、各平台后端、`y901-widgets`（仅测试） | `y901/shaping -> y901-render/shaping + y901-shell/shaping`；`y901-shell/shaping -> y901-render/shaping + y901-backend-win32/shaping + y901-backend-x11/shaping + y901-backend-wayland?/shaping + y901-backend-web/shaping`；`y901-render/shaping => dep:rustybuzz`；各后端 `shaping -> y901-render/shaping` | 关 |
-| `a11y` | `y901`、`y901-shell`、平台后端、`y901-a11y`（平台适配器） | `y901/a11y -> dep:y901-a11y + y901-shell/a11y`；`y901-shell/a11y -> win32/a11y + x11/a11y + wayland?/a11y + web/a11y`；`win32/a11y -> y901-a11y/windows-uia => dep:accesskit_windows + dep:windows`；`x11/a11y`、`wayland/a11y` -> `y901-a11y/unix-atspi => dep:accesskit_unix`；`web/a11y => dep:y901-a11y`（隐藏 ARIA 镜像） | 关 |
+| `a11y` | `y901`、`y901-shell`、平台后端、`y901-a11y`（平台适配器） | `y901/a11y -> dep:y901-a11y + y901-shell/a11y`；`y901-shell/a11y -> win32/a11y + x11/a11y + wayland?/a11y + web/a11y`；`win32/a11y -> dep:y901-a11y + y901-a11y/windows-uia => dep:accesskit_windows + dep:windows`；`x11/a11y`、`wayland/a11y` -> `dep:y901-a11y + y901-a11y/unix-atspi => dep:accesskit_unix`（Cargo 包别名，实际包为固定 `nexaccess-unix 0.3.11`）；`web/a11y => dep:y901-a11y`（隐藏 ARIA 镜像） | 关 |
 | `terminal` | `y901` | `y901/terminal => dep:y901-extras`；启用终端控件、Grid、VT 与 PTY 能力 | 关 |
 | `extras` | `y901` | `y901/extras -> y901/terminal`；历史兼容别名 | 关 |
 | `devtools` | `y901`、`y901-shell` | `y901/devtools -> y901-shell/devtools`；shell 向 native 转发 `desktop-debug`，并在 wasm32 编译 Web 调试导出 | 关 |
 | `desktop-debug` | `y901-shell`、`y901-runtime`、Win32/X11 后端（**facade 不直接暴露**） | `y901-shell/desktop-debug -> y901-runtime/desktop-debug + win32/desktop-debug + x11/desktop-debug`；`y901-runtime/desktop-debug` 启用原生 DebugProbe/Inspector 相关接口。普通应用应通过 `y901/devtools` 间接开启 | 关 |
 | `webgl` | `y901`、`y901-shell`、`y901-backend-web` | `y901/webgl -> y901-shell/webgl -> y901-backend-web/webgl`；仅 wasm32 生效，为 Web 提供可选 WebGL2 上屏；桌面目标不启用 Web 后端，因此无桌面效果 | 关 |
 | `web-editable-mirror` | `y901`、`y901-shell`、`y901-backend-web` | `y901/web-editable-mirror -> y901-shell/web-editable-mirror`；`y901-shell/web-editable-mirror -> a11y + y901-backend-web/web-editable-mirror`；`y901-backend-web/web-editable-mirror -> a11y`。实验性 Web 可编辑 ARIA 镜像，隐含 `a11y`；桌面不编译镜像代码，但仍会通过 `a11y` 转发启用桌面无障碍桥 | 关 |
-| `wayland` | `y901`、`y901-shell`、`y901-backend-wayland` | `y901/wayland -> y901-shell/wayland -> dep:y901-backend-wayland`；仅 Linux 目标编译；默认 Linux 后端仍是 X11，只有显式 `Y901_BACKEND=wayland` 或“仅有 `WAYLAND_DISPLAY` 且启用本 feature”时选择原生 Wayland | 关 |
+| `wayland` | `y901`、`y901-shell` | `y901/wayland -> y901-shell/wayland -> dep:y901-backend-wayland`；仅 Linux 目标编译；默认 Linux 后端仍是 X11，只有显式 `Y901_BACKEND=wayland` 或“仅有 `WAYLAND_DISPLAY` 且启用本 feature”时选择原生 Wayland。`y901-backend-wayland` 本身不声明同名 `wayland` feature（只有空 `default`、`shaping` 与 `a11y`），由 shell 按需启用可选依赖 | 关 |
+| `windows-uia` | `y901-a11y` | `y901-a11y/windows-uia -> dep:accesskit_windows + dep:windows`；仅 Windows UIA 适配器，由 Win32 后端的显式 `a11y` feature 启用 | 关 |
+| `unix-atspi` | `y901-a11y` | `y901-a11y/unix-atspi -> dep:accesskit_unix`；实际包为精确固定的 `nexaccess-unix 0.3.11`，仅 Linux AT-SPI 适配器，由 X11/Wayland 后端的显式 `a11y` feature 启用 | 关 |
 
 ### 2.1 `shaping`
 
@@ -54,11 +58,21 @@ Y901 的可选能力全部采用显式 feature。默认构建只保留通用 GUI
 - `y901/a11y` 同时启用 `y901-a11y` 与 shell 转发；每个平台后端只连接宿主对应的
   AccessKit 适配器：Windows `accesskit_windows`，Linux `accesskit_unix`，
   Web 将语义树映射到隐藏 ARIA 镜像。
+- 后端 crate 的 `a11y` feature 显式同时包含 `dep:y901-a11y` 与对应的
+  `y901-a11y/windows-uia` 或 `y901-a11y/unix-atspi`，因此不会生成额外的隐式
+  `y901-a11y` feature；`y901-a11y` 只公开空 `default`、`windows-uia` 与
+  `unix-atspi`。
+- Linux 的 `accesskit_unix` 是 Cargo 包别名，实际固定为 crates.io 上的
+  `nexaccess-unix 0.3.11`（基于 `zbus 6.9.0`），用于避开上游 `zbus 5.19`
+  的 `RUSTSEC-2026-0724`；它仍保持原 `accesskit_unix::Adapter` 源码路径，
+  待官方 AccessKit 支持 `zbus >= 6.9` 后评估回切。详见
+  [DEPENDENCIES.md](DEPENDENCIES.md)。
 - Linux 原生 Wayland 只有同时启用 `wayland,a11y` 时才编译实验性 AT-SPI
   适配器（由 shell 弱转发）；仅启用 `a11y` 不会顺带启用 Wayland 后端。该路径
   仅覆盖主 surface、使用 surface-local 物理像素 bounds，真实 GNOME/KDE/Orca
   验收仍为 **NOT VERIFIED**。
-- 默认构建不引入 `accesskit`、`accesskit_windows`、`accesskit_unix`。
+- 默认构建不引入 `accesskit`、`accesskit_windows`、`accesskit_unix` 或
+  `nexaccess-unix`。
 - 已知边界：原生 AccessKit 已映射文本 selection/caret（`TextRun` +
   `SetTextSelection`），Web 只读 ARIA 镜像不复制选区；`sensitive` 节点有脱敏
   处理，但敏感数据不能放进公开 label 或任意动态属性。真实读屏器验收未在当前
@@ -124,7 +138,7 @@ Y901 的可选能力全部采用显式 feature。默认构建只保留通用 GUI
 在默认 feature 下，`y901` 的正常依赖树不包含：
 
 - `rustybuzz`
-- `accesskit`、`accesskit_windows`、`accesskit_unix`
+- `accesskit`、`accesskit_windows`、`accesskit_unix`、`nexaccess-unix`
 - `portable-pty`
 - `y901-extras`
 - `y901-backend-wayland`、`wayrs-client`、`wayrs-protocols`
@@ -145,8 +159,8 @@ Y901 的可选能力全部采用显式 feature。默认构建只保留通用 GUI
   `wayrs-*`。
 - wasm32 同时启用 `shaping,a11y,webgl,web-editable-mirror` 时，应包含
   `y901-backend-web`、`rustybuzz` 与 AccessKit，仍不包含 Win32/X11 后端、
-  `windows-sys`、`accesskit_windows`、`accesskit_unix`、Wayland 后端或
-  `wayrs-*`。wasm32 启用 `wayland` feature 也不会编译 Linux 后端。
+  `windows-sys`、`accesskit_windows`、`accesskit_unix`、`nexaccess-unix`、
+  Wayland 后端或 `wayrs-*`。wasm32 启用 `wayland` feature 也不会编译 Linux 后端。
 
 ## 4. `y901-widgets/shaping` 的测试语义
 

@@ -19,7 +19,7 @@
 use crate::color::TextStyle;
 use crate::widget::TextMetrics;
 use std::collections::VecDeque;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 use unicode_segmentation::UnicodeSegmentation;
 use web_time::Instant;
 
@@ -747,6 +747,103 @@ impl TextBuffer {
         }
         self.record(EditKind::Other);
         self.delete_selection_raw();
+        true
+    }
+
+    /// 原子删除一个完整文档 UTF-8 字节区间。
+    ///
+    /// 区间两端必须位于 UTF-8 与 UAX #29 字素簇边界；越界、空区间或切进
+    /// 字素簇内部都返回 `false` 且不产生任何状态变化。成功时整次删除形成
+    /// 一个独立撤销步骤，光标/选区按删除区间之外的位置保持逻辑不动，落在
+    /// 删除区间内或与端点重合时收敛到 `start`。
+    pub fn delete_range(&mut self, range: Range<usize>) -> bool {
+        let (start, end) = (range.start, range.end);
+        if start >= end
+            || end > self.text.len()
+            || !self.text.is_char_boundary(start)
+            || !self.text.is_char_boundary(end)
+            || crate::cluster::snap(&self.text, start) != start
+            || crate::cluster::snap(&self.text, end) != end
+        {
+            return false;
+        }
+        let removed = end - start;
+        let map_position = |position: usize| {
+            if position <= start {
+                position
+            } else if position >= end {
+                position - removed
+            } else {
+                start
+            }
+        };
+        let cursor = map_position(self.cursor);
+        let anchor = map_position(self.anchor);
+        self.record(EditKind::Other);
+        self.text.replace_range(start..end, "");
+        self.cursor = cursor;
+        self.anchor = anchor;
+        true
+    }
+
+    /// 原子替换一个完整文档 UTF-8 字节区间。
+    ///
+    /// `start == end` 表示在该处插入，空替换串表示删除该区间。区间两端必须
+    /// 位于 UTF-8 与 UAX #29 字素簇边界；越界、反向、切进字素簇内部或替换后
+    /// 超过 [`MAX_TEXT_LEN`] 都返回 `false`，且不产生文本、选区或撤销历史变化。
+    /// 成功时整次替换只形成一个撤销步骤。选区端点按插入位置映射，并吸附到新
+    /// 文本的字素簇边界；恰好位于被替换区间内或端点的位置收敛到插入串末尾。
+    pub fn replace_range(&mut self, range: Range<usize>, replacement: &str) -> bool {
+        let (start, end) = (range.start, range.end);
+        if start > end
+            || end > self.text.len()
+            || !self.text.is_char_boundary(start)
+            || !self.text.is_char_boundary(end)
+            || crate::cluster::snap(&self.text, start) != start
+            || crate::cluster::snap(&self.text, end) != end
+        {
+            return false;
+        }
+        let removed = end - start;
+        let replaced = self.text.len().saturating_sub(removed);
+        if replaced
+            .checked_add(replacement.len())
+            .is_none_or(|len| len > MAX_TEXT_LEN)
+            || &self.text[start..end] == replacement
+        {
+            return false;
+        }
+
+        let inserted_end = start + replacement.len();
+        let map_position = |position: usize| {
+            if position < start {
+                position
+            } else if position >= end {
+                if position == end {
+                    inserted_end
+                } else {
+                    position - removed + replacement.len()
+                }
+            } else {
+                inserted_end
+            }
+        };
+        let mut cursor = map_position(self.cursor);
+        let mut anchor = map_position(self.anchor);
+        self.record(EditKind::Other);
+        self.text.replace_range(start..end, replacement);
+        let settle = |position: usize| {
+            let position = position.min(self.text.len());
+            if crate::cluster::snap(&self.text, position) == position {
+                position
+            } else {
+                crate::cluster::next_boundary(&self.text, position).unwrap_or(self.text.len())
+            }
+        };
+        cursor = settle(cursor);
+        anchor = settle(anchor);
+        self.cursor = cursor;
+        self.anchor = anchor;
         true
     }
 
@@ -2558,5 +2655,109 @@ mod tests {
         assert_eq!(buf.x_for_offset(0, &Mono, &s), 0.0);
         assert_eq!(buf.offset_for_x(100.0, &Mono, &s), 0);
         assert_eq!(buf.current_line(), (0, 0));
+    }
+
+    #[test]
+    fn delete_range_is_atomic_cluster_safe_and_undoable() {
+        let text = "a中e\u{0301}z";
+        let mut buf = TextBuffer::from_text(text);
+        assert_eq!(buf.cursor(), text.len());
+        assert!(!buf.delete_range(1..2), "splitting 中 must fail closed");
+        assert!(!buf.delete_range(2..2), "empty range must fail closed");
+        assert!(!buf.delete_range(0..text.len() + 1));
+        assert_eq!(buf.text(), text);
+        assert_eq!(buf.undo_depth(), 0);
+
+        assert!(buf.delete_range(1..4));
+        assert_eq!(buf.text(), "ae\u{0301}z");
+        assert_eq!(buf.cursor(), text.len() - 3);
+        assert_eq!(buf.selection(), None);
+        assert_eq!(buf.undo_depth(), 1);
+
+        assert!(buf.undo());
+        assert_eq!(buf.text(), text);
+        assert_eq!(buf.cursor(), text.len());
+        assert_eq!(buf.selection(), None);
+    }
+
+    #[test]
+    fn delete_range_maps_selection_and_outside_caret_safely() {
+        let mut buf = TextBuffer::from_text("abcdef");
+        buf.set_cursor(5);
+        assert!(buf.delete_range(1..3));
+        assert_eq!(buf.text(), "adef");
+        assert_eq!(buf.cursor(), 3, "caret after deleted range shifts left");
+
+        let mut selected = TextBuffer::from_text("abcdef");
+        selected.set_selection(2, 4);
+        assert!(selected.delete_range(1..5));
+        assert_eq!(selected.text(), "af");
+        assert_eq!(selected.anchor(), 1);
+        assert_eq!(selected.cursor(), 1);
+        assert_eq!(selected.selection(), None);
+    }
+
+    #[test]
+    #[allow(clippy::reversed_empty_ranges)]
+    fn replace_range_is_atomic_cluster_safe_and_undoable() {
+        let text = "a中e\u{0301}z";
+        let mut buf = TextBuffer::from_text(text);
+        buf.set_cursor(4);
+        assert!(
+            !buf.replace_range(2..3, "X"),
+            "splitting 中 must fail closed"
+        );
+        assert!(
+            !buf.replace_range(5..3, "X"),
+            "reversed range must fail closed"
+        );
+        assert!(!buf.replace_range(0..text.len() + 1, "X"));
+        assert!(!buf.replace_range(0..text.len(), "X".repeat(MAX_TEXT_LEN + 1).as_str()));
+        assert_eq!(buf.text(), text);
+        assert_eq!(buf.cursor(), 4);
+        assert_eq!(buf.undo_depth(), 0);
+
+        assert!(buf.replace_range(1..4, "文"));
+        assert_eq!(buf.text(), "a文e\u{0301}z");
+        assert_eq!(buf.cursor(), 4);
+        assert_eq!(buf.anchor(), 4);
+        assert_eq!(buf.selection(), None);
+        assert_eq!(buf.undo_depth(), 1);
+
+        assert!(buf.undo());
+        assert_eq!(buf.text(), text);
+        assert_eq!(buf.cursor(), 4);
+        assert_eq!(buf.selection(), None);
+    }
+
+    #[test]
+    fn replace_range_supports_insert_delete_and_settles_selection_boundaries() {
+        let mut inserted = TextBuffer::from_text("ab");
+        inserted.set_selection(1, 1);
+        assert!(inserted.replace_range(1..1, "中"));
+        assert_eq!(inserted.text(), "a中b");
+        assert_eq!(inserted.cursor(), 4);
+        assert_eq!(inserted.anchor(), 4);
+        assert_eq!(inserted.undo_depth(), 1);
+
+        let mut deleted = TextBuffer::from_text("abcdef");
+        deleted.set_selection(4, 2);
+        assert!(deleted.replace_range(1..5, ""));
+        assert_eq!(deleted.text(), "af");
+        assert_eq!(deleted.anchor(), 1);
+        assert_eq!(deleted.cursor(), 1);
+        assert!(!deleted.replace_range(1..1, ""));
+        assert_eq!(deleted.undo_depth(), 1, "empty insert must be a no-op");
+
+        let mut merged = TextBuffer::from_text("\u{0301}");
+        merged.set_selection(0, 0);
+        assert!(merged.replace_range(0..0, "e"));
+        assert_eq!(merged.text(), "e\u{0301}");
+        assert_eq!(
+            merged.cursor(),
+            3,
+            "caret must settle after the merged cluster"
+        );
+        assert_eq!(merged.anchor(), 3);
     }
 }

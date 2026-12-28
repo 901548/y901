@@ -5,8 +5,9 @@
 //! - `xdg-shell` 顶层窗口生命周期；
 //! - 基础原生 `xdg_popup` 弹层：`xdg_positioner` / `xdg_popup` 创建、
 //!   configure 校验与 ack、`wl_shm` 上屏、`popup_done` 关闭、多弹层按栈顺序
-//!   管理与失败闭合回退到窗口内 Overlay；不调用 `xdg_popup.grab`，外部点击/
-//!   键盘焦点转移的自动 dismiss 与真实桌面多弹层交互尚未验收；
+//!   管理与失败闭合回退到窗口内 Overlay；第一阶段仅对满足安全条件的单层
+//!   原生弹层在首次 commit 前发送一次 `xdg_popup.grab`，嵌套 grab、reposition、
+//!   真实桌面多弹层交互与 compositor grab 验收尚未完成；
 //! - `wl_shm` CPU 软件上屏（与 `SoftBackend` 同一份像素）；
 //! - `wl_seat` 指针/键盘/触摸输入、私有 XKB keymap/keysym/Compose dead-key
 //!   翻译，以及机会式 `wp_cursor_shape_v1` 枚举光标（不可用时回退
@@ -37,11 +38,14 @@ mod a11y;
 mod clipboard;
 mod compose;
 mod cursor;
+mod font;
 mod keymap;
 mod keysym;
 mod keysym_data;
 mod runtime;
 mod shm;
+#[cfg(test)]
+mod test_fonts;
 mod window;
 
 pub use runtime::WaylandRuntime;

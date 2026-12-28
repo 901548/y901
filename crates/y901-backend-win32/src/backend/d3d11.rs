@@ -86,7 +86,8 @@ use std::ptr::{null, null_mut, slice_from_raw_parts};
 
 use windows_sys::Win32::Foundation::HWND;
 
-use y901_render::{GpuLayer, GpuRenderOp};
+use y901_render::{GpuLayer, GpuLayerComposite, GpuRenderOp};
+use y901_ui::{Affine2D, BlendMode, Rect};
 
 /// HRESULT；负值表示失败。
 pub type Hresult = i32;
@@ -237,42 +238,11 @@ pub struct Instance {
     /// 5 线性衰减内阴影 `(offset_x, offset_y, 5, 0)`，偏移以原形状局部设备像素
     /// 为单位。局部坐标以可见裁剪四边形左上角为原点，因此裁剪不改变原有渐变
     /// 相位或 SDF 基准。
+    /// 图片批次把离散 mip LOD 编码在 `gradient.x`，其余分量保持 0。
     pub gradient: [f32; 4],
     /// `(radius, softness, stroke_width, opacity)`；圆角/描边/阴影使用 SDF
     /// 覆盖率，外/内阴影的 `softness=max(2*blur, 1)`。
     pub params: [f32; 4],
-}
-
-/// 2×2 盒式降采样（RGBA8），用于生成图片 mip 链。
-///
-/// 奇数尺寸时最后一列/行按边界复制（代价是边缘略微拖影，收益是不会越界）。
-/// 注意：在 sRGB 编码空间做平均会**略微偏暗**（正确做法是先线性化再平均），
-/// 这里与 Y901 现有混合路径（同样在 sRGB 空间）保持一致；若将来把渲染目标换成
-/// `_SRGB`，本函数需要同步改为"先线性化再平均"。
-fn downsample_2x2(w: u32, h: u32, src: &[u8]) -> (u32, u32, Vec<u8>) {
-    let nw = (w / 2).max(1);
-    let nh = (h / 2).max(1);
-    let mut out = vec![0u8; (nw * nh * 4) as usize];
-    for y in 0..nh {
-        for x in 0..nw {
-            let mut acc = [0u32; 4];
-            for dy in 0..2u32 {
-                for dx in 0..2u32 {
-                    let sx = (x * 2 + dx).min(w - 1);
-                    let sy = (y * 2 + dy).min(h - 1);
-                    let i = ((sy * w + sx) * 4) as usize;
-                    for c in 0..4 {
-                        acc[c] += src[i + c] as u32;
-                    }
-                }
-            }
-            let o = ((y * nw + x) * 4) as usize;
-            for c in 0..4 {
-                out[o + c] = (acc[c] / 4) as u8;
-            }
-        }
-    }
-    (nw, nh, out)
 }
 
 /// 一个绘制批次：实例区间 + 用哪张纹理。
@@ -412,6 +382,7 @@ impl Instance {
         color: [f32; 4],
         radius: f32,
         softness: f32,
+        spread: f32,
     ) -> Self {
         let r = radius.clamp(0.0, shape_size[0].min(shape_size[1]) * 0.5);
         let uv = shape_metadata(pos, shape_pos, shape_size, true);
@@ -421,7 +392,7 @@ impl Instance {
             uv_rect: uv,
             color,
             color_end: color,
-            gradient: [0.0, 0.0, 2.0, 0.0],
+            gradient: [0.0, 0.0, 2.0, spread],
             params: [r, softness.max(0.001), 0.0, 1.0],
         }
     }
@@ -440,6 +411,7 @@ impl Instance {
         radius: f32,
         offset: [f32; 2],
         softness: f32,
+        spread: f32,
     ) -> Self {
         let r = radius.clamp(0.0, shape_size[0].min(shape_size[1]) * 0.5);
         let uv = shape_metadata(pos, shape_pos, shape_size, true);
@@ -449,7 +421,7 @@ impl Instance {
             uv_rect: uv,
             color,
             color_end: color,
-            gradient: [offset[0], offset[1], 5.0, 0.0],
+            gradient: [offset[0], offset[1], 5.0, spread],
             params: [r, softness.max(0.001), 0.0, 1.0],
         }
     }
@@ -654,7 +626,7 @@ pub fn verify_instance_layout() -> Result<(), String> {
 
 #[cfg(test)]
 mod instance_geometry_tests {
-    use super::{compile_shader, Instance};
+    use super::{compile_shader, Instance, SHADER_SOURCE};
 
     #[test]
     fn scene_shaders_compile_with_shape_interpolants() {
@@ -664,6 +636,29 @@ mod instance_geometry_tests {
             compile_shader("ps_main", "ps_5_0").expect("场景像素着色器必须可编译");
             compile_shader("ps_image", "ps_5_0").expect("图片像素着色器必须可编译");
             compile_shader("ps_layer", "ps_5_0").expect("图层合成像素着色器必须可编译");
+            compile_shader("ps_blit", "ps_5_0").expect("blit 像素着色器必须可编译");
+            compile_shader("ps_layer_composite", "ps_5_0")
+                .expect("通用图层合成像素着色器必须可编译");
+            compile_shader("ps_blur", "ps_5_0").expect("高斯模糊像素着色器必须可编译");
+        }
+    }
+
+    #[test]
+    fn general_layer_shaders_keep_mask_blend_and_blur_contract() {
+        for required in [
+            "Texture2D backdrop_texture : register(t2);",
+            "Texture2D mask_texture : register(t3);",
+            "float4 ps_layer_composite(VSOutput input) : SV_Target",
+            "float4 ps_blur(VSOutput input) : SV_Target",
+            "for (int tap = 0; tap < 65; ++tap)",
+            "backdrop_texture.Sample(atlas_sampler, input.uv)",
+            "0.2126, 0.7152, 0.0722",
+            "max(input.gradient.z, 1e-6)",
+        ] {
+            assert!(
+                SHADER_SOURCE.contains(required),
+                "通用图层着色器契约缺少：{required}"
+            );
         }
     }
 
@@ -729,6 +724,7 @@ mod instance_geometry_tests {
             [0.0, 0.0, 0.0, 0.5],
             20.0,
             16.0,
+            0.0,
         );
         assert_eq!(shadow.pos, [30.0, 10.0]);
         assert_eq!(shadow.size, [40.0, 60.0]);
@@ -746,6 +742,7 @@ mod instance_geometry_tests {
             [1.0; 4],
             -3.0,
             0.5,
+            0.0,
         );
         assert_eq!(square.gradient[2], 2.0);
         // 半径=0 的阴影仍必须保留 shape metadata，不能退化成 uv 哨兵。
@@ -765,6 +762,7 @@ mod instance_geometry_tests {
             20.0,
             [8.0, -4.0],
             16.0,
+            0.0,
         );
         assert_eq!(inner.pos, [30.0, 10.0]);
         assert_eq!(inner.size, [40.0, 60.0]);
@@ -783,12 +781,46 @@ mod instance_geometry_tests {
             -3.0,
             [0.0, 0.0],
             0.5,
+            0.0,
         );
         assert_eq!(square.gradient[2], 5.0);
         // 半径=0 的内阴影仍必须保留 shape metadata，不能退化成 uv 哨兵。
         assert_eq!(square.uv_rect, [0.0, 0.0, 100.0, 100.0]);
         assert_eq!(square.params[0], 0.0);
         assert_eq!(square.params[1], 0.5);
+    }
+
+    #[test]
+    fn shadow_instances_encode_device_pixel_spread_in_gradient_w() {
+        let outer = Instance::shadow_with_bounds(
+            [0.0, 0.0],
+            [40.0, 30.0],
+            [10.0, 10.0],
+            [40.0, 30.0],
+            [0.0, 0.0, 0.0, 0.5],
+            8.0,
+            12.0,
+            -3.5,
+        );
+        assert_eq!(outer.gradient, [0.0, 0.0, 2.0, -3.5]);
+
+        let inner = Instance::inner_shadow_with_bounds(
+            [0.0, 0.0],
+            [40.0, 30.0],
+            [10.0, 10.0],
+            [40.0, 30.0],
+            [0.0, 0.0, 0.0, 0.5],
+            8.0,
+            [4.0, -2.0],
+            12.0,
+            3.5,
+        );
+        assert_eq!(inner.gradient, [4.0, -2.0, 5.0, 3.5]);
+
+        // 同步守卫 HLSL 分支，防止只更新 CPU 编码而遗漏 D3D 运行时公式。
+        assert!(SHADER_SOURCE.contains("float spread = input.gradient.w;"));
+        assert!(SHADER_SOURCE.contains("float2 hole_half = half_size - float2(spread, spread);"));
+        assert!(SHADER_SOURCE.contains("float shadow_r = clamp(r + spread"));
     }
 
     #[test]
@@ -2004,6 +2036,16 @@ impl Context {
         (table.rsset_state)(self.as_ptr(), pipeline.rasterizer.as_ptr());
     }
 
+    /// 切换输出合并阶段的混合状态。
+    ///
+    /// # Safety
+    ///
+    /// `state` 必须由创建当前设备的 `ID3D11Device` 创建，且在此次绘制期间保持存活。
+    unsafe fn set_blend_state(&self, state: &BlendState) {
+        let table = vtbl::<ContextVtbl>(self.as_ptr());
+        (table.omset_blend_state)(self.as_ptr(), state.as_ptr(), null(), u32::MAX);
+    }
+
     /// # Safety
     ///
     /// `count` 个实例必须已被实例化 buffer 覆盖；InputLayout 与 VS 必须已绑定。
@@ -2037,6 +2079,38 @@ impl Context {
         let table = vtbl::<ContextVtbl>(self.as_ptr());
         let views = [null_mut()];
         (table.psset_shader_resources)(self.as_ptr(), 1, 1, views.as_ptr());
+    }
+
+    /// 绑定通用图层合成所需的 t1/t2/t3：图层、backdrop 与可选遮罩。
+    ///
+    /// # Safety
+    ///
+    /// 三个 SRV 必须由本 context 所属 device 创建；缺失的遮罩传 `None` 时写入
+    /// 空描述符。违反后果：跨设备 SRV 或槽位错位会产生未定义采样。
+    unsafe fn set_ps_layer_textures(
+        &self,
+        layer: &ShaderResourceView,
+        backdrop: &ShaderResourceView,
+        mask: Option<&ShaderResourceView>,
+    ) {
+        let table = vtbl::<ContextVtbl>(self.as_ptr());
+        let views: [*mut c_void; 3] = [
+            layer.as_ptr(),
+            backdrop.as_ptr(),
+            mask.map_or(null_mut(), |view| view.as_ptr()),
+        ];
+        (table.psset_shader_resources)(self.as_ptr(), 1, 3, views.as_ptr());
+    }
+
+    /// 解绑 t1/t2/t3，避免纹理同时作为 SRV 与 RTV 形成反馈环路。
+    ///
+    /// # Safety
+    ///
+    /// 仅操作当前 immediate context 的描述符表；不存在资源生命周期风险。
+    unsafe fn clear_ps_layer_textures(&self) {
+        let table = vtbl::<ContextVtbl>(self.as_ptr());
+        let views: [*mut c_void; 3] = [null_mut(), null_mut(), null_mut()];
+        (table.psset_shader_resources)(self.as_ptr(), 1, 3, views.as_ptr());
     }
 
     /// # Safety
@@ -2160,6 +2234,9 @@ Texture2D atlas_texture : register(t0);
 // 图片纹理（第 2 个描述符槽）。与图集分开绑定，
 // 因为两者的用法不同：图集的 RGB 是子像素覆盖度，图片的 RGB 是真实颜色。
 Texture2D image_texture : register(t1);
+// 通用图层合成：当前父目标的快照与可选遮罩。
+Texture2D backdrop_texture : register(t2);
+Texture2D mask_texture : register(t3);
 SamplerState atlas_sampler : register(s0);
 
 struct VSInput
@@ -2260,11 +2337,11 @@ float4 ps_main(VSOutput input) : SV_Target
         float2 half_size = input.shape_size * 0.5;
         float2 p = input.shape_local - half_size;
         float r = clamp(input.params.x, 0.0, min(half_size.x, half_size.y));
-        float2 q = abs(p) - half_size + r;
-        float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
         float soft = max(input.params.y, 0.001);
         if (input.params.z > 0.0)
         {
+            float2 q = abs(p) - half_size + r;
+            float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
             // 描边：距离"轮廓中线" |d| 与半宽比较
             float w = input.params.z;
             sdf_cov = saturate(0.5 - (abs(d) - w * 0.5) / soft);
@@ -2273,14 +2350,42 @@ float4 ps_main(VSOutput input) : SV_Target
         {
             // 内阴影：原始形状内部覆盖率 × 平移形状外部的线性衰减。
             // inside 使用 1px 抗锯边，把阴影裁剪在原形状内部。
+            float2 q = abs(p) - half_size + r;
+            float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
             float inside_cov = saturate(0.5 - d);
-            float2 ps = input.shape_local - input.gradient.xy - half_size;
-            float2 qs = abs(ps) - half_size + r;
-            float sd = min(max(qs.x, qs.y), 0.0) + length(max(qs, 0.0)) - r;
-            sdf_cov = inside_cov * saturate(0.5 + sd / soft);
+            float spread = input.gradient.w;
+            float2 hole_half = half_size - float2(spread, spread);
+            if (hole_half.x > 0.0 && hole_half.y > 0.0)
+            {
+                float hole_r = clamp(r - spread, 0.0, min(hole_half.x, hole_half.y));
+                float2 ps = input.shape_local - input.gradient.xy - half_size;
+                float2 qs = abs(ps) - hole_half + hole_r;
+                float sd = min(max(qs.x, qs.y), 0.0) + length(max(qs, 0.0)) - hole_r;
+                sdf_cov = inside_cov * saturate(0.5 + sd / soft);
+            }
+            else
+            {
+                // 正 spread 把未阴影孔洞收紧为空：原形状内部全部进入投影。
+                sdf_cov = inside_cov;
+            }
+        }
+        else if (input.gradient.z > 1.5 && input.gradient.z < 2.5)
+        {
+            float spread = input.gradient.w;
+            float2 shadow_half = half_size + float2(spread, spread);
+            if (shadow_half.x <= 0.0 || shadow_half.y <= 0.0)
+            {
+                discard;
+            }
+            float shadow_r = clamp(r + spread, 0.0, min(shadow_half.x, shadow_half.y));
+            float2 qs = abs(p) - shadow_half + shadow_r;
+            float sd = min(max(qs.x, qs.y), 0.0) + length(max(qs, 0.0)) - shadow_r;
+            sdf_cov = saturate(0.5 - sd / soft);
         }
         else
         {
+            float2 q = abs(p) - half_size + r;
+            float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
             sdf_cov = saturate(0.5 - d / soft);
         }
         if (sdf_cov <= 0.0)
@@ -2344,7 +2449,7 @@ float4 ps_main(VSOutput input) : SV_Target
 // 漏乘会让图片在透明处发白。
 float4 ps_image(VSOutput input) : SV_Target
 {
-    float4 tex = image_texture.Sample(atlas_sampler, input.uv);
+    float4 tex = image_texture.SampleLevel(atlas_sampler, input.uv, input.gradient.x);
     float a = input.color.a * tex.a;
     return float4(input.color.rgb * tex.rgb * a, a) * input.params.w;
 }
@@ -2360,6 +2465,301 @@ float4 ps_layer(VSOutput input) : SV_Target
 float4 ps_blit(VSOutput input) : SV_Target
 {
     return atlas_texture.Sample(atlas_sampler, input.uv);
+}
+
+float blend_luminosity(float3 color)
+{
+    return 0.3 * color.r + 0.59 * color.g + 0.11 * color.b;
+}
+
+float blend_saturation(float3 color)
+{
+    return max(color.r, max(color.g, color.b)) -
+        min(color.r, min(color.g, color.b));
+}
+
+float3 blend_clip_color(float3 color)
+{
+    float l = blend_luminosity(color);
+    float n = min(color.r, min(color.g, color.b));
+    float x = max(color.r, max(color.g, color.b));
+    if (n < 0.0)
+    {
+        float denom = l - n;
+        if (abs(denom) > 1e-7)
+        {
+            color = float3(l, l, l) + (color - float3(l, l, l)) * l / denom;
+        }
+    }
+    if (x > 1.0)
+    {
+        float denom = x - l;
+        if (abs(denom) > 1e-7)
+        {
+            color = float3(l, l, l) + (color - float3(l, l, l)) * (1.0 - l) / denom;
+        }
+    }
+    return clamp(color, 0.0, 1.0);
+}
+
+float3 blend_set_luminosity(float3 color, float lum)
+{
+    return blend_clip_color(color + float3(lum - blend_luminosity(color),
+                                          lum - blend_luminosity(color),
+                                          lum - blend_luminosity(color)));
+}
+
+float3 blend_set_saturation(float3 color, float sat)
+{
+    float mn = min(color.r, min(color.g, color.b));
+    float mx = max(color.r, max(color.g, color.b));
+    if (mx <= mn)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float md = max(min(color.r, color.g), min(max(color.r, color.g), color.b));
+    float mid = (md - mn) * sat / (mx - mn);
+    float3 out_color = float3(0.0, 0.0, 0.0);
+    out_color.r = color.r == mx ? sat : (color.r == mn ? 0.0 : mid);
+    out_color.g = color.g == mx ? sat : (color.g == mn ? 0.0 : mid);
+    out_color.b = color.b == mx ? sat : (color.b == mn ? 0.0 : mid);
+    return out_color;
+}
+
+float blend_channel(int mode, float cb, float cs)
+{
+    float value = cs;
+    if (mode == 2)
+    {
+        value = cb * cs;
+    }
+    else if (mode == 3)
+    {
+        value = cb + cs - cb * cs;
+    }
+    else if (mode == 4)
+    {
+        value = cb <= 0.5
+            ? 2.0 * cb * cs
+            : 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs);
+    }
+    else if (mode == 5)
+    {
+        value = min(cb, cs);
+    }
+    else if (mode == 6)
+    {
+        value = max(cb, cs);
+    }
+    else if (mode == 7)
+    {
+        if (cb <= 0.0)
+        {
+            value = 0.0;
+        }
+        else if (cs >= 1.0)
+        {
+            value = 1.0;
+        }
+        else
+        {
+            value = min(cb / (1.0 - cs), 1.0);
+        }
+    }
+    else if (mode == 8)
+    {
+        if (cb >= 1.0)
+        {
+            value = 1.0;
+        }
+        else if (cs <= 0.0)
+        {
+            value = 0.0;
+        }
+        else
+        {
+            value = 1.0 - min((1.0 - cb) / cs, 1.0);
+        }
+    }
+    else if (mode == 9)
+    {
+        value = cs <= 0.5
+            ? 2.0 * cb * cs
+            : 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs);
+    }
+    else if (mode == 10)
+    {
+        if (cs <= 0.5)
+        {
+            value = cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb);
+        }
+        else
+        {
+            float d = cb <= 0.25
+                ? ((16.0 * cb - 12.0) * cb + 4.0) * cb
+                : sqrt(cb);
+            value = cb + (2.0 * cs - 1.0) * (d - cb);
+        }
+    }
+    else if (mode == 11)
+    {
+        value = abs(cb - cs);
+    }
+    else if (mode == 12)
+    {
+        value = cb + cs - 2.0 * cb * cs;
+    }
+    return clamp(value, 0.0, 1.0);
+}
+
+float3 blend_unpremultiplied(int mode, float3 cb, float3 cs)
+{
+    if (mode == 1)
+    {
+        return clamp(cb + cs, 0.0, 1.0);
+    }
+    if (mode == 13)
+    {
+        return blend_set_luminosity(
+            blend_set_saturation(cs, blend_saturation(cb)),
+            blend_luminosity(cb)
+        );
+    }
+    if (mode == 14)
+    {
+        return blend_set_luminosity(
+            blend_set_saturation(cb, blend_saturation(cs)),
+            blend_luminosity(cb)
+        );
+    }
+    if (mode == 15)
+    {
+        return blend_set_luminosity(cs, blend_luminosity(cb));
+    }
+    if (mode == 16)
+    {
+        return blend_set_luminosity(cb, blend_luminosity(cs));
+    }
+    return float3(
+        blend_channel(mode, cb.r, cs.r),
+        blend_channel(mode, cb.g, cs.g),
+        blend_channel(mode, cb.b, cs.b)
+    );
+}
+
+float4 composite_premultiplied(int mode, float4 dst, float4 src)
+{
+    dst = clamp(dst, 0.0, 1.0);
+    src = clamp(src, 0.0, 1.0);
+    float sa = src.a;
+    if (sa <= 0.0)
+    {
+        return dst;
+    }
+    float da = dst.a;
+    if (mode == 0)
+    {
+        float inv_sa = 1.0 - sa;
+        return clamp(src + dst * inv_sa, 0.0, 1.0);
+    }
+    if (mode == 1)
+    {
+        return clamp(dst + src, 0.0, 1.0);
+    }
+    float3 cs = src.rgb / sa;
+    float3 cb = da > 0.0 ? dst.rgb / da : float3(0.0, 0.0, 0.0);
+    float3 blended = blend_unpremultiplied(mode, cb, cs);
+    float3 out_rgb = sa * (1.0 - da) * cs
+        + sa * da * blended
+        + (1.0 - sa) * da * cb;
+    return float4(
+        clamp(out_rgb, 0.0, 1.0),
+        clamp(sa + da * (1.0 - sa), 0.0, 1.0)
+    );
+}
+
+// mode = 3 通用图层合成：遮罩、仿射变换与完整 W3C 混合。
+// color = inverse linear matrix (a,b,c,d)，
+// gradient = (tx, ty, blend_code, mask_mode)，
+// color_end = mask rect，params = (unused, invert, unused, opacity)。
+float4 ps_layer_composite(VSOutput input) : SV_Target
+{
+    float2 pixel = input.uv * screen_size;
+    float4 inv = input.color;
+    float2 local = float2(
+        inv.x * pixel.x + inv.z * pixel.y + input.gradient.x,
+        inv.y * pixel.x + inv.w * pixel.y + input.gradient.y
+    );
+    float2 layer_uv = local / screen_size;
+    float4 source = float4(0.0, 0.0, 0.0, 0.0);
+    if (layer_uv.x >= 0.0 && layer_uv.x <= 1.0 &&
+        layer_uv.y >= 0.0 && layer_uv.y <= 1.0)
+    {
+        source = image_texture.Sample(atlas_sampler, layer_uv);
+    }
+    source *= saturate(input.params.w);
+
+    float mask_code = floor(input.gradient.w + 0.5);
+    if (mask_code >= 0.0)
+    {
+        float2 mask_uv = float2(1e9, 1e9);
+        if (input.color_end.z > 1e-6 && input.color_end.w > 1e-6)
+        {
+            mask_uv = (pixel - input.color_end.xy) / input.color_end.zw;
+        }
+        float4 mask_sample = float4(0.0, 0.0, 0.0, 0.0);
+        if (mask_uv.x >= 0.0 && mask_uv.x <= 1.0 &&
+            mask_uv.y >= 0.0 && mask_uv.y <= 1.0)
+        {
+            mask_sample = saturate(mask_texture.Sample(atlas_sampler, mask_uv));
+        }
+        float mask_value = mask_sample.a;
+        if (mask_code >= 0.5)
+        {
+            mask_value = dot(
+                mask_sample.rgb,
+                float3(0.2126, 0.7152, 0.0722)
+            ) * mask_sample.a;
+        }
+        mask_value = saturate(mask_value);
+        if (input.params.y > 0.5)
+        {
+            mask_value = 1.0 - mask_value;
+        }
+        source *= mask_value;
+    }
+
+    float4 backdrop = backdrop_texture.Sample(atlas_sampler, input.uv);
+    int blend_code = (int)floor(input.gradient.z + 0.5);
+    return composite_premultiplied(blend_code, backdrop, source);
+}
+
+// mode = 4 可分离 65-tap 高斯模糊单轴 pass。
+// gradient = (dir_x, dir_y, sigma, step)，uv 为顶层向下的目标范围。
+float4 ps_blur(VSOutput input) : SV_Target
+{
+    float2 pixel = input.uv * screen_size;
+    float2 direction = input.gradient.xy;
+    float sigma = max(input.gradient.z, 1e-6);
+    float step_px = input.gradient.w;
+    float4 accum = float4(0.0, 0.0, 0.0, 0.0);
+    float weight_sum = 0.0;
+    for (int tap = 0; tap < 65; ++tap)
+    {
+        float offset = (float(tap) - 32.0) * step_px;
+        float2 sample_pixel = pixel + direction * offset;
+        float2 sample_uv = sample_pixel / screen_size;
+        float4 sample_color = float4(0.0, 0.0, 0.0, 0.0);
+        if (sample_uv.x >= 0.0 && sample_uv.x <= 1.0 &&
+            sample_uv.y >= 0.0 && sample_uv.y <= 1.0)
+        {
+            sample_color = image_texture.SampleLevel(atlas_sampler, sample_uv, 0);
+        }
+        float weight = exp(-0.5 * offset * offset / (sigma * sigma));
+        accum += sample_color * weight;
+        weight_sum += weight;
+    }
+    return accum / max(weight_sum, 1e-12);
 }
 "#;
 
@@ -2411,8 +2811,16 @@ struct Pipeline {
     image_ps: PixelShader,
     /// 图层合成着色器（`ps_layer`）
     layer_ps: PixelShader,
+    /// 通用图层合成着色器（遮罩/仿射/W3C 混合）
+    layer_composite_ps: PixelShader,
+    /// 可分离高斯模糊单轴 pass
+    blur_ps: PixelShader,
     input_layout: InputLayout,
     blend: BlendState,
+    /// 预乘 alpha 逐通道相加（`ONE / ONE`）的图层合成状态。
+    blend_add: BlendState,
+    /// 直接覆盖目标（禁用混合；通用合成已含 backdrop）。
+    blend_replace: BlendState,
     rasterizer: RasterizerState,
     constant_buffer: Buffer,
     instance_buffer: Buffer,
@@ -2466,12 +2874,17 @@ unsafe fn create_pipeline(device: &Device) -> Result<Pipeline, GfxError> {
     let blit_blob = compile_shader("ps_blit", "ps_5_0").map_err(GfxError::message)?;
     let image_blob = compile_shader("ps_image", "ps_5_0").map_err(GfxError::message)?;
     let layer_blob = compile_shader("ps_layer", "ps_5_0").map_err(GfxError::message)?;
+    let layer_composite_blob =
+        compile_shader("ps_layer_composite", "ps_5_0").map_err(GfxError::message)?;
+    let blur_blob = compile_shader("ps_blur", "ps_5_0").map_err(GfxError::message)?;
 
     let vertex_shader = device.create_vertex_shader(vs_blob.bytes())?;
     let pixel_shader = device.create_pixel_shader(ps_blob.bytes())?;
     let blit_ps = device.create_pixel_shader(blit_blob.bytes())?;
     let image_ps = device.create_pixel_shader(image_blob.bytes())?;
     let layer_ps = device.create_pixel_shader(layer_blob.bytes())?;
+    let layer_composite_ps = device.create_pixel_shader(layer_composite_blob.bytes())?;
+    let blur_ps = device.create_pixel_shader(blur_blob.bytes())?;
 
     let elements = [
         InputElementDesc {
@@ -2582,6 +2995,22 @@ unsafe fn create_pipeline(device: &Device) -> Result<Pipeline, GfxError> {
     target.render_target_write_mask = D3D11_COLOR_WRITE_ENABLE_ALL;
     let blend = device.create_blend_state(&blend_desc)?;
 
+    let mut blend_add_desc = BlendDesc::default();
+    let add_target = &mut blend_add_desc.render_target[0];
+    add_target.blend_enable = 1;
+    add_target.src_blend = D3D11_BLEND_ONE;
+    add_target.dest_blend = D3D11_BLEND_ONE;
+    add_target.blend_op = D3D11_BLEND_OP_ADD;
+    add_target.src_blend_alpha = D3D11_BLEND_ONE;
+    add_target.dest_blend_alpha = D3D11_BLEND_ONE;
+    add_target.blend_op_alpha = D3D11_BLEND_OP_ADD;
+    add_target.render_target_write_mask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    let blend_add = device.create_blend_state(&blend_add_desc)?;
+
+    let mut blend_replace_desc = BlendDesc::default();
+    blend_replace_desc.render_target[0].render_target_write_mask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    let blend_replace = device.create_blend_state(&blend_replace_desc)?;
+
     let rasterizer = device.create_rasterizer_state(&RasterizerDesc {
         fill_mode: 3,
         cull_mode: 1,
@@ -2603,8 +3032,12 @@ unsafe fn create_pipeline(device: &Device) -> Result<Pipeline, GfxError> {
         blit_ps,
         image_ps,
         layer_ps,
+        layer_composite_ps,
+        blur_ps,
         input_layout,
         blend,
+        blend_add,
+        blend_replace,
         rasterizer,
         constant_buffer,
         instance_buffer,
@@ -2818,6 +3251,8 @@ unsafe fn draw_scene(
     atlas: &Atlas,
     cached: &CachedTarget,
     layer_targets: &[CachedTarget],
+    backdrop: Option<&CachedTarget>,
+    blur_target: Option<&CachedTarget>,
     count: usize,
     batches: &[Batch],
     ops: &[GpuRenderOp],
@@ -2833,6 +3268,8 @@ unsafe fn draw_scene(
             atlas,
             cached,
             layer_targets,
+            backdrop,
+            blur_target,
             count,
             ops,
             images,
@@ -2925,6 +3362,8 @@ unsafe fn draw_full_scene(
     atlas: &Atlas,
     cached: &CachedTarget,
     layer_targets: &[CachedTarget],
+    backdrop: Option<&CachedTarget>,
+    blur_target: Option<&CachedTarget>,
     count: usize,
     batches: &[Batch],
     ops: &[GpuRenderOp],
@@ -2945,6 +3384,8 @@ unsafe fn draw_full_scene(
         atlas,
         cached,
         layer_targets,
+        backdrop,
+        blur_target,
         count,
         batches,
         ops,
@@ -2984,7 +3425,10 @@ fn intersect_scissor(a: RectI32, b: RectI32) -> RectI32 {
 }
 
 fn layer_scissor(layer: &GpuLayer, parent: RectI32, width: f32, height: f32) -> RectI32 {
-    let bounds = layer.bounds;
+    rect_scissor(layer.bounds, parent, width, height)
+}
+
+fn rect_scissor(bounds: Rect, parent: RectI32, width: f32, height: f32) -> RectI32 {
     let left = bounds.x.max(0.0).min(width).floor() as i32;
     let top = bounds.y.max(0.0).min(height).floor() as i32;
     let right = (bounds.x + bounds.w).max(0.0).min(width).ceil() as i32;
@@ -3000,8 +3444,11 @@ fn layer_scissor(layer: &GpuLayer, parent: RectI32, width: f32, height: f32) -> 
     )
 }
 
-fn layer_bounds_valid(layer: &GpuLayer, width: f32, height: f32) -> bool {
-    let bounds = layer.bounds;
+fn layer_blend_supported(mode: BlendMode) -> bool {
+    matches!(mode, BlendMode::Normal | BlendMode::Add)
+}
+
+fn rect_bounds_valid(bounds: Rect, width: f32, height: f32) -> bool {
     let right = bounds.x + bounds.w;
     let bottom = bounds.y + bounds.h;
     bounds.x.is_finite()
@@ -3018,77 +3465,53 @@ fn layer_bounds_valid(layer: &GpuLayer, width: f32, height: f32) -> bool {
         && bottom <= height + 0.001
 }
 
+fn layer_composite_supported(composite: &GpuLayerComposite, width: f32, height: f32) -> bool {
+    y901_render::composite::blend_mode_code(composite.blend).is_some()
+        && rect_bounds_valid(composite.output_bounds, width, height)
+        && composite.blur.is_finite()
+        && composite.blur >= 0.0
+        && (composite.blur == 0.0
+            || y901_render::gaussian::gaussian_kernel(composite.blur).is_some())
+        && composite
+            .transform
+            .is_none_or(|transform| transform.is_finite() && transform.inverse().is_some())
+        && composite.mask.is_none_or(|mask| mask.is_valid())
+}
+
+/// 在修改任何渲染目标之前验证通用合成引用的遮罩纹理确有 GPU SRV。
+///
+/// `GpuScene` 的公共录制路径会在执行前准备图片纹理，但后端仍可能收到
+/// 纹理已释放或上传失败的指令流；把资源检查前置后，失败不会在模糊 pass
+/// 已经改写图层目标之后才暴露。
+fn validate_layer_composite_resources(
+    ops: &[GpuRenderOp],
+    images: &std::collections::HashMap<u64, ImageTexture>,
+) -> Result<(), &'static str> {
+    for op in ops {
+        let GpuRenderOp::EndLayerWithComposite(_, composite) = *op else {
+            continue;
+        };
+        let Some(mask) = composite.mask else {
+            continue;
+        };
+        let ready = images
+            .get(&mask.texture.0)
+            .and_then(|image| image.srv.as_ref())
+            .is_some();
+        if !ready {
+            return Err("图层遮罩纹理缺失");
+        }
+    }
+    Ok(())
+}
+
 fn validate_layer_ops(
     instance_count: usize,
     ops: &[GpuRenderOp],
     width: f32,
     height: f32,
 ) -> Result<usize, &'static str> {
-    if ops.is_empty() {
-        return Ok(0);
-    }
-    let mut active: Vec<GpuLayer> = Vec::with_capacity(MAX_LAYER_DEPTH);
-    let mut cursor = 0usize;
-    let mut max_depth = 0usize;
-    for op in ops {
-        match *op {
-            GpuRenderOp::BeginLayer(layer) => {
-                let depth = usize::from(layer.depth);
-                if depth >= MAX_LAYER_DEPTH {
-                    return Err("图层深度超过上限");
-                }
-                if depth != active.len() {
-                    return Err("图层开始深度与嵌套栈不一致");
-                }
-                if !layer_bounds_valid(&layer, width, height) {
-                    return Err("图层边界无效或越出视口");
-                }
-                let start = layer.start as usize;
-                let end = layer.end as usize;
-                if start < cursor || start >= end || end > instance_count {
-                    return Err("图层实例区间越界或顺序错误");
-                }
-                if let Some(parent) = active.last() {
-                    if start < parent.start as usize || end > parent.end as usize {
-                        return Err("图层区间未严格嵌套");
-                    }
-                }
-                max_depth = max_depth.max(depth + 1);
-                active.push(layer);
-            }
-            GpuRenderOp::Draw(batch) => {
-                if batch.count == 0 {
-                    continue;
-                }
-                let start = batch.start as usize;
-                let end = start
-                    .checked_add(batch.count as usize)
-                    .ok_or("绘制批次越界")?;
-                if start != cursor || end > instance_count {
-                    return Err("绘制批次未连续覆盖实例流");
-                }
-                cursor = end;
-            }
-            GpuRenderOp::EndLayer(layer) => {
-                let Some(opened) = active.pop() else {
-                    return Err("图层结束指令缺少开始指令");
-                };
-                if opened != layer {
-                    return Err("图层结束指令与栈顶不匹配");
-                }
-                if cursor != layer.end as usize {
-                    return Err("图层结束位置与已绘制实例不一致");
-                }
-            }
-        }
-    }
-    if !active.is_empty() {
-        return Err("图层指令在帧末仍未闭合");
-    }
-    if cursor != instance_count {
-        return Err("绘制指令未覆盖全部实例");
-    }
-    Ok(max_depth)
+    y901_render::gpu::validate_gpu_layer_ops(instance_count, ops, width, height, |_| true)
 }
 
 fn layer_composite_instance(layer: &GpuLayer, width: f32, height: f32) -> Instance {
@@ -3111,6 +3534,71 @@ fn layer_composite_instance(layer: &GpuLayer, width: f32, height: f32) -> Instan
         [1.0, 1.0, 1.0, 1.0],
     );
     instance.params[3] = opacity;
+    instance
+}
+
+fn layer_composite_instance_full(
+    layer: &GpuLayer,
+    composite: &GpuLayerComposite,
+    width: f32,
+    height: f32,
+) -> Option<Instance> {
+    let blend_code = y901_render::composite::blend_mode_code(composite.blend)?;
+    let inverse = composite
+        .transform
+        .unwrap_or(Affine2D::IDENTITY)
+        .inverse()?;
+    let viewport_w = width.max(1.0);
+    let viewport_h = height.max(1.0);
+    let bounds = composite.output_bounds;
+    let uv = [
+        (bounds.x / viewport_w).clamp(0.0, 1.0),
+        (bounds.y / viewport_h).clamp(0.0, 1.0),
+        ((bounds.x + bounds.w) / viewport_w).clamp(0.0, 1.0),
+        ((bounds.y + bounds.h) / viewport_h).clamp(0.0, 1.0),
+    ];
+    let opacity = if layer.opacity.is_finite() {
+        layer.opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mask_mode = composite.mask.map_or(-1.0, |mask| {
+        y901_render::composite::mask_mode_code(mask.mode) as f32
+    });
+    let invert = if composite.mask.is_some_and(|mask| mask.invert) {
+        1.0
+    } else {
+        0.0
+    };
+    let mut instance = Instance::solid(
+        [bounds.x, bounds.y],
+        [bounds.w, bounds.h],
+        uv,
+        [inverse.a, inverse.b, inverse.c, inverse.d],
+    );
+    instance.color_end = composite.mask.map_or([0.0; 4], |mask| {
+        [mask.rect.x, mask.rect.y, mask.rect.w, mask.rect.h]
+    });
+    instance.gradient = [inverse.tx, inverse.ty, blend_code as f32, mask_mode];
+    instance.params = [0.0, invert, 0.0, opacity];
+    Some(instance)
+}
+
+fn layer_blur_instance(
+    direction: [f32; 2],
+    sigma: f32,
+    step: f32,
+    width: f32,
+    height: f32,
+) -> Instance {
+    let mut instance = Instance::solid(
+        [0.0, 0.0],
+        [width, height],
+        [0.0, 0.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0, 1.0],
+    );
+    instance.gradient = [direction[0], direction[1], sigma, step];
+    instance.params = [0.0, 0.0, 0.0, 0.0];
     instance
 }
 
@@ -3169,6 +3657,8 @@ unsafe fn draw_layered_scene(
     atlas: &Atlas,
     cached: &CachedTarget,
     layer_targets: &[CachedTarget],
+    backdrop: Option<&CachedTarget>,
+    blur_target: Option<&CachedTarget>,
     count: usize,
     ops: &[GpuRenderOp],
     images: &std::collections::HashMap<u64, ImageTexture>,
@@ -3178,6 +3668,10 @@ unsafe fn draw_layered_scene(
 ) -> Result<DrawPassStats, Hresult> {
     let required = validate_layer_ops(count, ops, w, h).map_err(|reason| {
         eprintln!("[y901] 图层指令无效：{reason}");
+        HRESULT_E_FAIL
+    })?;
+    validate_layer_composite_resources(ops, images).map_err(|reason| {
+        eprintln!("[y901] 图层资源无效：{reason}");
         HRESULT_E_FAIL
     })?;
     if layer_targets.len() < required {
@@ -3196,14 +3690,37 @@ unsafe fn draw_layered_scene(
         context.set_ps_shader(&pipeline.pixel_shader);
         context.set_scissor(rect);
 
+        enum LayerEnd {
+            Fast(BlendMode),
+            Composite(GpuLayerComposite),
+        }
+
         let mut active: Vec<ActiveGpuLayer> = Vec::with_capacity(MAX_LAYER_DEPTH);
         let mut stats = DrawPassStats::default();
+        let full_scissor = RectI32 {
+            left: 0,
+            top: 0,
+            right: w as i32,
+            bottom: h as i32,
+        };
+        let composite_layers: Vec<GpuLayer> = ops
+            .iter()
+            .filter_map(|op| match *op {
+                GpuRenderOp::EndLayerWithComposite(layer, _) => Some(layer),
+                _ => None,
+            })
+            .collect();
         for op in ops {
-            match *op {
+            let (layer, end) = match *op {
                 GpuRenderOp::BeginLayer(layer) => {
                     let depth = usize::from(layer.depth);
                     let target = layer_targets.get(depth).ok_or(HRESULT_E_FAIL)?;
-                    let parent_scissor = active.last().map_or(rect, |entry| entry.scissor);
+                    let uses_composite = composite_layers.contains(&layer);
+                    let parent_scissor = if uses_composite {
+                        full_scissor
+                    } else {
+                        active.last().map_or(rect, |entry| entry.scissor)
+                    };
                     let scissor = layer_scissor(&layer, parent_scissor, w, h);
                     // 先把 t1 从任何可能即将成为 RTV 的图层纹理上解绑，避免反馈环路。
                     context.clear_ps_image_texture();
@@ -3213,6 +3730,7 @@ unsafe fn draw_layered_scene(
                     context.set_scissor(scissor);
                     context.set_ps_shader(&pipeline.pixel_shader);
                     active.push(ActiveGpuLayer { layer, scissor });
+                    continue;
                 }
                 GpuRenderOp::Draw(batch) => {
                     if batch.count == 0 {
@@ -3238,25 +3756,49 @@ unsafe fn draw_layered_scene(
                             stats.record(batch.count);
                         }
                     }
+                    continue;
                 }
-                GpuRenderOp::EndLayer(layer) => {
-                    let Some(opened) = active.pop() else {
-                        return Err(HRESULT_E_FAIL);
-                    };
-                    if opened.layer != layer {
+                GpuRenderOp::EndLayer(layer) => (layer, LayerEnd::Fast(BlendMode::Normal)),
+                GpuRenderOp::EndLayerWithBlend(layer, blend) => {
+                    if !layer_blend_supported(blend) {
                         return Err(HRESULT_E_FAIL);
                     }
-                    let depth = usize::from(layer.depth);
-                    let target = layer_targets.get(depth).ok_or(HRESULT_E_FAIL)?;
-                    let parent_rtv = match active.last() {
-                        Some(parent) => {
-                            let parent_depth = usize::from(parent.layer.depth);
-                            &layer_targets.get(parent_depth).ok_or(HRESULT_E_FAIL)?.rtv
-                        }
-                        None => &cached.rtv,
-                    };
-                    let parent_scissor = active.last().map_or(rect, |entry| entry.scissor);
+                    (layer, LayerEnd::Fast(blend))
+                }
+                GpuRenderOp::EndLayerWithComposite(layer, composite) => {
+                    if !layer_composite_supported(&composite, w, h) {
+                        return Err(HRESULT_E_FAIL);
+                    }
+                    (layer, LayerEnd::Composite(composite))
+                }
+            };
+
+            let Some(opened) = active.pop() else {
+                return Err(HRESULT_E_FAIL);
+            };
+            if opened.layer != layer {
+                return Err(HRESULT_E_FAIL);
+            }
+            let depth = usize::from(layer.depth);
+            let target = layer_targets.get(depth).ok_or(HRESULT_E_FAIL)?;
+            let (parent_rtv, parent_texture) = match active.last() {
+                Some(parent) => {
+                    let parent_depth = usize::from(parent.layer.depth);
+                    let parent_target = layer_targets.get(parent_depth).ok_or(HRESULT_E_FAIL)?;
+                    (&parent_target.rtv, &parent_target._texture)
+                }
+                None => (&cached.rtv, &cached._texture),
+            };
+            let parent_scissor = active.last().map_or(rect, |entry| entry.scissor);
+
+            match end {
+                LayerEnd::Fast(blend) => {
                     let composite = layer_composite_instance(&layer, w, h);
+                    let blend_state = match blend {
+                        BlendMode::Normal => &pipeline.blend,
+                        BlendMode::Add => &pipeline.blend_add,
+                        _ => return Err(HRESULT_E_FAIL),
+                    };
 
                     context.set_render_target(Some(parent_rtv));
                     context.set_viewport(w, h);
@@ -3265,9 +3807,86 @@ unsafe fn draw_layered_scene(
                     context.set_scissor(opened.scissor);
                     context.set_ps_image_texture(&target.srv);
                     context.set_ps_shader(&pipeline.layer_ps);
+                    context.set_blend_state(blend_state);
                     context.draw_instances(1, 0);
+                    context.set_blend_state(&pipeline.blend);
                     stats.record(1);
                     context.set_ps_shader(&pipeline.pixel_shader);
+                    bind_scene_instance_buffer(context, &pipeline.instance_buffer);
+                    context.set_scissor(parent_scissor);
+                }
+                LayerEnd::Composite(composite) => {
+                    let backdrop_target = backdrop.ok_or(HRESULT_E_FAIL)?;
+                    let mask_srv = match composite.mask {
+                        Some(mask) => Some(
+                            images
+                                .get(&mask.texture.0)
+                                .and_then(|image| image.srv.as_ref())
+                                .ok_or(HRESULT_E_FAIL)?,
+                        ),
+                        None => None,
+                    };
+                    if composite.blur > 0.0 {
+                        let blur = blur_target.ok_or(HRESULT_E_FAIL)?;
+                        let kernel = y901_render::gaussian::gaussian_kernel(composite.blur)
+                            .ok_or(HRESULT_E_FAIL)?;
+
+                        context.clear_ps_layer_textures();
+                        context.set_render_target(Some(&blur.rtv));
+                        context.set_viewport(w, h);
+                        context.clear(&blur.rtv, [0.0, 0.0, 0.0, 0.0]);
+                        context.set_scissor(full_scissor);
+                        let horizontal =
+                            layer_blur_instance([1.0, 0.0], composite.blur, kernel.step, w, h);
+                        upload_single_instance(context, &pipeline.blit_buffer, &horizontal)?;
+                        bind_scene_instance_buffer(context, &pipeline.blit_buffer);
+                        context.set_ps_image_texture(&target.srv);
+                        context.set_ps_shader(&pipeline.blur_ps);
+                        context.set_blend_state(&pipeline.blend_replace);
+                        context.draw_instances(1, 0);
+
+                        // 垂直 pass 前先解除 t1 对目标纹理的绑定，防止 SRV/RTV 反馈。
+                        context.clear_ps_layer_textures();
+                        context.set_render_target(Some(&target.rtv));
+                        context.set_viewport(w, h);
+                        context.clear(&target.rtv, [0.0, 0.0, 0.0, 0.0]);
+                        context.set_scissor(full_scissor);
+                        let vertical =
+                            layer_blur_instance([0.0, 1.0], composite.blur, kernel.step, w, h);
+                        upload_single_instance(context, &pipeline.blit_buffer, &vertical)?;
+                        bind_scene_instance_buffer(context, &pipeline.blit_buffer);
+                        context.set_ps_image_texture(&blur.srv);
+                        context.set_ps_shader(&pipeline.blur_ps);
+                        context.set_blend_state(&pipeline.blend_replace);
+                        context.draw_instances(1, 0);
+                    }
+
+                    let instance = layer_composite_instance_full(&layer, &composite, w, h)
+                        .ok_or(HRESULT_E_FAIL)?;
+
+                    // CopyResource 前解绑父目标 RTV，并把 backdrop 作为快照。
+                    context.set_render_target(None);
+                    context.clear_ps_layer_textures();
+                    context
+                        .copy_resource(backdrop_target._texture.as_ptr(), parent_texture.as_ptr());
+                    context.set_render_target(Some(parent_rtv));
+                    context.set_viewport(w, h);
+                    upload_single_instance(context, &pipeline.blit_buffer, &instance)?;
+                    bind_scene_instance_buffer(context, &pipeline.blit_buffer);
+                    context.set_scissor(rect_scissor(
+                        composite.output_bounds,
+                        parent_scissor,
+                        w,
+                        h,
+                    ));
+                    context.set_ps_layer_textures(&target.srv, &backdrop_target.srv, mask_srv);
+                    context.set_ps_shader(&pipeline.layer_composite_ps);
+                    context.set_blend_state(&pipeline.blend_replace);
+                    context.draw_instances(1, 0);
+                    context.set_blend_state(&pipeline.blend);
+                    stats.record(1);
+                    context.set_ps_shader(&pipeline.pixel_shader);
+                    context.clear_ps_layer_textures();
                     bind_scene_instance_buffer(context, &pipeline.instance_buffer);
                     context.set_scissor(parent_scissor);
                 }
@@ -3287,6 +3906,7 @@ unsafe fn draw_layered_scene(
     context.set_ps_texture(&atlas.srv, &atlas.sampler);
     context.set_ps_shader(&pipeline.pixel_shader);
     context.clear_ps_image_texture();
+    context.clear_ps_layer_textures();
     context.set_scissor(rect);
     result
 }
@@ -3694,6 +4314,10 @@ pub struct Gfx {
     cached: Option<CachedTarget>,
     /// 图层隔离目标池（按嵌套深度索引，与视口等大，重建/改变尺寸时丢弃）。
     layer_targets: Vec<CachedTarget>,
+    /// 通用图层合成的父目标快照（全视口，重建/改变尺寸时丢弃）。
+    backdrop: Option<CachedTarget>,
+    /// 可分离高斯模糊的中间目标（全视口，重建/改变尺寸时丢弃）。
+    blur_target: Option<CachedTarget>,
     /// 本帧需要更新的矩形列表（`None`/空 = 整窗）。
     ///
     /// 为什么是列表而不是包围盒：两块不相邻的脏区若按包围盒清屏，
@@ -3746,6 +4370,8 @@ impl Gfx {
             height,
             cached: None,
             layer_targets: Vec::new(),
+            backdrop: None,
+            blur_target: None,
             dirty: None,
             dirty_preclipped: false,
             frames: 0,
@@ -3784,6 +4410,8 @@ impl Gfx {
             height,
             cached: None,
             layer_targets: Vec::new(),
+            backdrop: None,
+            blur_target: None,
             dirty: None,
             dirty_preclipped: false,
             frames: 0,
@@ -3853,6 +4481,8 @@ impl Gfx {
         self.pipeline = None;
         self.cached = None;
         self.layer_targets.clear();
+        self.backdrop = None;
+        self.blur_target = None;
         self.rtv = None;
         self.swap_chain = None;
         self.context = None;
@@ -3912,6 +4542,8 @@ impl Gfx {
         self.atlas = atlas;
         self.cached = None;
         self.layer_targets.clear();
+        self.backdrop = None;
+        self.blur_target = None;
         self.force_full = true;
 
         for (id, texture, srv) in restored_images {
@@ -4145,6 +4777,8 @@ impl Gfx {
         self.rtv = None;
         self.cached = None;
         self.layer_targets.clear();
+        self.backdrop = None;
+        self.blur_target = None;
         self.force_full = true;
 
         // 只有交换链与 RTV 都重建成功后才提交 width/height。失败时保留旧尺寸，
@@ -4171,6 +4805,8 @@ impl Gfx {
         // 尺寸变了：自持 RT 必须重建（旧尺寸 blit 会错位/越界）。
         self.cached = None;
         self.layer_targets.clear();
+        self.backdrop = None;
+        self.blur_target = None;
         // 新 RT 是**未初始化**的。下一帧必须整帧清屏，
         // 否则没被脏区覆盖的区域保持 alpha=0 → blit 出纯黑。
         self.force_full = true;
@@ -4395,26 +5031,15 @@ impl Gfx {
         //
         // 为什么必须要有：采样器是 `MIN_MAG_MIP_LINEAR`，但纹理只有 1 级时
         // 缩小采样退化成 bilinear —— 大图缩到缩略图尺寸会出现锯齿/闪烁。
-        // 这里在 CPU 侧逐级生成，再用 `update_subresource_level` 把每一级写进
-        // 对应子资源（**不改 vtable**：`UpdateSubresource` 本来就有 `DstSubresource` 参数）。
-        let mut levels: Vec<(u32, u32, Vec<u8>)> = Vec::new();
-        levels.push((width, height, rgba[..need].to_vec()));
-        loop {
-            let (lw, lh) = {
-                let last = levels.last().expect("levels 至少有一级");
-                (last.0, last.1)
-            };
-            if lw == 1 && lh == 1 {
-                break;
-            }
-            let (nw, nh, next) = downsample_2x2(lw, lh, &levels.last().expect("last").2);
-            levels.push((nw, nh, next));
-        }
+        // 与 Soft/GLES3/WebGL2 共用同一份 CPU 降采样实现，避免奇数尺寸和
+        // 8 位舍入在不同后端漂移。再用 `update_subresource_level` 把各级写入
+        // 对应子资源（**不改 vtable**：`UpdateSubresource` 本来就有 DstSubresource）。
+        let mip_levels = y901_render::mip::full_rgba_mip_levels(width, height, &rgba[..need]);
 
         let desc = Texture2DDesc {
             width,
             height,
-            mip_levels: levels.len() as u32,
+            mip_levels: 1 + mip_levels.len() as u32,
             array_size: 1,
             format: 28, // DXGI_FORMAT_R8G8B8A8_UNORM
             sample_desc: SampleDesc {
@@ -4427,13 +5052,19 @@ impl Gfx {
             misc_flags: 0,
         };
         let texture = device.create_texture_2d_empty(&desc)?;
-        for (level, (lw, lh, data)) in levels.iter().enumerate() {
+        let base = SubresourceData {
+            data: rgba.as_ptr() as *const c_void,
+            row_pitch: width * 4,
+            slice_pitch: width * height * 4,
+        };
+        context.update_subresource_level(&texture, 0, &base);
+        for (index, level) in mip_levels.iter().enumerate() {
             let sub = SubresourceData {
-                data: data.as_ptr() as *const c_void,
-                row_pitch: lw * 4,
-                slice_pitch: lw * lh * 4,
+                data: level.rgba.as_ptr() as *const c_void,
+                row_pitch: level.width * 4,
+                slice_pitch: level.width * level.height * 4,
             };
-            context.update_subresource_level(&texture, level as u32, &sub);
+            context.update_subresource_level(&texture, (index + 1) as u32, &sub);
         }
         // SRV 用 `null` 描述 → 覆盖全部 mip 级（这正是我们要的）。
         let srv = device.create_shader_resource_view(&texture)?;
@@ -4488,6 +5119,78 @@ impl Gfx {
             });
         }
         self.layer_targets.append(&mut created);
+        Ok(())
+    }
+
+    /// 构造一个与视口等大的离屏目标。
+    ///
+    /// # Safety
+    ///
+    /// `device` 必须与当前 context 同属本线程；尺寸必须大于 0。
+    unsafe fn build_full_viewport_target(
+        device: &Device,
+        width: u32,
+        height: u32,
+    ) -> Result<CachedTarget, GfxError> {
+        let desc = Texture2DDesc {
+            width: width.max(1),
+            height: height.max(1),
+            mip_levels: 1,
+            array_size: 1,
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            sample_desc: SampleDesc {
+                count: 1,
+                quality: 0,
+            },
+            usage: D3D11_USAGE_DEFAULT,
+            bind_flags: D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+            cpu_access_flags: 0,
+            misc_flags: 0,
+        };
+        let texture = device.create_texture_2d_empty(&desc)?;
+        let rtv = device.create_render_target(&texture)?;
+        let srv = device.create_shader_resource_view(&texture)?;
+        Ok(CachedTarget {
+            _texture: texture,
+            rtv,
+            srv,
+        })
+    }
+
+    /// 确保通用图层合成所需的 backdrop 与模糊中间目标已创建。
+    ///
+    /// # Safety
+    ///
+    /// 同 [`Gfx::ensure_layer_targets`]：必须在拥有当前 D3D11 设备的线程上调用。
+    unsafe fn ensure_effect_targets(&mut self, required: bool) -> Result<(), GfxError> {
+        if !required || (self.backdrop.is_some() && self.blur_target.is_some()) {
+            return Ok(());
+        }
+        let width = self.width.max(1);
+        let height = self.height.max(1);
+        let (backdrop, blur_target) = {
+            let device = self
+                .device
+                .as_ref()
+                .ok_or_else(|| GfxError::rebuild_required("gfx is not initialized"))?;
+            let backdrop = if self.backdrop.is_none() {
+                Some(Self::build_full_viewport_target(device, width, height)?)
+            } else {
+                None
+            };
+            let blur_target = if self.blur_target.is_none() {
+                Some(Self::build_full_viewport_target(device, width, height)?)
+            } else {
+                None
+            };
+            (backdrop, blur_target)
+        };
+        if let Some(target) = backdrop {
+            self.backdrop = Some(target);
+        }
+        if let Some(target) = blur_target {
+            self.blur_target = Some(target);
+        }
         Ok(())
     }
 
@@ -4660,6 +5363,14 @@ impl Gfx {
             self.force_full = true;
             return err.hresult_or(HRESULT_E_FAIL);
         }
+        let needs_effects = ops
+            .iter()
+            .any(|op| matches!(op, GpuRenderOp::EndLayerWithComposite(_, _)));
+        if let Err(err) = self.ensure_effect_targets(needs_effects) {
+            eprintln!("[y901] 图层特效目标创建失败: {err}");
+            self.force_full = true;
+            return err.hresult_or(HRESULT_E_FAIL);
+        }
         // **先保证容量够**：不够就扩容（issue #7）；扩容失败时本帧拒绝提交，
         // 保留脏区等待下一帧重试，绝不静默截断实例。
         if let Err(err) = self.ensure_instance_capacity(instances.len()) {
@@ -4690,6 +5401,8 @@ impl Gfx {
             return HRESULT_E_FAIL;
         };
         let layer_targets = self.layer_targets.as_slice();
+        let backdrop = self.backdrop.as_ref();
+        let blur_target = self.blur_target.as_ref();
 
         let (w, h) = (self.width as f32, self.height as f32);
         // padding.x 用作 ClearType gamma 指数（可用 Y901_GAMMA 覆盖，便于 A/B）
@@ -4784,6 +5497,8 @@ impl Gfx {
                 atlas,
                 cached,
                 layer_targets,
+                backdrop,
+                blur_target,
                 count,
                 batches,
                 ops,
@@ -4819,6 +5534,8 @@ impl Gfx {
                     atlas,
                     cached,
                     layer_targets,
+                    backdrop,
+                    blur_target,
                     count,
                     batches,
                     ops,
@@ -4856,6 +5573,8 @@ impl Gfx {
                         atlas,
                         cached,
                         layer_targets,
+                        backdrop,
+                        blur_target,
                         count,
                         batches,
                         ops,
@@ -4917,6 +5636,8 @@ impl Gfx {
                     atlas,
                     cached,
                     layer_targets,
+                    backdrop,
+                    blur_target,
                     count,
                     batches,
                     ops,
@@ -4945,6 +5666,8 @@ impl Gfx {
                 atlas,
                 cached,
                 layer_targets,
+                backdrop,
+                blur_target,
                 count,
                 batches,
                 ops,
@@ -4980,6 +5703,8 @@ impl Gfx {
                 atlas,
                 cached,
                 layer_targets,
+                backdrop,
+                blur_target,
                 count,
                 batches,
                 ops,
@@ -5008,6 +5733,8 @@ impl Gfx {
                 atlas,
                 cached,
                 layer_targets,
+                backdrop,
+                blur_target,
                 count,
                 batches,
                 ops,
@@ -5038,6 +5765,8 @@ impl Gfx {
                 atlas,
                 cached,
                 layer_targets,
+                backdrop,
+                blur_target,
                 count,
                 batches,
                 ops,
@@ -5860,6 +6589,8 @@ mod render_failure_tests {
             height: 200,
             cached: None,
             layer_targets: Vec::new(),
+            backdrop: None,
+            blur_target: None,
             dirty: Some(vec![super::RectI32 {
                 left: 0,
                 top: 0,
@@ -6232,6 +6963,39 @@ mod render_failure_tests {
     }
 
     #[test]
+    fn effect_target_creation_preserves_device_lost() {
+        unsafe extern "system" fn create_texture_device_removed(
+            _: *mut c_void,
+            _: *const Texture2DDesc,
+            _: *const SubresourceData,
+            out: *mut *mut c_void,
+        ) -> Hresult {
+            if !out.is_null() {
+                *out = ptr::null_mut();
+            }
+            DXGI_ERROR_DEVICE_REMOVED as i32
+        }
+
+        let (mut device_object, _device_vtable) = mock_vtable::<DeviceVtbl>(&[(
+            std::mem::offset_of!(DeviceVtbl, create_texture_2d),
+            create_texture_device_removed as usize,
+        )]);
+        let mut gfx = uninitialized_gfx();
+        gfx.device = Some(
+            unsafe { Device::from_raw(&mut device_object as *mut MockCom as *mut c_void) }
+                .expect("mock device"),
+        );
+
+        let error =
+            unsafe { gfx.ensure_effect_targets(true) }.expect_err("特效目标创建失败必须上报");
+        assert!(error.is_device_lost(), "不得吞掉设备丢失 HRESULT：{error}");
+        assert!(
+            gfx.backdrop.is_none() && gfx.blur_target.is_none(),
+            "失败时不得发布半成品 backdrop/blur 目标"
+        );
+    }
+
+    #[test]
     fn instance_capacity_growth_preserves_device_lost() {
         unsafe extern "system" fn create_buffer_device_removed(
             _: *mut c_void,
@@ -6368,6 +7132,8 @@ mod device_object_lifetime_tests {
             "self.pipeline = None",
             "self.cached = None",
             "self.layer_targets.clear()",
+            "self.backdrop = None",
+            "self.blur_target = None",
             "self.rtv = None",
             "self.swap_chain = None",
             "self.context = None",
@@ -6435,12 +7201,15 @@ mod device_object_lifetime_tests {
 #[cfg(test)]
 mod gpu_layer_tests {
     use super::{
-        layer_composite_instance, layer_scissor, validate_layer_ops, GpuLayer, GpuRenderOp,
-        RectI32, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, DXGI_FORMAT_B8G8R8A8_UNORM,
-        MAX_LAYER_DEPTH, SHADER_SOURCE,
+        layer_blend_supported, layer_blur_instance, layer_composite_instance,
+        layer_composite_instance_full, layer_composite_supported, layer_scissor, rect_scissor,
+        validate_layer_composite_resources, validate_layer_ops, GpuLayer, GpuLayerComposite,
+        GpuRenderOp, ImageTexture, RectI32, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+        DXGI_FORMAT_B8G8R8A8_UNORM, MAX_LAYER_DEPTH, SHADER_SOURCE,
     };
     use y901_render::GpuBatch;
-    use y901_ui::Rect;
+    use y901_ui::image::TextureId;
+    use y901_ui::{Affine2D, BlendMode, LayerMask, MaskMode, Rect};
 
     fn outer_layer() -> GpuLayer {
         GpuLayer {
@@ -6573,6 +7342,11 @@ mod gpu_layer_tests {
     fn layer_plan_validation_accepts_nesting_and_rejects_malformed_ops() {
         let ops = valid_nested_ops();
         assert_eq!(validate_layer_ops(2, &ops, 320.0, 200.0), Ok(2));
+        assert_eq!(validate_layer_ops(0, &[], 320.0, 200.0), Ok(0));
+        assert_eq!(
+            validate_layer_ops(1, &[], 320.0, 200.0),
+            Err("绘制指令未覆盖全部实例")
+        );
 
         let mut bad_depth = ops.clone();
         bad_depth[0] = GpuRenderOp::BeginLayer(GpuLayer {
@@ -6638,6 +7412,226 @@ mod gpu_layer_tests {
     }
 
     #[test]
+    fn layer_plan_validation_accepts_supported_add_composite() {
+        let mut ops = valid_nested_ops();
+        ops[4] = GpuRenderOp::EndLayerWithBlend(inner_layer(), BlendMode::Add);
+        assert_eq!(validate_layer_ops(2, &ops, 320.0, 200.0), Ok(2));
+        assert!(layer_blend_supported(BlendMode::Normal));
+        assert!(layer_blend_supported(BlendMode::Add));
+    }
+
+    #[test]
+    fn add_blend_state_uses_one_one_and_layer_composite_restores_normal() {
+        let src = include_str!("d3d11.rs");
+        let start = src
+            .find("let mut blend_add_desc = BlendDesc::default();")
+            .expect("add blend state 定义存在");
+        let rest = &src[start..];
+        let end = rest
+            .find("let blend_add = device.create_blend_state(&blend_add_desc)?;")
+            .expect("add blend state 创建存在");
+        let body = &rest[..end];
+        for required in [
+            "add_target.src_blend = D3D11_BLEND_ONE;",
+            "add_target.dest_blend = D3D11_BLEND_ONE;",
+            "add_target.blend_op = D3D11_BLEND_OP_ADD;",
+            "add_target.src_blend_alpha = D3D11_BLEND_ONE;",
+            "add_target.dest_blend_alpha = D3D11_BLEND_ONE;",
+            "add_target.blend_op_alpha = D3D11_BLEND_OP_ADD;",
+        ] {
+            assert!(body.contains(required), "Add blend state 缺少：{required}");
+        }
+
+        let draw_start = src
+            .find("unsafe fn draw_layered_scene(")
+            .expect("draw_layered_scene 存在");
+        let draw = &src[draw_start..];
+        for required in [
+            "GpuRenderOp::EndLayerWithBlend(layer, blend)",
+            "BlendMode::Add => &pipeline.blend_add",
+            "context.set_blend_state(blend_state);",
+            "context.set_blend_state(&pipeline.blend);",
+        ] {
+            assert!(draw.contains(required), "图层合成混合状态缺少：{required}");
+        }
+    }
+
+    #[test]
+    fn general_layer_composite_encodes_inverse_transform_mask_blend_and_opacity() {
+        let layer = GpuLayer {
+            start: 0,
+            end: 1,
+            bounds: Rect::new(10.0, 20.0, 100.0, 50.0),
+            opacity: 0.25,
+            depth: 0,
+        };
+        let transform = Affine2D::new(0.0, 2.0, -0.5, 0.0, 10.0, 20.0);
+        let mask = LayerMask::new(
+            TextureId(7),
+            MaskMode::Luminance,
+            true,
+            Rect::new(2.0, 3.0, 40.0, 30.0),
+        );
+        let composite = GpuLayerComposite {
+            blend: BlendMode::Multiply,
+            mask: Some(mask),
+            transform: Some(transform),
+            output_bounds: Rect::new(14.0, 18.0, 100.0, 50.0),
+            blur: 2.0,
+        };
+        assert!(layer_composite_supported(&composite, 320.0, 200.0));
+
+        let instance =
+            layer_composite_instance_full(&layer, &composite, 320.0, 200.0).expect("有效实例");
+        assert_eq!(instance.pos, [14.0, 18.0]);
+        assert_eq!(instance.size, [100.0, 50.0]);
+        assert_eq!(
+            instance.uv_rect,
+            [14.0 / 320.0, 18.0 / 200.0, 114.0 / 320.0, 68.0 / 200.0]
+        );
+        assert_eq!(instance.color, [0.0, -2.0, 0.5, 0.0]);
+        assert_eq!(instance.color_end, [2.0, 3.0, 40.0, 30.0]);
+        assert_eq!(instance.gradient, [-10.0, 20.0, 2.0, 1.0]);
+        assert_eq!(instance.params, [0.0, 1.0, 0.0, 0.25]);
+
+        let scissor = rect_scissor(
+            composite.output_bounds,
+            RectI32 {
+                left: 0,
+                top: 0,
+                right: 60,
+                bottom: 50,
+            },
+            320.0,
+            200.0,
+        );
+        assert_eq!(
+            (scissor.left, scissor.top, scissor.right, scissor.bottom),
+            (14, 18, 60, 50)
+        );
+    }
+
+    #[test]
+    fn blur_instance_uses_full_viewport_quad_and_axis_kernel_parameters() {
+        let instance = layer_blur_instance([1.0, 0.0], 2.0, 0.1875, 320.0, 200.0);
+        assert_eq!(instance.pos, [0.0, 0.0]);
+        assert_eq!(instance.size, [320.0, 200.0]);
+        assert_eq!(instance.uv_rect, [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(instance.gradient, [1.0, 0.0, 2.0, 0.1875]);
+        assert_eq!(instance.params, [0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn layer_plan_validation_rejects_invalid_general_composite_fields() {
+        let valid = GpuLayerComposite {
+            blend: BlendMode::Screen,
+            mask: None,
+            transform: None,
+            output_bounds: Rect::new(10.0, 10.0, 50.0, 50.0),
+            blur: 0.0,
+        };
+        let mut ops = valid_nested_ops();
+        ops[4] = GpuRenderOp::EndLayerWithComposite(inner_layer(), valid);
+        assert_eq!(validate_layer_ops(2, &ops, 320.0, 200.0), Ok(2));
+
+        let cases = [
+            GpuLayerComposite {
+                blur: f32::NAN,
+                ..valid
+            },
+            GpuLayerComposite {
+                blur: -1.0,
+                ..valid
+            },
+            GpuLayerComposite {
+                output_bounds: Rect::new(310.0, 0.0, 20.0, 10.0),
+                ..valid
+            },
+            GpuLayerComposite {
+                transform: Some(Affine2D::scale(0.0, 1.0)),
+                ..valid
+            },
+            GpuLayerComposite {
+                mask: Some(LayerMask::new(
+                    TextureId::INVALID,
+                    MaskMode::Alpha,
+                    false,
+                    Rect::new(0.0, 0.0, 10.0, 10.0),
+                )),
+                ..valid
+            },
+        ];
+        for bad in cases {
+            assert!(!layer_composite_supported(&bad, 320.0, 200.0));
+            ops[4] = GpuRenderOp::EndLayerWithComposite(inner_layer(), bad);
+            assert_eq!(
+                validate_layer_ops(2, &ops, 320.0, 200.0),
+                Err("图层通用合成参数无效")
+            );
+        }
+    }
+
+    #[test]
+    fn composite_resource_validation_rejects_missing_mask_srv_before_any_pass() {
+        let mask = LayerMask::new(
+            TextureId(42),
+            MaskMode::Alpha,
+            false,
+            Rect::new(0.0, 0.0, 20.0, 20.0),
+        );
+        let masked = GpuLayerComposite {
+            blend: BlendMode::Screen,
+            mask: Some(mask),
+            transform: None,
+            output_bounds: Rect::new(10.0, 10.0, 50.0, 50.0),
+            blur: 2.0,
+        };
+        let mut ops = valid_nested_ops();
+        ops[4] = GpuRenderOp::EndLayerWithComposite(inner_layer(), masked);
+
+        let images = std::collections::HashMap::new();
+        assert_eq!(
+            validate_layer_composite_resources(&ops, &images),
+            Err("图层遮罩纹理缺失"),
+            "纹理表完全没有遮罩条目时必须在前置校验失败"
+        );
+
+        let mut images = std::collections::HashMap::new();
+        images.insert(
+            42,
+            ImageTexture {
+                texture: None,
+                srv: None,
+                width: 1,
+                height: 1,
+                refs: 1,
+                rgba: Vec::new(),
+            },
+        );
+        assert_eq!(
+            validate_layer_composite_resources(&ops, &images),
+            Err("图层遮罩纹理缺失"),
+            "设备丢失后只保留 CPU 阴影的图片不能作为已绑定遮罩 SRV"
+        );
+
+        let mut plain = valid_nested_ops();
+        plain[4] = GpuRenderOp::EndLayerWithComposite(
+            inner_layer(),
+            GpuLayerComposite {
+                blend: BlendMode::Screen,
+                mask: None,
+                transform: None,
+                output_bounds: Rect::new(10.0, 10.0, 50.0, 50.0),
+                blur: 2.0,
+            },
+        );
+        assert_eq!(
+            validate_layer_composite_resources(&plain, &std::collections::HashMap::new()),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn ps_layer_samples_premultiplied_target_and_scales_opacity_once() {
         let start = SHADER_SOURCE
             .find("float4 ps_layer")
@@ -6658,6 +7652,37 @@ mod gpu_layer_tests {
     }
 
     #[test]
+    fn ps_image_uses_explicit_mip_lod_and_shared_cpu_chain() {
+        let start = SHADER_SOURCE
+            .find("float4 ps_image")
+            .expect("ps_image 存在");
+        let rest = &SHADER_SOURCE[start..];
+        let end = rest
+            .find("float4 ps_layer")
+            .expect("ps_layer 紧随 ps_image");
+        let body = &rest[..end];
+        assert!(
+            body.contains("image_texture.SampleLevel(atlas_sampler, input.uv, input.gradient.x)"),
+            "图片着色器必须按实例 gradient.x 采离散 mip，不能依赖硬件自动 LOD"
+        );
+
+        let src = include_str!("d3d11.rs");
+        assert!(src.contains("let mip_levels = y901_render::mip::full_rgba_mip_levels("));
+        assert!(
+            src.contains("mip_levels: 1 + mip_levels.len() as u32,"),
+            "纹理描述必须声明 L0 加完整降采样链的总级数"
+        );
+        let production = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("d3d11.rs 在测试模块前应有生产代码");
+        assert!(
+            !production.contains("fn downsample_2x2("),
+            "后端不得保留与共享 mip 实现分叉的本地降采样副本"
+        );
+    }
+
+    #[test]
     fn layered_render_uses_same_ops_for_diagnostics_and_restores_root_state() {
         let src = include_str!("d3d11.rs");
         let start = src
@@ -6669,7 +7694,10 @@ mod gpu_layer_tests {
             .expect("render_batched_layered_timed 方法体边界存在");
         let body = &rest[..end];
         assert!(body.contains("self.ensure_layer_targets(required_layers)"));
+        assert!(body.contains("self.ensure_effect_targets(needs_effects)"));
         assert!(body.contains("let layer_targets = self.layer_targets.as_slice();"));
+        assert!(body.contains("let backdrop = self.backdrop.as_ref();"));
+        assert!(body.contains("let blur_target = self.blur_target.as_ref();"));
 
         for name in ["draw_full_scene(", "draw_scene("] {
             let mut rest = body;
@@ -6681,7 +7709,10 @@ mod gpu_layer_tests {
                     .expect("场景绘制调用必须传入图片表");
                 let args = &tail[..image_at];
                 assert!(
-                    args.contains("layer_targets,") && args.contains("ops,"),
+                    args.contains("layer_targets,")
+                        && args.contains("backdrop,")
+                        && args.contains("blur_target,")
+                        && args.contains("ops,"),
                     "{name} 调用必须复用本帧图层目标与指令：\n{args}"
                 );
                 count += 1;
@@ -6704,9 +7735,23 @@ mod gpu_layer_tests {
             "context.clear(&target.rtv, [0.0, 0.0, 0.0, 0.0])",
             "context.set_ps_image_texture(&target.srv)",
             "context.set_ps_shader(&pipeline.layer_ps)",
+            "GpuRenderOp::EndLayerWithBlend(layer, blend)",
+            "GpuRenderOp::EndLayerWithComposite(layer, composite)",
+            "context.set_blend_state(blend_state)",
+            "context.set_blend_state(&pipeline.blend)",
+            "context.set_blend_state(&pipeline.blend_replace)",
+            "context.set_ps_shader(&pipeline.layer_composite_ps)",
+            "context.set_ps_shader(&pipeline.blur_ps)",
+            "context.set_ps_layer_textures(",
+            ".copy_resource(",
+            "context.clear_ps_layer_textures()",
+            "layer_blur_instance(",
             "bind_scene_instance_buffer(context, &pipeline.instance_buffer)",
             "context.set_render_target(Some(&cached.rtv))",
             "context.set_scissor(rect)",
+            "composite_layers.contains(&layer)",
+            "let uses_composite = composite_layers.contains(&layer)",
+            "if uses_composite {",
         ] {
             assert!(helper.contains(required), "图层执行器缺少：{required}");
         }
@@ -6743,6 +7788,27 @@ mod gpu_layer_tests {
         assert_eq!(DXGI_FORMAT_B8G8R8A8_UNORM, 87);
         assert_eq!(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0x28);
 
+        let effect_start = src
+            .find("unsafe fn ensure_effect_targets(")
+            .expect("ensure_effect_targets 存在");
+        let effect_rest = &src[effect_start..];
+        let effect_end = effect_rest
+            .find("unsafe fn ensure_instance_capacity(")
+            .expect("ensure_instance_capacity 紧随效果目标");
+        let effect_body = &effect_rest[..effect_end];
+        for required in [
+            "let width = self.width.max(1)",
+            "let height = self.height.max(1)",
+            "Self::build_full_viewport_target(device, width, height)",
+            "self.backdrop = Some(target)",
+            "self.blur_target = Some(target)",
+        ] {
+            assert!(
+                effect_body.contains(required),
+                "效果目标生命周期缺少：{required}"
+            );
+        }
+
         let resize_start = src
             .find("pub(crate) unsafe fn resize_typed(")
             .expect("resize_typed 存在");
@@ -6753,6 +7819,14 @@ mod gpu_layer_tests {
         assert!(
             resize_rest[..resize_end].contains("self.layer_targets.clear()"),
             "交换链改尺寸后旧图层目标必须失效并重建"
+        );
+        assert!(
+            resize_rest[..resize_end].contains("self.backdrop = None"),
+            "交换链改尺寸后旧 backdrop 目标必须失效并重建"
+        );
+        assert!(
+            resize_rest[..resize_end].contains("self.blur_target = None"),
+            "交换链改尺寸后旧模糊目标必须失效并重建"
         );
     }
 }

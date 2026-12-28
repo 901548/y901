@@ -25,24 +25,38 @@
 //! | 鼠标双击 | 全选当前数值文本 |
 //! | Enter | 提交（解析 → 钳制 → 规范化 → 发命令） |
 //! | Esc | 放弃编辑，恢复上一个已提交值 |
+//! | IME 组合输入 | 预编辑串只覆盖显示，不写入数值缓冲；提交后按数值规则过滤，组合中 Esc 先取消组合 |
 //!
 //! 未提交的编辑不会被外部读到 —— `value()` 始终返回**已提交值**。
 //! 已提交值变化可通过 [`NumberInput::on_change`] / [`NumberInput::change_command`]
 //! 观察；按 `Enter` 还可通过 [`NumberInput::on_submit`] / [`NumberInput::submit_command`]
 //! 单独收到确认事件。命令参数均为 `{"value": f64}`。
 
+use std::ops::Range;
 use std::time::Duration;
 
 use crate::clipboard::{Clipboard, NullClipboard};
+use crate::single_line_text;
+use crate::text_input::{
+    ime_surrounding_window, paint_preedit_composition, preedit_after_x, preedit_cursor_x_in_shape,
+    preedit_origin_x, shape_visual_text, single_line_offset, visual_line_approx,
+    PreeditMetricsCache, VisualLineShape,
+};
 use web_time::Instant;
 use y901_ui::theme::ThemeTokens;
+use y901_ui::typography::TypographyMetrics;
 use y901_ui::widget::FlexItem;
 use y901_ui::TextBuffer;
 use y901_ui::{
-    Constraints, EventCtx, EventPhase, EventResult, FontGeneration, InputKind, Key, Pos, Rect,
-    RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, TypographyStyle, UiEvent,
-    Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
+    Color, Composition, CompositionAttributeRange, CompositionClauseRange, Constraints,
+    DocumentSelection, EventCtx, EventPhase, EventResult, FontGeneration, InputKind, Key, Pos,
+    Rect, RenderCtx, Role, Semantics, Size, State, TextDirection, TextMetrics,
+    TextStoreCapabilities, TextStoreRevision, TextStoreSnapshot, TextStyle, TypographyStyle,
+    UiEvent, Widget, DEFAULT_DOUBLE_CLICK_WINDOW,
 };
+
+/// 光标线宽；绘制与 IME caret 矩形共用同一几何。
+const CARET_W: f32 = 1.0;
 
 /// 数值变化 / 提交回调的统一签名。
 type ValueCallback = Box<dyn FnMut(f64)>;
@@ -216,6 +230,21 @@ pub struct NumberInput {
     tokens: ThemeTokens,
     /// 可选的完整 Typography 样式；`None` 保持旧的 `TextStyle` 路径。
     typography: Option<TypographyStyle>,
+    /// 有效文档文本纪元；文本内容变化时递增，用于同步 IME 文本存储修订号。
+    text_epoch: u64,
+    /// IME surrounding-text 快照修订号。
+    text_store_revision: TextStoreRevision,
+    /// 活动 IME 组合态；提交前不会写入数值缓冲。
+    preedit: Composition,
+    /// 最近一次真实渲染的 preedit 几何，供事件阶段复用。
+    preedit_metrics: Option<PreeditMetricsCache>,
+    /// 当前度量下的行高；绘制、候选锚点与 IME caret 矩形共用。
+    line_h: f32,
+    /// 事件阶段近似 preedit 时使用的 ASCII / CJK 字符宽度。
+    cell_w: f32,
+    wide_w: f32,
+    /// 上次渲染使用的前景色；事件阶段据此重建 preedit 样式。
+    last_text_fg: Option<Color>,
 }
 
 /// `NumberInput` 跨整树重建时保留的未提交编辑状态。
@@ -227,6 +256,7 @@ pub struct NumberInput {
 pub struct NumberInputState {
     buffer: Option<TextBuffer>,
     value: f64,
+    preedit: Composition,
     dragging: bool,
     capture_owned: bool,
 }
@@ -274,6 +304,14 @@ impl NumberInput {
             scale: 1.0,
             tokens: ThemeTokens::DEFAULT,
             typography: None,
+            text_epoch: 0,
+            text_store_revision: TextStoreRevision::new(0),
+            preedit: Composition::empty(),
+            preedit_metrics: None,
+            line_h: 0.0,
+            cell_w: 0.0,
+            wide_w: 0.0,
+            last_text_fg: None,
         }
     }
 
@@ -324,7 +362,12 @@ impl NumberInput {
         if self.decimal_separator == separator {
             return self;
         }
+        let mark = self.text_store_mark();
+        let before_display = self.buffer.is_none().then(|| self.display_text());
         self.decimal_separator = separator;
+        self.preedit.clear();
+        self.preedit_metrics = None;
+        let mut buffer_changed = false;
         if let Some(buf) = self.buffer.take() {
             let raw = buf.text().to_string();
             let raw_len = raw.len();
@@ -333,8 +376,17 @@ impl NumberInput {
             let (text, offsets) = sanitize_numeric_text(&raw, self.decimals, separator);
             let mut next = TextBuffer::from_text(text);
             next.set_selection(offsets[anchor], offsets[cursor]);
+            buffer_changed = raw != next.text();
             self.buffer = Some(next);
         }
+        if buffer_changed {
+            self.note_text_epoch();
+        }
+        if self.buffer.is_none() && before_display.as_deref() != Some(self.display_text().as_str())
+        {
+            self.note_text_epoch();
+        }
+        self.sync_text_store_revision(mark);
         self
     }
 
@@ -438,7 +490,10 @@ impl NumberInput {
         if self.disabled == on {
             return false;
         }
+        let mark = self.text_store_mark();
         self.disabled = on;
+        self.preedit.clear();
+        self.preedit_metrics = None;
         if on {
             self.clear_pointer_gesture();
             self.buffer = None;
@@ -451,6 +506,7 @@ impl NumberInput {
                 self.decimal_separator,
             )));
         }
+        self.sync_text_store_revision(mark);
         true
     }
 
@@ -474,6 +530,44 @@ impl NumberInput {
         self.value
     }
 
+    /// 当前 IME 预编辑串（尚未写入数值缓冲）。
+    pub fn preedit(&self) -> &str {
+        self.preedit.text()
+    }
+
+    /// 当前只读 IME 文本存储修订号。
+    ///
+    /// 已提交文档文本或选区变化时递增；瞬时 preedit 生命周期不推进修订号，
+    /// 平台在组合前缓存的快照在组合期间仍可校验。平台异步回调必须携带并
+    /// 核对该值，过期结果不得写回。
+    pub fn text_store_revision(&self) -> TextStoreRevision {
+        self.text_store_revision
+    }
+
+    /// 截取经校验的只读 IME surrounding-text 快照。
+    ///
+    /// `window` 是完整文档中的 UTF-8 字节半开区间，两端必须落在字素簇边界；
+    /// 当前选区必须完整落在窗口内。禁用或活动组合态一律 fail closed。
+    pub fn text_store_snapshot(
+        &self,
+        window: Range<usize>,
+        capabilities: TextStoreCapabilities,
+    ) -> Option<TextStoreSnapshot> {
+        if self.disabled {
+            return None;
+        }
+        let (document, selection) = self.document_parts();
+        TextStoreSnapshot::capture(
+            self.text_store_revision,
+            document.as_ref(),
+            window,
+            selection,
+            true,
+            self.preedit.is_active(),
+            capabilities,
+        )
+    }
+
     /// 以编程方式设置值（钳制 + 规范化；会触发重绘）。
     ///
     /// 返回：`true` = 值真的变了。
@@ -482,13 +576,18 @@ impl NumberInput {
     /// 避免应用回写自身状态时收到伪事件。RPC / 无障碍 `set_value` 动作属于
     /// 外部编辑，仍会通知。
     pub fn set_value(&mut self, v: f64) -> bool {
-        if self.store_value(v) {
+        let mark = self.text_store_mark();
+        let changed = self.store_value(v);
+        // 有效的程序化写入即使与已提交值相同，也必须丢弃残留草稿和指针手势，
+        // 否则界面会继续显示旧草稿，与 `value()` 不一致。非有限值仍整体拒绝。
+        if v.is_finite() {
             self.clear_pointer_gesture();
             self.buffer = None;
-            true
-        } else {
-            false
+            self.preedit.clear();
+            self.preedit_metrics = None;
         }
+        self.sync_text_store_revision(mark);
+        changed
     }
 
     /// 写入规范化后的有限值；不碰编辑缓冲，也不发通知。
@@ -501,7 +600,56 @@ impl NumberInput {
             return false;
         }
         self.value = v;
+        self.note_text_epoch();
         true
+    }
+
+    fn note_text_epoch(&mut self) {
+        self.text_epoch = self.text_epoch.wrapping_add(1);
+    }
+
+    fn bump_text_store_revision(&mut self) {
+        self.text_store_revision = self.text_store_revision.next();
+    }
+
+    fn text_store_signature(&self) -> (u64, Option<(usize, usize)>) {
+        (
+            self.text_epoch,
+            self.buffer
+                .as_ref()
+                .map(|buffer| (buffer.anchor(), buffer.cursor())),
+        )
+    }
+
+    fn text_store_mark(&self) -> (TextStoreRevision, (u64, Option<(usize, usize)>)) {
+        (self.text_store_revision, self.text_store_signature())
+    }
+
+    fn sync_text_store_revision(
+        &mut self,
+        mark: (TextStoreRevision, (u64, Option<(usize, usize)>)),
+    ) {
+        let (revision, signature) = mark;
+        if self.text_store_revision == revision && self.text_store_signature() != signature {
+            self.bump_text_store_revision();
+        }
+    }
+
+    fn document_parts(&self) -> (std::borrow::Cow<'_, str>, DocumentSelection) {
+        match &self.buffer {
+            Some(buffer) => (
+                std::borrow::Cow::Borrowed(buffer.text()),
+                DocumentSelection::new(buffer.anchor(), buffer.cursor()),
+            ),
+            None => {
+                let text = format_numeric_text(self.value, self.decimals, self.decimal_separator);
+                let len = text.len();
+                (
+                    std::borrow::Cow::Owned(text),
+                    DocumentSelection::new(len, len),
+                )
+            }
+        }
     }
 
     fn clamp(&self, v: f64) -> f64 {
@@ -525,6 +673,43 @@ impl NumberInput {
         match &self.buffer {
             Some(b) => b.text().to_string(),
             None => format_numeric_text(self.value, self.decimals, self.decimal_separator),
+        }
+    }
+
+    /// 同步布局度量里的 DPI/主题，并按新的 scale 刷新 caret 停靠表。
+    ///
+    /// `measure` 与 `arrange` 必须共用同一入口：否则仅重新 arrange（例如窗口跨
+    /// 显示器导致 DPI 变化）会留下旧 scale / 旧 caret stops，造成绘制、命中和光标
+    /// 位置使用两套几何。
+    fn sync_layout_metrics(&mut self, m: &dyn TextMetrics) {
+        self.scale = crate::normalized_scale(m.scale());
+        self.tokens = m.theme_tokens();
+        let text = self.display_text();
+        let style = TextStyle::default();
+        let generation = m.font_generation();
+        let typography = self.typography.clone();
+        self.line_h = match typography.as_ref() {
+            Some(typography) => m.line_height_styled(typography),
+            None => m.line_height(&style),
+        };
+        match typography.as_ref() {
+            Some(typography) => {
+                if self.preedit.is_active() {
+                    let styled = TypographyMetrics::new(m, typography);
+                    self.cell_w = TextBuffer::char_width('M', &styled, &style).max(0.0);
+                    self.wide_w = TextBuffer::char_width('中', &styled, &style).max(self.cell_w);
+                }
+                self.refresh_caret_stops(&text, generation, |offset| {
+                    m.caret_x_styled(&text, offset, typography)
+                });
+            }
+            None => {
+                self.cell_w = TextBuffer::char_width('M', m, &style).max(0.0);
+                self.wide_w = TextBuffer::char_width('中', m, &style).max(self.cell_w);
+                self.refresh_caret_stops(&text, generation, |offset| {
+                    m.caret_x(&text, offset, &style)
+                });
+            }
         }
     }
 
@@ -656,6 +841,9 @@ impl NumberInput {
         };
         let mut scratch = TextBuffer::from_text(base);
         scratch.set_selection(anchor, cursor);
+        // 过滤必须在“选区已被替换”的文本上进行：否则覆盖 "-2.5" / ".5" 时，
+        // 旧的整数/小数点会误拒负号或小数点。scratch 只在至少接受一个字符后写回。
+        scratch.delete_selection();
         let mut accepted = false;
         for ch in text.chars() {
             accepted |= Self::push_char_into(&mut scratch, ch, decimals, separator);
@@ -666,8 +854,12 @@ impl NumberInput {
         let next_text = scratch.text().to_string();
         let anchor = scratch.anchor();
         let cursor = scratch.cursor();
-        if let Some(buf) = self.buffer.as_mut() {
-            buf.replace_text(next_text, anchor, cursor);
+        let text_changed = self
+            .buffer
+            .as_mut()
+            .is_some_and(move |buf| buf.replace_text(next_text, anchor, cursor));
+        if text_changed {
+            self.note_text_epoch();
         }
         true
     }
@@ -726,6 +918,117 @@ impl NumberInput {
         best
     }
 
+    fn approx_char_width(&self, ch: char) -> f32 {
+        let (cached, fallback) = if (ch as u32) >= 0x2E80 {
+            (self.wide_w, 16.0)
+        } else {
+            (self.cell_w, 8.0)
+        };
+        if cached.is_finite() && cached > 0.0 {
+            cached
+        } else {
+            fallback * self.scale.max(0.0)
+        }
+    }
+
+    fn caret_x_for(&self, text: &str, offset: usize) -> f32 {
+        if self.caret_stops_text == text {
+            if let Some((_, x)) = self.caret_stops.iter().find(|(byte, _)| *byte == offset) {
+                return *x;
+            }
+        }
+        let offset = offset.min(text.len());
+        if !text.is_char_boundary(offset) {
+            return 0.0;
+        }
+        text[..offset]
+            .chars()
+            .map(|ch| self.approx_char_width(ch))
+            .sum()
+    }
+
+    fn approximate_preedit_shape(&self) -> VisualLineShape {
+        let display = self.preedit.text();
+        let cell_w = self.cell_w;
+        let wide_w = self.wide_w;
+        let scale = self.scale;
+        visual_line_approx(display, 0..display.len(), |ch| {
+            let (cached, fallback) = if (ch as u32) >= 0x2E80 {
+                (wide_w, 16.0)
+            } else {
+                (cell_w, 8.0)
+            };
+            if cached.is_finite() && cached > 0.0 {
+                cached
+            } else {
+                fallback * scale.max(0.0)
+            }
+        })
+    }
+
+    fn preedit_paint_style(&self) -> TextStyle {
+        let fg = self.last_text_fg.unwrap_or(Color::WHITE);
+        let mut style = match &self.typography {
+            Some(typography) => crate::style::typography_text_style(typography, fg),
+            None => TextStyle::fg(fg),
+        };
+        style.bg = Color::TRANSPARENT;
+        style.underline = false;
+        style
+    }
+
+    fn ime_anchor_x(&self) -> f32 {
+        let pad = self.tokens.control.padding_x.max(0.0) * self.scale;
+        let left = self.rect.x + pad;
+        let right = (self.rect.right() - pad).max(left);
+        let (document, _) = self.document_parts();
+        let document = document.as_ref();
+        let offset = self
+            .buffer
+            .as_ref()
+            .map_or(document.len(), |buffer| buffer.cursor().min(document.len()));
+        let base_x = (left + self.caret_x_for(document, offset)).clamp(left, right);
+        if !self.preedit.is_active() {
+            return base_x;
+        }
+        let display = self.preedit.text();
+        let preedit = self.approximate_preedit_shape();
+        let preedit_style = self.preedit_paint_style();
+        if let Some(cache) = self.preedit_metrics.as_ref().filter(|cache| {
+            cache.matches(
+                display,
+                &preedit_style,
+                self.typography.as_ref(),
+                self.scale,
+                self.caret_stops_generation,
+                false,
+            )
+        }) {
+            return cache
+                .after_x(&self.preedit, display, base_x, &preedit)
+                .clamp(left, right);
+        }
+        let origin = preedit_origin_x(base_x, preedit.direction, preedit.width);
+        let x = preedit_cursor_x_in_shape(&preedit, &self.preedit, display, false, origin)
+            .unwrap_or_else(|| preedit_after_x(base_x, preedit.direction, preedit.width));
+        x.clamp(left, right)
+    }
+
+    fn ime_line_rect(&self, caret_x: f32) -> Rect {
+        let line_h = if self.line_h.is_finite() {
+            self.line_h.max(0.0)
+        } else {
+            0.0
+        };
+        let top = self.rect.y + (self.rect.h - line_h) * 0.5;
+        Rect::new(caret_x, top, CARET_W, line_h)
+    }
+
+    fn candidate_anchor(&self) -> Pos {
+        let line = self.ime_line_rect(self.ime_anchor_x());
+        Pos::new(line.x, line.bottom())
+    }
+
     /// 这次按下是否算双击（同位置、间隔在平台窗口内）。
     fn is_double_click(&self, pos: Pos) -> bool {
         const TOLERANCE: f32 = 4.0;
@@ -779,8 +1082,74 @@ impl NumberInput {
         let cursor = offsets[cursor];
         let before = self.buffer.as_ref().map(|b| (b.anchor(), b.cursor()));
         let text_changed = self.ensure_buffer().replace_text(text, anchor, cursor);
+        if text_changed {
+            self.note_text_epoch();
+        }
         let after = self.buffer.as_ref().map(|b| (b.anchor(), b.cursor()));
         text_changed || before != after
+    }
+
+    fn replace_document_range_filtered(&mut self, range: Range<usize>, replacement: &str) -> bool {
+        let before_text = self.display_text();
+        if range.start > range.end
+            || range.end > before_text.len()
+            || !before_text.is_char_boundary(range.start)
+            || !before_text.is_char_boundary(range.end)
+        {
+            return false;
+        }
+        let mut candidate = String::with_capacity(
+            before_text.len() - (range.end - range.start) + replacement.len(),
+        );
+        candidate.push_str(&before_text[..range.start]);
+        candidate.push_str(replacement);
+        candidate.push_str(&before_text[range.end..]);
+        let (sanitized, offsets) =
+            sanitize_numeric_text(&candidate, self.decimals, self.decimal_separator);
+        if !replacement.is_empty() {
+            let mut kept = String::with_capacity(before_text.len() - (range.end - range.start));
+            kept.push_str(&before_text[..range.start]);
+            kept.push_str(&before_text[range.end..]);
+            let (kept, _) = sanitize_numeric_text(&kept, self.decimals, self.decimal_separator);
+            if sanitized == kept {
+                return false;
+            }
+        }
+        let removed = range.end - range.start;
+        let inserted_end = range.start + replacement.len();
+        let map_position = |position: usize| {
+            if position < range.start {
+                position
+            } else if position >= range.end {
+                if position == range.end {
+                    inserted_end
+                } else {
+                    position - removed + replacement.len()
+                }
+            } else {
+                inserted_end
+            }
+        };
+        let (anchor, cursor) =
+            self.buffer
+                .as_ref()
+                .map_or((sanitized.len(), sanitized.len()), |buffer| {
+                    let raw_anchor = map_position(buffer.anchor()).min(candidate.len());
+                    let raw_cursor = map_position(buffer.cursor()).min(candidate.len());
+                    (offsets[raw_anchor], offsets[raw_cursor])
+                });
+        let mut text_changed = false;
+        let changed = if let Some(buffer) = self.buffer.as_mut() {
+            let before_selection = (buffer.anchor(), buffer.cursor());
+            text_changed = buffer.replace_text(sanitized, anchor, cursor);
+            before_selection != (buffer.anchor(), buffer.cursor()) || text_changed
+        } else {
+            false
+        };
+        if text_changed {
+            self.note_text_epoch();
+        }
+        changed
     }
 
     /// 按步进加减（`Shift` × 10）。
@@ -814,6 +1183,7 @@ impl Widget for NumberInput {
         Some(Box::new(NumberInputState {
             buffer: self.buffer.clone(),
             value: self.value,
+            preedit: self.preedit.clone(),
             dragging: self.dragging,
             capture_owned: self.capture_owned,
         }))
@@ -831,6 +1201,7 @@ impl Widget for NumberInput {
         let NumberInputState {
             buffer,
             value,
+            preedit,
             dragging,
             capture_owned,
         } = *state;
@@ -838,12 +1209,16 @@ impl Widget for NumberInput {
             return;
         }
         self.buffer = buffer;
+        self.preedit = preedit;
+        self.preedit_metrics = None;
         self.clear_pointer_gesture();
         self.dragging = dragging;
         self.capture_owned = capture_owned;
         self.caret_stops.clear();
         self.caret_stops_text.clear();
         self.caret_stops_generation = None;
+        self.note_text_epoch();
+        self.bump_text_store_revision();
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -889,34 +1264,10 @@ impl Widget for NumberInput {
         c: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        self.scale = m.scale();
-        self.tokens = m.theme_tokens();
-        let text = self.display_text();
-        let style = TextStyle::default();
-        let typography = self.typography.clone();
-        let generation = m.font_generation();
-        match typography.as_ref() {
-            Some(typography) => {
-                self.refresh_caret_stops(&text, generation, |offset| {
-                    m.caret_x_styled(&text, offset, typography)
-                });
-            }
-            None => {
-                self.refresh_caret_stops(&text, generation, |offset| {
-                    m.caret_x(&text, offset, &style)
-                });
-            }
-        }
-        let scale = if self.scale.is_finite() && self.scale > 0.0 {
-            self.scale
-        } else {
-            1.0
-        };
+        self.sync_layout_metrics(m);
+        let scale = self.scale;
         let tokens = self.tokens;
-        let line_h = match &self.typography {
-            Some(typography) => m.line_height_styled(typography),
-            None => m.line_height(&style),
-        };
+        let line_h = self.line_h;
         let padded_h = line_h + tokens.control.padding_y.max(0.0) * scale * 2.0;
         let h = padded_h.max(tokens.control.height.max(0.0) * scale);
         c.constrain(Size::new(c.max.w, h))
@@ -935,7 +1286,7 @@ impl Widget for NumberInput {
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
-        self.tokens = m.theme_tokens();
+        self.sync_layout_metrics(m);
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
@@ -947,39 +1298,73 @@ impl Widget for NumberInput {
         // 焦点撤销必须**即使控件已禁用**也处理：否则框架收回焦点时，
         // 内部 `focused` 会一直停在 true，临时缓冲也可能残留到重新启用之后。
         if matches!(event, UiEvent::Focus(false)) {
+            let mark = self.text_store_mark();
             let was_focused = self.focused;
+            let was_dragging = self.dragging;
+            let had_preedit = self.preedit.clear();
+            self.preedit_metrics = None;
             self.clear_pointer_gesture();
+            let released = self.release_own_capture(ctx);
             self.focused = false;
             self.focus_visible = false;
+            ctx.clear_ime_candidate();
             if self.disabled {
                 let had_buffer = self.buffer.take().is_some();
-                return if was_focused || had_buffer {
+                self.sync_text_store_revision(mark);
+                return if was_focused || was_dragging || had_preedit || released || had_buffer {
                     EventResult::Redraw
                 } else {
                     EventResult::Ignored
                 };
             }
             // 失焦即提交：与桌面输入框一致（点别处等于确认），非法输入则丢弃。
-            return match self.commit_buffer() {
+            let result = match self.commit_buffer() {
                 CommitOutcome::Changed => {
                     self.notify_change(ctx);
                     EventResult::Redraw
                 }
                 // 缓冲被清掉后显示会从原始输入回到格式化值。
                 CommitOutcome::Invalid => EventResult::Redraw,
-                CommitOutcome::NoBuffer | CommitOutcome::Unchanged => EventResult::Ignored,
+                CommitOutcome::NoBuffer | CommitOutcome::Unchanged => {
+                    if was_focused || was_dragging || had_preedit || released {
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Ignored
+                    }
+                }
             };
+            self.sync_text_store_revision(mark);
+            return result;
         }
 
         if self.disabled {
+            if matches!(
+                event,
+                UiEvent::MouseUp {
+                    button: y901_ui::MouseButton::Left,
+                    ..
+                }
+            ) && ctx.is_target()
+            {
+                let released = self.release_own_capture(ctx);
+                self.dragging = false;
+                if released {
+                    return EventResult::Redraw;
+                }
+            }
             // 防住迟到的 Focus(true)：框架若仍试图把焦点送给已禁用控件，
             // 必须显式拒绝，不能只靠 focusable()/is_disabled() 的静态过滤。
             if matches!(event, UiEvent::Focus(true)) {
-                let changed = self.focused || self.buffer.is_some();
+                let mark = self.text_store_mark();
+                let had_preedit = self.preedit.clear();
+                self.preedit_metrics = None;
+                ctx.clear_ime_candidate();
+                let changed = self.focused || self.buffer.is_some() || had_preedit;
                 self.focused = false;
                 self.focus_visible = false;
                 self.buffer = None;
                 ctx.veto_focus();
+                self.sync_text_store_revision(mark);
                 return if changed {
                     EventResult::Redraw
                 } else {
@@ -998,6 +1383,11 @@ impl Widget for NumberInput {
                 if !ctx.is_target() || !matches!(button, y901_ui::MouseButton::Left) {
                     return EventResult::Ignored;
                 }
+                // 组字中点击正文不得改光标/选区；让输入法先完成或取消组字。
+                if self.preedit.is_active() {
+                    return EventResult::Handled;
+                }
+                let mark = self.text_store_mark();
                 // 只**请求**焦点，不在这里假定成功：请求可能被 Modal 作用域拒绝。
                 // 真正的 focused/编辑缓冲由框架的 Focus(true) 事件建立（单一真相）。
                 ctx.request_focus(self.id.clone());
@@ -1029,18 +1419,21 @@ impl Widget for NumberInput {
                 } else {
                     Some((Instant::now(), *pos))
                 };
+                self.sync_text_store_revision(mark);
                 EventResult::Redraw
             }
             UiEvent::MouseMove { pos } => {
                 if !self.dragging || !self.focused {
                     return EventResult::Ignored;
                 }
+                let mark = self.text_store_mark();
                 let byte = self.caret_byte_at(pos.x);
                 let Some(buf) = self.buffer.as_mut() else {
                     return EventResult::Ignored;
                 };
                 let anchor = buf.anchor();
                 buf.set_selection(anchor, byte);
+                self.sync_text_store_revision(mark);
                 EventResult::Redraw
             }
             UiEvent::MouseUp {
@@ -1062,9 +1455,13 @@ impl Widget for NumberInput {
                 }
             }
             UiEvent::Focus(true) => {
+                let mark = self.text_store_mark();
                 // 首次获焦时预填当前值；重复 Focus(true) 与恢复状态后的获焦
                 // 都不能覆盖用户正在编辑的缓冲。
                 if !self.focused {
+                    self.preedit.clear();
+                    self.preedit_metrics = None;
+                    ctx.clear_ime_candidate();
                     let pending_caret = self.pending_caret.take();
                     let pending_select_all = self.pending_select_all;
                     self.pending_select_all = false;
@@ -1091,21 +1488,28 @@ impl Widget for NumberInput {
                 }
                 self.focused = true;
                 self.focus_visible = ctx.is_focus_visible();
+                self.sync_text_store_revision(mark);
                 EventResult::Ignored
             }
             UiEvent::Wheel { delta, pos, mods } => {
                 if !self.rect.contains(*pos) || *delta == 0.0 {
                     return EventResult::Ignored;
                 }
+                if self.preedit.is_active() {
+                    return EventResult::Handled;
+                }
+                let mark = self.text_store_mark();
                 // 滚轮量在不同后端可能是 120 一格，也可能是高频触控板的小增量；
                 // 这里只取方向、每个事件步进一次，避免一格滚轮直接跳过 120 步。
                 let dir = if *delta > 0.0 { 1.0 } else { -1.0 };
-                if self.nudge(ctx, dir, mods.shift) {
+                let result = if self.nudge(ctx, dir, mods.shift) {
                     EventResult::Redraw
                 } else {
                     // 已到范围边界也消费事件，避免数值框上的滚轮突然传给页面。
                     EventResult::Handled
-                }
+                };
+                self.sync_text_store_revision(mark);
+                result
             }
             UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
                 if !self.focused {
@@ -1114,7 +1518,18 @@ impl Widget for NumberInput {
                 if matches!(event, UiEvent::KeyRepeat { .. }) && !key.is_repeatable() {
                     return EventResult::Handled;
                 }
-                match key {
+                if self.preedit.is_active() {
+                    if matches!(key, Key::Escape) {
+                        self.preedit.clear();
+                        self.preedit_metrics = None;
+                        ctx.clear_ime_candidate();
+                        return EventResult::Redraw;
+                    }
+                    return EventResult::Handled;
+                }
+                ctx.clear_ime_candidate();
+                let mark = self.text_store_mark();
+                let result = match key {
                     Key::Char('a') | Key::Char('A') if modifiers.ctrl => {
                         self.ensure_buffer().select_all();
                         EventResult::Redraw
@@ -1125,8 +1540,12 @@ impl Widget for NumberInput {
                     }
                     Key::Char('x') | Key::Char('X') if modifiers.ctrl => {
                         if self.copy_selection() {
-                            if let Some(buf) = self.buffer.as_mut() {
-                                buf.delete_selection();
+                            let changed = self
+                                .buffer
+                                .as_mut()
+                                .is_some_and(TextBuffer::delete_selection);
+                            if changed {
+                                self.note_text_epoch();
                             }
                             EventResult::Redraw
                         } else {
@@ -1153,6 +1572,7 @@ impl Widget for NumberInput {
                             }
                         });
                         if changed {
+                            self.note_text_epoch();
                             EventResult::Redraw
                         } else {
                             EventResult::Handled
@@ -1161,36 +1581,41 @@ impl Widget for NumberInput {
                     Key::Char('y') | Key::Char('Y') if modifiers.ctrl => {
                         let changed = self.buffer.as_mut().is_some_and(TextBuffer::redo);
                         if changed {
+                            self.note_text_epoch();
                             EventResult::Redraw
                         } else {
                             EventResult::Handled
                         }
                     }
                     Key::Backspace => {
-                        if let Some(buf) = self.buffer.as_mut() {
-                            let changed = if modifiers.ctrl {
+                        let changed = self.buffer.as_mut().is_some_and(|buf| {
+                            if modifiers.ctrl {
                                 buf.delete_word_left()
                             } else {
                                 buf.backspace()
-                            };
-                            if changed {
-                                return EventResult::Redraw;
                             }
+                        });
+                        if changed {
+                            self.note_text_epoch();
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Handled
                         }
-                        EventResult::Handled
                     }
                     Key::Delete => {
-                        if let Some(buf) = self.buffer.as_mut() {
-                            let changed = if modifiers.ctrl {
+                        let changed = self.buffer.as_mut().is_some_and(|buf| {
+                            if modifiers.ctrl {
                                 buf.delete_word_right()
                             } else {
                                 buf.delete_forward()
-                            };
-                            if changed {
-                                return EventResult::Redraw;
                             }
+                        });
+                        if changed {
+                            self.note_text_epoch();
+                            EventResult::Redraw
+                        } else {
+                            EventResult::Handled
                         }
-                        EventResult::Handled
                     }
                     Key::Left | Key::Right => {
                         let buf = self.ensure_buffer();
@@ -1257,22 +1682,173 @@ impl Widget for NumberInput {
                         }
                     }
                     _ => EventResult::Ignored,
-                }
+                };
+                self.sync_text_store_revision(mark);
+                result
             }
             UiEvent::Text(text) => {
                 if !self.focused {
                     return EventResult::Ignored;
                 }
-                if self.insert_filtered_text(text) {
+                let mark = self.text_store_mark();
+                let had_preedit = self.preedit.clear();
+                if had_preedit {
+                    self.preedit_metrics = None;
+                }
+                ctx.clear_ime_candidate();
+                let changed = self.insert_filtered_text(text);
+                self.sync_text_store_revision(mark);
+                if changed || had_preedit {
                     EventResult::Redraw
                 } else {
                     EventResult::Handled
+                }
+            }
+            UiEvent::Compose(text) => {
+                if !self.focused {
+                    return EventResult::Ignored;
+                }
+                let had_preedit = self.preedit.is_active();
+                let text = single_line_text(text.clone());
+                self.preedit.set(text, None, None);
+                self.preedit_metrics = None;
+                if !self.preedit.is_active() {
+                    ctx.clear_ime_candidate();
+                    return if had_preedit {
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Ignored
+                    };
+                }
+                ctx.set_ime_candidate(self.candidate_anchor());
+                EventResult::Redraw
+            }
+            UiEvent::ComposeSnapshot(preedit) => {
+                if !self.focused {
+                    return EventResult::Ignored;
+                }
+                let source = preedit.text();
+                let normalized_text = single_line_text(preedit.text().to_owned());
+                let selection = preedit.selection().map(|(start, end)| {
+                    (
+                        single_line_offset(source, start),
+                        single_line_offset(source, end),
+                    )
+                });
+                let cursor = preedit
+                    .cursor()
+                    .map(|offset| single_line_offset(source, offset));
+                let attributes = preedit
+                    .attributes()
+                    .iter()
+                    .filter_map(|range| {
+                        let start = single_line_offset(source, range.start);
+                        let end = single_line_offset(source, range.end);
+                        (start < end).then_some(CompositionAttributeRange {
+                            start,
+                            end,
+                            attribute: range.attribute,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let clauses = preedit
+                    .clauses()
+                    .iter()
+                    .filter_map(|range| {
+                        let start = single_line_offset(source, range.start);
+                        let end = single_line_offset(source, range.end);
+                        (start < end).then_some(CompositionClauseRange { start, end })
+                    })
+                    .collect::<Vec<_>>();
+                let had_preedit = self.preedit.is_active();
+                self.preedit.set_with_metadata(
+                    normalized_text,
+                    selection,
+                    cursor,
+                    attributes,
+                    clauses,
+                );
+                self.preedit_metrics = None;
+                if !self.preedit.is_active() {
+                    ctx.clear_ime_candidate();
+                    return if had_preedit {
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Ignored
+                    };
+                }
+                ctx.set_ime_candidate(self.candidate_anchor());
+                EventResult::Redraw
+            }
+            UiEvent::DeleteSurroundingText(request) => {
+                if !self.focused {
+                    return EventResult::Ignored;
+                }
+                let revision = self.text_store_revision;
+                let matches = {
+                    let (document, selection) = self.document_parts();
+                    request.matches_buffer(revision, document.as_ref(), selection)
+                };
+                if !matches {
+                    return EventResult::Ignored;
+                }
+                let mark = self.text_store_mark();
+                let had_preedit = self.preedit.clear();
+                if had_preedit {
+                    self.preedit_metrics = None;
+                }
+                let changed = self.ensure_buffer().delete_range(request.range());
+                if changed {
+                    self.note_text_epoch();
+                }
+                self.sync_text_store_revision(mark);
+                if changed || had_preedit {
+                    ctx.clear_ime_candidate();
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            UiEvent::ReplaceTextRange(request) => {
+                if !self.focused {
+                    return EventResult::Ignored;
+                }
+                let replacement = single_line_text(request.replacement().to_owned());
+                if replacement != request.replacement() {
+                    return EventResult::Ignored;
+                }
+                let revision = self.text_store_revision;
+                let matches = {
+                    let (document, selection) = self.document_parts();
+                    request.matches_buffer(revision, document.as_ref(), selection)
+                };
+                if !matches {
+                    return EventResult::Ignored;
+                }
+                let mark = self.text_store_mark();
+                let had_preedit = self.preedit.clear();
+                if had_preedit {
+                    self.preedit_metrics = None;
+                }
+                let changed = self.replace_document_range_filtered(request.range(), &replacement);
+                self.sync_text_store_revision(mark);
+                if changed || had_preedit {
+                    ctx.clear_ime_candidate();
+                    EventResult::Redraw
+                } else {
+                    EventResult::Ignored
                 }
             }
             // 外部/无障碍写入是"设置值"，不是浏览器镜像的草稿同步。
             // 可解析的值立即提交；非法文本被拒绝，保留已提交值。
             // 浏览器全文快照走 `set_text_selection`，不会误触发这里。
             UiEvent::Action { name, args } if name == "set_text" => {
+                let mark = self.text_store_mark();
+                let had_preedit = self.preedit.clear();
+                if had_preedit {
+                    self.preedit_metrics = None;
+                    ctx.clear_ime_candidate();
+                }
                 let raw = args
                     .get("text")
                     .and_then(|v| v.as_str())
@@ -1280,21 +1856,30 @@ impl Widget for NumberInput {
                 let (text, _) = sanitize_numeric_text(raw, self.decimals, self.decimal_separator);
                 self.clear_pointer_gesture();
                 let had_buffer = self.buffer.take().is_some();
-                if let Some(value) = parse_numeric_text(&text, self.decimal_separator) {
+                let result = if let Some(value) = parse_numeric_text(&text, self.decimal_separator)
+                {
                     let changed = self.set_value(value);
                     if changed {
                         self.notify_change(ctx);
                     }
                     // 值没变时也要清掉旧草稿，让显示回到已提交的规范格式。
                     EventResult::Redraw
-                } else if had_buffer {
+                } else if had_buffer || had_preedit {
                     EventResult::Redraw
                 } else {
                     EventResult::Handled
-                }
+                };
+                self.sync_text_store_revision(mark);
+                result
             }
             // 浏览器隐藏代理的全文 + 选区快照：正文和光标必须来自同一次同步。
             UiEvent::Action { name, args } if name == "set_text_selection" => {
+                let mark = self.text_store_mark();
+                let had_preedit = self.preedit.clear();
+                if had_preedit {
+                    self.preedit_metrics = None;
+                }
+                ctx.clear_ime_candidate();
                 let raw = args
                     .get("text")
                     .and_then(|v| v.as_str())
@@ -1302,7 +1887,9 @@ impl Widget for NumberInput {
                 let raw_len = raw.len();
                 let anchor = action_arg_usize(args, "anchor", raw_len).min(raw_len);
                 let cursor = action_arg_usize(args, "cursor", anchor).min(raw_len);
-                if self.apply_text_snapshot(raw, anchor, cursor) {
+                let changed = self.apply_text_snapshot(raw, anchor, cursor);
+                self.sync_text_store_revision(mark);
+                if changed || had_preedit {
                     EventResult::Redraw
                 } else {
                     EventResult::Handled
@@ -1310,12 +1897,23 @@ impl Widget for NumberInput {
             }
             UiEvent::Action { name, args } if name == "set_value" => {
                 let v = match args.get("value").and_then(|v| v.as_f64()) {
-                    Some(v) => v,
-                    None => return EventResult::Ignored,
+                    Some(v) if v.is_finite() => v,
+                    _ => return EventResult::Ignored,
                 };
                 ctx.request_focus(self.id.clone());
-                if self.set_value(v) {
+                let mark = self.text_store_mark();
+                let had_preedit = self.preedit.clear();
+                if had_preedit {
+                    self.preedit_metrics = None;
+                    ctx.clear_ime_candidate();
+                }
+                let had_draft = self.buffer.is_some();
+                let changed = self.set_value(v);
+                if changed {
                     self.notify_change(ctx);
+                }
+                self.sync_text_store_revision(mark);
+                if changed || had_draft || had_preedit {
                     EventResult::Redraw
                 } else {
                     EventResult::Handled
@@ -1332,7 +1930,15 @@ impl Widget for NumberInput {
                     None => 1.0,
                 };
                 ctx.request_focus(self.id.clone());
-                if self.nudge(ctx, dir, false) {
+                let mark = self.text_store_mark();
+                let had_preedit = self.preedit.clear();
+                if had_preedit {
+                    self.preedit_metrics = None;
+                    ctx.clear_ime_candidate();
+                }
+                let changed = self.nudge(ctx, dir, false);
+                self.sync_text_store_revision(mark);
+                if changed || had_preedit {
                     EventResult::Redraw
                 } else {
                     EventResult::Handled
@@ -1351,6 +1957,10 @@ impl Widget for NumberInput {
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
         if self.rect.w <= 0.0 || self.rect.h <= 0.0 {
             return;
+        }
+        let scale = ctx.scale();
+        if scale.is_finite() && scale > 0.0 {
+            self.scale = scale;
         }
         let tokens = *ctx.theme().tokens();
         self.tokens = tokens;
@@ -1393,12 +2003,27 @@ impl Widget for NumberInput {
         let pad = tokens.control.padding_x.max(0.0) * self.scale;
         let text = self.display_text();
         let text_fg = if self.disabled { muted } else { fg };
+        self.last_text_fg = Some(text_fg);
         let typography = self.typography.clone();
         let style = match typography.as_ref() {
             Some(typography) => crate::style::typography_text_style(typography, text_fg),
             None => TextStyle::fg(text_fg),
         };
         let generation = ctx.font_generation();
+        if self.preedit.is_active() {
+            let metrics: &dyn TextMetrics = &*ctx;
+            match typography.as_ref() {
+                Some(typography) => {
+                    let styled = TypographyMetrics::new(metrics, typography);
+                    self.cell_w = TextBuffer::char_width('M', &styled, &style).max(0.0);
+                    self.wide_w = TextBuffer::char_width('中', &styled, &style).max(self.cell_w);
+                }
+                None => {
+                    self.cell_w = TextBuffer::char_width('M', metrics, &style).max(0.0);
+                    self.wide_w = TextBuffer::char_width('中', metrics, &style).max(self.cell_w);
+                }
+            }
+        }
         match typography.as_ref() {
             Some(typography) => {
                 self.refresh_caret_stops(&text, generation, |offset| {
@@ -1415,6 +2040,7 @@ impl Widget for NumberInput {
             Some(typography) => ctx.line_height_styled(typography),
             None => ctx.line_height(&style),
         };
+        self.line_h = line_h;
         let ty = self.rect.y + (self.rect.h - line_h) * 0.5;
         ctx.push_clip(Rect::new(
             self.rect.x + pad,
@@ -1449,18 +2075,67 @@ impl Widget for NumberInput {
                 ctx.draw_text(Pos::new(origin_x, ty), &text, &style);
             }
         }
-        if self.focused && !self.disabled {
-            let caret_byte = self
-                .buffer
-                .as_ref()
-                .map_or(text.len(), |buffer| buffer.cursor());
-            let caret_byte = caret_byte.min(text.len());
-            let x = match typography.as_ref() {
-                Some(typography) => ctx.caret_x_styled(&text, caret_byte, typography),
-                None => ctx.caret_x(&text, caret_byte, &style),
+        let caret_byte = self
+            .buffer
+            .as_ref()
+            .map_or(text.len(), |buffer| buffer.cursor().min(text.len()));
+        let base_caret_x = match typography.as_ref() {
+            Some(typography) => ctx.caret_x_styled(&text, caret_byte, typography),
+            None => ctx.caret_x(&text, caret_byte, &style),
+        };
+        let mut caret_x = origin_x + base_caret_x;
+        if self.preedit.is_active() {
+            let display = self.preedit.text().to_owned();
+            let preedit_style = self.preedit_paint_style();
+            let shape = match typography.as_ref() {
+                Some(typography) => {
+                    let view = TypographyMetrics::new(&*ctx, typography);
+                    shape_visual_text(&view, &display, &preedit_style, TextDirection::Auto)
+                }
+                None => shape_visual_text(&*ctx, &display, &preedit_style, TextDirection::Auto),
             };
-            let caret_x = (origin_x + x).min(self.rect.right() - pad);
-            ctx.fill_rect(Rect::new(caret_x, ty, 1.0, line_h), caret);
+            self.preedit_metrics = Some(PreeditMetricsCache::capture(
+                &display,
+                &preedit_style,
+                typography.as_ref(),
+                self.scale,
+                generation,
+                false,
+                &shape,
+            ));
+            let base_x = origin_x + base_caret_x;
+            let preedit_x = preedit_origin_x(base_x, shape.direction, shape.width);
+            if shape.width > 0.0 {
+                paint_preedit_composition(
+                    ctx,
+                    &self.preedit,
+                    &display,
+                    false,
+                    &preedit_style,
+                    typography.as_ref(),
+                    &shape,
+                    Pos::new(preedit_x, ty),
+                    line_h,
+                );
+            }
+            caret_x = preedit_cursor_x_in_shape(&shape, &self.preedit, &display, false, preedit_x)
+                .or_else(|| {
+                    let approximate = self.approximate_preedit_shape();
+                    let approximate_x =
+                        preedit_origin_x(base_x, approximate.direction, approximate.width);
+                    preedit_cursor_x_in_shape(
+                        &approximate,
+                        &self.preedit,
+                        &display,
+                        false,
+                        approximate_x,
+                    )
+                })
+                .unwrap_or_else(|| preedit_after_x(base_x, shape.direction, shape.width));
+        }
+        if self.focused && !self.disabled {
+            let caret_x = caret_x.min(self.rect.right() - pad);
+            ctx.fill_rect(Rect::new(caret_x, ty, CARET_W, line_h), caret);
         }
         ctx.pop_clip();
         if self.disabled {
@@ -1493,9 +2168,6 @@ impl Widget for NumberInput {
             .prop("anchor", anchor.to_string())
             .prop("cursor", cursor.to_string())
             .prop("len", display_len.to_string())
-            .action_spec("set_text", InputKind::Text)
-            .action_spec("set_value", InputKind::Number)
-            .action_spec_named("step", InputKind::Number, "delta")
             .state("value", self.value)
             .state("focused", self.focused as u32)
             // 无障碍：范围与步进是一等字段（屏幕阅读器要念 "3 / 100"）。
@@ -1509,8 +2181,57 @@ impl Widget for NumberInput {
         if let Some(max) = self.max {
             s = s.prop("max", max.to_string());
         }
+        if !self.disabled {
+            s = s
+                .action_spec("set_text", InputKind::Text)
+                .action_spec("set_value", InputKind::Number)
+                .action_spec_named("step", InputKind::Number, "delta");
+        }
         s.prop("step", self.step.to_string())
             .prop("disabled", if self.disabled { "true" } else { "false" })
+    }
+
+    fn ime_anchor(&self) -> Option<Pos> {
+        if !self.focused || self.disabled {
+            return None;
+        }
+        Some(self.candidate_anchor())
+    }
+
+    fn ime_caret_rect(&self) -> Option<Rect> {
+        if !self.focused || self.disabled {
+            return None;
+        }
+        let pad = self.tokens.control.padding_x.max(0.0) * self.scale;
+        let inner_w = self.rect.w - pad * 2.0;
+        if self.line_h <= 0.0
+            || inner_w <= 0.0
+            || !self.rect.x.is_finite()
+            || !self.rect.y.is_finite()
+            || !self.rect.w.is_finite()
+            || !self.rect.h.is_finite()
+            || !self.line_h.is_finite()
+            || !inner_w.is_finite()
+        {
+            return None;
+        }
+        let caret_x = self.ime_anchor_x();
+        if !caret_x.is_finite() {
+            return None;
+        }
+        Some(self.ime_line_rect(caret_x))
+    }
+
+    fn ime_text_store_snapshot(
+        &self,
+        capabilities: TextStoreCapabilities,
+    ) -> Option<TextStoreSnapshot> {
+        if self.disabled || self.preedit.is_active() {
+            return None;
+        }
+        let (document, selection) = self.document_parts();
+        let window = ime_surrounding_window(document.as_ref(), selection)?;
+        self.text_store_snapshot(window, capabilities)
     }
 }
 
@@ -1811,6 +2532,68 @@ mod tests {
     }
 
     #[test]
+    fn filtered_paste_replaces_selection_before_sign_and_decimal_checks() {
+        let mut w = NumberInput::new("n", 12.0)
+            .decimals(1)
+            .with_clipboard(Box::new(crate::clipboard::MemoryClipboard::default()));
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+
+        w.buffer.as_mut().expect("focused buffer").select_all();
+        w.clipboard.set("-2.5");
+        ctrl_key(&mut w, &mut ctx, Key::Char('v'), false);
+        assert_eq!(
+            buf_text(&w),
+            Some("-2.5"),
+            "覆盖全选区时负号应针对被替换后的空文本校验"
+        );
+        ctrl_key(&mut w, &mut ctx, Key::Char('z'), false);
+        assert_eq!(buf_text(&w), Some("12.0"));
+
+        w.buffer.as_mut().expect("focused buffer").select_all();
+        w.clipboard.set(".5");
+        ctrl_key(&mut w, &mut ctx, Key::Char('v'), false);
+        assert_eq!(
+            buf_text(&w),
+            Some(".5"),
+            "覆盖旧小数点后，粘贴的小数点不应被错误判为重复"
+        );
+    }
+
+    #[test]
+    fn set_value_same_value_discards_dirty_draft_and_redraws() {
+        let mut w = NumberInput::new("n", 5.0);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+        w.buffer.as_mut().expect("focused buffer").select_all();
+        w.event(&mut ctx, &UiEvent::Text("59".to_string()));
+        assert_eq!(buf_text(&w), Some("59"));
+
+        let mut action_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            w.event(
+                &mut action_ctx,
+                &UiEvent::Action {
+                    name: "set_value".to_string(),
+                    args: Json::obj().set("value", 5.0),
+                }
+            ),
+            EventResult::Redraw,
+            "同值 set_value 清掉草稿后显示会回到已提交值，必须重绘"
+        );
+        assert_eq!(w.value(), 5.0);
+        assert!(w.buffer.is_none());
+
+        w.event(&mut ctx, &UiEvent::Text("77".to_string()));
+        assert_eq!(buf_text(&w), Some("577"));
+        assert!(!w.set_value(5.0), "值未变仍返回 false");
+        assert!(
+            w.buffer.is_none(),
+            "公开 set_value 对有效同值写入也必须丢弃旧草稿"
+        );
+    }
+
+    #[test]
     fn mouse_click_positions_caret_by_measured_glyph_advance() {
         let mut w = NumberInput::new("n", 123.0);
         let mut cache = LayoutCache::new();
@@ -2007,6 +2790,85 @@ mod tests {
             EventResult::Handled
         );
         assert!(!w.dragging);
+        assert!(!w.capture_owned);
+        assert_eq!(
+            up_ctx.pointer_capture,
+            Some(y901_ui::PointerCapture::Release)
+        );
+    }
+
+    #[test]
+    fn focus_loss_releases_pointer_capture_and_clears_drag_state() {
+        let mut w = NumberInput::new("n", 12345.0);
+        let mut cache = LayoutCache::new();
+        w.measure(
+            &Metrics,
+            Constraints::loose(Size::new(120.0, 40.0)),
+            &mut cache,
+        );
+        w.arrange(Rect::new(0.0, 0.0, 120.0, 32.0), &Metrics, &mut cache);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+        let pad = ThemeTokens::DEFAULT.control.padding_x;
+        w.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos: Pos::new(pad + 4.0, 5.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert!(w.dragging);
+        assert!(w.capture_owned);
+        w.disabled = true;
+
+        let mut blur = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            w.event(&mut blur, &UiEvent::Focus(false)),
+            EventResult::Redraw
+        );
+        assert_eq!(blur.pointer_capture, Some(y901_ui::PointerCapture::Release));
+        assert!(!w.dragging);
+        assert!(!w.capture_owned);
+    }
+
+    #[test]
+    fn disabling_mid_drag_releases_capture_on_direct_left_mouse_up() {
+        let mut w = NumberInput::new("n", 12345.0);
+        let mut cache = LayoutCache::new();
+        w.measure(
+            &Metrics,
+            Constraints::loose(Size::new(120.0, 40.0)),
+            &mut cache,
+        );
+        w.arrange(Rect::new(0.0, 0.0, 120.0, 32.0), &Metrics, &mut cache);
+        let mut ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut w, &mut ctx);
+        let pad = ThemeTokens::DEFAULT.control.padding_x;
+        w.event(
+            &mut ctx,
+            &UiEvent::MouseDown {
+                pos: Pos::new(pad + 4.0, 5.0),
+                button: y901_ui::MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert!(w.capture_owned, "前置：按下左键后由控件持有捕获");
+
+        assert!(w.set_disabled(true));
+        let mut up_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            w.event(
+                &mut up_ctx,
+                &UiEvent::MouseUp {
+                    pos: Pos::new(pad + 4.0, 5.0),
+                    button: y901_ui::MouseButton::Left,
+                    modifiers: Default::default(),
+                }
+            ),
+            EventResult::Redraw,
+            "禁用后迟到的左键 MouseUp 仍须释放本控件持有的捕获"
+        );
         assert!(!w.capture_owned);
         assert_eq!(
             up_ctx.pointer_capture,
@@ -2863,6 +3725,17 @@ mod tests {
         let sem = w.semantics();
         assert!(sem.exposed_to_ai, "禁用后仍应暴露（读屏器要念不可用）");
         assert!(sem.disabled, "禁用后语义必须标 disabled");
+        assert!(
+            sem.actions.is_empty(),
+            "禁用数值框不得暴露 set_text / set_value / step"
+        );
+        let enabled = NumberInput::new("n-enabled", 1.0).semantics();
+        for name in ["set_text", "set_value", "step"] {
+            assert!(
+                enabled.actions.iter().any(|action| action.name == name),
+                "启用数值框必须暴露 {name}"
+            );
+        }
     }
 
     #[test]
@@ -2963,6 +3836,25 @@ mod tests {
         );
         assert!(invalid_ctx.focus_request.is_none());
         assert_eq!(w.value(), 9.0);
+
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut invalid_value_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+            assert_eq!(
+                w.event(
+                    &mut invalid_value_ctx,
+                    &UiEvent::Action {
+                        name: "set_value".to_string(),
+                        args: Json::obj().set("value", value),
+                    }
+                ),
+                EventResult::Ignored
+            );
+            assert!(
+                invalid_value_ctx.focus_request.is_none(),
+                "非有限值拒绝前不得抢占焦点"
+            );
+            assert_eq!(w.value(), 9.0);
+        }
 
         for args in [
             Json::obj().set("delta", "one"),
@@ -3557,6 +4449,48 @@ mod tests {
     }
 
     #[test]
+    fn arrange_only_recomputes_scale_and_caret_stops() {
+        let mut w = NumberInput::new("n", 12.0);
+        arrange_number_input(
+            &mut w,
+            &ScaledMetrics(1.0),
+            Rect::new(0.0, 0.0, 120.0, 32.0),
+        );
+        let before = w.caret_stops.last().copied().expect("caret stops");
+        assert_eq!(w.scale, 1.0);
+
+        let mut cache = LayoutCache::new();
+        let rect = Rect::new(0.0, 0.0, 240.0, 64.0);
+        w.arrange(rect, &ScaledMetrics(2.0), &mut cache);
+        assert_eq!(w.scale, 2.0);
+        assert_eq!(w.caret_stops_scale, 2.0);
+        let after = w.caret_stops.last().copied().expect("caret stops");
+        assert_eq!(after.0, before.0, "DPI 变化不能改变文本字节边界");
+        assert!(
+            (after.1 - before.1 * 2.0).abs() < 0.01,
+            "arrange 后的 caret stop 必须按新 scale 重建：{} -> {}",
+            before.1,
+            after.1
+        );
+
+        let tokens = ThemeTokens::DEFAULT;
+        let mut recorder = TokenRecorder::new(Theme::DARK, 2.0);
+        w.render(&mut recorder);
+        let fill = recorder
+            .fills
+            .iter()
+            .find(|fill| fill.rect == w.rect)
+            .expect("input fill");
+        assert_eq!(fill.radius, tokens.radius.md * 2.0);
+        let text = recorder
+            .texts
+            .iter()
+            .find(|text| text.text == "12")
+            .expect("value text");
+        assert_eq!(text.origin.x, w.rect.x + tokens.control.padding_x * 2.0);
+    }
+
+    #[test]
     fn measure_and_hit_geometry_use_control_metrics() {
         let tokens = ThemeTokens {
             control: y901_ui::theme::ControlMetrics {
@@ -3875,5 +4809,559 @@ mod tests {
                 "数值框光标必须使用主题 Style::caret"
             );
         }
+    }
+
+    #[test]
+    fn ime_compose_previews_without_mutating_buffer_and_escape_cancels() {
+        let mut unfocused = NumberInput::new("ime.unfocused", 12.0);
+        let mut stray_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        assert_eq!(
+            unfocused.event(&mut stray_ctx, &UiEvent::Compose("ni".into())),
+            EventResult::Ignored,
+            "未聚焦控件不得接受预编辑串"
+        );
+        assert_eq!(unfocused.preedit(), "");
+
+        let mut input = NumberInput::new("ime.compose", 12.0);
+        let mut event_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut input, &mut event_ctx);
+        let revision = input.text_store_revision();
+
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::Compose("ni".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(input.preedit(), "ni");
+        assert_eq!(buf_text(&input), Some("12"), "preedit 不得写入数值缓冲");
+        assert_eq!(input.value(), 12.0);
+        assert!(event_ctx.ime_candidate.is_some(), "组合输入必须定位候选窗");
+        assert_eq!(
+            input.text_store_revision(),
+            revision,
+            "preedit 生命周期不得推进已提交修订号"
+        );
+
+        key(&mut input, &mut event_ctx, Key::Escape);
+        assert_eq!(input.preedit(), "", "组合中的 Esc 只取消 preedit");
+        assert_eq!(buf_text(&input), Some("12"));
+        assert_eq!(input.value(), 12.0);
+        assert!(
+            event_ctx.ime_candidate.is_none(),
+            "取消组字必须清除候选窗锚点"
+        );
+        assert_eq!(input.text_store_revision(), revision);
+
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::Compose("ni".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::Text("3".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(input.preedit(), "");
+        assert_eq!(
+            buf_text(&input),
+            Some("123"),
+            "提交必须走数值过滤并写入缓冲"
+        );
+        assert!(event_ctx.ime_candidate.is_none());
+        assert_eq!(input.value(), 12.0, "未按 Enter/失焦前已提交值不变");
+        assert!(input.text_store_revision() > revision);
+
+        let committed_revision = input.text_store_revision();
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::Compose("hao".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::Text("abc".into())),
+            EventResult::Redraw,
+            "即使提交串被完全过滤，也必须清除 preedit 并重绘"
+        );
+        assert_eq!(input.preedit(), "");
+        assert_eq!(buf_text(&input), Some("123"));
+        assert_eq!(input.text_store_revision(), committed_revision);
+
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::Compose("ni".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::Compose(String::new())),
+            EventResult::Redraw
+        );
+        assert_eq!(input.preedit(), "");
+        assert!(event_ctx.ime_candidate.is_none());
+
+        key(&mut input, &mut event_ctx, Key::Enter);
+        assert_eq!(input.value(), 123.0);
+    }
+
+    #[test]
+    fn ime_compose_snapshot_normalizes_single_line_and_remaps_metadata() {
+        let mut input = NumberInput::new("ime.snapshot", 12.0);
+        let mut event_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut input, &mut event_ctx);
+        let revision = input.text_store_revision();
+
+        let mut preedit = Composition::empty();
+        assert!(preedit.set_with_metadata(
+            "é\r\nx",
+            Some((2, 4)),
+            Some(4),
+            [
+                CompositionAttributeRange {
+                    start: 0,
+                    end: 4,
+                    attribute: y901_ui::CompositionAttribute::Input,
+                },
+                CompositionAttributeRange {
+                    start: 4,
+                    end: 5,
+                    attribute: y901_ui::CompositionAttribute::Underline,
+                },
+            ],
+            [
+                CompositionClauseRange { start: 0, end: 2 },
+                CompositionClauseRange { start: 2, end: 5 },
+            ],
+        ));
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::ComposeSnapshot(preedit)),
+            EventResult::Redraw
+        );
+        assert_eq!(input.preedit(), "é x");
+        assert_eq!(input.preedit.cursor(), Some(3));
+        assert_eq!(input.preedit.selection(), Some((2, 3)));
+        assert_eq!(
+            input.preedit.attributes(),
+            &[
+                CompositionAttributeRange {
+                    start: 0,
+                    end: 3,
+                    attribute: y901_ui::CompositionAttribute::Input,
+                },
+                CompositionAttributeRange {
+                    start: 3,
+                    end: 4,
+                    attribute: y901_ui::CompositionAttribute::Underline,
+                },
+            ]
+        );
+        assert_eq!(
+            input.preedit.clauses(),
+            &[
+                CompositionClauseRange { start: 0, end: 2 },
+                CompositionClauseRange { start: 2, end: 4 },
+            ]
+        );
+        assert_eq!(buf_text(&input), Some("12"), "预编辑快照不得改动正文");
+        assert_eq!(input.text_store_revision(), revision);
+        assert!(event_ctx.ime_candidate.is_some());
+
+        assert_eq!(
+            input.event(
+                &mut event_ctx,
+                &UiEvent::ComposeSnapshot(Composition::empty())
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(input.preedit(), "");
+        assert!(event_ctx.ime_candidate.is_none());
+    }
+
+    #[test]
+    fn ime_anchor_and_caret_rect_share_rendered_preedit_geometry() {
+        let mut input = NumberInput::new("ime.geometry", 12.0);
+        assert!(input.ime_anchor().is_none());
+        assert!(input.ime_caret_rect().is_none());
+
+        let mut cache = LayoutCache::new();
+        input.measure(
+            &Metrics,
+            Constraints::loose(Size::new(120.0, 40.0)),
+            &mut cache,
+        );
+        input.arrange(Rect::new(0.0, 0.0, 120.0, 32.0), &Metrics, &mut cache);
+        assert!(input.ime_anchor().is_none(), "未聚焦不得暴露锚点");
+        assert!(input.ime_caret_rect().is_none(), "未聚焦不得暴露 caret");
+
+        let mut event_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut input, &mut event_ctx);
+
+        let base_caret = Rect::new(26.0, 9.0, CARET_W, 14.0);
+        let base_anchor = Pos::new(26.0, 23.0);
+        assert_eq!(input.ime_caret_rect(), Some(base_caret));
+        assert_eq!(input.ime_anchor(), Some(base_anchor));
+
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::Compose("ni".into())),
+            EventResult::Redraw
+        );
+        let preedit_caret = Rect::new(40.0, 9.0, CARET_W, 14.0);
+        let preedit_anchor = Pos::new(40.0, 23.0);
+        assert_eq!(input.ime_caret_rect(), Some(preedit_caret));
+        assert_eq!(input.ime_anchor(), Some(preedit_anchor));
+        assert_eq!(event_ctx.ime_candidate, Some(preedit_anchor));
+
+        let mut recorder = TokenRecorder::new(Theme::DARK, 1.0);
+        input.render(&mut recorder);
+        let preedit_draw = recorder
+            .texts
+            .iter()
+            .find(|text| text.text == "ni")
+            .expect("preedit 必须绘制");
+        assert_eq!(preedit_draw.origin, Pos::new(26.0, 9.0));
+        let themed = Theme::DARK.style(Role::TEXT_INPUT, State::Focused);
+        assert!(recorder.fills.iter().any(|fill| {
+            fill.color == themed.caret
+                && (fill.rect.x - 26.0).abs() < 0.01
+                && (fill.rect.y - 21.0).abs() < 0.01
+                && (fill.rect.w - 14.0).abs() < 0.01
+                && (fill.rect.h - 1.5).abs() < 0.01
+        }));
+        let caret_fill = recorder
+            .fills
+            .iter()
+            .find(|fill| fill.color == themed.caret && (fill.rect.w - CARET_W).abs() < 0.01)
+            .expect("caret 必须绘制");
+        assert_eq!(caret_fill.rect, preedit_caret);
+        assert_eq!(input.ime_caret_rect(), Some(preedit_caret));
+        assert_eq!(input.ime_anchor(), Some(preedit_anchor));
+        assert_eq!(recorder.clip_depth, 0);
+
+        let mut at_start = Composition::empty();
+        assert!(at_start.set("ni", None, Some(0)));
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::ComposeSnapshot(at_start)),
+            EventResult::Redraw
+        );
+        assert_eq!(input.ime_caret_rect(), Some(base_caret));
+        assert_eq!(event_ctx.ime_candidate, Some(base_anchor));
+    }
+
+    #[test]
+    fn ime_surrounding_snapshot_tracks_revision_and_fails_closed() {
+        let mut input = NumberInput::new("ime.store", 12.0);
+        let mut event_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut input, &mut event_ctx);
+        let capabilities = TextStoreCapabilities::READ_ONLY_SURROUNDING;
+        let revision = input.text_store_revision();
+        let snapshot = Widget::ime_text_store_snapshot(&input, capabilities)
+            .expect("聚焦后的数值框应提供只读 surrounding 快照");
+        assert_eq!(snapshot.revision(), revision);
+        assert_eq!(snapshot.text(), "12");
+        assert_eq!(snapshot.window_start(), 0);
+        assert_eq!(snapshot.window_end(), 2);
+        assert_eq!(snapshot.document_len(), 2);
+        assert_eq!(snapshot.selection(), DocumentSelection::new(2, 2));
+        assert!(snapshot.is_editable());
+        assert!(snapshot.is_full_document());
+        assert!(input.text_store_snapshot(0..99, capabilities).is_none());
+
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::Compose("ni".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            input.text_store_revision(),
+            revision,
+            "preedit 生命周期不得推进修订号"
+        );
+        assert!(
+            Widget::ime_text_store_snapshot(&input, capabilities).is_none(),
+            "活动组合态必须 fail closed"
+        );
+        assert!(input.text_store_snapshot(0..2, capabilities).is_none());
+
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::Compose(String::new())),
+            EventResult::Redraw
+        );
+        assert_eq!(input.text_store_revision(), revision);
+        let restored =
+            Widget::ime_text_store_snapshot(&input, capabilities).expect("取消组合后应恢复快照");
+        assert_eq!(restored.text(), "12");
+
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::Text("3".into())),
+            EventResult::Redraw
+        );
+        let after_text = input.text_store_revision();
+        assert!(after_text > revision);
+        let snapshot = Widget::ime_text_store_snapshot(&input, capabilities)
+            .expect("编辑后应产生新修订号快照");
+        assert_eq!(snapshot.revision(), after_text);
+        assert_eq!(snapshot.text(), "123");
+        assert_eq!(snapshot.selection(), DocumentSelection::new(3, 3));
+
+        assert_eq!(
+            input.event(
+                &mut event_ctx,
+                &UiEvent::Key {
+                    key: Key::Home,
+                    modifiers: Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    },
+                }
+            ),
+            EventResult::Redraw
+        );
+        assert!(
+            input.text_store_revision() > after_text,
+            "选区变化必须推进修订号"
+        );
+        let selected =
+            Widget::ime_text_store_snapshot(&input, capabilities).expect("覆盖选区的快照");
+        assert_eq!(selected.selection(), DocumentSelection::new(3, 0));
+        assert_eq!(selected.text(), "123");
+
+        assert!(input.set_disabled(true));
+        assert!(Widget::ime_text_store_snapshot(&input, capabilities).is_none());
+        assert!(input.text_store_snapshot(0..0, capabilities).is_none());
+        assert!(input.ime_anchor().is_none());
+        assert!(input.ime_caret_rect().is_none());
+    }
+
+    #[test]
+    fn ime_delete_surrounding_text_is_revision_checked_and_cancels_preedit() {
+        let mut input = NumberInput::new("ime.delete", 123.45).decimals(2);
+        let mut event_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut input, &mut event_ctx);
+        assert_eq!(buf_text(&input), Some("123.45"));
+        let capabilities =
+            TextStoreCapabilities::READ_ONLY_SURROUNDING.with_delete_surrounding_text(true);
+        let revision = input.text_store_revision();
+        let snapshot = Widget::ime_text_store_snapshot(&input, capabilities)
+            .expect("聚焦后的数值框必须提供可写 surrounding 快照");
+        let request = y901_ui::TextStoreDeleteRequest::from_wayland(&snapshot, 17, 1, 0)
+            .expect("删除末尾 5 是合法的相邻字素区间");
+
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::DeleteSurroundingText(request)),
+            EventResult::Redraw
+        );
+        assert_eq!(buf_text(&input), Some("123.4"));
+        assert_eq!(input.buffer.as_ref().map(TextBuffer::cursor), Some(5));
+        assert!(input.text_store_revision() > revision);
+        assert!(input.buffer.as_ref().is_some_and(TextBuffer::can_undo));
+
+        let before_stale = input.text_store_revision();
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::DeleteSurroundingText(request)),
+            EventResult::Ignored,
+            "旧修订号的删除事务必须 fail closed"
+        );
+        assert_eq!(buf_text(&input), Some("123.4"));
+        assert_eq!(input.text_store_revision(), before_stale);
+
+        let next =
+            Widget::ime_text_store_snapshot(&input, capabilities).expect("编辑后应产生新快照");
+        let delete_tail = y901_ui::TextStoreDeleteRequest::from_wayland(&next, 18, 2, 0)
+            .expect("删除完整的 .4 区间");
+        let revision_before_composition = input.text_store_revision();
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::Compose("ni".into())),
+            EventResult::Redraw
+        );
+        assert!(event_ctx.ime_candidate.is_some());
+        assert_eq!(
+            input.text_store_revision(),
+            revision_before_composition,
+            "组合态不得使快照修订号失效"
+        );
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::DeleteSurroundingText(delete_tail)),
+            EventResult::Redraw,
+            "组字前捕获的快照仍可用于周围文本删除事务"
+        );
+        assert_eq!(buf_text(&input), Some("123"));
+        assert_eq!(input.buffer.as_ref().map(TextBuffer::cursor), Some(3));
+        assert_eq!(input.preedit(), "");
+        assert!(event_ctx.ime_candidate.is_none());
+        assert!(input.text_store_revision() > revision_before_composition);
+        assert!(input.buffer.as_ref().is_some_and(TextBuffer::can_undo));
+    }
+
+    #[test]
+    fn ime_replace_text_range_filters_and_cancels_preedit() {
+        let mut input = NumberInput::new("ime.replace", 12.0);
+        let mut event_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut input, &mut event_ctx);
+        let capabilities =
+            TextStoreCapabilities::READ_ONLY_SURROUNDING.with_delete_surrounding_text(true);
+        let revision = input.text_store_revision();
+        let snapshot = Widget::ime_text_store_snapshot(&input, capabilities)
+            .expect("聚焦后的数值框必须提供可写 surrounding 快照");
+        let request = y901_ui::TextStoreReplaceRequest::from_snapshot(&snapshot, 19, 0..1, "9")
+            .expect("替换完整数字区间");
+
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::ReplaceTextRange(request.clone())),
+            EventResult::Redraw
+        );
+        assert_eq!(buf_text(&input), Some("92"));
+        assert_eq!(input.buffer.as_ref().map(TextBuffer::cursor), Some(2));
+        assert!(input.text_store_revision() > revision);
+        assert_eq!(input.buffer.as_ref().map(TextBuffer::undo_depth), Some(1));
+
+        let before_stale = input.text_store_revision();
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::ReplaceTextRange(request)),
+            EventResult::Ignored,
+            "旧修订号的替换事务必须 fail closed"
+        );
+        assert_eq!(buf_text(&input), Some("92"));
+        assert_eq!(input.text_store_revision(), before_stale);
+
+        let fresh =
+            Widget::ime_text_store_snapshot(&input, capabilities).expect("替换后应产生新快照");
+        let newline = y901_ui::TextStoreReplaceRequest::from_snapshot(&fresh, 20, 0..1, "\n")
+            .expect("请求本身区间合法，但单行控件必须拒绝换行替换");
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::ReplaceTextRange(newline)),
+            EventResult::Ignored
+        );
+        assert_eq!(buf_text(&input), Some("92"));
+        assert_eq!(input.text_store_revision(), before_stale);
+
+        let letters = y901_ui::TextStoreReplaceRequest::from_snapshot(&fresh, 21, 0..1, "abc")
+            .expect("区间合法；但过滤后无有效数值字符应整体拒绝");
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::ReplaceTextRange(letters)),
+            EventResult::Ignored,
+            "全被过滤的替换不得静默删除原区间"
+        );
+        assert_eq!(buf_text(&input), Some("92"));
+        assert_eq!(input.text_store_revision(), before_stale);
+
+        let filtered = y901_ui::TextStoreReplaceRequest::from_snapshot(&fresh, 22, 0..1, "x7")
+            .expect("混合替换按数值规则过滤");
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::ReplaceTextRange(filtered)),
+            EventResult::Redraw
+        );
+        assert_eq!(buf_text(&input), Some("72"));
+        assert_eq!(input.buffer.as_ref().map(TextBuffer::cursor), Some(2));
+        assert!(input.text_store_revision() > before_stale);
+
+        let next =
+            Widget::ime_text_store_snapshot(&input, capabilities).expect("过滤替换后应产生新快照");
+        let replace_last = y901_ui::TextStoreReplaceRequest::from_snapshot(&next, 23, 1..2, "5")
+            .expect("替换最后一个数字");
+        let revision_before_composition = input.text_store_revision();
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::Compose("ni".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(input.text_store_revision(), revision_before_composition);
+        assert!(event_ctx.ime_candidate.is_some());
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::ReplaceTextRange(replace_last)),
+            EventResult::Redraw,
+            "组字前捕获的快照仍可用于原子替换事务"
+        );
+        assert_eq!(buf_text(&input), Some("75"));
+        assert_eq!(input.preedit(), "");
+        assert!(event_ctx.ime_candidate.is_none());
+        assert!(input.text_store_revision() > revision_before_composition);
+    }
+
+    #[test]
+    fn ime_focus_disable_and_programmatic_value_clear_preedit() {
+        let mut input = NumberInput::new("ime.clear", 12.0);
+        let mut event_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut input, &mut event_ctx);
+
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::Compose("ni".into())),
+            EventResult::Redraw
+        );
+        assert!(event_ctx.ime_candidate.is_some());
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::Focus(false)),
+            EventResult::Redraw
+        );
+        assert_eq!(input.preedit(), "", "失焦必须取消未提交 preedit");
+        assert!(event_ctx.ime_candidate.is_none(), "失焦必须清除候选窗锚点");
+        assert!(!input.focused);
+        assert!(input.buffer.is_none(), "失焦提交后编辑缓冲被消费");
+
+        input.event(&mut event_ctx, &UiEvent::Focus(true));
+        assert!(input.focused);
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::Compose("ni".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(input.preedit(), "ni");
+        assert!(input.set_disabled(true));
+        assert_eq!(input.preedit(), "", "禁用必须取消预编辑串");
+        assert!(input.buffer.is_none());
+        assert!(input.ime_anchor().is_none());
+        assert!(input.ime_caret_rect().is_none());
+        assert!(Widget::ime_text_store_snapshot(
+            &input,
+            TextStoreCapabilities::READ_ONLY_SURROUNDING
+        )
+        .is_none());
+
+        let mut late_focus = EventCtx::new(Some("ime.clear".into()), Size::new(200.0, 100.0));
+        late_focus.ime_candidate = Some(Pos::new(1.0, 2.0));
+        assert_eq!(
+            input.event(&mut late_focus, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert!(late_focus.focus_vetoed);
+        assert!(!input.focused);
+        assert!(late_focus.ime_candidate.is_none());
+
+        assert!(input.set_disabled(false));
+        let mut event_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        input.event(&mut event_ctx, &UiEvent::Focus(true));
+        assert!(input.focused);
+        assert_eq!(
+            input.event(&mut event_ctx, &UiEvent::Compose("ni".into())),
+            EventResult::Redraw
+        );
+        let before_value = input.text_store_revision();
+        assert!(!input.set_value(12.0), "同值写入返回 false");
+        assert_eq!(input.preedit(), "", "set_value 必须丢弃残留 preedit");
+        assert!(input.buffer.is_none(), "set_value 必须丢弃残留草稿");
+        assert!(input.text_store_revision() > before_value);
+        assert!(Widget::ime_text_store_snapshot(
+            &input,
+            TextStoreCapabilities::READ_ONLY_SURROUNDING
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn ime_state_restore_preserves_preedit_fail_closed() {
+        let mut source = NumberInput::new("ime.state", 12.0);
+        let mut event_ctx = EventCtx::new(None, Size::new(200.0, 100.0));
+        focus(&mut source, &mut event_ctx);
+        assert_eq!(
+            source.event(&mut event_ctx, &UiEvent::Compose("ni".into())),
+            EventResult::Redraw
+        );
+        let state = source.save_state().expect("NumberInput 状态");
+        let mut restored = NumberInput::new("ime.state", 12.0);
+        restored.restore_state(state);
+        assert_eq!(restored.preedit(), "ni");
+        assert_eq!(restored.value(), 12.0);
+        assert!(
+            Widget::ime_text_store_snapshot(
+                &restored,
+                TextStoreCapabilities::READ_ONLY_SURROUNDING
+            )
+            .is_none(),
+            "恢复出的活动组合态仍必须对 surrounding 查询 fail closed"
+        );
+        assert!(
+            restored.text_store_revision() > TextStoreRevision::new(0),
+            "状态恢复必须推进修订号，旧平台请求不得误写回"
+        );
     }
 }

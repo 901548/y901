@@ -82,7 +82,7 @@ pub use event::{
     Key, Modifiers, MouseButton, PointerCapture, PointerId, PointerKind, ScrollDelta, ScrollSource,
     UiEvent,
 };
-pub use geometry::{place_popup, Edges, Pos, Rect, Size};
+pub use geometry::{place_popup, Affine2D, Edges, Pos, Rect, Size};
 pub use invalidate::{InvalidationHandle, PendingInvalidation};
 pub use json::Json;
 pub use layout::{flex_arrange, flex_measure, layout_tree, Flex, Stack};
@@ -109,7 +109,10 @@ pub use text_layout::{
     RectangularSelection, TextAlign, TextLayoutCache, TextLayoutEngine, TextLayoutOptions,
     TextMeasurement,
 };
-pub use text_store::{TextStoreCapabilities, TextStoreRevision, TextStoreSnapshot};
+pub use text_store::{
+    TextStoreCapabilities, TextStoreDeleteRequest, TextStoreReplaceRequest, TextStoreRevision,
+    TextStoreSnapshot,
+};
 pub use theme::{State, Style, Theme};
 pub use timer::{CancelToken, Timer, UiTask};
 pub use tree::{
@@ -120,20 +123,20 @@ pub use tree::{
 };
 pub use typography::{
     FontFallback, FontFamily, FontGeneration, FontLanguage, FontLanguageParseError, FontMetrics,
-    FontPolicy, FontStyle, FontWeight, TypographyStyle,
+    FontPolicy, FontStretch, FontStyle, FontWeight, TypographyStyle,
 };
 pub use widget::MountCtx;
 pub use widget::VisualCaretStop;
 pub use widget::{
-    ink_margin_for, AbsolutePlacement, ActionSpec, Align, Axis, Axis2, Constraints, Cursor,
-    Dimension, EventCtx, FlexItem, InputKind, Justify, LayoutDirection, LiveRegion, PopupKind,
-    RenderCtx, Role, Semantics, ShapedLineLayout, ShapedLineMetrics, TextAssociationCompleteness,
-    TextCaret, TextClusterOwnership, TextDirection, TextFragmentOwnership, TextGlyph,
-    TextGlyphAssociation, TextGlyphOwnership, TextGraphemeSpan, TextLayoutCompleteness,
-    TextLayoutReport, TextLayoutReportLookup, TextMetrics, TextMissingGlyphDiagnostic,
-    TextMissingGlyphReason, TextOwnershipAvailability, TextOwnershipCompleteness, TextRun,
-    TextSelectionSemantics, TextSourceCompleteness, Visibility, Widget, AA_SAMPLES,
-    DEFAULT_DOUBLE_CLICK_WINDOW, GRADIENT_STEPS,
+    ink_margin_for, AbsolutePlacement, ActionSpec, Align, Axis, Axis2, BlendMode, Constraints,
+    Cursor, Dimension, EventCtx, FlexItem, InputKind, Justify, LayerMask, LayerSpec,
+    LayoutDirection, LiveRegion, MaskMode, PopupKind, RenderCtx, Role, Semantics, ShapedLineLayout,
+    ShapedLineMetrics, TextAssociationCompleteness, TextCaret, TextClusterOwnership, TextDirection,
+    TextFragmentOwnership, TextGlyph, TextGlyphAssociation, TextGlyphOwnership, TextGraphemeSpan,
+    TextLayoutCompleteness, TextLayoutReport, TextLayoutReportLookup, TextMetrics,
+    TextMissingGlyphDiagnostic, TextMissingGlyphReason, TextOwnershipAvailability,
+    TextOwnershipCompleteness, TextRun, TextSelectionSemantics, TextSourceCompleteness, Visibility,
+    Widget, AA_SAMPLES, DEFAULT_DOUBLE_CLICK_WINDOW, GRADIENT_STEPS,
 };
 pub use wrap::{
     is_paragraph_separator, logical_line_count, paragraph_ranges, wrap, wrap_with_options,

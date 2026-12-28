@@ -16,6 +16,8 @@ pub use engine::{is_supported_font_data, MyFontEngine};
 pub use flatten::{flatten_glyph, Line};
 pub use raster::{rasterize, Coverage};
 
+use std::collections::HashSet;
+
 use crate::font::GlyphCoverage;
 
 /// 一个光栅化好的字形。
@@ -697,43 +699,202 @@ pub fn load_font(path: &str) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("读字体失败 {path}: {e}"))
 }
 
-/// 根据族名找字体文件（只支持几个常见 Windows 字体，M2 不做完整回退链）。
-pub fn resolve_font_path(family: &str) -> String {
+fn font_path_candidates(family: &str) -> &'static [(&'static str, u32)] {
     let f = family.to_ascii_lowercase();
-    let candidates: &[&str] = if f.contains("consolas") {
+    if f.contains("consolas") {
         &[
-            "C:\\Windows\\Fonts\\consola.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            ("C:\\Windows\\Fonts\\consola.ttf", 0),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 0),
         ]
     } else if f.contains("cascadia") {
         &[
-            "C:\\Windows\\Fonts\\CascadiaMono.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            ("C:\\Windows\\Fonts\\CascadiaMono.ttf", 0),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 0),
         ]
-    } else if f.contains("nsimsun") || f.contains("simsun") {
+    } else if f.contains("nsimsun") {
         &[
-            "C:\\Windows\\Fonts\\simsun.ttc",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            ("C:\\Windows\\Fonts\\simsun.ttc", 1),
+            ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+            ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
+        ]
+    } else if f.contains("simsun") {
+        &[
+            ("C:\\Windows\\Fonts\\simsun.ttc", 0),
+            ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+            ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
+        ]
+    } else if f.contains("microsoft yahei ui") || f.contains("msyh ui") {
+        &[
+            ("C:\\Windows\\Fonts\\msyh.ttc", 1),
+            ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+            ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
+        ]
+    } else if f.contains("microsoft yahei") || f.contains("msyh") {
+        &[
+            ("C:\\Windows\\Fonts\\msyh.ttc", 0),
+            ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+            ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
         ]
     } else {
         &[
-            "C:\\Windows\\Fonts\\segoeui.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            ("C:\\Windows\\Fonts\\segoeui.ttf", 0),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
         ]
-    };
-    for c in candidates {
-        if std::path::Path::new(c).exists() {
-            return (*c).to_string();
+    }
+}
+
+/// 根据族名解析旧字体路径与 collection face index。
+///
+/// 返回路径与 [`resolve_font_path`] 完全一致；`face_index` 用于在
+/// TTC/OTC collection 中区分真实家族（例如 SimSun 为 face 0、NSimSun
+/// 为 face 1）。这是旧字体路径的兼容补充；生产目录路径继续使用平台
+/// locator 与该族名的真实 face index。
+#[doc(hidden)]
+pub fn resolve_font_face(family: &str) -> (String, u32) {
+    for &(path, face_index) in font_path_candidates(family) {
+        if std::path::Path::new(path).exists() {
+            return (path.to_string(), face_index);
         }
     }
-    default_test_font_path()
+    (default_test_font_path(), 0)
+}
+
+/// 根据族名找字体文件（只支持几个常见 Windows 字体，M2 不做完整回退链）。
+pub fn resolve_font_path(family: &str) -> String {
+    resolve_font_face(family).0
 }
 
 /// 默认字体（**按平台选择实际存在的一个**）。
 ///
 /// 为什么不写死一个路径：这个函数之前返回 `C:\Windows\Fonts\simsun.ttc`，
 /// 一到 Linux 就报 `No such file or directory`——这是"平台无关层"里唯一该分平台的地方（资源路径）。
+#[derive(Clone, Copy)]
+enum PlatformFallbackFaces {
+    Single,
+    Ordered(&'static [u32]),
+    Collection,
+}
+
+#[derive(Clone, Copy)]
+struct PlatformFallbackCandidate {
+    path: &'static str,
+    faces: PlatformFallbackFaces,
+}
+
+const MSYH_FACES: &[u32] = &[1, 0];
+const SIMSUN_FACES: &[u32] = &[0, 1];
+
+/// 平台默认回退链。Windows 按 Win32 `platform_font_policy` 的候选顺序排列；
+/// Linux 保持现有 Debian/Ubuntu、Fedora 常见路径顺序。
+const PLATFORM_FALLBACK_CANDIDATES: &[PlatformFallbackCandidate] = &[
+    // Windows：策略优先级的系统多语言字体。
+    PlatformFallbackCandidate {
+        path: "C:\\Windows\\Fonts\\segoeui.ttf",
+        faces: PlatformFallbackFaces::Single,
+    },
+    PlatformFallbackCandidate {
+        path: "C:\\Windows\\Fonts\\seguisym.ttf",
+        faces: PlatformFallbackFaces::Single,
+    },
+    PlatformFallbackCandidate {
+        path: "C:\\Windows\\Fonts\\seguiemj.ttf",
+        faces: PlatformFallbackFaces::Single,
+    },
+    PlatformFallbackCandidate {
+        path: "C:\\Windows\\Fonts\\tahoma.ttf",
+        faces: PlatformFallbackFaces::Single,
+    },
+    PlatformFallbackCandidate {
+        path: "C:\\Windows\\Fonts\\msyh.ttc",
+        faces: PlatformFallbackFaces::Ordered(MSYH_FACES),
+    },
+    PlatformFallbackCandidate {
+        path: "C:\\Windows\\Fonts\\simsun.ttc",
+        faces: PlatformFallbackFaces::Ordered(SIMSUN_FACES),
+    },
+    PlatformFallbackCandidate {
+        path: "C:\\Windows\\Fonts\\Nirmala.ttc",
+        faces: PlatformFallbackFaces::Single,
+    },
+    PlatformFallbackCandidate {
+        path: "C:\\Windows\\Fonts\\Nirmala.ttf",
+        faces: PlatformFallbackFaces::Single,
+    },
+    PlatformFallbackCandidate {
+        path: "C:\\Windows\\Fonts\\LeelawUI.ttf",
+        faces: PlatformFallbackFaces::Single,
+    },
+    // Linux：Debian/Ubuntu 与 Fedora 的常见路径。
+    PlatformFallbackCandidate {
+        path: "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        faces: PlatformFallbackFaces::Single,
+    },
+    PlatformFallbackCandidate {
+        path: "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        faces: PlatformFallbackFaces::Single,
+    },
+    PlatformFallbackCandidate {
+        path: "/usr/share/fonts/opentype/noto/NotoSans-Regular.ttf",
+        faces: PlatformFallbackFaces::Single,
+    },
+    PlatformFallbackCandidate {
+        path: "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+        faces: PlatformFallbackFaces::Single,
+    },
+    PlatformFallbackCandidate {
+        path: "/usr/share/fonts/opentype/noto/NotoSansArabic-Regular.ttf",
+        faces: PlatformFallbackFaces::Single,
+    },
+    PlatformFallbackCandidate {
+        path: "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+        faces: PlatformFallbackFaces::Single,
+    },
+    PlatformFallbackCandidate {
+        path: "/usr/share/fonts/opentype/noto/NotoSansDevanagari-Regular.ttf",
+        faces: PlatformFallbackFaces::Single,
+    },
+    PlatformFallbackCandidate {
+        path: "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf",
+        faces: PlatformFallbackFaces::Single,
+    },
+    PlatformFallbackCandidate {
+        path: "/usr/share/fonts/opentype/noto/NotoSansHebrew-Regular.ttf",
+        faces: PlatformFallbackFaces::Single,
+    },
+    PlatformFallbackCandidate {
+        path: "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
+        faces: PlatformFallbackFaces::Single,
+    },
+    PlatformFallbackCandidate {
+        path: "/usr/share/fonts/opentype/noto/NotoSansThai-Regular.ttf",
+        faces: PlatformFallbackFaces::Single,
+    },
+    PlatformFallbackCandidate {
+        path: "/usr/share/fonts/truetype/noto/NotoEmoji-Regular.ttf",
+        faces: PlatformFallbackFaces::Single,
+    },
+    PlatformFallbackCandidate {
+        path: "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+        faces: PlatformFallbackFaces::Single,
+    },
+    PlatformFallbackCandidate {
+        path: "/usr/share/fonts/truetype/symbola/Symbola.ttf",
+        faces: PlatformFallbackFaces::Single,
+    },
+    PlatformFallbackCandidate {
+        path: "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        faces: PlatformFallbackFaces::Collection,
+    },
+    PlatformFallbackCandidate {
+        path: "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        faces: PlatformFallbackFaces::Collection,
+    },
+    PlatformFallbackCandidate {
+        path: "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        faces: PlatformFallbackFaces::Collection,
+    },
+];
+
 /// **平台默认回退字体链**（按优先级排序的候选路径，只返回**存在**的文件）。
 ///
 /// 为什么需要它：主字体（NSimSun / Segoe UI / DejaVu）只覆盖拉丁+CJK，
@@ -749,41 +910,66 @@ pub fn resolve_font_path(family: &str) -> String {
 /// 与 Linux 的 Noto Thai / Emoji 必须进候选表，否则同一套 shaped 文本在桌面
 /// 三平台上会得到不同的缺字结果。
 pub fn platform_fallback_paths() -> Vec<String> {
-    const CANDIDATES: &[&str] = &[
-        // ---- Windows：系统自带的多语言字体 ----
-        "C:\\Windows\\Fonts\\segoeui.ttf",  // 拉丁/希腊/西里尔
-        "C:\\Windows\\Fonts\\tahoma.ttf",   // 阿拉伯语（较早但覆盖面广）
-        "C:\\Windows\\Fonts\\seguisym.ttf", // 符号
-        "C:\\Windows\\Fonts\\seguiemj.ttf", // emoji（含 ZWJ/肤色序列）
-        "C:\\Windows\\Fonts\\msyh.ttc",     // 微软雅黑（CJK）
-        "C:\\Windows\\Fonts\\simsun.ttc",   // 宋体（CJK）
-        "C:\\Windows\\Fonts\\LeelawUI.ttf", // Thai（Leelawadee UI）
-        "C:\\Windows\\Fonts\\Nirmala.ttf",  // 印度语系（部分系统只装 .ttf）
-        "C:\\Windows\\Fonts\\Nirmala.ttc",  // 印度语系（Windows 10/11 默认是 TTC）
-        // ---- Linux：Debian/Ubuntu 与 Fedora 的常见路径 ----
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSansArabic-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSansDevanagari-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSansHebrew-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSansThai-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoEmoji-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
-        "/usr/share/fonts/truetype/symbola/Symbola.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-    ];
-    CANDIDATES
-        .iter()
-        .filter(|p| std::path::Path::new(p).exists())
-        .map(|p| (*p).to_string())
-        .collect()
+    let mut seen = HashSet::new();
+    let mut paths = Vec::new();
+    for candidate in PLATFORM_FALLBACK_CANDIDATES {
+        if seen.insert(candidate.path) && std::path::Path::new(candidate.path).exists() {
+            paths.push(candidate.path.to_string());
+        }
+    }
+    paths
+}
+
+fn register_fallback_candidates(
+    engine: &mut MyFontEngine,
+    primary: Option<(&str, u32)>,
+    candidates: &[PlatformFallbackCandidate],
+    mut load: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> usize {
+    let mut seen_faces = HashSet::new();
+    let mut registered = 0usize;
+    for candidate in candidates {
+        let Ok(bytes) = load(candidate.path) else {
+            continue;
+        };
+        let face_count = ttf_parser::fonts_in_collection(&bytes).unwrap_or(1);
+        let indices: Vec<u32> = match candidate.faces {
+            PlatformFallbackFaces::Single => vec![0],
+            PlatformFallbackFaces::Ordered(faces) => faces.to_vec(),
+            PlatformFallbackFaces::Collection => (0..face_count).collect(),
+        };
+        for face_index in indices {
+            if primary == Some((candidate.path, face_index))
+                || !seen_faces.insert((candidate.path, face_index))
+            {
+                continue;
+            }
+            if engine.push_fallback_face(bytes.clone(), face_index) {
+                registered += 1;
+            }
+        }
+    }
+    registered
+}
+
+/// 按平台策略优先级注册回退 face，跳过主 `(path, face_index)` 并去重。
+///
+/// 与 [`platform_fallback_paths`] 不同，这个入口显式区分 TTC/OTC 的
+/// collection face：Windows 的系统 collection 按策略族顺序注册指定 face，
+/// 而不是把文件中所有 face 按文件顺序加入。主 face 不再导致整个文件被跳过；
+/// 同一 collection 中策略列出的其他 face 仍可补齐。返回成功注册的回退 face 数。
+#[doc(hidden)]
+pub fn register_platform_fallback_faces(
+    engine: &mut MyFontEngine,
+    primary_path: &str,
+    primary_face: u32,
+) -> usize {
+    register_fallback_candidates(
+        engine,
+        Some((primary_path, primary_face)),
+        PLATFORM_FALLBACK_CANDIDATES,
+        load_font,
+    )
 }
 
 /// 测试/默认路径：按平台候选表返回**第一个存在**的字体文件。
@@ -832,6 +1018,105 @@ pub fn debug_ascii(g: &GlyphBitmap) -> String {
 #[cfg(test)]
 mod coverage_tests {
     use super::*;
+
+    #[test]
+    fn legacy_font_candidate_mapping_keeps_collection_face_indices_exact() {
+        assert_eq!(
+            font_path_candidates("NSimSun")[0],
+            ("C:\\Windows\\Fonts\\simsun.ttc", 1)
+        );
+        assert_eq!(
+            font_path_candidates("SimSun")[0],
+            ("C:\\Windows\\Fonts\\simsun.ttc", 0)
+        );
+        assert_eq!(
+            font_path_candidates("Microsoft YaHei UI")[0],
+            ("C:\\Windows\\Fonts\\msyh.ttc", 1)
+        );
+        assert_eq!(
+            font_path_candidates("Microsoft YaHei")[0],
+            ("C:\\Windows\\Fonts\\msyh.ttc", 0)
+        );
+        assert_eq!(
+            font_path_candidates("Consolas")[0],
+            ("C:\\Windows\\Fonts\\consola.ttf", 0)
+        );
+    }
+
+    #[test]
+    fn platform_fallback_candidates_follow_policy_order_and_collection_faces() {
+        let windows = &PLATFORM_FALLBACK_CANDIDATES[..9];
+        let paths: Vec<&str> = windows.iter().map(|candidate| candidate.path).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "C:\\Windows\\Fonts\\segoeui.ttf",
+                "C:\\Windows\\Fonts\\seguisym.ttf",
+                "C:\\Windows\\Fonts\\seguiemj.ttf",
+                "C:\\Windows\\Fonts\\tahoma.ttf",
+                "C:\\Windows\\Fonts\\msyh.ttc",
+                "C:\\Windows\\Fonts\\simsun.ttc",
+                "C:\\Windows\\Fonts\\Nirmala.ttc",
+                "C:\\Windows\\Fonts\\Nirmala.ttf",
+                "C:\\Windows\\Fonts\\LeelawUI.ttf",
+            ]
+        );
+        let PlatformFallbackFaces::Ordered(msyh) = windows[4].faces else {
+            panic!("msyh.ttc 必须使用显式策略 face 顺序");
+        };
+        assert_eq!(msyh, &[1, 0], "Microsoft YaHei UI 必须先于普通 YaHei");
+        let PlatformFallbackFaces::Ordered(simsun) = windows[5].faces else {
+            panic!("simsun.ttc 必须使用显式策略 face 顺序");
+        };
+        assert_eq!(simsun, &[0, 1], "SimSun 必须先于 NSimSun");
+        assert!(matches!(windows[0].faces, PlatformFallbackFaces::Single));
+        assert!(PLATFORM_FALLBACK_CANDIDATES[windows.len()..]
+            .iter()
+            .any(|candidate| candidate.path.contains("NotoSansCJK-Regular.ttc")));
+    }
+
+    #[test]
+    fn register_fallback_candidates_skips_primary_face_and_deduplicates() {
+        let mut engine = MyFontEngine::new_with_face(
+            crate::test_fonts::latin(),
+            0,
+            16.0,
+            y901_ui::Size::new(8.0, 16.0),
+        )
+        .expect("fixture engine");
+        let candidates = [
+            PlatformFallbackCandidate {
+                path: "primary.ttc",
+                faces: PlatformFallbackFaces::Ordered(&[1, 0]),
+            },
+            PlatformFallbackCandidate {
+                path: "primary.ttc",
+                faces: PlatformFallbackFaces::Ordered(&[1, 0]),
+            },
+            PlatformFallbackCandidate {
+                path: "fallback.ttf",
+                faces: PlatformFallbackFaces::Single,
+            },
+            PlatformFallbackCandidate {
+                path: "missing.ttf",
+                faces: PlatformFallbackFaces::Single,
+            },
+        ];
+        let registered = register_fallback_candidates(
+            &mut engine,
+            Some(("primary.ttc", 1)),
+            &candidates,
+            |path| match path {
+                "primary.ttc" => Ok(crate::test_fonts::collection()),
+                "fallback.ttf" => Ok(crate::test_fonts::cjk()),
+                _ => Err("missing fixture".to_string()),
+            },
+        );
+        assert_eq!(registered, 2);
+        assert_eq!(engine.fallback_count(), 2);
+        assert_eq!(engine.font_face_index_for(1), Some(0));
+        assert_eq!(engine.font_face_index_for(2), Some(0));
+    }
 
     #[test]
     fn glyph_zero_is_never_valid_cmap_coverage() {

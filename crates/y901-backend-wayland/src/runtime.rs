@@ -7,10 +7,11 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Condvar, Mutex};
 
 use y901_runtime::session::{
-    run_with_spawner, SessionHandle, SessionSpawner, SessionWindowFactory, WindowControlReceiver,
+    run_with_spawner, run_with_spawner_try, SessionHandle, SessionSpawner, SessionWindowFactory,
+    TrySessionWindowFactory, WindowControlReceiver,
 };
 use y901_runtime::window::WindowBackend;
-use y901_runtime::{Host, Options, PlatformRuntime, WindowFactory};
+use y901_runtime::{Host, Options, PlatformRuntime, TryWindowFactory, WindowFactory};
 use y901_ui::{PopupHosting, Size, UiTree};
 
 use crate::window::WaylandWindow;
@@ -182,7 +183,7 @@ fn run_session_window(
     id: y901_runtime::session::WindowId,
     options: Options,
     session: SessionHandle,
-    make: Arc<Mutex<SessionWindowFactory>>,
+    make: Arc<Mutex<TrySessionWindowFactory>>,
     mut control: WindowControlReceiver,
 ) -> Result<(), String> {
     let mut window = WaylandWindow::create(&options)?;
@@ -212,7 +213,7 @@ fn run_session_window(
     );
     let (mut host, mut tree) = {
         let mut guard = make.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard(id, options.clone(), session)
+        guard(id, options.clone(), session)?
     };
     let waker = window.waker();
     host.attach_waker(Arc::clone(&waker));
@@ -236,6 +237,23 @@ impl SessionSpawner for WaylandRuntime {
         options: Options,
         session: SessionHandle,
         make: Arc<Mutex<SessionWindowFactory>>,
+        control: WindowControlReceiver,
+        on_exit: Box<dyn FnOnce(Result<(), String>) + Send>,
+    ) -> Result<std::thread::JoinHandle<Result<(), String>>, String> {
+        let make: Arc<Mutex<TrySessionWindowFactory>> =
+            Arc::new(Mutex::new(Box::new(move |id, options, session| {
+                let mut guard = make.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                Ok(guard(id, options, session))
+            })));
+        self.spawn_session_window_try(id, options, session, make, control, on_exit)
+    }
+
+    fn spawn_session_window_try(
+        &mut self,
+        id: y901_runtime::session::WindowId,
+        options: Options,
+        session: SessionHandle,
+        make: Arc<Mutex<TrySessionWindowFactory>>,
         control: WindowControlReceiver,
         on_exit: Box<dyn FnOnce(Result<(), String>) + Send>,
     ) -> Result<std::thread::JoinHandle<Result<(), String>>, String> {
@@ -271,6 +289,19 @@ impl PlatformRuntime for WaylandRuntime {
 
     fn run_many(&mut self, options_list: Vec<Options>, make: WindowFactory) -> Result<(), String> {
         let make = Arc::new(Mutex::new(make));
+        let make: TryWindowFactory = Box::new(move |index| {
+            let mut guard = make.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            Ok(guard(index))
+        });
+        self.try_run_many(options_list, make)
+    }
+
+    fn try_run_many(
+        &mut self,
+        options_list: Vec<Options>,
+        make: TryWindowFactory,
+    ) -> Result<(), String> {
+        let make = Arc::new(Mutex::new(make));
         let factory_order = FactoryOrder::new();
         let handles: Vec<(usize, std::thread::JoinHandle<Result<(), String>>)> = options_list
             .into_iter()
@@ -285,7 +316,7 @@ impl PlatformRuntime for WaylandRuntime {
                         let (host, tree) = {
                             let mut guard =
                                 make.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                            guard(index)
+                            guard(index)?
                         };
                         drop(turn);
                         let mut runtime = WaylandRuntime;
@@ -329,6 +360,23 @@ impl PlatformRuntime for WaylandRuntime {
         on_ready: Box<dyn FnOnce(SessionHandle)>,
     ) -> Result<(), String> {
         y901_runtime::run_session_with_handle_spawner(self, initial, make, on_ready)
+    }
+
+    fn try_run_session(
+        &mut self,
+        initial: Vec<Options>,
+        make: TrySessionWindowFactory,
+    ) -> Result<(), String> {
+        run_with_spawner_try(self, initial, make)
+    }
+
+    fn try_run_session_with_handle(
+        &mut self,
+        initial: Vec<Options>,
+        make: TrySessionWindowFactory,
+        on_ready: Box<dyn FnOnce(SessionHandle)>,
+    ) -> Result<(), String> {
+        y901_runtime::run_session_with_handle_spawner_try(self, initial, make, on_ready)
     }
 }
 

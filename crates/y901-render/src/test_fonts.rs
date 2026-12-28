@@ -18,9 +18,13 @@ pub(crate) const EMOJI_SEQUENCES: &[u8] =
     include_bytes!("../testdata/fonts/NotoEmojiSequences-test.ttf");
 pub(crate) const ARABIC_MEEM: &[u8] =
     include_bytes!("../testdata/fonts/DejaVuSansArabicMeem-test.ttf");
+pub(crate) const ARABIC_MEEM_CMAP_ONLY: &[u8] =
+    include_bytes!("../testdata/fonts/DejaVuSansArabicMeemCmapOnly-test.ttf");
 pub(crate) const ARABIC_RA: &[u8] = include_bytes!("../testdata/fonts/DejaVuSansArabicRa-test.ttf");
 pub(crate) const DEVANAGARI_KA: &[u8] =
     include_bytes!("../testdata/fonts/NotoSansDevanagariKa-test.ttf");
+pub(crate) const DEVANAGARI_KA_CMAP_ONLY: &[u8] =
+    include_bytes!("../testdata/fonts/NotoSansDevanagariKaCmapOnly-test.ttf");
 pub(crate) const EMOJI_FAMILY_NO_ZWJ: &[u8] =
     include_bytes!("../testdata/fonts/NotoEmojiFamilyNoZwj-test.ttf");
 /// Two-face TrueType collection built from `DejaVuSans.ttf` (face 0) and
@@ -80,12 +84,20 @@ pub(crate) fn arabic_meem() -> Vec<u8> {
     ARABIC_MEEM.to_vec()
 }
 
+pub(crate) fn arabic_meem_cmap_only() -> Vec<u8> {
+    ARABIC_MEEM_CMAP_ONLY.to_vec()
+}
+
 pub(crate) fn arabic_ra() -> Vec<u8> {
     ARABIC_RA.to_vec()
 }
 
 pub(crate) fn devanagari_ka() -> Vec<u8> {
     DEVANAGARI_KA.to_vec()
+}
+
+pub(crate) fn devanagari_ka_cmap_only() -> Vec<u8> {
+    DEVANAGARI_KA_CMAP_ONLY.to_vec()
 }
 
 pub(crate) fn emoji_family_no_zwj() -> Vec<u8> {
@@ -258,7 +270,7 @@ mod tests {
             );
             checked += 1;
         }
-        assert_eq!(checked, 17, "SHA256SUMS must cover all font payloads");
+        assert_eq!(checked, 19, "SHA256SUMS must cover all font payloads");
     }
 
     #[test]
@@ -398,6 +410,16 @@ mod tests {
             );
         }
 
+        let arabic_meem_cmap_only = ttf_parser::Face::parse(ARABIC_MEEM_CMAP_ONLY, 0)
+            .expect("parse Arabic cmap-only subset");
+        assert!(arabic_meem_cmap_only.glyph_index('\u{0645}').is_some());
+        #[cfg(feature = "shaping")]
+        assert!(
+            arabic_meem_cmap_only.tables().gsub.is_none()
+                && arabic_meem_cmap_only.tables().gpos.is_none(),
+            "Arabic cmap-only fixture must omit GSUB/GPOS while retaining cmap"
+        );
+
         let arabic_ra = ttf_parser::Face::parse(ARABIC_RA, 0).expect("parse Arabic ra subset");
         assert!(arabic_ra.glyph_index('\u{0631}').is_some());
         for ch in ['\u{0645}', 'A'] {
@@ -418,6 +440,15 @@ mod tests {
                 ch as u32
             );
         }
+        let devanagari_ka_cmap_only = ttf_parser::Face::parse(DEVANAGARI_KA_CMAP_ONLY, 0)
+            .expect("parse Devanagari cmap-only subset");
+        assert!(devanagari_ka_cmap_only.glyph_index('क').is_some());
+        #[cfg(feature = "shaping")]
+        assert!(
+            devanagari_ka_cmap_only.tables().gsub.is_none()
+                && devanagari_ka_cmap_only.tables().gpos.is_none(),
+            "Devanagari cmap-only fixture must omit GSUB/GPOS while retaining cmap"
+        );
 
         let emoji_no_zwj =
             ttf_parser::Face::parse(EMOJI_FAMILY_NO_ZWJ, 0).expect("parse family no-ZWJ subset");

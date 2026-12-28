@@ -16,7 +16,16 @@ use y901_ui::{
 /// 自定义控件高度会同步改变轨道高度，避免展示型控件停留在旧的固定像素。
 const TRACK_HEIGHT_RATIO: f32 = 0.25;
 
+fn normalized_value(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(0.0, 1.0)
+    }
+}
+
 fn track_height(tokens: ThemeTokens, scale: f32) -> f32 {
+    let scale = crate::normalized_scale(scale);
     (tokens.control.height.max(0.0) * TRACK_HEIGHT_RATIO * scale).max(1.0)
 }
 
@@ -46,7 +55,7 @@ impl ProgressBar {
         Self {
             id: id.into(),
             label: String::new(),
-            value: value.clamp(0.0, 1.0),
+            value: normalized_value(value),
             show_text: false,
             rect: Rect::ZERO,
             item: y901_ui::FlexItem::default(),
@@ -89,7 +98,7 @@ impl ProgressBar {
 
     /// 设置进度（自动 clamp）。
     pub fn set_value(&mut self, value: f32) {
-        self.value = value.clamp(0.0, 1.0);
+        self.value = normalized_value(value);
     }
 
     /// 当前进度（已 clamp）。
@@ -110,6 +119,10 @@ impl ProgressBar {
 }
 
 impl Widget for ProgressBar {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -125,7 +138,7 @@ impl Widget for ProgressBar {
         c: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        self.scale = m.scale();
+        self.scale = crate::normalized_scale(m.scale());
         self.tokens = m.theme_tokens();
         c.constrain(Size::new(c.max.w, track_height(self.tokens, self.scale)))
     }
@@ -137,7 +150,7 @@ impl Widget for ProgressBar {
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
-        self.scale = m.scale();
+        self.scale = crate::normalized_scale(m.scale());
         self.tokens = m.theme_tokens();
     }
 
@@ -263,6 +276,35 @@ mod tests {
         assert_eq!(ProgressBar::new("a", 1.5).value(), 1.0);
         assert_eq!(ProgressBar::new("b", -0.5).value(), 0.0);
         assert_eq!(ProgressBar::new("c", 0.25).value(), 0.25);
+    }
+
+    #[test]
+    fn non_finite_values_cannot_poison_state_or_percentage_text() {
+        let mut bar = ProgressBar::new("nan", f32::NAN).show_text(true);
+        assert_eq!(bar.value(), 0.0);
+        assert_eq!(bar.semantics().value, "0.00");
+        assert_eq!(bar.semantics().props[0].1, "0.00");
+
+        bar.set_value(f32::INFINITY);
+        assert_eq!(bar.value(), 1.0);
+        bar.set_value(f32::NEG_INFINITY);
+        assert_eq!(bar.value(), 0.0);
+        bar.set_value(f32::NAN);
+        assert_eq!(bar.value(), 0.0);
+
+        let theme = Theme::DARK;
+        let metrics = TokenRecorder::new(theme, 1.0);
+        let mut cache = LayoutCache::new();
+        let measured = bar.measure(
+            &metrics,
+            Constraints::loose(Size::new(200.0, 100.0)),
+            &mut cache,
+        );
+        bar.arrange(Rect::from_size(measured), &metrics, &mut cache);
+        let mut recorder = TokenRecorder::new(theme, 1.0);
+        bar.render(&mut recorder);
+        assert_eq!(recorder.texts[0].1, "0%");
+        assert_eq!(bar.semantics().value, "0.00");
     }
 
     #[test]

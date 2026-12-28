@@ -136,7 +136,10 @@ impl Checkbox {
     /// 为什么不用旋转矩形：`RenderCtx` 只有轴对齐矩形与圆角矩形，
     /// 旋转要么加图元要么在 CPU 上算。这里用"逐行短条"近似 45° 线段，
     /// 在 16px 的框里视觉完全够用（每行 2px 宽、错位 1px）。
-    fn draw_check(ctx: &mut dyn RenderCtx, area: Rect, color: Color) {
+    fn draw_check(ctx: &mut dyn RenderCtx, area: Rect, color: Color, scale: f32) {
+        let stroke = (CHECK_W * crate::normalized_scale(scale))
+            .min(area.w * 0.34)
+            .min(area.h * 0.34);
         // 左半段：从 (0.22, 0.52) 到 (0.44, 0.74)；右半段：到 (0.78, 0.28)
         let (x0, y0) = (area.x + area.w * 0.22, area.y + area.h * 0.52);
         let (xm, ym) = (area.x + area.w * 0.44, area.y + area.h * 0.74);
@@ -147,7 +150,7 @@ impl Checkbox {
                 let t = i as f32 / steps as f32;
                 let x = ax + (bx - ax) * t;
                 let y = ay + (by - ay) * t;
-                ctx.fill_rect(Rect::new(x, y, CHECK_W, CHECK_W), color);
+                ctx.fill_rect(Rect::new(x, y, stroke, stroke), color);
             }
         };
         draw_seg(x0, y0, xm, ym);
@@ -166,7 +169,7 @@ impl Widget for Checkbox {
     }
 
     fn focusable(&self) -> bool {
-        true
+        !self.disabled
     }
 
     fn is_disabled(&self) -> bool {
@@ -184,6 +187,7 @@ impl Widget for Checkbox {
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
         let tokens = m.theme_tokens();
+        let scale = crate::normalized_scale(m.scale());
         let (tw, line_height) = match &self.typography {
             Some(typography) => (
                 m.measure_text_styled(&self.label, typography).w,
@@ -194,12 +198,9 @@ impl Widget for Checkbox {
                 (m.measure_text(&self.label, &style).w, m.line_height(&style))
             }
         };
-        let b = tokens.control.icon_size.max(0.0) * m.scale();
+        let b = tokens.control.icon_size.max(0.0) * scale;
         let h = b.max(line_height);
-        c.constrain(Size::new(
-            b + tokens.control.gap.max(0.0) * m.scale() + tw,
-            h,
-        ))
+        c.constrain(Size::new(b + tokens.control.gap.max(0.0) * scale + tw, h))
     }
 
     /// opt-in Typography 下的墨迹溢出（脏区外扩用），与 `TextLabel` 等控件同一公式；
@@ -332,7 +333,7 @@ impl Widget for Checkbox {
         };
         let normal = ctx.theme().style(Role::BUTTON, state);
         let tokens = *ctx.theme().tokens();
-        let scale = ctx.scale().max(0.0);
+        let scale = crate::normalized_scale(ctx.scale());
         let border = if !self.disabled && self.focused {
             ctx.theme().style(Role::BUTTON, State::Focused).fg
         } else if normal.border.a > 0.0 {
@@ -360,7 +361,7 @@ impl Widget for Checkbox {
         }
 
         if self.checked {
-            Self::draw_check(ctx, boxr, normal.fg);
+            Self::draw_check(ctx, boxr, normal.fg, scale);
         }
 
         // 标签
@@ -381,14 +382,17 @@ impl Widget for Checkbox {
     }
 
     fn semantics(&self) -> Semantics {
-        Semantics::default()
+        let mut semantics = Semantics::default()
             .exposed(true)
             .label(self.label.clone())
             .value(self.checked.to_string())
-            .action("toggle")
             .prop("checked", self.checked.to_string())
             .checked(self.checked)
-            .disabled(self.disabled)
+            .disabled(self.disabled);
+        if !self.disabled {
+            semantics = semantics.action("toggle");
+        }
+        semantics
     }
 }
 
@@ -398,6 +402,7 @@ mod tests {
     use y901_render::soft::SoftBackend;
     use y901_render::MyFontEngine;
     use y901_ui::layout::LayoutCache;
+    use y901_ui::Theme;
 
     use crate::typography_test_support::{
         probe_typography, StyledProbe, STYLED_ADVANCE, STYLED_HEIGHT,
@@ -528,6 +533,65 @@ mod tests {
         let ink = ink_inside_box(&s, boxr);
         eprintln!("[checkbox] 选中方框内亮像素 = {ink}");
         assert!(ink > 10, "选中时框内应有对勾像素，实测 {ink}");
+    }
+
+    struct CheckStrokeRecorder {
+        theme: Theme,
+        rects: Vec<Rect>,
+    }
+
+    impl TextMetrics for CheckStrokeRecorder {
+        fn measure_text(&self, _t: &str, _s: &y901_ui::TextStyle) -> Size {
+            Size::ZERO
+        }
+        fn line_height(&self, _s: &y901_ui::TextStyle) -> f32 {
+            0.0
+        }
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    impl RenderCtx for CheckStrokeRecorder {
+        fn size(&self) -> Size {
+            Size::new(100.0, 100.0)
+        }
+        fn fill_rect(&mut self, rect: Rect, _color: Color) {
+            self.rects.push(rect);
+        }
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+        fn draw_text(&mut self, _origin: Pos, _text: &str, _style: &y901_ui::TextStyle) -> f32 {
+            0.0
+        }
+        fn push_clip(&mut self, _rect: Rect) {}
+        fn pop_clip(&mut self) {}
+        fn theme(&self) -> &Theme {
+            &self.theme
+        }
+    }
+
+    #[test]
+    fn check_mark_stroke_scales_with_dpi() {
+        let mut one = CheckStrokeRecorder {
+            theme: Theme::DARK,
+            rects: Vec::new(),
+        };
+        let mut two = CheckStrokeRecorder {
+            theme: Theme::DARK,
+            rects: Vec::new(),
+        };
+        Checkbox::draw_check(&mut one, Rect::new(0.0, 0.0, 16.0, 16.0), Color::WHITE, 1.0);
+        Checkbox::draw_check(&mut two, Rect::new(0.0, 0.0, 32.0, 32.0), Color::WHITE, 2.0);
+        assert!(!one.rects.is_empty());
+        assert!(!two.rects.is_empty());
+        assert!(
+            one.rects.iter().all(|r| (r.w - 2.0).abs() < 0.01),
+            "1x 对勾线宽应为 2px"
+        );
+        assert!(
+            two.rects.iter().all(|r| (r.w - 4.0).abs() < 0.01),
+            "2x 对勾线宽应为 4px"
+        );
     }
 
     #[test]
@@ -798,7 +862,11 @@ mod tests {
         assert!(ctx.focus_request.is_none());
         assert!(ctx.commands.is_empty());
         assert!(cb.is_disabled());
-        assert!(cb.semantics().disabled);
+        let enabled = Checkbox::new("c-enabled", "x", false).semantics();
+        assert!(enabled.actions.iter().any(|action| action.name == "toggle"));
+        let semantics = cb.semantics();
+        assert!(semantics.disabled);
+        assert!(semantics.actions.is_empty());
     }
 
     #[test]

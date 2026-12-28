@@ -70,16 +70,24 @@ cargo check --locked --workspace --all-targets --target wasm32-unknown-unknown
 cargo check --locked --target x86_64-unknown-linux-gnu -p y901-backend-x11 --all-targets --features shaping,a11y
 $env:RUSTDOCFLAGS = '-D warnings'
 cargo doc --locked --workspace --no-deps
-cargo deny --all-features check
+cargo deny --locked --all-features check
 ```
 
 仓库质量脚本：
 
 ```powershell
 pwsh -NoProfile -File scripts/check-version-consistency.ps1
+pwsh -NoProfile -File scripts/check-release-governance.ps1 -SelfTest
+pwsh -NoProfile -File scripts/check-release-governance.ps1
+pwsh -NoProfile -File scripts/check-doc-consistency.ps1
 pwsh -NoProfile -File scripts/check-architecture.ps1
+pwsh -NoProfile -File scripts/check-feature-graph.ps1 -SelfTest
 pwsh -NoProfile -File scripts/check-feature-graph.ps1
 pwsh -NoProfile -File scripts/check-doc-links.ps1
+pwsh -NoProfile -File scripts/check-component-catalog.ps1 -SelfTest
+pwsh -NoProfile -File scripts/check-component-catalog.ps1
+pwsh -NoProfile -File scripts/check-repo-hygiene.ps1 -SelfTest
+pwsh -NoProfile -File scripts/check-repo-hygiene.ps1
 pwsh -NoProfile -File scripts/check-semver-bump.ps1
 pwsh -NoProfile -File scripts/check-packaging.ps1 -Online
 pwsh -NoProfile -File scripts/web-build.ps1 -Profile release -A11y -Shaping -WebGl

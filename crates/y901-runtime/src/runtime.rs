@@ -367,6 +367,8 @@ fn frame_step_inner<W: WindowBackend>(
     for raw in events {
         let ime_epoch = match raw {
             RawEvent::Ime { epoch, .. } | RawEvent::ImePreedit { epoch, .. } => Some(*epoch),
+            RawEvent::ImeDelete { request } => Some(request.epoch()),
+            RawEvent::ImeReplace { request } => Some(request.epoch()),
             _ => None,
         };
         if let Some(epoch) = ime_epoch {
@@ -494,6 +496,9 @@ fn frame_step_inner<W: WindowBackend>(
         if let Err(err) = window.set_theme(theme) {
             eprintln!("[y901] 切换主题失败: {err}");
         } else {
+            if !from_system {
+                window.suppress_system_theme_updates();
+            }
             tree.invalidate_all();
             need_layout = true;
             if from_system {
@@ -1020,7 +1025,12 @@ fn run_loop_inner<W: WindowBackend>(
                                         "会话已中止，状态切换请求未执行".to_string(),
                                     );
                                 }
-                                WindowControlAction::Close | WindowControlAction::Abort => {}
+                                WindowControlAction::Close => {
+                                    control.record_close_failure(
+                                        "会话已中止，关闭请求未执行".to_string(),
+                                    );
+                                }
+                                WindowControlAction::Abort => {}
                             }
                         }
                         termination.finish(tree, host);
@@ -1437,8 +1447,14 @@ fn run_loop_inner<W: WindowBackend>(
                     tick_subscriber_budget(tree),
                 ) as u64);
                 if last_tick_at.elapsed() >= tick_period {
-                    let _ = tree.dispatch(&UiEvent::Tick);
+                    let tick_result = tree.dispatch(&UiEvent::Tick);
                     last_tick_at = Instant::now();
+                    if tick_result.needs_redraw() || tick_result.needs_relayout() {
+                        // Tick 可以让组件取消订阅或做最后一次状态切换。若这一帧
+                        // 仍有重绘/重排需求，下一轮必须继续走忙档等待，不能因为
+                        // `tick_subscribers` 已经归零就退回 idle 等待。
+                        was_busy = true;
+                    }
                 }
                 Ok(LoopAction::Continue)
             },
@@ -1623,6 +1639,16 @@ mod guard_tests {
                     self.texts.push(text.clone());
                 } else if let UiEvent::ComposeSnapshot(preedit) = ev {
                     self.texts.push(preedit.text().to_owned());
+                } else if let UiEvent::DeleteSurroundingText(request) = ev {
+                    self.texts
+                        .push(format!("delete:{}..{}", request.start(), request.end()));
+                } else if let UiEvent::ReplaceTextRange(request) = ev {
+                    self.texts.push(format!(
+                        "replace:{}..{}:{}",
+                        request.start(),
+                        request.end(),
+                        request.replacement_len()
+                    ));
                 }
                 EventResult::Handled
             }
@@ -1638,6 +1664,38 @@ mod guard_tests {
         stale_preedit.set("stale-preedit", None, Some("stale-".len()));
         let mut current_preedit = y901_ui::Composition::empty();
         current_preedit.set("current-preedit", None, Some("current-".len()));
+        let delete_request = |epoch: u64| {
+            let capabilities = y901_ui::TextStoreCapabilities::READ_ONLY_SURROUNDING
+                .with_delete_surrounding_text(true);
+            let snapshot = y901_ui::TextStoreSnapshot::capture(
+                y901_ui::TextStoreRevision::new(1),
+                "abc",
+                0..3,
+                y901_ui::DocumentSelection::new(2, 2),
+                true,
+                false,
+                capabilities,
+            )
+            .expect("valid snapshot");
+            y901_ui::TextStoreDeleteRequest::from_wayland(&snapshot, epoch, 1, 0)
+                .expect("valid delete")
+        };
+        let replace_request = |epoch: u64| {
+            let capabilities = y901_ui::TextStoreCapabilities::READ_ONLY_SURROUNDING
+                .with_delete_surrounding_text(true);
+            let snapshot = y901_ui::TextStoreSnapshot::capture(
+                y901_ui::TextStoreRevision::new(1),
+                "abc",
+                0..3,
+                y901_ui::DocumentSelection::new(2, 2),
+                true,
+                false,
+                capabilities,
+            )
+            .expect("valid snapshot");
+            y901_ui::TextStoreReplaceRequest::from_snapshot(&snapshot, epoch, 1..2, "Z")
+                .expect("valid replace")
+        };
         let events = [
             RawEvent::Ime {
                 text: "stale".into(),
@@ -1657,6 +1715,18 @@ mod guard_tests {
                 preedit: current_preedit,
                 epoch: 2,
             },
+            RawEvent::ImeDelete {
+                request: delete_request(1),
+            },
+            RawEvent::ImeDelete {
+                request: delete_request(2),
+            },
+            RawEvent::ImeReplace {
+                request: replace_request(1),
+            },
+            RawEvent::ImeReplace {
+                request: replace_request(2),
+            },
         ];
 
         frame_step(&mut window, &mut tree, &mut host, &events, Duration::ZERO)
@@ -1664,10 +1734,15 @@ mod guard_tests {
 
         assert_eq!(
             host.texts,
-            ["current", "current-preedit"],
+            [
+                "current",
+                "current-preedit",
+                "delete:1..2",
+                "replace:1..2:1"
+            ],
             "旧 IME 世代必须在 Host/控件派发前被丢弃"
         );
-        assert_eq!(window.after_events, 2, "被过滤的事件不应冒充已分发事件");
+        assert_eq!(window.after_events, 4, "被过滤的事件不应冒充已分发事件");
     }
 
     #[test]
@@ -2567,6 +2642,7 @@ mod window_event_tests {
             pending: Option<Theme>,
             applied: Vec<Theme>,
             taken: usize,
+            system_follow_suppressed: bool,
         }
 
         impl WindowBackend for ThemeWindow {
@@ -2591,7 +2667,16 @@ mod window_event_tests {
 
             fn take_system_theme_update(&mut self) -> Option<Theme> {
                 self.taken += 1;
-                self.pending.take()
+                let pending = self.pending.take();
+                if self.system_follow_suppressed {
+                    None
+                } else {
+                    pending
+                }
+            }
+
+            fn suppress_system_theme_updates(&mut self) {
+                self.system_follow_suppressed = true;
             }
         }
 
@@ -2621,6 +2706,7 @@ mod window_event_tests {
             pending: Some(Theme::LIGHT),
             applied: Vec::new(),
             taken: 0,
+            system_follow_suppressed: false,
         };
         let mut tree = UiTree::new(Box::new(Flex::column("theme-root")));
         let mut host = ThemeHost::default();
@@ -2659,6 +2745,16 @@ mod window_event_tests {
             vec![Theme::LIGHT],
             "被显式请求覆盖的自动更新不得冒充已通知"
         );
+
+        // 显式主题成功后的下一帧，即使后端又观察到系统主题变化，也不得
+        // 覆盖应用选择；更新仍被取走但不再调用 set_theme / 宿主回调。
+        window.pending = Some(Theme::LIGHT);
+        frame_step(&mut window, &mut tree, &mut host, &[], Duration::ZERO)
+            .expect("suppressed system theme frame");
+        assert_eq!(window.taken, 3);
+        assert_eq!(window.applied, vec![Theme::LIGHT, Theme::DARK]);
+        assert_eq!(host.system_updates, vec![Theme::LIGHT]);
+        assert!(window.system_follow_suppressed);
     }
 
     #[test]
@@ -3217,5 +3313,264 @@ mod lifecycle_pointer_tests {
     #[test]
     fn suspension_cancels_active_pointer_capture() {
         assert_lifecycle_cancels_capture(LifecycleEvent::Suspended);
+    }
+}
+
+#[cfg(test)]
+mod tick_fast_path_tests {
+    use super::run_loop;
+    use crate::window::{RenderOutcome, WindowBackend};
+    use crate::{EventResult, Host, RawEvent};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+    use y901_ui::layout::LayoutCache;
+    use y901_ui::theme::Theme;
+    use y901_ui::{
+        Command, Constraints, EventCtx, Rect, RenderCtx, Semantics, Size, TextMetrics, UiEvent,
+        UiTree, Widget,
+    };
+
+    struct Metrics;
+
+    impl TextMetrics for Metrics {
+        fn measure_text(&self, text: &str, _style: &y901_ui::TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &y901_ui::TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    struct TickRelayoutWidget {
+        rect: Rect,
+        ticks: usize,
+        wants_tick: bool,
+    }
+
+    impl Widget for TickRelayoutWidget {
+        fn id(&self) -> &str {
+            "tick-relayout"
+        }
+
+        fn wants_tick(&self) -> bool {
+            self.wants_tick
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::new(40.0, 20.0))
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn children(&self) -> &[Box<dyn Widget>] {
+            &[]
+        }
+
+        fn event(&mut self, _ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+            if !matches!(event, UiEvent::Tick) {
+                return EventResult::Ignored;
+            }
+            self.ticks += 1;
+            if self.ticks == 1 {
+                // 预置 Tick 只建立订阅，模拟组件仍需要下一帧心跳。
+                EventResult::Redraw
+            } else {
+                // 运行循环内的下一次 Tick 取消订阅并请求重排。
+                self.wants_tick = false;
+                EventResult::Relayout
+            }
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+
+        fn semantics(&self) -> Semantics {
+            Semantics::default()
+        }
+    }
+
+    struct RecordingWindow {
+        waits: Rc<RefCell<Vec<u32>>>,
+        calls: usize,
+    }
+
+    impl WindowBackend for RecordingWindow {
+        fn wait_events(&mut self, wait_ms: u32) -> Option<Vec<RawEvent>> {
+            self.waits.borrow_mut().push(wait_ms);
+            self.calls += 1;
+            if self.calls == 1 {
+                // 确保首轮空闲等待后 Tick 已到期。
+                std::thread::sleep(Duration::from_millis(25));
+                Some(Vec::new())
+            } else {
+                None
+            }
+        }
+
+        fn viewport(&self) -> (u32, u32) {
+            (200, 100)
+        }
+
+        fn relayout(&mut self, tree: &mut UiTree) {
+            tree.layout(Size::new(200.0, 100.0), &Metrics);
+        }
+
+        fn render(&mut self, _tree: &mut UiTree) -> Result<RenderOutcome, String> {
+            Ok(RenderOutcome::Skipped)
+        }
+
+        fn set_theme(&mut self, _theme: Theme) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct NoopHost;
+
+    impl Host for NoopHost {
+        fn idle(&mut self, _tree: &mut UiTree) {}
+
+        fn command(&mut self, _tree: &mut UiTree, _cmd: Command) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn tick_relayout_keeps_next_wait_in_busy_budget_after_unsubscribe() {
+        let waits = Rc::new(RefCell::new(Vec::new()));
+        let mut window = RecordingWindow {
+            waits: Rc::clone(&waits),
+            calls: 0,
+        };
+        let mut tree = UiTree::new(Box::new(TickRelayoutWidget {
+            rect: Rect::ZERO,
+            ticks: 0,
+            wants_tick: true,
+        }));
+        tree.layout(Size::new(200.0, 100.0), &Metrics);
+        let _ = tree.dispatch(&UiEvent::Tick);
+        assert_eq!(tree.tick_subscribers(), 1, "前置：预置 Tick 应建立订阅");
+        let mut host = NoopHost;
+
+        run_loop(&mut window, &mut tree, &mut host).expect("run loop");
+
+        let waits = waits.borrow();
+        assert_eq!(waits.len(), 2, "两次 wait_events：一次到期 Tick，一次终止");
+        assert!(
+            waits[1] <= 16,
+            "Tick 取消订阅并返回 Relayout 后，下一次等待仍应走忙档预算（<=16ms），实际 {0}ms",
+            waits[1]
+        );
+        assert!(
+            tree.take_layout_request(),
+            "Tick 返回的 Relayout 必须保留为树级重排请求"
+        );
+    }
+}
+
+#[cfg(test)]
+mod abort_close_tests {
+    use super::run_loop_with_session;
+    use crate::session::{WindowControlAction, WindowControlSource};
+    use crate::window::{RenderOutcome, WindowBackend};
+    use crate::{Host, RawEvent};
+    use std::collections::VecDeque;
+    use y901_ui::theme::Theme;
+    use y901_ui::{Command, Flex, UiTree};
+
+    struct NeverWaitWindow;
+
+    impl WindowBackend for NeverWaitWindow {
+        fn wait_events(&mut self, _wait_ms: u32) -> Option<Vec<RawEvent>> {
+            panic!("Abort 必须在进入事件等待前结束会话");
+        }
+
+        fn viewport(&self) -> (u32, u32) {
+            (100, 100)
+        }
+
+        fn relayout(&mut self, _tree: &mut UiTree) {}
+
+        fn render(&mut self, _tree: &mut UiTree) -> Result<RenderOutcome, String> {
+            Ok(RenderOutcome::Skipped)
+        }
+
+        fn set_theme(&mut self, _theme: Theme) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct CountingHost {
+        close_requests: usize,
+    }
+
+    impl Host for CountingHost {
+        fn idle(&mut self, _tree: &mut UiTree) {}
+
+        fn command(&mut self, _tree: &mut UiTree, _cmd: Command) -> bool {
+            false
+        }
+
+        fn on_close_request(&mut self, _tree: &mut UiTree) -> bool {
+            self.close_requests += 1;
+            true
+        }
+    }
+
+    struct AbortSource {
+        actions: VecDeque<WindowControlAction>,
+        close_failures: Vec<String>,
+    }
+
+    impl WindowControlSource for AbortSource {
+        fn poll_control(&mut self) -> Option<WindowControlAction> {
+            self.actions.pop_front()
+        }
+
+        fn record_close_failure(&mut self, error: String) {
+            self.close_failures.push(error);
+        }
+    }
+
+    #[test]
+    fn abort_preempts_queued_close_and_reports_it_once_without_host_veto() {
+        let mut window = NeverWaitWindow;
+        let mut tree = UiTree::new(Box::new(Flex::column("root")));
+        let mut host = CountingHost::default();
+        let mut source = AbortSource {
+            actions: VecDeque::from([WindowControlAction::Close, WindowControlAction::Abort]),
+            close_failures: Vec::new(),
+        };
+
+        run_loop_with_session(&mut window, &mut tree, &mut host, &mut source)
+            .expect("Abort 应正常结束会话循环");
+
+        assert_eq!(host.close_requests, 0, "Abort 不得冒充平台关闭请求");
+        assert_eq!(
+            source.close_failures.len(),
+            1,
+            "同批被 Abort 抢占的 Close 必须恰好回报一次失败"
+        );
+        assert!(
+            source.close_failures[0].contains("中止"),
+            "CloseFailed 必须说明中止原因：{:?}",
+            source.close_failures
+        );
     }
 }

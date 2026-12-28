@@ -123,6 +123,10 @@ impl ErrorState {
 }
 
 impl Widget for ErrorState {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -153,17 +157,18 @@ impl Widget for ErrorState {
         c: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        self.scale = m.scale();
+        self.scale = crate::normalized_scale(m.scale());
         c.constrain(Size::new(c.max.w, self.content_height()))
     }
 
     fn arrange(
         &mut self,
         rect: Rect,
-        _m: &dyn TextMetrics,
+        m: &dyn TextMetrics,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
+        self.scale = crate::normalized_scale(m.scale());
         self.action_rect = super::state_layout::action_rect(rect, self.scale);
     }
 
@@ -187,6 +192,9 @@ impl Widget for ErrorState {
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         if let UiEvent::Focus(focused) = event {
+            if self.disabled && *focused {
+                return EventResult::Ignored;
+            }
             let visible = *focused && ctx.is_focus_visible();
             if self.focused == *focused && self.focus_visible == visible {
                 return EventResult::Ignored;
@@ -291,30 +299,31 @@ impl Widget for ErrorState {
             ctx.push_opacity(tokens.disabled_alpha());
         }
 
-        let mut y = self.rect.y + 8.0;
+        let scale = crate::normalized_scale(self.scale);
+        let mut y = self.rect.y + 8.0 * scale;
         let cx = self.rect.x + self.rect.w * 0.5;
         // 错误红圆形占位（半透明底 + 实心内圈）
         ctx.fill_round_rect(
             Rect::new(
-                cx - super::state_layout::ICON_D * self.scale * 0.5,
+                cx - super::state_layout::ICON_D * scale * 0.5,
                 y,
-                super::state_layout::ICON_D * self.scale,
-                super::state_layout::ICON_D * self.scale,
+                super::state_layout::ICON_D * scale,
+                super::state_layout::ICON_D * scale,
             ),
             Color::rgba(error_red.r, error_red.g, error_red.b, 0.18),
-            (super::state_layout::ICON_D * self.scale) * 0.5,
+            (super::state_layout::ICON_D * scale) * 0.5,
         );
         ctx.fill_round_rect(
             Rect::new(
-                cx - INNER_D * self.scale * 0.5,
-                y + super::state_layout::ICON_D * self.scale * 0.5 - INNER_D * self.scale * 0.5,
-                INNER_D * self.scale,
-                INNER_D * self.scale,
+                cx - INNER_D * scale * 0.5,
+                y + super::state_layout::ICON_D * scale * 0.5 - INNER_D * scale * 0.5,
+                INNER_D * scale,
+                INNER_D * scale,
             ),
             error_red,
-            INNER_D * self.scale * 0.5,
+            INNER_D * scale * 0.5,
         );
-        y += (super::state_layout::ICON_D + 16.0) * self.scale;
+        y += (super::state_layout::ICON_D + 16.0) * scale;
 
         // 标题：错误红
         super::state_layout::paint_centered_line(
@@ -325,11 +334,11 @@ impl Widget for ErrorState {
             error_red,
             self.typography.as_ref(),
         );
-        y += 24.0 * self.scale;
+        y += 24.0 * scale;
 
         // 说明：弱化色
         if let Some(desc) = self.description.as_ref() {
-            y += 8.0 * self.scale;
+            y += 8.0 * scale;
             super::state_layout::paint_centered_line(
                 ctx,
                 cx,
@@ -342,13 +351,13 @@ impl Widget for ErrorState {
 
         // 重试按钮
         if let Some((label, _)) = self.action.as_ref() {
-            let radius = 6.0 * self.scale.max(0.0);
+            let radius = 6.0 * scale;
             ctx.fill_round_rect(self.action_rect, button.bg, radius);
             if button.border.a > 0.0 {
                 ctx.stroke_round_rect(
                     self.action_rect,
                     button.border,
-                    tokens.border.width.max(0.0) * self.scale.max(0.0),
+                    tokens.border.width.max(0.0) * scale,
                     radius,
                 );
             }
@@ -358,7 +367,7 @@ impl Widget for ErrorState {
             super::state_layout::paint_action_label(
                 ctx,
                 self.action_rect,
-                self.scale,
+                scale,
                 label,
                 button.fg,
                 self.typography.as_ref(),
@@ -418,6 +427,36 @@ mod tests {
         fn scale(&self) -> f32 {
             1.0
         }
+    }
+
+    struct ScaledMetrics(f32);
+    impl TextMetrics for ScaledMetrics {
+        fn measure_text(&self, t: &str, _s: &TextStyle) -> Size {
+            Size::new(t.chars().count() as f32 * 7.0 * self.0, 14.0 * self.0)
+        }
+        fn line_height(&self, _s: &TextStyle) -> f32 {
+            14.0 * self.0
+        }
+        fn scale(&self) -> f32 {
+            self.0
+        }
+    }
+
+    #[test]
+    fn arrange_only_recomputes_dpi_action_geometry() {
+        let mut e = ErrorState::new("e", "title").action(
+            "retry",
+            y901_ui::Command::app("error_state:activate", y901_ui::json::Json::Null),
+        );
+        let mut cache = LayoutCache::new();
+        let rect = Rect::new(0.0, 0.0, 400.0, 300.0);
+        e.arrange(rect, &Metrics, &mut cache);
+        e.arrange(rect, &ScaledMetrics(2.0), &mut cache);
+        let action = e.action_rect;
+        assert_eq!(action.w, 240.0);
+        assert_eq!(action.h, 64.0);
+        assert_eq!(action.bottom(), 284.0);
+        assert_eq!(action.x, 80.0);
     }
 
     #[test]
@@ -648,6 +687,15 @@ mod tests {
             "禁用不得改变错误播报语义"
         );
 
+        let mut focus_ctx = EventCtx::new(None, Size::new(400.0, 200.0));
+        focus_ctx.focus_visible = true;
+        assert_eq!(
+            e.event(&mut focus_ctx, &UiEvent::Focus(true)),
+            EventResult::Ignored,
+            "禁用错误状态不得接受直接 Focus(true)"
+        );
+        assert!(!e.focused && !e.focus_visible);
+
         let pos = center(e.action_rect);
         let mut ctx = EventCtx::new(None, Size::new(400.0, 200.0));
         assert_eq!(e.event(&mut ctx, &left_down(pos)), EventResult::Ignored);
@@ -696,7 +744,7 @@ mod tests {
             &mut cache,
         );
         assert_eq!(size.w, 300.0);
-        assert_eq!(size.h, 162.0, "垂直步距保持共享 state 几何");
+        assert_eq!(size.h, 178.0, "垂直步距保持共享 state 几何");
         assert_eq!(state.ink_overflow(&probe), Some(6.0));
 
         state.arrange(Rect::new(0.0, 0.0, size.w, size.h), &probe, &mut cache);
@@ -720,7 +768,7 @@ mod tests {
         assert_eq!(calls[1].origin, Pos::new(150.0 - 9.0 * 7.0 * 0.5, 104.0));
         assert_eq!(
             calls[2].origin,
-            Pos::new(132.5, 122.0 + (32.0 - STYLED_HEIGHT) * 0.5)
+            Pos::new(132.5, 138.0 + (32.0 - STYLED_HEIGHT) * 0.5)
         );
     }
 
@@ -742,7 +790,7 @@ mod tests {
             Constraints::loose(Size::new(300.0, 300.0)),
             &mut cache,
         );
-        assert_eq!(size.h, 162.0);
+        assert_eq!(size.h, 178.0);
         assert_eq!(probe.measure_styled_calls.get(), 0);
         assert_eq!(probe.line_height_styled_calls.get(), 0);
         assert_eq!(state.ink_overflow(&probe), None);

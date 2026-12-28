@@ -179,6 +179,52 @@ struct WrappedLine {
     /// `runs` 保持逻辑顺序供测量/诊断使用；绘制必须消费这里，否则纯 RTL
     /// 多 span 会按逻辑顺序从左到右铺开，而段内 glyph 又是 RTL，视觉顺序错误。
     visual_runs: Vec<LineRun>,
+    /// 本行可见文本的逻辑字节区间（空行时 `start == end`）。
+    start: usize,
+    end: usize,
+    /// 本行视觉推进总宽（相对段内文本左缘）。
+    width: f32,
+    /// 与 `visual_runs` 同序的视觉 run 几何；坐标相对本行文本左缘。
+    geometry: Vec<RunGeometry>,
+}
+
+/// 单个视觉 run 的命中/插入符几何。
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RunGeometry {
+    /// 该 run 的推进宽度。
+    width: f32,
+    /// 逻辑字节偏移到行内视觉 X（相对本行文本左缘）。
+    carets: Vec<TextCaret>,
+}
+
+/// 段落内某个逻辑插入点的共享排版几何（仅供同 crate 控件消费）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StyledCaretGeometry {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) height: f32,
+    pub(crate) scale: f32,
+    pub(crate) generation: Option<FontGeneration>,
+}
+
+/// 段落内一个具体的视觉插入符停靠点。
+///
+/// 软折行的共享边界与 Bidi run 边界都可能让同一个逻辑 UTF-8 偏移对应两个
+/// 不同视觉位置。编辑器用该停靠点记录最近一次视觉导航选中的一侧，绘制、
+/// IME 锚点与后续垂直移动都沿用同一侧，而不是再次按逻辑偏移猜测。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StyledCaretStop {
+    pub(crate) block: usize,
+    pub(crate) offset: usize,
+    pub(crate) line_index: usize,
+    pub(crate) x: f32,
+}
+
+/// 当前段落在共享折行缓存中的视觉行状态。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StyledVisualLineState {
+    pub(crate) stop: StyledCaretStop,
+    pub(crate) line_count: usize,
 }
 
 /// 一个段落的完整折行缓存。
@@ -395,6 +441,421 @@ impl StyledText {
     /// 最后一块的屏幕矩形（流式追加时用它标脏）。
     pub fn last_block_rect(&self) -> Option<Rect> {
         self.block_rect(self.blocks.len().checked_sub(1)?)
+    }
+
+    pub(crate) fn typography_style(&self) -> Option<&TypographyStyle> {
+        self.typography.as_ref()
+    }
+
+    fn layout_geometry_current(&self) -> bool {
+        self.rect.x.is_finite()
+            && self.rect.y.is_finite()
+            && self.rect.w.is_finite()
+            && self.pad.is_finite()
+            && self.layout.len() == self.blocks.len()
+            && self.layout_content_version == self.version
+            && self.layout_width == Some(self.rect.w)
+    }
+
+    fn paragraph_layout_at(&self, block: usize) -> Option<&ParagraphLayout> {
+        if !self.layout_geometry_current()
+            || !matches!(self.blocks.get(block), Some(Block::Paragraph(_)))
+        {
+            return None;
+        }
+        self.layout.get(block)?.paragraph.as_ref()
+    }
+
+    fn resolved_caret_stop_in(
+        paragraph: &ParagraphLayout,
+        block: usize,
+        offset: usize,
+        hint: Option<StyledCaretStop>,
+    ) -> Option<StyledCaretStop> {
+        let offset = offset.min(paragraph.text.len());
+        if let Some(hint) = hint {
+            if hint.block == block
+                && hint.offset == offset
+                && paragraph
+                    .lines
+                    .get(hint.line_index)
+                    .is_some_and(|line| line_has_caret_stop(line, hint.offset, hint.x))
+            {
+                return Some(hint);
+            }
+        }
+        let line_index = paragraph_line_index_for_offset(paragraph, offset);
+        let line = paragraph.lines.get(line_index)?;
+        let clamped = offset.clamp(line.start, line.end);
+        let x = line.caret_x(clamped);
+        x.is_finite().then_some(StyledCaretStop {
+            block,
+            offset,
+            line_index,
+            x,
+        })
+    }
+
+    /// 该提示是否会把插入符投影到不同于默认逻辑偏移归属的视觉位置。
+    ///
+    /// 普通 LTR 行上的唯一停靠点不需要保留提示；只有软折行共享边界和 Bidi
+    /// run 边界这种存在视觉歧义的位置才记录亲和。
+    pub(crate) fn caret_hint_is_distinct(&self, hint: StyledCaretStop) -> bool {
+        let Some(paragraph) = self.paragraph_layout_at(hint.block) else {
+            return true;
+        };
+        if Self::resolved_caret_stop_in(paragraph, hint.block, hint.offset, Some(hint))
+            != Some(hint)
+        {
+            return false;
+        }
+        let Some(default) = Self::resolved_caret_stop_in(paragraph, hint.block, hint.offset, None)
+        else {
+            return true;
+        };
+        default.line_index != hint.line_index || (default.x - hint.x).abs() > 0.01
+    }
+
+    /// 当前逻辑偏移对应的视觉行，并返回最近一次视觉导航保留的插入符一侧。
+    pub(crate) fn visual_line_state(
+        &self,
+        block: usize,
+        offset: usize,
+        hint: Option<StyledCaretStop>,
+    ) -> Option<StyledVisualLineState> {
+        let paragraph = self.paragraph_layout_at(block)?;
+        let offset = offset.min(paragraph.text.len());
+        let stop = Self::resolved_caret_stop_in(paragraph, block, offset, hint)?;
+        Some(StyledVisualLineState {
+            stop,
+            line_count: paragraph.lines.len(),
+        })
+    }
+
+    /// 某个可编辑段落的视觉行数；布局未就绪或块不可编辑时返回 `None`。
+    pub(crate) fn visual_line_count(&self, block: usize) -> Option<usize> {
+        Some(self.paragraph_layout_at(block)?.lines.len())
+    }
+
+    /// 在某条视觉行中寻找最接近目标 X 的字素边界。
+    pub(crate) fn visual_line_target(
+        &self,
+        block: usize,
+        line_index: usize,
+        target_x: f32,
+    ) -> Option<StyledCaretStop> {
+        if !target_x.is_finite() {
+            return None;
+        }
+        let paragraph = self.paragraph_layout_at(block)?;
+        let line = paragraph.lines.get(line_index)?;
+        let mut best: Option<(f32, usize, f32)> = None;
+        for caret in line_caret_stops(line) {
+            let distance = (caret.x - target_x).abs();
+            let replace = match best {
+                None => true,
+                Some((best_distance, best_offset, _)) => {
+                    distance + 0.01 < best_distance
+                        || ((distance - best_distance).abs() <= 0.01 && caret.offset < best_offset)
+                }
+            };
+            if replace {
+                best = Some((distance, caret.offset, caret.x));
+            }
+        }
+        let (_, offset, x) = best?;
+        Some(StyledCaretStop {
+            block,
+            offset,
+            line_index,
+            x,
+        })
+    }
+
+    /// 某条视觉行的视觉左/右端停靠点。
+    ///
+    /// `visual_right = false` 对应 Home：Bidi 行取视觉最左端；`true` 对应
+    /// End：取视觉最右端。同一 X 的平局按逻辑偏移稳定决胜。
+    pub(crate) fn visual_line_edge(
+        &self,
+        block: usize,
+        line_index: usize,
+        visual_right: bool,
+    ) -> Option<StyledCaretStop> {
+        let paragraph = self.paragraph_layout_at(block)?;
+        let line = paragraph.lines.get(line_index)?;
+        let mut best: Option<TextCaret> = None;
+        for caret in line_caret_stops(line) {
+            let replace = match best {
+                None => true,
+                Some(best) => {
+                    let dx = caret.x - best.x;
+                    if visual_right {
+                        dx > 0.01 || (dx.abs() <= 0.01 && caret.offset > best.offset)
+                    } else {
+                        dx < -0.01 || (dx.abs() <= 0.01 && caret.offset < best.offset)
+                    }
+                }
+            };
+            if replace {
+                best = Some(caret);
+            }
+        }
+        let best = best?;
+        Some(StyledCaretStop {
+            block,
+            offset: best.offset,
+            line_index,
+            x: best.x,
+        })
+    }
+
+    /// 把屏幕坐标命中到可编辑段落内的具体视觉插入符停靠点。
+    ///
+    /// 与共享折行/双向重排几何一致：软折行和 Bidi run 边界上同一逻辑偏移的
+    /// 不同视觉侧会作为不同 `x` 返回，调用方可保留点击选中的一侧。
+    pub(crate) fn paragraph_hit_test_stop(&self, pos: Pos) -> Option<StyledCaretStop> {
+        if !self.layout_geometry_current() || self.layout.is_empty() {
+            return None;
+        }
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return None;
+        }
+        let first_top = self.rect.y + self.layout.first()?.y;
+        let mut block_index = self.layout.len() - 1;
+        for (index, block) in self.layout.iter().enumerate() {
+            let top = self.rect.y + block.y;
+            let bottom = top + block.h;
+            if pos.y < top && index > 0 {
+                block_index = index - 1;
+                break;
+            }
+            if pos.y < bottom || index + 1 == self.layout.len() {
+                block_index = index;
+                break;
+            }
+        }
+        if pos.y < first_top {
+            block_index = 0;
+        }
+        if !matches!(self.blocks.get(block_index), Some(Block::Paragraph(_))) {
+            return None;
+        }
+        let block_layout = self.layout.get(block_index)?;
+        let paragraph = block_layout.paragraph.as_ref()?;
+        let block_top = self.rect.y + block_layout.y;
+        let local_y = (pos.y - block_top).max(0.0);
+        let mut line_top = 0.0f32;
+        let mut line_index = paragraph.lines.len().saturating_sub(1);
+        for (index, height) in paragraph.heights.iter().enumerate() {
+            let height = if height.is_finite() {
+                height.max(0.0)
+            } else {
+                0.0
+            };
+            if local_y < line_top + height {
+                line_index = index;
+                break;
+            }
+            line_top += height;
+        }
+        let line = paragraph.lines.get(line_index)?;
+        let content_x = pos.x - (self.rect.x + self.pad);
+        let mut best: Option<(f32, usize, f32)> = None;
+        for caret in line_caret_stops(line) {
+            let distance = (caret.x - content_x).abs();
+            let replace = match best {
+                None => true,
+                Some((best_distance, best_offset, _)) => {
+                    distance + 0.01 < best_distance
+                        || ((distance - best_distance).abs() <= 0.01 && caret.offset < best_offset)
+                }
+            };
+            if replace {
+                best = Some((distance, caret.offset, caret.x));
+            }
+        }
+        let (offset, x) = best
+            .map(|(_, offset, x)| (offset, x))
+            .unwrap_or((line.start, 0.0));
+        Some(StyledCaretStop {
+            block: block_index,
+            offset: offset.min(paragraph.text.len()),
+            line_index,
+            x,
+        })
+    }
+
+    /// 把屏幕坐标命中到可编辑段落内的字素边界。
+    #[cfg(test)]
+    pub(crate) fn paragraph_hit_test(&self, pos: Pos) -> Option<(usize, usize)> {
+        self.paragraph_hit_test_stop(pos)
+            .map(|stop| (stop.block, stop.offset))
+    }
+
+    /// 查询段落内某个逻辑偏移的插入符/IME 几何。
+    #[cfg(test)]
+    pub(crate) fn caret_geometry(
+        &self,
+        block: usize,
+        offset: usize,
+    ) -> Option<StyledCaretGeometry> {
+        self.caret_geometry_hinted(block, offset, None)
+    }
+
+    /// 查询段落内某个逻辑偏移的插入符几何，并优先采用视觉导航保留的一侧。
+    pub(crate) fn caret_geometry_hinted(
+        &self,
+        block: usize,
+        offset: usize,
+        hint: Option<StyledCaretStop>,
+    ) -> Option<StyledCaretGeometry> {
+        if !self.layout_geometry_current() {
+            return None;
+        }
+        if !matches!(self.blocks.get(block), Some(Block::Paragraph(_))) {
+            return None;
+        }
+        let block_layout = self.layout.get(block)?;
+        if !block_layout.y.is_finite() || !block_layout.h.is_finite() {
+            return None;
+        }
+        let paragraph = block_layout.paragraph.as_ref()?;
+        let offset = offset.min(paragraph.text.len());
+        let stop = Self::resolved_caret_stop_in(paragraph, block, offset, hint)?;
+        let line = paragraph.lines.get(stop.line_index)?;
+        let (line_top, line_height) = paragraph_line_metrics(paragraph, stop.line_index)?;
+        let caret_x = stop.x.clamp(0.0, line.width.max(0.0));
+        Some(StyledCaretGeometry {
+            x: self.rect.x + self.pad + caret_x,
+            y: self.rect.y + block_layout.y + line_top,
+            height: line_height,
+            scale: self.layout_scale.unwrap_or(1.0),
+            generation: self.layout_generation,
+        })
+    }
+
+    /// 计算一个逻辑选区在当前折行缓存上的可绘制矩形。
+    ///
+    /// 选区端点使用块下标与段内 UTF-8 字节偏移，语义与
+    /// [`RichTextEditor`](crate::rich_text_editor::RichTextEditor) 的规范化选区一致。
+    /// 这里直接消费 [`ParagraphLayout`] 的折行与视觉 run 几何，不重新 shaping；
+    /// 只绘制可编辑的 [`Block::Paragraph`]，任何跨越只读代码块的选区都 fail-closed。
+    ///
+    /// 返回矩形已裁剪到控件视口，并经 [`y901_ui::text_layout::union_paint_rects`]
+    /// 做几何并集，避免相邻行/Bidi run 重叠处重复混合半透明选区颜色。
+    pub(crate) fn selection_paint_rects(
+        &self,
+        start_block: usize,
+        start_offset: usize,
+        end_block: usize,
+        end_offset: usize,
+    ) -> Vec<Rect> {
+        if !self.layout_geometry_current() || self.rect.is_empty() || start_block > end_block {
+            return Vec::new();
+        }
+        if start_block == end_block && start_offset >= end_offset {
+            return Vec::new();
+        }
+        for block_index in start_block..=end_block {
+            if !matches!(self.blocks.get(block_index), Some(Block::Paragraph(_))) {
+                return Vec::new();
+            }
+        }
+
+        let content_x = self.rect.x + self.pad;
+        let content_right = self.rect.right() - self.pad;
+        let mut raw = Vec::new();
+        for block_index in start_block..=end_block {
+            let Some(block_layout) = self.layout.get(block_index) else {
+                return Vec::new();
+            };
+            let Some(paragraph) = block_layout.paragraph.as_ref() else {
+                return Vec::new();
+            };
+            let block_top = self.rect.y + block_layout.y;
+            let local_start = if block_index == start_block {
+                start_offset.min(paragraph.text.len())
+            } else {
+                0
+            };
+            let local_end = if block_index == end_block {
+                end_offset.min(paragraph.text.len())
+            } else {
+                paragraph.text.len()
+            };
+            if local_start > local_end {
+                return Vec::new();
+            }
+            let break_selected = block_index < end_block;
+            for (line_index, line) in paragraph.lines.iter().enumerate() {
+                let Some((line_top, line_height)) = paragraph_line_metrics(paragraph, line_index)
+                else {
+                    continue;
+                };
+                let top = block_top + line_top;
+                if !top.is_finite() || line_height <= 0.0 {
+                    continue;
+                }
+
+                let selected_start = local_start.clamp(line.start, line.end);
+                let selected_end = local_end.clamp(line.start, line.end);
+                if selected_start < selected_end {
+                    for (run, geometry) in line.visual_runs.iter().zip(line.geometry.iter()) {
+                        let overlap_start = selected_start.max(run.start);
+                        let overlap_end = selected_end.min(run.end);
+                        if let Some((x0, x1)) =
+                            selection_run_visual_span(geometry, overlap_start, overlap_end)
+                        {
+                            // `WrappedLine::geometry` 的 caret.x 已在折行时加上 pen_x，
+                            // 这里直接加内容原点，绝不能再叠加本行各 run 的推进宽度。
+                            raw.push(Rect::new(content_x + x0, top, x1 - x0, line_height));
+                        }
+                    }
+                }
+
+                // 显式换行与方向无关；软折行不额外补画，因为 run 几何已精确覆盖
+                // 折行前后的真实字形，补到视口边缘反而会污染未选中的片段。
+                let newline_selected = match paragraph.lines.get(line_index + 1) {
+                    Some(next) => {
+                        local_end > line.end
+                            && local_start < next.start
+                            && paragraph
+                                .text
+                                .get(line.end..next.start)
+                                .is_some_and(|between| {
+                                    between.chars().any(y901_ui::is_paragraph_separator)
+                                })
+                    }
+                    None => break_selected,
+                };
+                if newline_selected {
+                    if let Some(rect) =
+                        selection_line_break_rect(line, top, line_height, content_x, content_right)
+                    {
+                        raw.push(rect);
+                    }
+                }
+            }
+        }
+
+        let mut clipped = Vec::new();
+        for rect in raw {
+            if !rect.x.is_finite()
+                || !rect.y.is_finite()
+                || !rect.w.is_finite()
+                || !rect.h.is_finite()
+                || rect.w <= 0.0
+                || rect.h <= 0.0
+            {
+                continue;
+            }
+            let rect = rect.intersect(self.rect);
+            if rect.w > 0.0 && rect.h > 0.0 {
+                clipped.push(rect);
+            }
+        }
+        y901_ui::text_layout::union_paint_rects(clipped)
     }
 
     /// 流式追加到最后一个 Code Block；没有 Code 时新建一个。
@@ -677,6 +1138,210 @@ impl StyledText {
             }
         }
         worst
+    }
+}
+
+fn paragraph_line_index_for_offset(paragraph: &ParagraphLayout, offset: usize) -> usize {
+    if paragraph.lines.is_empty() {
+        return 0;
+    }
+    let mut index = paragraph.lines.partition_point(|line| line.end < offset);
+    if index < paragraph.lines.len()
+        && paragraph.lines[index].end == offset
+        && paragraph
+            .lines
+            .get(index + 1)
+            .is_some_and(|next| next.start == offset)
+    {
+        index += 1;
+    }
+    index.min(paragraph.lines.len() - 1)
+}
+
+fn paragraph_line_metrics(paragraph: &ParagraphLayout, line_index: usize) -> Option<(f32, f32)> {
+    if line_index >= paragraph.lines.len() {
+        return None;
+    }
+    let mut top = 0.0f32;
+    for height in paragraph.heights.iter().take(line_index) {
+        if !height.is_finite() {
+            return None;
+        }
+        top += height.max(0.0);
+    }
+    let height = paragraph
+        .heights
+        .get(line_index)
+        .copied()
+        .filter(|height| height.is_finite())
+        .map(|height| height.max(0.0))?;
+    Some((top, height))
+}
+
+/// 收集一条视觉行内的全部插入符停靠点（段内 UTF-8 字节偏移 + 行内 X）。
+///
+/// shaped 几何会在 Bidi run 边界保留同一逻辑偏移的两个视觉 X，因此这里不能
+/// 按 offset 去重；只合并完全相同的 `(offset, x)`。同时补上视觉行首尾的隐式
+/// 落点，保证空行和退化几何也能参与上下/Home/End 导航。
+fn line_caret_stops(line: &WrappedLine) -> Vec<TextCaret> {
+    let mut stops = Vec::new();
+    let width = if line.width.is_finite() {
+        line.width.max(0.0)
+    } else {
+        0.0
+    };
+    let push_unique = |stops: &mut Vec<TextCaret>, offset: usize, x: f32| {
+        if !x.is_finite() || offset < line.start || offset > line.end {
+            return;
+        }
+        let x = x.clamp(0.0, width);
+        let exists = stops
+            .iter()
+            .any(|stop: &TextCaret| stop.offset == offset && (stop.x - x).abs() <= 0.01);
+        if !exists {
+            stops.push(TextCaret { offset, x });
+        }
+    };
+    for geometry in &line.geometry {
+        for caret in &geometry.carets {
+            push_unique(&mut stops, caret.offset, caret.x);
+        }
+    }
+    if line.visual_runs.is_empty() {
+        push_unique(&mut stops, line.start, 0.0);
+        return stops;
+    }
+    if !stops.iter().any(|stop| stop.offset == line.start) {
+        push_unique(&mut stops, line.start, line.caret_x(line.start));
+    }
+    if !stops.iter().any(|stop| stop.offset == line.end) {
+        push_unique(&mut stops, line.end, line.caret_x(line.end));
+    }
+    if stops.is_empty() {
+        push_unique(&mut stops, line.start, 0.0);
+    }
+    stops
+}
+
+/// 校验一个视觉停靠点是否仍属于当前折行缓存；渲染热路径不分配临时集合。
+fn line_has_caret_stop(line: &WrappedLine, offset: usize, x: f32) -> bool {
+    if !x.is_finite() || offset < line.start || offset > line.end {
+        return false;
+    }
+    if line
+        .geometry
+        .iter()
+        .flat_map(|geometry| geometry.carets.iter())
+        .any(|caret| caret.offset == offset && (caret.x - x).abs() <= 0.01)
+    {
+        return true;
+    }
+    if line.visual_runs.is_empty() {
+        return line.start == line.end && offset == line.start && x.abs() <= 0.01;
+    }
+    if offset == line.start || offset == line.end {
+        return (line.caret_x(offset) - x).abs() <= 0.01;
+    }
+    false
+}
+
+/// 从一条视觉 run 的插入符表推导选区对应的视觉 X 区间。
+///
+/// 同一个 X 上的连续 caret 表示 shaping 合并后的同一个视觉簇（例如连字）；
+/// 选区只要命中其中任意字素边界，就应覆盖整个视觉簇，而不是画出零宽矩形。
+fn selection_run_visual_span(
+    geometry: &RunGeometry,
+    selected_start: usize,
+    selected_end: usize,
+) -> Option<(f32, f32)> {
+    if selected_start >= selected_end || geometry.carets.len() < 2 {
+        return None;
+    }
+    let mut left = f32::INFINITY;
+    let mut right = f32::NEG_INFINITY;
+    let mut group_start = 0usize;
+    while group_start + 1 < geometry.carets.len() {
+        let group_x = geometry.carets[group_start].x;
+        let mut group_end = group_start + 1;
+        while group_end < geometry.carets.len()
+            && (geometry.carets[group_end].x - group_x).abs() <= 0.01
+        {
+            group_end += 1;
+        }
+        if group_end >= geometry.carets.len() {
+            break;
+        }
+        let next_x = geometry.carets[group_end].x;
+        let logical_start = geometry.carets[group_start].offset;
+        let logical_end = geometry.carets[group_end].offset;
+        if group_x.is_finite()
+            && next_x.is_finite()
+            && logical_start < selected_end
+            && logical_end > selected_start
+        {
+            left = left.min(group_x).min(next_x);
+            right = right.max(group_x).max(next_x);
+        }
+        group_start = group_end;
+    }
+    (left.is_finite() && right.is_finite() && right - left > 0.01).then_some((left, right))
+}
+
+/// 选区包含换行/段落分隔时，为这一行补出可见的“换行余量”。
+///
+/// 空行（没有可见 run 或宽度为零）补满内容宽度；非空行从逻辑行尾的视觉
+/// 位置补到内容右缘，与 `TextArea` 的换行高亮语义一致。RTL 行上这段余量
+/// 会与已选中的视觉 run 重叠，由调用方的 [`union_paint_rects`] 合并去重。
+///
+/// [`union_paint_rects`]: y901_ui::text_layout::union_paint_rects
+fn selection_line_break_rect(
+    line: &WrappedLine,
+    top: f32,
+    height: f32,
+    content_x: f32,
+    content_right: f32,
+) -> Option<Rect> {
+    if !top.is_finite()
+        || !height.is_finite()
+        || height <= 0.0
+        || !content_x.is_finite()
+        || !content_right.is_finite()
+        || content_right < content_x
+    {
+        return None;
+    }
+    if line.visual_runs.is_empty() || !line.width.is_finite() || line.width <= 0.0 {
+        let width = content_right - content_x;
+        return (width > 0.01).then_some(Rect::new(content_x, top, width, height));
+    }
+    let end_x = (content_x + line.caret_x(line.end)).clamp(content_x, content_right);
+    (content_right - end_x > 0.01).then_some(Rect::new(end_x, top, content_right - end_x, height))
+}
+
+impl WrappedLine {
+    fn caret_x(&self, offset: usize) -> f32 {
+        for run in &self.geometry {
+            if let Some(caret) = run.carets.iter().find(|caret| caret.offset == offset) {
+                return caret.x.clamp(0.0, self.width);
+            }
+        }
+        let direction = self
+            .visual_runs
+            .first()
+            .map(|run| run.direction)
+            .unwrap_or(TextDirection::Auto);
+        let x = if direction == TextDirection::Rtl {
+            if offset >= self.end {
+                0.0
+            } else {
+                self.width
+            }
+        } else if offset > self.start {
+            self.width
+        } else {
+            0.0
+        };
+        x.clamp(0.0, self.width)
     }
 }
 
@@ -991,6 +1656,109 @@ impl<'a> ParagraphMeasure<'a> {
         }
         total
     }
+
+    fn run_geometry(&self, run: &LineRun) -> RunGeometry {
+        let Some(slice) = self.text.get(run.start..run.end) else {
+            return RunGeometry {
+                ..RunGeometry::default()
+            };
+        };
+        if slice.is_empty() {
+            return RunGeometry {
+                ..RunGeometry::default()
+            };
+        }
+        let boundaries = y901_ui::cluster_boundaries(slice);
+        let start_cluster = self
+            .clusters
+            .partition_point(|cluster| cluster.start < run.start)
+            .min(self.clusters.len().saturating_sub(1));
+        let paragraph_run = self
+            .run_of_cluster
+            .get(start_cluster)
+            .and_then(|index| self.runs.get(*index));
+        if let (Some(paragraph_run), Some(probe)) = (
+            paragraph_run,
+            paragraph_run.and_then(|run| run.shaped.as_ref()),
+        ) {
+            let mut points = Vec::with_capacity(boundaries.len());
+            let mut complete = true;
+            for boundary in &boundaries {
+                let byte = run.start + *boundary;
+                let Some(local) = byte.checked_sub(paragraph_run.text_start) else {
+                    complete = false;
+                    break;
+                };
+                let Some(x) = probe.caret_x(local).filter(|x| x.is_finite()) else {
+                    complete = false;
+                    break;
+                };
+                points.push((byte, x));
+            }
+            if complete && !points.is_empty() {
+                let mut min_x = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                for &(_, x) in &points {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+                let width = (max_x - min_x).max(0.0);
+                let carets = points
+                    .into_iter()
+                    .map(|(offset, x)| TextCaret {
+                        offset,
+                        x: (x - min_x).clamp(0.0, width),
+                    })
+                    .collect();
+                return RunGeometry { width, carets };
+            }
+        }
+
+        let legacy_style = run.style.to_text_style(Color::WHITE);
+        let styled = self.typography.map(|base| run.style.to_typography(base));
+        let width = measure_run(
+            self.metrics,
+            slice,
+            &legacy_style,
+            styled.as_ref(),
+            run.direction,
+        );
+        let mut advances = Vec::with_capacity(boundaries.len().saturating_sub(1));
+        for pair in boundaries.windows(2) {
+            let cluster = slice.get(pair[0]..pair[1]).unwrap_or("");
+            // 与 `measure_run` 共用严格 shaping 失败语义：fail-closed 后端
+            // 不得在几何回退里偷走 legacy `measure_text`。
+            advances.push(measure_run(
+                self.metrics,
+                cluster,
+                &legacy_style,
+                styled.as_ref(),
+                run.direction,
+            ));
+        }
+        let measured: f32 = advances.iter().sum();
+        let scale = if measured > 0.0 && width > 0.0 {
+            width / measured
+        } else {
+            0.0
+        };
+        let mut advance = 0.0f32;
+        let mut carets = Vec::with_capacity(boundaries.len());
+        for (index, boundary) in boundaries.iter().copied().enumerate() {
+            let x = match run.direction {
+                TextDirection::Rtl => (width - advance).clamp(0.0, width),
+                _ => advance.clamp(0.0, width),
+            };
+            carets.push(TextCaret {
+                offset: run.start + boundary,
+                x,
+            });
+            if let Some(cluster_width) = advances.get(index) {
+                advance = (advance + *cluster_width * scale).min(width);
+            }
+        }
+        RunGeometry { width, carets }
+    }
 }
 
 /// 测量 `[start, end)` 的整行宽度：按有效样式切成 run，逐段测量。
@@ -1257,7 +2025,12 @@ fn wrap_paragraph(
     while start < clusters.len() {
         let line_start = start;
         if clusters[line_start].is_newline {
-            lines.push(WrappedLine::default());
+            let offset = clusters[line_start].start;
+            lines.push(WrappedLine {
+                start: offset,
+                end: offset,
+                ..WrappedLine::default()
+            });
             start += 1;
             continue;
         }
@@ -1322,7 +2095,28 @@ fn wrap_paragraph(
         } else {
             runs.clone()
         };
-        lines.push(WrappedLine { runs, visual_runs });
+        let mut pen_x = 0.0f32;
+        let geometry = visual_runs
+            .iter()
+            .map(|run| {
+                let mut geometry = measure.run_geometry(run);
+                for caret in &mut geometry.carets {
+                    caret.x = (pen_x + caret.x).clamp(pen_x, pen_x + geometry.width);
+                }
+                pen_x += geometry.width;
+                geometry
+            })
+            .collect();
+        let start_offset = clusters[line_start].start;
+        let end_offset = clusters[end.saturating_sub(1)].end;
+        lines.push(WrappedLine {
+            runs,
+            visual_runs,
+            start: start_offset,
+            end: end_offset,
+            width: pen_x,
+            geometry,
+        });
         if end == limit && limit < clusters.len() {
             // 显式换行后的行首空白是缩进，必须保留。
             start = limit + 1;
@@ -1349,7 +2143,12 @@ fn wrap_paragraph(
         .next_back()
         .is_some_and(y901_ui::is_paragraph_separator)
     {
-        lines.push(WrappedLine::default());
+        let offset = paragraph_text.len();
+        lines.push(WrappedLine {
+            start: offset,
+            end: offset,
+            ..WrappedLine::default()
+        });
     }
     if lines.is_empty() {
         lines.push(WrappedLine::default());
@@ -2731,5 +3530,252 @@ mod tests {
 
         assert!(ctx.legacy_draw_calls.get() > 0);
         assert!(ctx.styled_draws.is_empty());
+    }
+
+    #[test]
+    fn paragraph_hit_test_and_caret_geometry_share_wrapped_line_layout() {
+        let mut text = StyledText::new("rich-geometry");
+        text.push_text("ab\ncd");
+        let metrics = RenderRecorder::default();
+        let mut cache = LayoutCache::new();
+        let measured = text.measure(
+            &metrics,
+            Constraints::loose(Size::new(320.0, 160.0)),
+            &mut cache,
+        );
+        text.arrange(
+            Rect::new(0.0, 0.0, measured.w, measured.h),
+            &metrics,
+            &mut cache,
+        );
+
+        let line_end = text.caret_geometry(0, 2).expect("line 0 end caret");
+        assert_eq!((line_end.x, line_end.y, line_end.height), (22.0, 6.0, 16.0));
+        let line_start = text.caret_geometry(0, 3).expect("line 1 start caret");
+        assert_eq!(
+            (line_start.x, line_start.y, line_start.height),
+            (6.0, 22.0, 16.0)
+        );
+        let paragraph_end = text.caret_geometry(0, 5).expect("paragraph end caret");
+        assert_eq!((paragraph_end.x, paragraph_end.y), (22.0, 22.0));
+
+        assert_eq!(text.paragraph_hit_test(Pos::new(14.0, 25.0)), Some((0, 4)));
+        assert_eq!(text.paragraph_hit_test(Pos::new(-100.0, 8.0)), Some((0, 0)));
+        assert_eq!(
+            text.paragraph_hit_test(Pos::new(500.0, 500.0)),
+            Some((0, 5))
+        );
+        assert_eq!(
+            text.caret_geometry(0, 99)
+                .map(|geometry| (geometry.x, geometry.y)),
+            Some((22.0, 22.0))
+        );
+        assert!(text.caret_geometry(1, 0).is_none());
+        assert!(text.paragraph_hit_test(Pos::new(f32::NAN, 10.0)).is_none());
+    }
+
+    #[test]
+    fn paragraph_hit_test_rejects_code_blocks_and_soft_wrap_uses_shared_breaks() {
+        let mut text = StyledText::new("rich-code-geometry");
+        text.push_text("ab");
+        text.push_code("rust", "fn main() {}");
+        text.push_text("cd");
+        let metrics = RenderRecorder::default();
+        let mut cache = LayoutCache::new();
+        let measured = text.measure(
+            &metrics,
+            Constraints::loose(Size::new(320.0, 160.0)),
+            &mut cache,
+        );
+        text.arrange(
+            Rect::new(0.0, 0.0, measured.w, measured.h),
+            &metrics,
+            &mut cache,
+        );
+
+        assert_eq!(text.paragraph_hit_test(Pos::new(14.0, 10.0)), Some((0, 1)));
+        assert_eq!(text.paragraph_hit_test(Pos::new(14.0, 30.0)), None);
+        assert!(text.caret_geometry(1, 0).is_none());
+        assert_eq!(text.paragraph_hit_test(Pos::new(14.0, 55.0)), Some((2, 1)));
+        assert_eq!(text.paragraph_hit_test(Pos::new(14.0, 100.0)), Some((2, 1)));
+
+        // 软折行：外层宽 52 => 内容宽 40，正好放下 "aaaa "（5 个簇）。
+        let mut wrapped = StyledText::new("rich-wrap-geometry");
+        wrapped.push_text("aaaa bbbb");
+        let measured = wrapped.measure(
+            &metrics,
+            Constraints::loose(Size::new(52.0, 160.0)),
+            &mut cache,
+        );
+        assert_eq!(measured.h, 6.0 + 32.0 + 6.0);
+        wrapped.arrange(
+            Rect::new(0.0, 0.0, measured.w, measured.h),
+            &metrics,
+            &mut cache,
+        );
+        // 折行点偏移归下一行起始，与 TextArea 的插入符归属保持一致。
+        let wrapped_caret = wrapped.caret_geometry(0, 5).expect("wrapped break caret");
+        assert_eq!((wrapped_caret.x, wrapped_caret.y), (6.0, 22.0));
+        assert_eq!(
+            wrapped.paragraph_hit_test(Pos::new(38.0, 8.0)),
+            Some((0, 4))
+        );
+        assert_eq!(
+            wrapped.paragraph_hit_test(Pos::new(14.0, 25.0)),
+            Some((0, 6))
+        );
+    }
+
+    fn mount_for_selection(text: &mut StyledText, metrics: &RenderRecorder, width: f32) -> Rect {
+        let mut cache = LayoutCache::new();
+        let measured = text.measure(
+            metrics,
+            Constraints::loose(Size::new(width, 400.0)),
+            &mut cache,
+        );
+        let viewport = Rect::new(0.0, 0.0, measured.w, measured.h);
+        text.arrange(viewport, metrics, &mut cache);
+        viewport
+    }
+
+    #[test]
+    fn selection_paint_rects_follow_soft_wrap_and_clip_to_viewport() {
+        let metrics = RenderRecorder::default();
+        let mut text = StyledText::new("select-wrap");
+        text.push_text("abcdef");
+        let viewport = mount_for_selection(&mut text, &metrics, 52.0);
+        assert_eq!(viewport, Rect::new(0.0, 0.0, 52.0, 44.0));
+        assert_eq!(
+            text.selection_paint_rects(0, 4, 0, 7),
+            vec![
+                Rect::new(38.0, 6.0, 8.0, 16.0),
+                Rect::new(6.0, 22.0, 8.0, 16.0),
+            ],
+            "软折行后的选区必须分别落在真实视觉行上"
+        );
+
+        let mut cache = LayoutCache::new();
+        text.arrange(Rect::new(0.0, 0.0, 52.0, 24.0), &metrics, &mut cache);
+        assert_eq!(
+            text.selection_paint_rects(0, 4, 0, 7),
+            vec![
+                Rect::new(38.0, 6.0, 8.0, 16.0),
+                Rect::new(6.0, 22.0, 8.0, 2.0),
+            ],
+            "第二行选区必须裁剪到控件视口高度"
+        );
+    }
+
+    #[test]
+    fn selection_paint_rects_keep_rtl_and_mixed_bidi_runs_visual() {
+        let metrics = RenderRecorder::default();
+        let mut rtl = StyledText::new("select-rtl");
+        rtl.push_text("مرحبا");
+        assert_eq!(
+            mount_for_selection(&mut rtl, &metrics, 80.0),
+            Rect::new(0.0, 0.0, 80.0, 28.0)
+        );
+        assert_eq!(
+            rtl.selection_paint_rects(0, 0, 0, 4),
+            vec![Rect::new(30.0, 6.0, 16.0, 16.0)],
+            "纯 RTL 选区应按视觉 min/max 归一化"
+        );
+
+        let mut mixed = StyledText::new("select-bidi");
+        mixed.push_text("aאבג");
+        assert_eq!(
+            mount_for_selection(&mut mixed, &metrics, 80.0),
+            Rect::new(0.0, 0.0, 80.0, 28.0)
+        );
+        assert_eq!(
+            mixed.selection_paint_rects(0, 3, 0, 5),
+            vec![Rect::new(22.0, 6.0, 8.0, 16.0)],
+            "混合 Bidi 选区必须画在逻辑字形对应的视觉 run 上"
+        );
+    }
+
+    #[test]
+    fn selection_paint_rects_keep_rtl_newline_margin_visible() {
+        let metrics = RenderRecorder::default();
+        let mut text = StyledText::new("select-rtl-newline");
+        text.push_text("مرحبا\nx");
+        assert_eq!(
+            mount_for_selection(&mut text, &metrics, 100.0),
+            Rect::new(0.0, 0.0, 100.0, 44.0)
+        );
+        assert_eq!(
+            text.selection_paint_rects(0, 10, 0, 11),
+            vec![Rect::new(6.0, 6.0, 88.0, 16.0)],
+            "RTL 行尾在视觉左缘，选中换行符仍必须补出可见余量"
+        );
+        assert_eq!(
+            text.selection_paint_rects(0, 0, 0, 11),
+            vec![
+                Rect::new(6.0, 6.0, 40.0, 16.0),
+                Rect::new(46.0, 6.0, 48.0, 16.0),
+            ],
+            "整行选区与换行余量应分解为互不重叠的并集矩形"
+        );
+        assert_eq!(
+            text.selection_paint_rects(0, 11, 0, 12),
+            vec![Rect::new(6.0, 22.0, 8.0, 16.0)],
+            "换行余量不得污染下一行未选中的文本"
+        );
+    }
+
+    #[test]
+    fn selection_paint_rects_cover_empty_paragraphs_and_reject_code_barriers() {
+        let metrics = RenderRecorder::default();
+        let mut text = StyledText::new("select-empty");
+        text.update(vec![
+            Block::Paragraph(vec![Span::new("ab")]),
+            Block::Paragraph(vec![Span::new("")]),
+            Block::Paragraph(vec![Span::new("cd")]),
+        ]);
+        assert_eq!(
+            mount_for_selection(&mut text, &metrics, 100.0),
+            Rect::new(0.0, 0.0, 100.0, 60.0)
+        );
+        let rects = text.selection_paint_rects(0, 2, 2, 1);
+        let expected = y901_ui::text_layout::union_paint_rects(vec![
+            Rect::new(22.0, 6.0, 72.0, 16.0),
+            Rect::new(6.0, 22.0, 88.0, 16.0),
+            Rect::new(6.0, 38.0, 8.0, 16.0),
+        ]);
+        assert_eq!(rects, expected);
+        for rect in &rects {
+            assert!(rect.x >= 0.0 && rect.y >= 0.0);
+            assert!(rect.right() <= 100.0 && rect.bottom() <= 60.0);
+        }
+
+        let mut inner_lines = StyledText::new("select-inner-lines");
+        inner_lines.push_text("a\n\nb");
+        assert_eq!(
+            mount_for_selection(&mut inner_lines, &metrics, 100.0),
+            Rect::new(0.0, 0.0, 100.0, 60.0)
+        );
+        let expected = y901_ui::text_layout::union_paint_rects(vec![
+            Rect::new(6.0, 6.0, 8.0, 16.0),
+            Rect::new(14.0, 6.0, 80.0, 16.0),
+            Rect::new(6.0, 22.0, 88.0, 16.0),
+            Rect::new(6.0, 38.0, 8.0, 16.0),
+        ]);
+        assert_eq!(inner_lines.selection_paint_rects(0, 0, 0, 4), expected);
+
+        let mut code = StyledText::new("select-code");
+        code.update(vec![
+            Block::Paragraph(vec![Span::new("ab")]),
+            Block::Code {
+                lang: "rust".to_string(),
+                lines: vec!["fn main() {}".to_string()],
+            },
+            Block::Paragraph(vec![Span::new("cd")]),
+        ]);
+        mount_for_selection(&mut code, &metrics, 100.0);
+        assert!(
+            code.selection_paint_rects(0, 0, 2, 2).is_empty(),
+            "跨越只读代码块的选区必须 fail-closed"
+        );
+        assert_eq!(code.selection_paint_rects(0, 0, 0, 2).len(), 1);
     }
 }

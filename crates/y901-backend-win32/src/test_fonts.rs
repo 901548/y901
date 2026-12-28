@@ -50,10 +50,66 @@ pub(crate) fn variable() -> Vec<u8> {
     VARIABLE.to_vec()
 }
 
+/// 把 fixture 的 `wdth` 轴改写为 `ital` / `slnt`，并重写轴范围与命名实例坐标。
+///
+/// 只用于验证 catalog 默认样式投影不采用 DirectWrite 对命名实例报告的样式；
+/// 不改变任何落盘 fixture 或生产字体。
+pub(crate) fn variable_with_style_axis(
+    tag: [u8; 4],
+    min: f32,
+    default_value: f32,
+    max: f32,
+    named_instance_value: f32,
+) -> Vec<u8> {
+    fn fixed_16_16(raw: i32) -> [u8; 4] {
+        raw.to_be_bytes()
+    }
+    let mut data = variable();
+    let table_count = usize::from(u16::from_be_bytes([data[4], data[5]]));
+    let fvar_offset = (0..table_count)
+        .map(|index| 12 + index * 16)
+        .find(|&record| &data[record..record + 4] == b"fvar")
+        .map(|record| {
+            usize::try_from(u32::from_be_bytes([
+                data[record + 8],
+                data[record + 9],
+                data[record + 10],
+                data[record + 11],
+            ]))
+            .expect("fvar offset fits usize")
+        })
+        .expect("fixture fvar table");
+    let u16_at = |offset: usize| u16::from_be_bytes([data[offset], data[offset + 1]]);
+    let axis_offset = usize::from(u16_at(fvar_offset + 4));
+    let axis_count = usize::from(u16_at(fvar_offset + 8));
+    let axis_size = usize::from(u16_at(fvar_offset + 10));
+    let instance_count = usize::from(u16_at(fvar_offset + 12));
+    let instance_size = usize::from(u16_at(fvar_offset + 14));
+    assert_eq!(axis_count, 2, "fixture must expose wght + wdth");
+    let axis_record = fvar_offset + axis_offset + axis_size;
+    data[axis_record..axis_record + 4].copy_from_slice(&tag);
+    data[axis_record + 4..axis_record + 8].copy_from_slice(&fixed_16_16((min * 65536.0) as i32));
+    data[axis_record + 8..axis_record + 12]
+        .copy_from_slice(&fixed_16_16((default_value * 65536.0) as i32));
+    data[axis_record + 12..axis_record + 16].copy_from_slice(&fixed_16_16((max * 65536.0) as i32));
+    let instances_start = fvar_offset + axis_offset + axis_count * axis_size;
+    for index in 0..instance_count {
+        let coordinate = instances_start + index * instance_size + 4 + 4;
+        let value = if index == 0 {
+            named_instance_value
+        } else {
+            default_value
+        };
+        data[coordinate..coordinate + 4].copy_from_slice(&fixed_16_16((value * 65536.0) as i32));
+    }
+    data
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FixtureFace {
     Latin,
     LatinMono,
+    Collection,
     Cjk,
     Emoji,
     Variable,
@@ -64,6 +120,7 @@ impl FixtureFace {
         match self {
             Self::Latin => "DejaVuSans.ttf",
             Self::LatinMono => "DejaVuSansMono.ttf",
+            Self::Collection => "DejaVu-test.ttc",
             Self::Cjk => "NotoSansSC-test.ttf",
             Self::Emoji => "NotoEmoji-test.ttf",
             Self::Variable => "NotoSansVar-test.ttf",
@@ -74,6 +131,7 @@ impl FixtureFace {
         match self {
             Self::Latin => "DejaVu Sans",
             Self::LatinMono => "DejaVu Sans Mono",
+            Self::Collection => "DejaVu Sans",
             Self::Cjk => "Noto Sans SC",
             Self::Emoji => "Noto Emoji",
             Self::Variable => "Noto Sans",

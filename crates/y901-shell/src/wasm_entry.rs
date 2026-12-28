@@ -4,6 +4,7 @@
 //! 反向依赖会构成循环，Cargo 直接拒绝。
 
 use std::cell::{Cell, RefCell};
+#[cfg(feature = "devtools")]
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -20,7 +21,9 @@ use y901_render::backend_font::VariationKey;
 use y901_runtime::Host;
 use y901_ui::{Command, EventResult, FontFamily, FontStyle, FontWeight, Json, Size, UiEvent};
 
-use crate::web_debug::{command_trace_metadata, event_trace_metadata, trace_key_label};
+use crate::web_debug::command_trace_metadata;
+#[cfg(feature = "devtools")]
+use crate::web_debug::{event_trace_metadata, trace_key_label};
 
 /// 把 Rust panic 转成 `console.error`（**仅诊断用**）。
 ///
@@ -72,7 +75,7 @@ struct RuntimeEntry {
     canvas_id: String,
     state: Rc<RefCell<WasmState>>,
     /// 只记录经过 Host 的框架事件。每个实例独立，避免多 canvas 串计数。
-    #[cfg_attr(not(feature = "devtools"), allow(dead_code))]
+    #[cfg(feature = "devtools")]
     probe: Rc<RefCell<EventProbeState>>,
     /// 显式字体注册表：管理 bytes / face index / 资源身份与偏好顺序。
     fonts: RefCell<ExplicitFontRegistry>,
@@ -84,11 +87,14 @@ struct RuntimeEntry {
 ///
 /// 轨迹面向“最近发生了什么”，不是审计日志；有界环形缓冲可避免长时间运行后
 /// 占用不断增长。高频 `MouseMove` / `Tick` 明确不记录，防止把有意义的事件冲掉。
+#[cfg(feature = "devtools")]
 const TRACE_CAPACITY: usize = 64;
 
 /// 单条 detail 的最大字符数；避免把巨型 JSON 参数塞进调试快照。
+#[cfg(feature = "devtools")]
 const TRACE_DETAIL_CHARS: usize = 180;
 
+#[cfg(feature = "devtools")]
 #[derive(Debug)]
 struct TraceEntry {
     seq: u64,
@@ -97,6 +103,7 @@ struct TraceEntry {
     detail: String,
 }
 
+#[cfg(feature = "devtools")]
 impl TraceEntry {
     fn to_json(&self) -> Json {
         Json::obj()
@@ -107,6 +114,7 @@ impl TraceEntry {
     }
 }
 
+#[cfg(feature = "devtools")]
 fn clip_trace_detail(detail: String) -> String {
     if detail.chars().count() <= TRACE_DETAIL_CHARS {
         return detail;
@@ -197,6 +205,19 @@ fn register_runtime_entry(
     reservation.commit_with(|| register_runtime(Rc::clone(&entry)).map_err(js_error_message))
 }
 
+/// 把注册表卸载钩子装到 runtime 状态上。
+///
+/// 钩子只捕获 `Weak<RuntimeEntry>`：条目强持有 `WasmState`，而状态内的回调
+/// 不能反过来强持有条目，否则自动关闭会留下永远无法释放的引用环。
+fn install_dispose_hook(entry: &Rc<RuntimeEntry>) {
+    let weak = Rc::downgrade(entry);
+    entry.state.borrow_mut().set_dispose_hook(Box::new(move || {
+        if let Some(entry) = weak.upgrade() {
+            remove_runtime_entry(&entry);
+        }
+    }));
+}
+
 fn dispose_state_best_effort(state: &Rc<RefCell<WasmState>>) {
     if let Ok(mut state) = state.try_borrow_mut() {
         state.dispose();
@@ -215,17 +236,17 @@ pub(crate) fn register_external_runtime(
     let canvas_id = reservation.canvas_id().to_string();
     let state_for_cleanup = Rc::clone(&state);
     let font_context = state.borrow().soft.font_context().identity();
-    let result = register_runtime_entry(
-        reservation,
-        Rc::new(RuntimeEntry {
-            id: runtime_id,
-            canvas_id,
-            state,
-            probe: Rc::new(RefCell::new(EventProbeState::new())),
-            fonts: RefCell::new(ExplicitFontRegistry::new(font_context)),
-            dispose_requested: Cell::new(false),
-        }),
-    );
+    let entry = Rc::new(RuntimeEntry {
+        id: runtime_id,
+        canvas_id,
+        state,
+        #[cfg(feature = "devtools")]
+        probe: Rc::new(RefCell::new(EventProbeState::new())),
+        fonts: RefCell::new(ExplicitFontRegistry::new(font_context)),
+        dispose_requested: Cell::new(false),
+    });
+    install_dispose_hook(&entry);
+    let result = register_runtime_entry(reservation, Rc::clone(&entry));
     if result.is_err() {
         dispose_state_best_effort(&state_for_cleanup);
     }
@@ -233,16 +254,20 @@ pub(crate) fn register_external_runtime(
 }
 
 fn remove_runtime_entry(entry: &Rc<RuntimeEntry>) {
-    RUNTIMES.with(|slot| {
+    let removed = RUNTIMES.with(|slot| {
         let mut runtimes = slot.borrow_mut();
-        if let Some(position) = runtimes
+        let Some(position) = runtimes
             .iter()
             .position(|existing| Rc::ptr_eq(existing, entry))
-        {
-            runtimes.remove(position);
-        }
+        else {
+            return false;
+        };
+        runtimes.remove(position);
+        true
     });
-    crate::runtime_slots::release_registered(&entry.id, &entry.canvas_id);
+    if removed {
+        crate::runtime_slots::release_registered(&entry.id, &entry.canvas_id);
+    }
 }
 
 /// 在状态不再被借用时执行真正的拆除；成功返回 `true`。
@@ -302,7 +327,7 @@ fn drain_or_defer_disposals() {
     }
 }
 
-#[cfg_attr(not(feature = "devtools"), allow(dead_code))]
+#[cfg(feature = "devtools")]
 #[derive(Debug)]
 struct EventProbeState {
     key_down: u32,
@@ -322,6 +347,7 @@ struct EventProbeState {
     trace: VecDeque<TraceEntry>,
 }
 
+#[cfg(feature = "devtools")]
 impl EventProbeState {
     const fn new() -> Self {
         Self {
@@ -407,6 +433,7 @@ impl EventProbeState {
     }
 }
 
+#[cfg(feature = "devtools")]
 fn command_name(cmd: &Command) -> &str {
     match cmd {
         Command::App { name, .. } => name.as_str(),
@@ -426,6 +453,7 @@ fn event_result_name(result: EventResult) -> &'static str {
 
 /// 最小 host：只把命令吃掉，不做事（S1-b 只验证管线）。
 struct MinimalHost {
+    #[cfg(feature = "devtools")]
     probe: Rc<RefCell<EventProbeState>>,
 }
 
@@ -444,6 +472,7 @@ impl Host for MinimalHost {
         } else {
             console_log(&format!("[y901] command: {name} ({detail})"));
         }
+        #[cfg(feature = "devtools")]
         self.probe.borrow_mut().record_command(&cmd);
         if let Command::App { name, args } = &cmd {
             if name == "composites.priority" {
@@ -534,6 +563,7 @@ impl Host for MinimalHost {
     }
 
     fn event(&mut self, tree: &mut y901_ui::UiTree, ev: &UiEvent) -> EventResult {
+        #[cfg(feature = "devtools")]
         self.probe.borrow_mut().record(ev);
 
         // 演示页只把文件数量写到状态行，浏览器 e2e 通过语义树回读。
@@ -859,9 +889,11 @@ fn start_with(
     let mut runtime = WasmRuntime::new_with_id(canvas, dom_instance_id)
         .map_err(|e| JsValue::from_str(&format!("Y901: {e}")))?;
     let state = Rc::clone(&runtime.state);
+    #[cfg(feature = "devtools")]
     let probe = Rc::new(RefCell::new(EventProbeState::new()));
 
     let host = Box::new(MinimalHost {
+        #[cfg(feature = "devtools")]
         probe: Rc::clone(&probe),
     });
     if let Err(error) = runtime.run(host, build) {
@@ -874,10 +906,12 @@ fn start_with(
         id: runtime_id.to_string(),
         canvas_id: canvas_id.to_string(),
         state,
+        #[cfg(feature = "devtools")]
         probe,
         fonts: RefCell::new(ExplicitFontRegistry::new(font_context)),
         dispose_requested: Cell::new(false),
     });
+    install_dispose_hook(&entry);
     if let Err(error) = register_runtime_entry(reservation, Rc::clone(&entry)) {
         dispose_state_best_effort(&entry.state);
         return Err(JsValue::from_str(&error));

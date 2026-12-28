@@ -200,6 +200,10 @@ impl Alert {
 }
 
 impl Widget for Alert {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -288,6 +292,9 @@ impl Widget for Alert {
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         if let UiEvent::Focus(focused) = event {
+            if self.disabled && *focused {
+                return EventResult::Ignored;
+            }
             let visible = *focused && ctx.is_focus_visible();
             if self.focused == *focused && self.focus_visible == visible {
                 return EventResult::Ignored;
@@ -1224,6 +1231,15 @@ mod tests {
             y901_ui::LiveRegion::Assertive,
             "禁用不得改变告警播报语义"
         );
+
+        let mut focus_ctx = EventCtx::new(None, Size::new(400.0, 48.0));
+        focus_ctx.focus_visible = true;
+        assert_eq!(
+            alert.event(&mut focus_ctx, &UiEvent::Focus(true)),
+            EventResult::Ignored,
+            "禁用告警不得接受直接 Focus(true)"
+        );
+        assert!(!alert.focused && !alert.focus_visible);
 
         let inside = Pos::new(alert.dismiss_rect.x + 4.0, alert.dismiss_rect.y + 4.0);
         let mut ctx = EventCtx::new(None, Size::new(400.0, 48.0));

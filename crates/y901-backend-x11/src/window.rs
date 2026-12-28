@@ -26,14 +26,16 @@ use y901_ui::theme::Theme;
 use y901_ui::tree::{NativePopupLayer, NativePopupStack, MAX_NATIVE_POPUP_LAYERS};
 use y901_ui::{
     Cursor, Key, Modifiers, MouseButton, PopupFocusOwner, PopupHosting, PopupImeAnchor,
-    PopupPointerOwner, Pos, Rect, Size, TextStoreCapabilities, TextStoreSnapshot, UiTree,
+    PopupPointerOwner, Pos, Rect, Size, TextStoreCapabilities, TextStoreDeleteRequest,
+    TextStoreSnapshot, UiTree,
 };
 
 use crate::compose::{ComposeFeed, ComposeState};
 use crate::conn::{Connection, ConnectionEvent};
 use crate::encode::{
     encode_change_property, encode_configure_window, encode_create_gc, encode_create_window,
-    encode_map_window, ConfigureMask, CreateWindowArgs, GcMask, PropMode, ValueMask, WindowClass,
+    encode_destroy_window, encode_map_window, ConfigureMask, CreateWindowArgs, GcMask, PropMode,
+    ValueMask, WindowClass,
 };
 use crate::gpu::{X11GpuBackend, X11GpuInitError};
 use crate::ime::{ImeClient, KeyOutcome};
@@ -54,6 +56,10 @@ const MAX_X11_GPU_RETRIES: u32 = 3;
 
 /// 首次 GPU 重试退避 250ms；CPU 已保底上屏，无需按 60fps 帧预算紧急重试。
 const X11_GPU_RETRY_BASE_MS: u64 = 250;
+
+/// 本后端对控件声明的 surrounding-text 与删除能力；写回仍需请求令牌复核。
+const X11_TEXT_INPUT_CAPABILITIES: TextStoreCapabilities =
+    TextStoreCapabilities::READ_ONLY_SURROUNDING.with_delete_surrounding_text(true);
 
 fn x11_gpu_retry_delay(failures: u32) -> Duration {
     let shift = failures.saturating_sub(1).min(3);
@@ -245,6 +251,25 @@ fn lifecycle_transition(active: &mut bool, next_active: bool) -> Option<RawEvent
             LifecycleEvent::Activated
         } else {
             LifecycleEvent::Deactivated
+        },
+    })
+}
+
+/// 把挂起状态变化翻译成生命周期事件；重复状态返回 `None`。
+///
+/// X11 没有跨桌面一致的“系统挂起”信号；后端把权威 `WM_STATE = Iconic`
+///（窗口被最小化、对用户不可见）映射为 suspended，离开最小化时恢复。
+/// 该轴与激活轴独立：最小化窗口必然失焦，但失焦不一定是挂起。
+fn lifecycle_suspend_transition(suspended: &mut bool, next_suspended: bool) -> Option<RawEvent> {
+    if *suspended == next_suspended {
+        return None;
+    }
+    *suspended = next_suspended;
+    Some(RawEvent::Lifecycle {
+        event: if next_suspended {
+            LifecycleEvent::Suspended
+        } else {
+            LifecycleEvent::Resumed
         },
     })
 }
@@ -582,6 +607,10 @@ impl PopupSurfaceTable {
         self.entries.iter_mut().find(|entry| entry.id() == id)
     }
 
+    fn contains_wid(&self, wid: u32) -> bool {
+        self.entries.iter().any(|entry| entry.surface.wid() == wid)
+    }
+
     /// 只有 id 和 token 同时匹配时才移除；旧事件不得碰新表面。
     fn take_identity(
         &mut self,
@@ -890,6 +919,8 @@ pub struct X11Window {
     /// 与 `ime_focused` 分开：IME 焦点会因原生弹层内部转移、失焦清理等
     /// 原因变化，而生命周期只关心“本 owner 是否离开前台”。
     active: bool,
+    /// 最近一次权威 `WM_STATE` 判定是否处于最小化挂起态。
+    suspended: bool,
     /// 上一帧归一化后的应用内 IME 焦点 owner。
     ///
     /// IBus 公共协议没有 XID 级 focus object；这里只用于检测 owner 切换并在
@@ -983,7 +1014,14 @@ pub struct X11Window {
     /// **XDND（拖放）原子**（`None` = 服务器不肯 intern，拖放整体关闭）。
     xdnd_atoms: Option<XdndAtoms>,
     /// 当前这次拖放的中间状态（`None` = 没有拖放在进行）。
-    xdnd_drag: Option<XdndDrag>,
+    xdnd_session: Option<crate::xdnd::Session>,
+    /// 当前 XDND 会话的目标窗口：主窗口或某个原生弹层 XID。
+    ///
+    /// 回执里的目标窗口字段必须保持源端最初发送 Enter 的 XID；坐标仍统一
+    /// 换算到主窗口客户区，由同一棵 `UiTree` 命中。
+    xdnd_target_wid: u32,
+    /// 下一个隐藏 requestor 窗口的 XID 偏移（每次 drop 递增轮换）。
+    xdnd_next_requestor_offset: u32,
     /// **AT-SPI 无障碍桥**（feature `a11y`）。
     ///
     /// X11 下没有 HWND 这类句柄，AT-SPI 也不绑窗口，所以直接在 `create` 里建，
@@ -1203,19 +1241,45 @@ enum XdndStep {
     Emit(RawEvent),
 }
 
-/// 一次进行中的拖放。
-#[derive(Clone, Copy, Debug)]
-struct XdndDrag {
-    /// 拖放源窗口（`XdndStatus` / `XdndFinished` 都发给它）。
-    source: u32,
-    /// 源使用的协议版本。
-    version: u32,
-    /// 源是否提供了我们支持的格式（`text/uri-list`）。
-    accept: bool,
-    /// 最近一次 `XdndPosition` 是否请求了我们唯一支持的 `XdndActionCopy`。
-    action_copy: bool,
-    /// 最近一次 `XdndPosition` 换算出的客户区落点。
-    drop_pos: (f32, f32),
+/// 解析 `ClientMessage` 的 XDND 目标窗口。
+///
+/// 只有当前主窗口或**仍存活**的原生弹层可以成为目标；已销毁弹层的迟到消息
+/// 必须 fail closed，不能用主窗口身份替它回执或产生 drop。
+fn resolve_xdnd_client_target(
+    event_window: u32,
+    format: u8,
+    main_wid: u32,
+    is_live_popup: impl FnOnce(u32) -> bool,
+) -> Option<u32> {
+    if format != 32 {
+        return None;
+    }
+    if event_window == main_wid {
+        Some(main_wid)
+    } else {
+        is_live_popup(event_window).then_some(event_window)
+    }
+}
+
+/// 把 XDND Position 的根坐标换算结果放入主树坐标空间。
+///
+/// 主窗口目标沿用历史边界夹取；原生弹层可位于主窗口矩形之外，因此必须保留
+/// 负坐标和越界坐标，否则弹层边缘会命中到错误控件。
+fn xdnd_drop_position_for_target(
+    target_wid: u32,
+    main_wid: u32,
+    main_size: (u16, u16),
+    translated_x: i16,
+    translated_y: i16,
+) -> (f32, f32) {
+    if target_wid == main_wid {
+        (
+            (translated_x as f32).clamp(0.0, (main_size.0.saturating_sub(1)) as f32),
+            (translated_y as f32).clamp(0.0, (main_size.1.saturating_sub(1)) as f32),
+        )
+    } else {
+        (translated_x as f32, translated_y as f32)
+    }
 }
 
 /// X11 窗口可用的系统光标形状。
@@ -2312,6 +2376,7 @@ impl X11Window {
             ime: Box::new(crate::ime::NoIme),
             ime_focused: false,
             active: true,
+            suspended: false,
             last_ime_owner: None,
             popup_ime_factory: None,
             popup_ime_isolated: false,
@@ -2348,7 +2413,9 @@ impl X11Window {
             compose: ComposeState::new(),
             compose_pressed: [false; 256],
             xdnd_atoms,
-            xdnd_drag: None,
+            xdnd_session: None,
+            xdnd_target_wid: wid,
+            xdnd_next_requestor_offset: crate::xdnd::XDND_REQUESTOR_OFFSET_START,
             #[cfg(feature = "a11y")]
             a11y: Some(y901_a11y::platform::unix_atspi::UnixAtspi::new()),
             #[cfg(feature = "a11y")]
@@ -2754,8 +2821,14 @@ impl X11Window {
         // 工厂捕获的是启动时的主题；运行期可能已跟随系统切换。新建表面必须
         // 使用当前主题，否则同一个弹层栈会出现两套配色。
         soft.set_theme(*self.soft.theme())?;
-        let surface =
-            NativePopupSurface::open(&self.display_name, id.to_string(), rect, origin, soft)?;
+        let surface = NativePopupSurface::open(
+            &self.display_name,
+            id.to_string(),
+            rect,
+            origin,
+            soft,
+            self.xdnd_atoms.map(|atoms| atoms.aware),
+        )?;
         let ime = match self.popup_ime_factory.as_mut() {
             Some(factory) => match factory() {
                 Ok(ime) => Some(ime),
@@ -2940,7 +3013,7 @@ impl X11Window {
     ) -> Result<(), String> {
         for entry in &mut self.popup_surfaces.entries {
             if force || entry.surface.needs_repaint() {
-                entry.surface.render(tree)?;
+                entry.surface.render(tree, &self.soft)?;
             }
         }
         Ok(())
@@ -3058,6 +3131,7 @@ impl X11Window {
         let Some(entry) = self.popup_surfaces.take_identity(id, identity) else {
             return false;
         };
+        self.cancel_xdnd_for_target(identity.wid);
         if external_destroyed {
             let generation = entry.generation;
             let already_retried =
@@ -3176,6 +3250,15 @@ impl X11Window {
                 );
             }
         }
+        let popup_wids: Vec<u32> = self
+            .popup_surfaces
+            .entries
+            .iter()
+            .map(|entry| entry.surface.wid())
+            .collect();
+        for wid in popup_wids {
+            self.cancel_xdnd_for_target(wid);
+        }
         let entries = std::mem::take(&mut self.popup_surfaces.entries);
         self.popup_surfaces.restacked_order.clear();
         self.popup_external_retries.clear();
@@ -3261,6 +3344,11 @@ impl X11Window {
         if state != self.reported_window_state {
             self.reported_window_state = state;
             self.pending_window_event(WindowEvent::StateChanged(state));
+            if let Some(event) =
+                lifecycle_suspend_transition(&mut self.suspended, state == WindowState::Minimized)
+            {
+                self.pending_window_events.push(event);
+            }
         }
     }
 
@@ -4852,6 +4940,120 @@ impl X11Window {
         Some(pending)
     }
 
+    fn send_xdnd_finished(&mut self, target_wid: u32, source: u32, version: u32, success: bool) {
+        let Some(atoms) = self.xdnd_atoms else {
+            return;
+        };
+        let Some(ev_bytes) = crate::xdnd::encode_finished_for_version(
+            atoms.finished,
+            source,
+            target_wid,
+            version,
+            success,
+            atoms.action_copy,
+        ) else {
+            return;
+        };
+        if let Err(error) = self
+            .conn
+            .send(&crate::encode::encode_send_event(source, 0, &ev_bytes))
+            .and_then(|()| self.conn.flush())
+        {
+            eprintln!("[y901] X11 XDND 完成回执发送失败：{error}");
+        }
+    }
+
+    fn destroy_xdnd_requestor(&mut self, requestor: u32) {
+        if requestor == 0 {
+            return;
+        }
+        if let Err(error) = self
+            .conn
+            .send(&encode_destroy_window(requestor))
+            .and_then(|()| self.conn.flush())
+        {
+            eprintln!("[y901] X11 XDND 临时 requestor 销毁失败：{error}");
+        }
+    }
+
+    fn fail_xdnd_drop(
+        &mut self,
+        target_wid: u32,
+        source: u32,
+        version: u32,
+        requestor: Option<u32>,
+    ) {
+        self.xdnd_session = None;
+        self.xdnd_target_wid = self.wid;
+        if let Some(requestor) = requestor {
+            self.destroy_xdnd_requestor(requestor);
+        }
+        self.send_xdnd_finished(target_wid, source, version, false);
+    }
+
+    /// 目标表面销毁/关闭时取消仍属于它的 XDND 会话。
+    ///
+    /// 只有已经发起 `ConvertSelection` 的 drop 才回 `XdndFinished(false)`；
+    /// 尚在 hover 阶段的拖入直接清会话，不伪造一次从未发生的 drop。
+    fn cancel_xdnd_for_target(&mut self, target_wid: u32) {
+        if self.xdnd_target_wid != target_wid {
+            return;
+        }
+        let Some(session) = self.xdnd_session.take() else {
+            self.xdnd_target_wid = self.wid;
+            return;
+        };
+        self.xdnd_target_wid = self.wid;
+        if let Some(pending) = session.pending_drop() {
+            self.destroy_xdnd_requestor(pending.requestor);
+            self.send_xdnd_finished(target_wid, session.source(), session.version(), false);
+        }
+    }
+
+    /// 清理超时的拖入会话与迟迟不返回的 `SelectionNotify`。
+    fn expire_xdnd(&mut self, now: Instant) {
+        let outcome = self
+            .xdnd_session
+            .as_mut()
+            .map(|session| session.expire(now));
+        match outcome {
+            Some(crate::xdnd::ExpireOutcome::PendingDropExpired(request)) => {
+                self.xdnd_session = None;
+                let target_wid = self.xdnd_target_wid;
+                self.xdnd_target_wid = self.wid;
+                self.destroy_xdnd_requestor(request.requestor);
+                self.send_xdnd_finished(target_wid, request.source, request.version, false);
+            }
+            Some(crate::xdnd::ExpireOutcome::SessionExpired) => {
+                self.xdnd_session = None;
+                self.xdnd_target_wid = self.wid;
+            }
+            _ => {}
+        }
+    }
+
+    fn next_xdnd_requestor(&mut self) -> u32 {
+        let info = self.conn.info();
+        let base = info.resource_id_base;
+        let mask = info.resource_id_mask;
+        crate::xdnd::next_requestor_window_id(base, mask, &mut self.xdnd_next_requestor_offset)
+    }
+
+    fn create_xdnd_requestor(&mut self, requestor: u32) -> Result<(), String> {
+        self.conn.send(&encode_create_window(&CreateWindowArgs {
+            wid: requestor,
+            parent: self.root,
+            x: -10,
+            y: -10,
+            width: 1,
+            height: 1,
+            border_width: 0,
+            class: WindowClass::InputOnly,
+            visual: 0,
+            values: &[(ValueMask::EventMask, 0)],
+        }))
+    }
+
     /// **处理 XDND 拖放事件**（见 [`crate::xdnd`] 的模块文档：四步握手）。
     ///
     /// 什么时候返回 `Consumed`：只回执、不产生框架事件（Enter/Position/Drop）；
@@ -4863,6 +5065,20 @@ impl X11Window {
         let Some(atoms) = self.xdnd_atoms else {
             return XdndStep::NotMine;
         };
+        let target_wid = match ev {
+            X11Event::ClientMessage { window, format, .. } => {
+                match resolve_xdnd_client_target(*window, *format, self.wid, |wid| {
+                    self.popup_surfaces.contains_wid(wid)
+                }) {
+                    Some(target) => target,
+                    None => return XdndStep::NotMine,
+                }
+            }
+            X11Event::SelectionNotify { selection, .. } if *selection == atoms.selection => {
+                self.xdnd_target_wid
+            }
+            _ => return XdndStep::NotMine,
+        };
         match ev {
             // ---- ① 拖入：记下来源与格式 ----
             X11Event::ClientMessage {
@@ -4871,7 +5087,7 @@ impl X11Window {
                 let info = crate::xdnd::parse_enter(*data);
                 // 规范 §Protecting against malfunctioning programs：源版本高于
                 // 目标支持版本时应忽略该源。
-                if info.version > crate::xdnd::XDND_VERSION {
+                if info.version > crate::xdnd::XDND_VERSION || info.source == 0 {
                     return XdndStep::Consumed;
                 }
                 // 格式列表：多于 3 种时在源的 `XdndTypeList` 属性里（规范 §XdndEnter）。
@@ -4894,14 +5110,20 @@ impl X11Window {
                     crate::xdnd::inline_types(*data)
                 };
                 let accept = crate::xdnd::supports_uri_list(&types, atoms.uri_list);
-                self.xdnd_drag = Some(XdndDrag {
-                    source: info.source,
-                    version: info.version,
-                    accept,
-                    // v0/v1 没有 action 字段，默认就是 copy。
-                    action_copy: info.version < 2,
-                    drop_pos: (0.0, 0.0),
-                });
+                if let Some(previous) = self.xdnd_session.take() {
+                    let previous_target = self.xdnd_target_wid;
+                    if let Some(pending) = previous.pending_drop() {
+                        self.destroy_xdnd_requestor(pending.requestor);
+                        self.send_xdnd_finished(
+                            previous_target,
+                            previous.source(),
+                            previous.version(),
+                            false,
+                        );
+                    }
+                }
+                self.xdnd_session = Some(crate::xdnd::Session::new(info, accept, Instant::now()));
+                self.xdnd_target_wid = target_wid;
                 XdndStep::Consumed
             }
 
@@ -4910,14 +5132,16 @@ impl X11Window {
                 message_type, data, ..
             } if *message_type == atoms.position => {
                 let info = crate::xdnd::parse_position(*data);
-                let Some(mut drag) = self.xdnd_drag else {
-                    return XdndStep::Consumed;
-                };
-                // 规范 §Protecting：会话进行中必须忽略其他源窗口的消息。
-                if info.source != drag.source {
+                if self.xdnd_session.is_none() || self.xdnd_target_wid != target_wid {
                     return XdndStep::Consumed;
                 }
-                drag.action_copy = drag.version < 2 || info.action == atoms.action_copy;
+                let Some(session) = self.xdnd_session.as_mut() else {
+                    return XdndStep::Consumed;
+                };
+                let accepted = match session.position(info, Instant::now(), atoms.action_copy) {
+                    crate::xdnd::PositionResponse::Ignore => return XdndStep::Consumed,
+                    crate::xdnd::PositionResponse::Respond { accepted } => accepted,
+                };
                 // `data[2]` 高 16 位 = 根窗口 x，低 16 位 = 根窗口 y。
                 // 拖放源抓着指针，目标收不到 MotionNotify；必须用协议往返换算，
                 // 不能继续依赖 `last_motion`（它通常停在拖入前的旧位置）。
@@ -4925,22 +5149,23 @@ impl X11Window {
                     self.conn
                         .translate_coordinates(self.root, self.wid, info.root.0, info.root.1)
                 {
-                    drag.drop_pos = (
-                        (x as f32).clamp(0.0, (self.width.saturating_sub(1)) as f32),
-                        (y as f32).clamp(0.0, (self.height.saturating_sub(1)) as f32),
+                    let drop_pos = xdnd_drop_position_for_target(
+                        target_wid,
+                        self.wid,
+                        (self.width, self.height),
+                        x,
+                        y,
                     );
-                    if let Some(current) = self.xdnd_drag.as_mut() {
-                        current.drop_pos = drag.drop_pos;
+                    if let Some(current) = self.xdnd_session.as_mut() {
+                        current.set_drop_pos(drop_pos);
                     }
                 }
-                let accepted = drag.accept && drag.action_copy;
-                self.xdnd_drag = Some(drag);
                 // 不提供占位矩形（空矩形）：只影响源的视觉，不影响正确性；
                 // 始终请求后续 position，以便用户切换修饰键改变 action。
                 let ev_bytes = crate::xdnd::encode_status_with_action(
                     atoms.status,
-                    drag.source,
-                    self.wid,
+                    info.source,
+                    target_wid,
                     accepted,
                     true,
                     None,
@@ -4949,7 +5174,7 @@ impl X11Window {
                 // 发回给源；失败只记日志 —— 拖放本就没成，不该打断事件循环。
                 let _ =
                     self.conn
-                        .send(&crate::encode::encode_send_event(drag.source, 0, &ev_bytes));
+                        .send(&crate::encode::encode_send_event(info.source, 0, &ev_bytes));
                 let _ = self.conn.flush();
                 XdndStep::Consumed
             }
@@ -4958,8 +5183,23 @@ impl X11Window {
             X11Event::ClientMessage {
                 message_type, data, ..
             } if *message_type == atoms.leave => {
-                if self.xdnd_drag.is_some_and(|drag| drag.source == data[0]) {
-                    self.xdnd_drag = None;
+                if self.xdnd_target_wid == target_wid
+                    && self
+                        .xdnd_session
+                        .is_some_and(|session| session.source() == data[0])
+                {
+                    if let Some(session) = self.xdnd_session.take() {
+                        self.xdnd_target_wid = self.wid;
+                        if let Some(pending) = session.pending_drop() {
+                            self.destroy_xdnd_requestor(pending.requestor);
+                            self.send_xdnd_finished(
+                                target_wid,
+                                session.source(),
+                                session.version(),
+                                false,
+                            );
+                        }
+                    }
                 }
                 XdndStep::Consumed
             }
@@ -4968,43 +5208,75 @@ impl X11Window {
             X11Event::ClientMessage {
                 message_type, data, ..
             } if *message_type == atoms.drop => {
-                let Some(drag) = self.xdnd_drag else {
-                    return XdndStep::Consumed;
-                };
-                if data[0] != drag.source {
+                if self.xdnd_session.is_none() || self.xdnd_target_wid != target_wid {
                     return XdndStep::Consumed;
                 }
-                if !(drag.accept && drag.action_copy) {
-                    // 格式不支持：明确回执失败，让源自己收拾。
-                    // v0/v1 没有 `XdndFinished`；v2+ 按各自版本字段编码。
-                    if let Some(ev_bytes) = crate::xdnd::encode_finished_for_version(
-                        atoms.finished,
-                        drag.source,
-                        self.wid,
-                        drag.version,
-                        false,
-                        atoms.action_copy,
-                    ) {
-                        let _ = self.conn.send(&crate::encode::encode_send_event(
-                            drag.source,
-                            0,
-                            &ev_bytes,
-                        ));
-                        let _ = self.conn.flush();
-                    }
-                    self.xdnd_drag = None;
-                    return XdndStep::Consumed;
-                }
+                let source = data[0];
                 let time = data[2];
-                let _ = self.conn.send(&crate::encode::encode_convert_selection(
-                    self.wid,        // requestor = 我们自己
-                    atoms.selection, // XdndSelection
-                    atoms.uri_list,  // 我们要 text/uri-list
-                    atoms.data_prop, // 数据写进我们的自有属性
-                    time,
-                ));
-                let _ = self.conn.flush();
-                XdndStep::Consumed
+                let now = Instant::now();
+                let decision = self
+                    .xdnd_session
+                    .as_mut()
+                    .map(|session| session.prepare_drop(source, time, now))
+                    .unwrap_or(crate::xdnd::DropDecision::Ignore);
+                match decision {
+                    crate::xdnd::DropDecision::Ignore => XdndStep::Consumed,
+                    crate::xdnd::DropDecision::Fail { source, version } => {
+                        self.fail_xdnd_drop(target_wid, source, version, None);
+                        XdndStep::Consumed
+                    }
+                    crate::xdnd::DropDecision::Request {
+                        source,
+                        version,
+                        time,
+                    } => {
+                        // 源必须拥有 XdndSelection；owner 不匹配说明源已消失或
+                        // 消息伪造，不能向错误窗口请求数据。
+                        match self.conn.get_selection_owner(atoms.selection) {
+                            Ok(owner) if owner == source => {}
+                            Ok(owner) => {
+                                eprintln!(
+                                    "[y901] X11 XDND selection owner {owner:#x} 与源 {source:#x} 不一致"
+                                );
+                                self.fail_xdnd_drop(target_wid, source, version, None);
+                                return XdndStep::Consumed;
+                            }
+                            Err(error) => {
+                                eprintln!("[y901] X11 XDND 查询 selection owner 失败：{error}");
+                                self.fail_xdnd_drop(target_wid, source, version, None);
+                                return XdndStep::Consumed;
+                            }
+                        }
+                        let requestor = self.next_xdnd_requestor();
+                        if let Err(error) = self.create_xdnd_requestor(requestor) {
+                            eprintln!("[y901] X11 XDND 创建临时 requestor 失败：{error}");
+                            self.fail_xdnd_drop(target_wid, source, version, None);
+                            return XdndStep::Consumed;
+                        }
+                        let sent = self
+                            .conn
+                            .send(&crate::encode::encode_convert_selection(
+                                requestor,
+                                atoms.selection,
+                                atoms.uri_list,
+                                atoms.data_prop,
+                                time,
+                            ))
+                            .and_then(|()| self.conn.flush());
+                        if let Err(error) = sent {
+                            eprintln!("[y901] X11 XDND ConvertSelection 发送失败：{error}");
+                            self.fail_xdnd_drop(target_wid, source, version, Some(requestor));
+                            return XdndStep::Consumed;
+                        }
+                        let started = self.xdnd_session.as_mut().is_some_and(|session| {
+                            session.start_drop(source, requestor, time, now)
+                        });
+                        if !started {
+                            self.fail_xdnd_drop(target_wid, source, version, Some(requestor));
+                        }
+                        XdndStep::Consumed
+                    }
+                }
             }
 
             // ---- ④ 数据已就绪：读属性 → 解析 → 产生 FileDrop ----
@@ -5014,12 +5286,52 @@ impl X11Window {
                 target,
                 property,
                 ..
-            } if *requestor == self.wid
-                && *selection == atoms.selection
-                && *target == atoms.uri_list
-                && (*property == 0 || *property == atoms.data_prop) =>
-            {
-                let Some(drag) = self.xdnd_drag.take() else {
+            } if *selection == atoms.selection => {
+                let Some(session) = self.xdnd_session else {
+                    return XdndStep::Consumed;
+                };
+                let Some(pending) = session.pending_drop() else {
+                    return XdndStep::Consumed;
+                };
+                if *requestor != pending.requestor
+                    || *target != atoms.uri_list
+                    || (*property != 0 && *property != atoms.data_prop)
+                {
+                    return XdndStep::Consumed;
+                }
+                // requestor 唯一标识本次请求；仍用 selection owner 二次确认
+                // 回执来自当前源，避免伪造/残留事件结束会话。
+                match self.conn.get_selection_owner(atoms.selection) {
+                    Ok(owner) if owner == session.source() => {}
+                    Ok(owner) => {
+                        eprintln!(
+                            "[y901] X11 XDND 回执 owner {owner:#x} 与源 {:#x} 不一致",
+                            session.source()
+                        );
+                        self.fail_xdnd_drop(
+                            target_wid,
+                            session.source(),
+                            session.version(),
+                            Some(pending.requestor),
+                        );
+                        return XdndStep::Consumed;
+                    }
+                    Err(error) => {
+                        eprintln!("[y901] X11 XDND 回执查询 selection owner 失败：{error}");
+                        self.fail_xdnd_drop(
+                            target_wid,
+                            session.source(),
+                            session.version(),
+                            Some(pending.requestor),
+                        );
+                        return XdndStep::Consumed;
+                    }
+                }
+                let Some(mut session) = self.xdnd_session.take() else {
+                    return XdndStep::Consumed;
+                };
+                self.xdnd_target_wid = self.wid;
+                let Some(pending) = session.take_pending_drop() else {
                     return XdndStep::Consumed;
                 };
                 // `property == 0` = 源拒绝或转换失败（规范允许）。
@@ -5027,7 +5339,7 @@ impl X11Window {
                     Vec::new()
                 } else {
                     match self.conn.get_property_all(
-                        self.wid,
+                        pending.requestor,
                         atoms.data_prop,
                         atoms.uri_list,
                         true, // 读完即删：避免下次拖放的旧数据混进来
@@ -5041,25 +5353,12 @@ impl X11Window {
                     }
                 };
                 let ok = !paths.is_empty();
-                if let Some(ev_bytes) = crate::xdnd::encode_finished_for_version(
-                    atoms.finished,
-                    drag.source,
-                    self.wid,
-                    drag.version,
-                    ok,
-                    atoms.action_copy,
-                ) {
-                    let _ = self.conn.send(&crate::encode::encode_send_event(
-                        drag.source,
-                        0,
-                        &ev_bytes,
-                    ));
-                    let _ = self.conn.flush();
-                }
+                self.send_xdnd_finished(target_wid, session.source(), session.version(), ok);
+                self.destroy_xdnd_requestor(pending.requestor);
                 if !ok {
                     return XdndStep::Consumed;
                 }
-                let (x, y) = drag.drop_pos;
+                let (x, y) = session.drop_pos();
                 XdndStep::Emit(RawEvent::FileDrop {
                     paths: paths.into_iter().map(std::path::PathBuf::from).collect(),
                     files: Vec::new(),
@@ -6355,6 +6654,7 @@ impl EventSource for X11Window {
                     let mut popup_active_focus_out_ids = Vec::new();
                     let mut popup_pointer_lost: Option<(String, u64)> = None;
                     let mut popup_unmapped: Option<(String, u64)> = None;
+                    let mut popup_client_messages = Vec::new();
                     let owner_origin = match self.current_owner_origin() {
                         Ok(origin) => Some(origin),
                         Err(error) => {
@@ -6380,7 +6680,9 @@ impl EventSource for X11Window {
                                     unmapped,
                                     focus_out,
                                     keyboard_active_before,
+                                    client_messages,
                                 } = poll;
+                                popup_client_messages.extend(client_messages);
                                 self.stale_popup_pointer_events = self
                                     .stale_popup_pointer_events
                                     .saturating_add(stale_dropped as u64);
@@ -6504,6 +6806,11 @@ impl EventSource for X11Window {
                             }
                         }
                     }
+                    for message in popup_client_messages {
+                        if let XdndStep::Emit(raw) = self.handle_xdnd(&message) {
+                            out.push(raw);
+                        }
+                    }
                     if let Some((popup_id, generation)) = popup_pointer_lost {
                         self.request_pointer_capture_lost_for(
                             Some(PopupPointerOwner::Popup(popup_id)),
@@ -6549,6 +6856,9 @@ impl EventSource for X11Window {
                             }
                         }
                     }
+                    // 拖放等待 SelectionNotify 有独立期限；每片 8ms 轮询后检查，
+                    // 避免源崩溃后状态和临时 requestor 永久残留。
+                    self.expire_xdnd(Instant::now());
                     // IME 事件必须最后并入：本批主窗口/原生弹层的焦点切换
                     // 已经先写进 `out`，runtime 会逐条 after_event 推进 epoch，
                     // 再把这里携带旧 epoch 的 Commit/Preedit 丢掉。若提前 drain，
@@ -6626,6 +6936,17 @@ fn push_ime_events(ime: &mut Box<dyn crate::ime::ImeClient>, out: &mut Vec<RawEv
                 composition: false,
                 epoch,
             }),
+            crate::ime::ImeEvent::DeleteSurroundingText {
+                snapshot,
+                offset_chars,
+                count_chars,
+            } => {
+                if let Some(request) =
+                    TextStoreDeleteRequest::from_ibus(&snapshot, epoch, offset_chars, count_chars)
+                {
+                    out.push(RawEvent::ImeDelete { request });
+                }
+            }
         }
     }
 }
@@ -7079,6 +7400,11 @@ impl WindowBackend for X11Window {
         self.pending_theme_update.take()
     }
 
+    fn suppress_system_theme_updates(&mut self) {
+        self.theme_mode = None;
+        self.pending_theme_update = None;
+    }
+
     /// 渲染前消费平台待办：关闭失焦的原生弹层、定位 IME、更新系统光标。
     fn after_frame(&mut self, tree: &mut UiTree, host: &mut dyn Host) {
         if self.terminated {
@@ -7216,8 +7542,7 @@ impl WindowBackend for X11Window {
         // 与非文本控件的快照为 `None`，平台层据此清理旧文本；过渡帧（等待新原生
         // 表面创建）不提交，避免把旧 owner 的上下文提前钉到新上下文。
         if !awaiting_surface && self.ime_focused && !matches!(ime_target, ImeTarget::Unavailable) {
-            let snapshot =
-                tree.focused_ime_text_store_snapshot(TextStoreCapabilities::READ_ONLY_SURROUNDING);
+            let snapshot = tree.focused_ime_text_store_snapshot(X11_TEXT_INPUT_CAPABILITIES);
             self.set_ime_surrounding_on_target(&ime_target, snapshot.as_ref());
         }
 
@@ -8170,7 +8495,7 @@ mod ime_cursor_rect_tests {
 
 #[cfg(test)]
 mod lifecycle_tests {
-    use super::lifecycle_transition;
+    use super::{lifecycle_suspend_transition, lifecycle_transition};
     use y901_runtime::{LifecycleEvent, RawEvent};
 
     #[test]
@@ -8195,6 +8520,43 @@ mod lifecycle_tests {
             })
         );
         assert_eq!(lifecycle_transition(&mut active, true), None);
+    }
+
+    #[test]
+    fn suspend_transitions_are_deduplicated_and_independent_of_active() {
+        let mut active = true;
+        let mut suspended = false;
+        assert_eq!(
+            lifecycle_suspend_transition(&mut suspended, false),
+            None,
+            "初始未挂起不重复上报"
+        );
+        assert_eq!(
+            lifecycle_suspend_transition(&mut suspended, true),
+            Some(RawEvent::Lifecycle {
+                event: LifecycleEvent::Suspended
+            })
+        );
+        assert_eq!(lifecycle_suspend_transition(&mut suspended, true), None);
+        assert_eq!(
+            lifecycle_transition(&mut active, false),
+            Some(RawEvent::Lifecycle {
+                event: LifecycleEvent::Deactivated
+            })
+        );
+        assert_eq!(
+            lifecycle_suspend_transition(&mut suspended, false),
+            Some(RawEvent::Lifecycle {
+                event: LifecycleEvent::Resumed
+            })
+        );
+        assert_eq!(lifecycle_suspend_transition(&mut suspended, false), None);
+        assert_eq!(
+            lifecycle_transition(&mut active, true),
+            Some(RawEvent::Lifecycle {
+                event: LifecycleEvent::Activated
+            })
+        );
     }
 }
 
@@ -10469,6 +10831,49 @@ mod native_popup_plan_tests {
 }
 
 #[cfg(test)]
+mod xdnd_target_tests {
+    use super::{resolve_xdnd_client_target, xdnd_drop_position_for_target};
+
+    #[test]
+    fn client_message_target_accepts_main_and_live_popups_only() {
+        assert_eq!(
+            resolve_xdnd_client_target(0x100, 32, 0x100, |_| false),
+            Some(0x100),
+            "主窗口始终是合法目标"
+        );
+        assert_eq!(
+            resolve_xdnd_client_target(0x200, 32, 0x100, |wid| wid == 0x200),
+            Some(0x200),
+            "仍存活的原生弹层是合法目标"
+        );
+        assert_eq!(
+            resolve_xdnd_client_target(0x200, 32, 0x100, |_| false),
+            None,
+            "已销毁弹层的迟到消息必须 fail closed"
+        );
+        assert_eq!(
+            resolve_xdnd_client_target(0x200, 8, 0x100, |_| true),
+            None,
+            "非 32 位 ClientMessage 不得进入 XDND 状态机"
+        );
+    }
+
+    #[test]
+    fn drop_position_clamps_main_but_preserves_popup_overflow() {
+        assert_eq!(
+            xdnd_drop_position_for_target(0x100, 0x100, (320, 200), -12, 320),
+            (0.0, 199.0),
+            "主窗口目标保留历史边界夹取语义"
+        );
+        assert_eq!(
+            xdnd_drop_position_for_target(0x200, 0x100, (320, 200), -12, 320),
+            (-12.0, 320.0),
+            "原生弹层可位于主窗口外，不能把其坐标夹回主窗口"
+        );
+    }
+}
+
+#[cfg(test)]
 mod popup_focus_restore_tests {
     use super::{
         combine_native_popup_input_release, popup_focus_restore_action,
@@ -11297,5 +11702,541 @@ mod xkb_group_tests {
         }
         // group0 的 XKB 条目仍然有 'b'。
         assert_tap(&mut window, KC_B, 0, Key::Char('b'), false);
+    }
+}
+
+#[cfg(test)]
+mod ime_delete_tests {
+    use super::{push_ime_events, X11_TEXT_INPUT_CAPABILITIES};
+    use crate::ime::{ImeClient, ImeEvent, KeyOutcome};
+    use y901_runtime::RawEvent;
+    use y901_ui::{
+        CompositionAttributeRange, DocumentSelection, TextStoreCapabilities, TextStoreRevision,
+        TextStoreSnapshot,
+    };
+
+    struct ScriptedIme {
+        events: Vec<ImeEvent>,
+    }
+
+    impl ImeClient for ScriptedIme {
+        fn available(&self) -> bool {
+            true
+        }
+
+        fn filter_key(
+            &mut self,
+            _keyval: u32,
+            _keycode: u32,
+            _state: u32,
+            _pressed: bool,
+        ) -> KeyOutcome {
+            KeyOutcome::Forward
+        }
+
+        fn set_cursor_location(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) {}
+
+        fn focus_in(&mut self) {}
+
+        fn focus_out(&mut self) {}
+
+        fn take_events(&mut self) -> Vec<ImeEvent> {
+            std::mem::take(&mut self.events)
+        }
+    }
+
+    fn snapshot() -> TextStoreSnapshot {
+        TextStoreSnapshot::capture(
+            TextStoreRevision::new(9),
+            "a你b",
+            0..5,
+            DocumentSelection::new(4, 4),
+            true,
+            false,
+            TextStoreCapabilities::READ_ONLY_SURROUNDING.with_delete_surrounding_text(true),
+        )
+        .expect("测试快照必须合法")
+    }
+
+    #[test]
+    fn x11_capabilities_include_delete_for_controls() {
+        const {
+            assert!(X11_TEXT_INPUT_CAPABILITIES.surrounding_text);
+            assert!(X11_TEXT_INPUT_CAPABILITIES.delete_surrounding_text);
+        }
+    }
+
+    #[test]
+    fn push_ime_events_converts_ibus_delete_with_epoch_and_range() {
+        let mut ime: Box<dyn ImeClient> = Box::new(ScriptedIme {
+            events: vec![
+                ImeEvent::Preedit {
+                    text: "ni".to_string(),
+                    cursor: Some(2),
+                    attributes: Vec::<CompositionAttributeRange>::new(),
+                },
+                ImeEvent::DeleteSurroundingText {
+                    snapshot: snapshot(),
+                    offset_chars: -1,
+                    count_chars: 1,
+                },
+                ImeEvent::Commit("好".to_string()),
+            ],
+        });
+        let mut out = Vec::new();
+
+        push_ime_events(&mut ime, &mut out, 77);
+
+        assert_eq!(out.len(), 3);
+        assert!(matches!(
+            &out[0],
+            RawEvent::ImePreedit { preedit, epoch: 77 }
+                if preedit.text() == "ni"
+        ));
+        match &out[1] {
+            RawEvent::ImeDelete { request } => {
+                assert_eq!(request.revision(), TextStoreRevision::new(9));
+                assert_eq!(request.epoch(), 77);
+                assert_eq!(request.range(), 1..4, "删除光标前一个“你”字");
+            }
+            other => panic!("应生成 ImeDelete，实际：{other:?}"),
+        }
+        assert!(matches!(
+            &out[2],
+            RawEvent::Ime {
+                text,
+                composition: false,
+                epoch: 77
+            } if text == "好"
+        ));
+    }
+
+    #[test]
+    fn push_ime_events_drops_invalid_ibus_delete_ranges() {
+        let mut ime: Box<dyn ImeClient> = Box::new(ScriptedIme {
+            events: vec![
+                ImeEvent::DeleteSurroundingText {
+                    snapshot: snapshot(),
+                    offset_chars: -99,
+                    count_chars: 1,
+                },
+                ImeEvent::DeleteSurroundingText {
+                    snapshot: snapshot(),
+                    offset_chars: 0,
+                    count_chars: 0,
+                },
+            ],
+        });
+        let mut out = Vec::new();
+
+        push_ime_events(&mut ime, &mut out, 3);
+
+        assert!(out.is_empty(), "非法或零长度 IBus 删除必须 fail closed");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod xdnd_native_popup_tests {
+    use super::*;
+    use crate::encode::{client_message_event, encode_send_event, encode_set_selection_owner};
+    use crate::event_code;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    const PAYLOAD: &[u8] = b"file:///tmp/y901-xdnd-popup.txt\r\n";
+    const EXPECTED_PATH: &str = "/tmp/y901-xdnd-popup.txt";
+
+    static XDND_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn require_display(test_name: &str) -> Option<String> {
+        match std::env::var("DISPLAY") {
+            Ok(display) if !display.is_empty() => Some(display),
+            _ => {
+                if std::env::var_os("CI").is_some() {
+                    panic!("{test_name} 需要 DISPLAY；CI 必须运行在 Xvfb 下");
+                }
+                eprintln!("[x11-test] 跳过 {test_name}：没有 DISPLAY");
+                None
+            }
+        }
+    }
+
+    fn soft_for(width: u16, height: u16) -> SoftBackend {
+        let size = 15.0;
+        let (cw, ch) = y901_render::cell_metrics_for(size);
+        let cell = Size::new(cw, ch);
+        let engine = y901_render::MyFontEngine::new(crate::test_fonts::latin(), size, cell)
+            .expect("字形引擎");
+        SoftBackend::new(width as u32, height as u32, Box::new(engine), cell, None)
+            .expect("软光栅器")
+    }
+
+    fn create_window(display: &str) -> X11Window {
+        X11Window::create(CreateArgs {
+            display,
+            width: 320,
+            height: 240,
+            title: "xdnd native popup",
+            soft: soft_for(320, 240),
+            fullscreen: false,
+        })
+        .expect("建窗")
+    }
+
+    fn create_source_window(conn: &mut Connection) -> u32 {
+        let info = conn.info().clone();
+        let wid = info.resource_id_base | 0x01;
+        conn.send(&encode_create_window(&CreateWindowArgs {
+            wid,
+            parent: info.root,
+            x: -10,
+            y: -10,
+            width: 1,
+            height: 1,
+            border_width: 0,
+            class: WindowClass::InputOutput,
+            visual: info.root_visual,
+            values: &[(ValueMask::EventMask, 0)],
+        }))
+        .expect("发送源窗口 CreateWindow");
+        conn.send(&encode_map_window(wid))
+            .expect("发送源窗口 MapWindow");
+        conn.flush().expect("flush 源窗口");
+        let errors = conn.sync().expect("同步源窗口");
+        assert!(errors.is_empty(), "源窗口创建失败：{errors:?}");
+        wid
+    }
+
+    fn le32(packet: &[u8; 32], offset: usize) -> u32 {
+        u32::from_le_bytes(
+            packet[offset..offset + 4]
+                .try_into()
+                .expect("ClientMessage 字段必须为 4 字节"),
+        )
+    }
+
+    fn pack_root(x: i32, y: i32) -> u32 {
+        let x: i16 = x.try_into().expect("根坐标 x 必须可表示为 i16");
+        let y: i16 = y.try_into().expect("根坐标 y 必须可表示为 i16");
+        ((x as u16 as u32) << 16) | (y as u16 as u32)
+    }
+
+    fn send_client_message(
+        conn: &mut Connection,
+        target_wid: u32,
+        message_type: u32,
+        data: [u32; 5],
+    ) {
+        let event = client_message_event(target_wid, message_type, data);
+        conn.send(&encode_send_event(target_wid, 0, &event))
+            .expect("发送 XDND ClientMessage");
+        conn.flush().expect("flush XDND ClientMessage");
+    }
+
+    fn remaining_ms(deadline: Instant, label: &str) -> u32 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "{label} 超时");
+        remaining.as_millis().clamp(1, u32::MAX as u128) as u32
+    }
+
+    fn wait_for_client_message(
+        conn: &mut Connection,
+        expected_message_type: u32,
+        timeout_ms: u64,
+        label: &str,
+    ) -> [u32; 5] {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let packet = conn
+                .try_next_packet(remaining_ms(deadline, label))
+                .expect("读取 X11 包")
+                .expect("XDND 超时前应收到包");
+            assert_ne!(packet[0], 0, "{label}: 收到 X11 错误包");
+            if packet[0] & 0x7F == event_code::CLIENT_MESSAGE
+                && le32(&packet, 8) == expected_message_type
+            {
+                return [
+                    le32(&packet, 12),
+                    le32(&packet, 16),
+                    le32(&packet, 20),
+                    le32(&packet, 24),
+                    le32(&packet, 28),
+                ];
+            }
+        }
+    }
+
+    fn wait_for_selection_request(conn: &mut Connection, timeout_ms: u64) -> (u32, u32, u32, u32) {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let packet = conn
+                .try_next_packet(remaining_ms(deadline, "等待 SelectionRequest"))
+                .expect("读取 X11 包")
+                .expect("SelectionRequest 超时前应收到包");
+            assert_ne!(packet[0], 0, "等待 SelectionRequest 时收到 X11 错误包");
+            if packet[0] & 0x7F == event_code::SELECTION_REQUEST {
+                return (
+                    le32(&packet, 12),
+                    le32(&packet, 16),
+                    le32(&packet, 20),
+                    le32(&packet, 24),
+                );
+            }
+        }
+    }
+
+    fn send_selection_notify(
+        conn: &mut Connection,
+        requestor: u32,
+        selection: u32,
+        target: u32,
+        property: u32,
+    ) {
+        let mut event = [0u8; 32];
+        event[0] = event_code::SELECTION_NOTIFY;
+        event[8..12].copy_from_slice(&requestor.to_le_bytes());
+        event[12..16].copy_from_slice(&selection.to_le_bytes());
+        event[16..20].copy_from_slice(&target.to_le_bytes());
+        event[20..24].copy_from_slice(&property.to_le_bytes());
+        conn.send(&encode_send_event(requestor, 0, &event))
+            .expect("发送 SelectionNotify");
+        conn.flush().expect("flush SelectionNotify");
+    }
+
+    struct XdndHarness {
+        window: X11Window,
+        source: Connection,
+        source_wid: u32,
+        popup_wid: u32,
+        atoms: XdndAtoms,
+        rect: Rect,
+        owner_origin: (i16, i16),
+    }
+
+    fn setup_harness(display: &str) -> XdndHarness {
+        let mut window = create_window(display);
+        let _ = window.poll(50);
+        let atoms = window.xdnd_atoms.expect("Xvfb 应能 intern XDND 原子");
+        let mut source = Connection::connect(display).expect("连接拖放源");
+        let source_wid = create_source_window(&mut source);
+        source
+            .send(&encode_set_selection_owner(source_wid, atoms.selection, 0))
+            .expect("声明 XdndSelection owner");
+        source.flush().expect("flush selection owner");
+        assert_eq!(
+            source
+                .get_selection_owner(atoms.selection)
+                .expect("查询 selection owner"),
+            source_wid
+        );
+
+        let owner_origin = window.current_owner_origin().expect("查询主窗口原点");
+        let rect = Rect::new(-24.0, 36.0, 120.0, 80.0);
+        let popup = NativePopupSurface::open(
+            display,
+            "xdnd-popup".to_string(),
+            rect,
+            owner_origin,
+            soft_for(120, 80),
+            Some(atoms.aware),
+        )
+        .expect("创建 XDND 原生弹层");
+        let popup_wid = popup.wid();
+
+        let (format, aware_bytes) = source
+            .get_property(popup_wid, atoms.aware, 4, 0, 1, false)
+            .expect("读取弹层 XdndAware");
+        assert_eq!(format, 32, "XdndAware 必须是 format=32");
+        assert_eq!(
+            aware_bytes,
+            crate::xdnd::XDND_VERSION.to_le_bytes(),
+            "XdndAware 类型过滤为 ATOM、值必须等于协议版本"
+        );
+
+        window.popup_surfaces.entries.push(PopupSurfaceEntry {
+            #[cfg(feature = "a11y")]
+            a11y: None,
+            generation: 0,
+            surface: popup,
+            ime: None,
+        });
+
+        XdndHarness {
+            window,
+            source,
+            source_wid,
+            popup_wid,
+            atoms,
+            rect,
+            owner_origin,
+        }
+    }
+
+    fn enter_popup(h: &mut XdndHarness, time: u32) {
+        send_client_message(
+            &mut h.source,
+            h.popup_wid,
+            h.atoms.enter,
+            [
+                h.source_wid,
+                crate::xdnd::XDND_VERSION << 24,
+                h.atoms.uri_list,
+                0,
+                0,
+            ],
+        );
+        let _ = h.window.poll(80);
+
+        let root_x = h.owner_origin.0 as i32 + h.rect.x.round() as i32 + 15;
+        let root_y = h.owner_origin.1 as i32 + h.rect.y.round() as i32 + 9;
+        send_client_message(
+            &mut h.source,
+            h.popup_wid,
+            h.atoms.position,
+            [
+                h.source_wid,
+                0,
+                pack_root(root_x, root_y),
+                time,
+                h.atoms.action_copy,
+            ],
+        );
+        let _ = h.window.poll(80);
+
+        let status =
+            wait_for_client_message(&mut h.source, h.atoms.status, 2_000, "等待弹层 XdndStatus");
+        assert_eq!(
+            status[0], h.popup_wid,
+            "XdndStatus 的目标字段必须是源最初发送 Enter 的弹层 XID"
+        );
+        assert_eq!(status[1] & 1, 1, "Position 应被接受");
+        assert_eq!(status[4], h.atoms.action_copy, "接受时应回填 copy action");
+    }
+
+    fn begin_drop(h: &mut XdndHarness, time: u32) {
+        send_client_message(
+            &mut h.source,
+            h.popup_wid,
+            h.atoms.drop,
+            [h.source_wid, 0, time, 0, 0],
+        );
+        let _ = h.window.poll(80);
+    }
+
+    fn poll_for_file_drop(window: &mut X11Window, timeout_ms: u64) -> RawEvent {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let remaining = remaining_ms(deadline, "等待 XDND FileDrop");
+            let events = window.poll(remaining.min(50));
+            if let Some(drop) = events
+                .into_iter()
+                .find(|event| matches!(event, RawEvent::FileDrop { .. }))
+            {
+                return drop;
+            }
+        }
+    }
+
+    #[test]
+    fn xdnd_popup_target_drop_returns_popup_aware_and_owner_tree_coordinates() {
+        let Some(display) = require_display("xdnd_popup_target_drop") else {
+            return;
+        };
+        let _serial = XDND_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut h = setup_harness(&display);
+        let time = 0x1234;
+        enter_popup(&mut h, time);
+
+        begin_drop(&mut h, time);
+        let (requestor, selection, target, property) =
+            wait_for_selection_request(&mut h.source, 2_000);
+        assert_eq!(selection, h.atoms.selection);
+        assert_eq!(target, h.atoms.uri_list);
+        h.source
+            .send(&encode_change_property(
+                requestor,
+                property,
+                h.atoms.uri_list,
+                8,
+                PropMode::Replace,
+                PAYLOAD,
+            ))
+            .expect("写入拖放 URI 属性");
+        h.source.flush().expect("flush 拖放 URI 属性");
+        send_selection_notify(&mut h.source, requestor, selection, target, property);
+
+        let drop = poll_for_file_drop(&mut h.window, 2_000);
+        match drop {
+            RawEvent::FileDrop { paths, files, x, y } => {
+                assert_eq!(paths, vec![PathBuf::from(EXPECTED_PATH)]);
+                assert!(files.is_empty());
+                assert_eq!(
+                    (x, y),
+                    (h.rect.x + 15.0, h.rect.y + 9.0),
+                    "弹层目标必须保留主树坐标中的负/越界值"
+                );
+            }
+            other => panic!("应产生 FileDrop，实际：{other:?}"),
+        }
+
+        let finished = wait_for_client_message(
+            &mut h.source,
+            h.atoms.finished,
+            2_000,
+            "等待弹层 XdndFinished",
+        );
+        assert_eq!(
+            finished[0], h.popup_wid,
+            "XdndFinished 的目标字段必须保持弹层 XID"
+        );
+        assert_eq!(finished[1] & 1, 1, "成功拖放应回 success");
+        assert_eq!(finished[2], h.atoms.action_copy);
+    }
+
+    #[test]
+    fn destroying_popup_during_pending_drop_fails_closed_with_popup_target() {
+        let Some(display) = require_display("xdnd_popup_destroy_cancels_pending_drop") else {
+            return;
+        };
+        let _serial = XDND_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut h = setup_harness(&display);
+        let time = 0x2234;
+        enter_popup(&mut h, time);
+        begin_drop(&mut h, time);
+        let _ = wait_for_selection_request(&mut h.source, 2_000);
+
+        let mut probe = Connection::connect(&display).expect("连接弹层销毁端");
+        probe
+            .send(&encode_destroy_window(h.popup_wid))
+            .expect("销毁弹层窗口");
+        probe.flush().expect("flush DestroyWindow");
+        let errors = probe.sync().expect("同步弹层销毁");
+        assert!(errors.is_empty(), "DestroyWindow 失败：{errors:?}");
+
+        let events = h.window.poll(120);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, RawEvent::FileDrop { .. })),
+            "弹层销毁后的 pending drop 不得产生 FileDrop"
+        );
+        assert!(
+            h.window.popup_surfaces.is_empty(),
+            "外部 DestroyNotify 后表面身份必须注销"
+        );
+
+        let finished = wait_for_client_message(
+            &mut h.source,
+            h.atoms.finished,
+            2_000,
+            "等待销毁取消的 XdndFinished",
+        );
+        assert_eq!(finished[0], h.popup_wid, "取消回执仍必须携带原弹层目标 XID");
+        assert_eq!(finished[1] & 1, 0, "取消必须回 success=false");
+        assert_eq!(finished[2], 0, "失败回执的 action 必须为 None");
     }
 }

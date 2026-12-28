@@ -106,9 +106,16 @@ This is intentionally a tiny text subset, not a general-purpose CJK font.
 - License: SIL Open Font License 1.1, see `LICENSE-OFL-1.1.txt`
 - Coverage checked in the cmap:
   U+1F600 😀, U+1F44D 👍, U+2764 ❤, U+FE0F, U+1F1E8, U+1F1F3, U+1F3FD
+- Variation-selector evidence: cmap format-14 contains only default UVS
+  entries for U+FE0E with U+2764 and U+1F44D. There is no U+2764 + U+FE0F
+  non-default UVS mapping and no GSUB substitution for that pair, even though
+  U+FE0F itself has a standalone cmap entry.
 - Intended test scenarios:
   - deterministic emoji fallback and missing-glyph behavior
-  - variation selector, regional-indicator and skin-tone cluster selection
+  - fail-closed variation selector handling: `❤ + U+FE0F` reports
+    `SequenceUnsupported` (`MissingGlyphReason::PartialSequence`), while
+    `❤ + U+FE0E` uses the format-14 default UVS and is explicitly covered
+  - regional-indicator and skin-tone cluster selection
 
 The subset contains monochrome TrueType outlines. It verifies cmap, fallback,
 cluster and caret boundaries, not color-emoji rasterization.
@@ -186,6 +193,30 @@ fallback context decisions:
 
 The `--no-hinting` flag is used for these derived diagnostics fixtures only;
 the source fixtures keep their original tables unchanged.
+
+## Cmap-only complex-script negatives
+
+These two fixtures are derived deterministically from the committed Arabic and
+Devanagari subsets above with fontTools 4.57.0 on 2026-12-26. Every table other
+than `GSUB` and `GPOS` is retained, and neither font contains layout or
+positioning tables:
+
+- `DejaVuSansArabicMeemCmapOnly-test.ttf`: derived from
+  `DejaVuSansArabicMeem-test.ttf` by deleting `GSUB` and `GPOS`.
+  - Purpose: prove that U+0645 cmap coverage alone cannot satisfy a
+    joining-script sequence-support probe; fallback must reject the face and
+    select a face with real Arabic layout tables.
+- `NotoSansDevanagariKaCmapOnly-test.ttf`: derived from
+  `NotoSansDevanagariKa-test.ttf` by deleting `GSUB` and `GPOS`.
+  - Purpose: prove that U+0915 cmap coverage alone cannot satisfy a complex
+    script shaping probe; fallback must select a face with Devanagari layout
+    tables even for a single scalar.
+
+Generation used `TTFont(..., recalcTimestamp=False, recalcBBoxes=False)`,
+removed only `GSUB` and `GPOS`, and saved with `font.save(...)`. The fixtures
+carry the same license as their source (`LICENSE-DejaVu.txt` for the Arabic
+negative and `LICENSE-OFL-1.1.txt` for the Devanagari negative) and exist only
+to reject cmap-only complex-script faces.
 
 ## NotoSansJP-test.ttf, NotoSansKR-test.ttf and NotoSansTC-test.ttf
 

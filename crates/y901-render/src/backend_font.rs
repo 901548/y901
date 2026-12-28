@@ -12,6 +12,7 @@
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+pub use y901_ui::FontStretch;
 use y901_ui::{
     FontFallback, FontFamily, FontGeneration, FontLanguage, FontMetrics, FontPolicy, FontStyle,
     FontWeight,
@@ -521,6 +522,30 @@ impl FontContext {
             catalog: Arc::new(catalog),
         });
         Ok(next)
+    }
+
+    /// 预构造“恰好递增一次 revision”的目录替换快照。
+    ///
+    /// 供需要在发布 catalog 前先用候选目录构造并验证字体引擎的调用方使用。
+    /// 真正的 [`Self::replace_catalog`]（或在 catalog 未变时显式
+    /// [`Self::bump_revision`]）随后必须恰好消耗这一 revision；本方法不修改
+    /// 当前上下文状态。
+    #[doc(hidden)]
+    pub fn preview_catalog_replacement(
+        &self,
+        catalog: FontCatalog,
+    ) -> Result<FontContextSnapshot, FontContextError> {
+        if catalog.context() != self.identity {
+            return Err(FontContextError::CatalogContextMismatch);
+        }
+        let state = self.lock_state();
+        let current = &state.snapshot;
+        let revision = current.revision.checked_next()?;
+        Ok(FontContextSnapshot {
+            revision,
+            policy: current.policy.clone(),
+            catalog: Arc::new(catalog),
+        })
     }
 
     /// 从当前目录原子删除一个字体资源。
@@ -1180,59 +1205,8 @@ pub enum FontSource {
     ExplicitBytes,
 }
 
-/// OpenType `usWidthClass` 字体宽度轴（`1..=9`）。
-///
-/// 当前 `y901-ui` 公共契约尚未暴露 `FontStretch`；本类型只在隐藏的
-/// `backend_font` 集成层使用，默认值为 [`FontStretch::NORMAL`]。
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct FontStretch(u16);
-
-impl FontStretch {
-    /// 最窄宽度（`1`）。
-    pub const ULTRA_CONDENSED: Self = Self(1);
-    /// 极窄宽度（`2`）。
-    pub const EXTRA_CONDENSED: Self = Self(2);
-    /// 窄宽度（`3`）。
-    pub const CONDENSED: Self = Self(3);
-    /// 半窄宽度（`4`）。
-    pub const SEMI_CONDENSED: Self = Self(4);
-    /// 正常宽度（`5`）。
-    pub const NORMAL: Self = Self(5);
-    /// 半宽宽度（`6`）。
-    pub const SEMI_EXPANDED: Self = Self(6);
-    /// 宽宽度（`7`）。
-    pub const EXPANDED: Self = Self(7);
-    /// 极宽宽度（`8`）。
-    pub const EXTRA_EXPANDED: Self = Self(8);
-    /// 最宽宽度（`9`）。
-    pub const ULTRA_EXPANDED: Self = Self(9);
-
-    /// 构造合法宽度类别；`1..=9` 之外返回 `None`。
-    pub const fn new(class: u16) -> Option<Self> {
-        if class >= 1 && class <= 9 {
-            Some(Self(class))
-        } else {
-            None
-        }
-    }
-
-    /// 原始 `usWidthClass` 数值。
-    pub const fn get(self) -> u16 {
-        self.0
-    }
-}
-
-impl Default for FontStretch {
-    fn default() -> Self {
-        Self::NORMAL
-    }
-}
-
-impl From<ttf_parser::Width> for FontStretch {
-    fn from(value: ttf_parser::Width) -> Self {
-        Self(value.to_number())
-    }
+fn font_stretch_from_width(width: ttf_parser::Width) -> FontStretch {
+    FontStretch::new(width.to_number()).unwrap_or(FontStretch::NORMAL)
 }
 
 /// 一个已经验证过的字体 face：完整资源字节、collection face index 与同源度量。
@@ -1381,6 +1355,32 @@ impl FaceSlot {
         font_style_for_variation(self.id.variation())
     }
 
+    /// 返回空 variation（默认实例）下 `ital` / `slnt` 轴的样式投影。
+    ///
+    /// 与 [`Self::default_variation_weight`] 一样，该方法只对基础 face 的默认
+    /// 轴状态有意义；没有样式轴、字体损坏时返回 `None`，由平台 locator 保留
+    /// 发现层给出的样式。平台 locator 用它校正默认 face 的样式元数据，避免
+    /// 把 DirectWrite 枚举出的命名实例样式错配给未绑定坐标的默认 face。
+    #[doc(hidden)]
+    pub fn default_variation_style(&self) -> Option<FontStyle> {
+        let data = self.resource.data();
+        let face = ttf_parser::Face::parse(data.as_ref(), self.face_index()).ok()?;
+        if !face.is_variable() {
+            return None;
+        }
+        let mut italic = None;
+        let mut slant = None;
+        for axis in face.variation_axes() {
+            let tag = axis.tag.to_bytes();
+            if tag == *b"ital" {
+                italic = Some(axis.def_value);
+            } else if tag == *b"slnt" {
+                slant = Some(axis.def_value);
+            }
+        }
+        font_style_for_axis_values(italic, slant)
+    }
+
     /// 返回空 variation（默认实例）下 `wght` 轴的整数字重投影。
     ///
     /// 该方法只对基础 face 的默认轴状态有意义；没有 `wght` 轴、字体损坏或
@@ -1474,6 +1474,10 @@ fn font_style_for_variation(variation: &VariationKey) -> Option<FontStyle> {
             slant = Some(value);
         }
     }
+    font_style_for_axis_values(italic, slant)
+}
+
+fn font_style_for_axis_values(italic: Option<f32>, slant: Option<f32>) -> Option<FontStyle> {
     if italic.is_none() && slant.is_none() {
         return None;
     }
@@ -1514,7 +1518,7 @@ fn font_stretch_for_wdth(value: f32) -> Option<FontStretch> {
 
 fn catalog_stretch(face: &ttf_parser::Face<'_>, variation: &VariationKey) -> FontStretch {
     if !face.is_variable() {
-        return FontStretch::from(face.width());
+        return font_stretch_from_width(face.width());
     }
     let explicit = variation
         .iter()
@@ -1527,7 +1531,7 @@ fn catalog_stretch(face: &ttf_parser::Face<'_>, variation: &VariationKey) -> Fon
     explicit
         .or(default)
         .and_then(font_stretch_for_wdth)
-        .unwrap_or_else(|| FontStretch::from(face.width()))
+        .unwrap_or_else(|| font_stretch_from_width(face.width()))
 }
 
 /// catalog 构造失败。
@@ -1911,6 +1915,7 @@ pub struct FontSelectionRequest {
     family: FontFamily,
     weight: FontWeight,
     style: FontStyle,
+    stretch: FontStretch,
     fallback: FontFallback,
     language: Option<FontLanguage>,
 }
@@ -1922,9 +1927,16 @@ impl FontSelectionRequest {
             family: family.into(),
             weight,
             style,
+            stretch: FontStretch::NORMAL,
             fallback: FontFallback::empty(),
             language: None,
         }
+    }
+
+    /// 设置 OpenType 宽度轴；未调用时使用 [`FontStretch::NORMAL`]。
+    pub fn with_stretch(mut self, stretch: FontStretch) -> Self {
+        self.stretch = stretch;
+        self
     }
 
     /// 设置样式显式 fallback，优先级高于 policy 语言与全局 fallback。
@@ -1954,6 +1966,11 @@ impl FontSelectionRequest {
         self.style
     }
 
+    /// 请求的 OpenType 宽度轴。
+    pub fn stretch(&self) -> FontStretch {
+        self.stretch
+    }
+
     /// 样式显式 fallback。
     pub fn fallback(&self) -> &FontFallback {
         &self.fallback
@@ -1962,6 +1979,24 @@ impl FontSelectionRequest {
     /// 请求语言。
     pub fn language(&self) -> Option<&FontLanguage> {
         self.language.as_ref()
+    }
+
+    /// 估算请求本身及其显式 fallback/语言名称保留的字节数。
+    ///
+    /// 族名与语言内部使用共享 `Arc<str>`，这里仍按完整内容累计以作保守
+    /// 缓存预算；后续去重可能让真实新增分配低于该估算。
+    #[doc(hidden)]
+    pub fn retained_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(self.family.as_str().len())
+            .saturating_add(std::mem::size_of_val(self.fallback.families()));
+        for family in self.fallback.families() {
+            bytes = bytes.saturating_add(family.as_str().len());
+        }
+        if let Some(language) = &self.language {
+            bytes = bytes.saturating_add(language.as_str().len());
+        }
+        bytes
     }
 }
 
@@ -1993,8 +2028,9 @@ impl<'a> FontResolver<'a> {
         style: FontStyle,
         stretch: FontStretch,
     ) -> Result<ResolvedFont, FontResolveError> {
-        let request = FontSelectionRequest::new(family.clone(), weight, style);
-        self.resolve_for_request(&request, stretch)
+        let request =
+            FontSelectionRequest::new(family.clone(), weight, style).with_stretch(stretch);
+        self.resolve_for_request(&request)
     }
 
     /// 解析字体请求并返回实际命中的目录条目元数据。
@@ -2005,17 +2041,17 @@ impl<'a> FontResolver<'a> {
         style: FontStyle,
         stretch: FontStretch,
     ) -> Result<(ResolvedFont, FontSource), FontResolveError> {
-        let request = FontSelectionRequest::new(family.clone(), weight, style);
-        self.resolve_with_metadata_for_request(&request, stretch)
+        let request =
+            FontSelectionRequest::new(family.clone(), weight, style).with_stretch(stretch);
+        self.resolve_with_metadata_for_request(&request)
     }
 
     /// 使用完整选择请求解析字体，并返回实际命中的目录条目元数据。
     pub fn resolve_with_metadata_for_request(
         &self,
         request: &FontSelectionRequest,
-        stretch: FontStretch,
     ) -> Result<(ResolvedFont, FontSource), FontResolveError> {
-        let entry = self.resolve_entry_for_request(request, stretch)?;
+        let entry = self.resolve_entry_for_request(request)?;
         Ok((
             ResolvedFont::from_face_slot(
                 Arc::clone(&entry.slot),
@@ -2031,9 +2067,8 @@ impl<'a> FontResolver<'a> {
     pub fn resolve_for_request(
         &self,
         request: &FontSelectionRequest,
-        stretch: FontStretch,
     ) -> Result<ResolvedFont, FontResolveError> {
-        self.resolve_with_metadata_for_request(request, stretch)
+        self.resolve_with_metadata_for_request(request)
             .map(|(resolved, _)| resolved)
     }
 
@@ -2047,8 +2082,9 @@ impl<'a> FontResolver<'a> {
         language: Option<&FontLanguage>,
     ) -> Result<ResolvedFont, FontResolveError> {
         let request = FontSelectionRequest::new(family.clone(), weight, style)
+            .with_stretch(stretch)
             .with_language(language.cloned());
-        self.resolve_for_request(&request, stretch)
+        self.resolve_for_request(&request)
     }
 
     /// 解析带可选语言的字体请求并返回实际命中元数据。
@@ -2061,8 +2097,9 @@ impl<'a> FontResolver<'a> {
         language: Option<&FontLanguage>,
     ) -> Result<(ResolvedFont, FontSource), FontResolveError> {
         let request = FontSelectionRequest::new(family.clone(), weight, style)
+            .with_stretch(stretch)
             .with_language(language.cloned());
-        self.resolve_with_metadata_for_request(&request, stretch)
+        self.resolve_with_metadata_for_request(&request)
     }
 
     /// 按策略顺序返回所有不重复的候选 face。
@@ -2073,8 +2110,9 @@ impl<'a> FontResolver<'a> {
         style: FontStyle,
         stretch: FontStretch,
     ) -> Vec<Arc<FaceSlot>> {
-        let request = FontSelectionRequest::new(family.clone(), weight, style);
-        self.candidates_for_request(&request, stretch)
+        let request =
+            FontSelectionRequest::new(family.clone(), weight, style).with_stretch(stretch);
+        self.candidates_for_request(&request)
     }
 
     /// 按可选语言返回所有不重复的候选 face。
@@ -2087,23 +2125,22 @@ impl<'a> FontResolver<'a> {
         language: Option<&FontLanguage>,
     ) -> Vec<Arc<FaceSlot>> {
         let request = FontSelectionRequest::new(family.clone(), weight, style)
+            .with_stretch(stretch)
             .with_language(language.cloned());
-        self.candidates_for_request(&request, stretch)
+        self.candidates_for_request(&request)
     }
 
     /// 按完整选择请求返回所有不重复的候选 face。
-    pub fn candidates_for_request(
-        &self,
-        request: &FontSelectionRequest,
-        stretch: FontStretch,
-    ) -> Vec<Arc<FaceSlot>> {
+    pub fn candidates_for_request(&self, request: &FontSelectionRequest) -> Vec<Arc<FaceSlot>> {
         let mut seen: Vec<ResolvedFaceId> = Vec::new();
         let mut result = Vec::new();
         for candidate in self.candidate_families(request) {
-            if let Some(entry) =
-                self.catalog
-                    .resolve_entry(candidate, request.weight, request.style, stretch)
-            {
+            if let Some(entry) = self.catalog.resolve_entry(
+                candidate,
+                request.weight,
+                request.style,
+                request.stretch(),
+            ) {
                 if !seen.contains(entry.slot.id()) {
                     seen.push(entry.slot.id().clone());
                     result.push(Arc::clone(&entry.slot));
@@ -2116,13 +2153,14 @@ impl<'a> FontResolver<'a> {
     fn resolve_entry_for_request(
         &self,
         request: &FontSelectionRequest,
-        stretch: FontStretch,
     ) -> Result<&'a CatalogEntry, FontResolveError> {
         for candidate in self.candidate_families(request) {
-            if let Some(entry) =
-                self.catalog
-                    .resolve_entry(candidate, request.weight, request.style, stretch)
-            {
+            if let Some(entry) = self.catalog.resolve_entry(
+                candidate,
+                request.weight,
+                request.style,
+                request.stretch(),
+            ) {
                 return Ok(entry);
             }
         }
@@ -2369,6 +2407,31 @@ pub trait FontLocator {
         weight: FontWeight,
         style: FontStyle,
     ) -> Result<ResolvedFont, FontResolveError>;
+}
+
+/// 汇总平台字体目录刷新必须加载的字族集合。
+///
+/// 顺序固定为：请求字族、全局 policy fallback、按语言标签排序的全部语言级
+/// fallback；重复字族只保留首次出现。语言级 fallback 只有进入 catalog 后，
+/// [`FontResolver`] 的语言候选链才能在真实平台发现层闭环。
+#[doc(hidden)]
+pub fn catalog_refresh_families(requested: &FontFamily, policy: &FontPolicy) -> Vec<FontFamily> {
+    let mut families: Vec<FontFamily> = Vec::new();
+    let mut push = |family: &FontFamily| {
+        if !families.iter().any(|known| known == family) {
+            families.push(family.clone());
+        }
+    };
+    push(requested);
+    for family in policy.fallback().families() {
+        push(family);
+    }
+    for (_, fallback) in policy.language_fallbacks() {
+        for family in fallback.families() {
+            push(family);
+        }
+    }
+    families
 }
 
 fn finite_non_negative(value: f32) -> f32 {
@@ -3157,6 +3220,125 @@ mod tests {
         );
     }
 
+    fn variable_font_with_style_axis(
+        tag: [u8; 4],
+        min: f32,
+        default_value: f32,
+        max: f32,
+        named_instance_value: f32,
+    ) -> Vec<u8> {
+        fn fixed_16_16(raw: i32) -> [u8; 4] {
+            raw.to_be_bytes()
+        }
+        let mut data = crate::test_fonts::variable();
+        let fvar_offset = {
+            let parsed = ttf_parser::Face::parse(&data, 0).expect("parse variable fixture");
+            usize::try_from(
+                parsed
+                    .raw_face()
+                    .table_records
+                    .into_iter()
+                    .find(|record| record.tag == ttf_parser::Tag::from_bytes(b"fvar"))
+                    .expect("fixture fvar table")
+                    .offset,
+            )
+            .expect("fvar offset")
+        };
+        let u16_at = |offset: usize| u16::from_be_bytes([data[offset], data[offset + 1]]);
+        let axis_offset = usize::from(u16_at(fvar_offset + 4));
+        let axis_count = usize::from(u16_at(fvar_offset + 8));
+        let axis_size = usize::from(u16_at(fvar_offset + 10));
+        let instance_count = usize::from(u16_at(fvar_offset + 12));
+        let instance_size = usize::from(u16_at(fvar_offset + 14));
+        assert_eq!(axis_count, 2, "fixture must expose wght + wdth");
+        let axis_record = fvar_offset + axis_offset + axis_size;
+        data[axis_record..axis_record + 4].copy_from_slice(&tag);
+        data[axis_record + 4..axis_record + 8]
+            .copy_from_slice(&fixed_16_16((min * 65536.0) as i32));
+        data[axis_record + 8..axis_record + 12]
+            .copy_from_slice(&fixed_16_16((default_value * 65536.0) as i32));
+        data[axis_record + 12..axis_record + 16]
+            .copy_from_slice(&fixed_16_16((max * 65536.0) as i32));
+        let instances_start = fvar_offset + axis_offset + axis_count * axis_size;
+        for index in 0..instance_count {
+            let coordinate = instances_start + index * instance_size + 4 + 4;
+            let value = if index == 0 {
+                named_instance_value
+            } else {
+                default_value
+            };
+            data[coordinate..coordinate + 4]
+                .copy_from_slice(&fixed_16_16((value * 65536.0) as i32));
+        }
+        data
+    }
+
+    #[test]
+    fn default_variation_style_projects_fvar_defaults_not_named_instances() {
+        let context = fixture_context();
+        let plain = FaceSlot::from_bytes(
+            context,
+            crate::test_fonts::variable(),
+            0,
+            VariationKey::empty(),
+        )
+        .expect("default variable fixture");
+        assert_eq!(
+            plain.default_variation_style(),
+            None,
+            "wght/wdth-only fonts declare no style axis"
+        );
+
+        let slnt = variable_font_with_style_axis(*b"slnt", -12.0, 0.0, 0.0, -12.0);
+        let slnt_default = FaceSlot::from_bytes(context, slnt.clone(), 0, VariationKey::empty())
+            .expect("default slnt face");
+        assert_eq!(
+            slnt_default.default_variation_style(),
+            Some(FontStyle::Normal),
+            "the default face must follow the fvar default slant, not named instance 0"
+        );
+        assert_eq!(slnt_default.variation_style(), None);
+        let oblique =
+            FaceSlot::from_bytes(context, slnt, 0, VariationKey::new([(*b"slnt", -12.0)]))
+                .expect("oblique slnt face");
+        assert_eq!(oblique.variation_style(), Some(FontStyle::Oblique));
+        assert_eq!(
+            oblique.default_variation_style(),
+            Some(FontStyle::Normal),
+            "default projection is independent of the instance key"
+        );
+
+        let slnt_oblique_default =
+            variable_font_with_style_axis(*b"slnt", -12.0, -12.0, 0.0, -12.0);
+        let slnt_oblique_default =
+            FaceSlot::from_bytes(context, slnt_oblique_default, 0, VariationKey::empty())
+                .expect("oblique default face");
+        assert_eq!(
+            slnt_oblique_default.default_variation_style(),
+            Some(FontStyle::Oblique)
+        );
+
+        let ital = variable_font_with_style_axis(*b"ital", 0.0, 0.0, 1.0, 1.0);
+        let ital_default = FaceSlot::from_bytes(context, ital.clone(), 0, VariationKey::empty())
+            .expect("default ital face");
+        assert_eq!(
+            ital_default.default_variation_style(),
+            Some(FontStyle::Normal)
+        );
+        let italic = FaceSlot::from_bytes(context, ital, 0, VariationKey::new([(*b"ital", 1.0)]))
+            .expect("italic face");
+        assert_eq!(italic.variation_style(), Some(FontStyle::Italic));
+
+        let ital_italic_default = variable_font_with_style_axis(*b"ital", 0.0, 1.0, 1.0, 1.0);
+        let ital_italic_default =
+            FaceSlot::from_bytes(context, ital_italic_default, 0, VariationKey::empty())
+                .expect("italic default face");
+        assert_eq!(
+            ital_italic_default.default_variation_style(),
+            Some(FontStyle::Italic)
+        );
+    }
+
     #[test]
     fn catalog_resolves_wdth_variation_by_mapped_stretch() {
         let context = fixture_context();
@@ -3215,6 +3397,91 @@ mod tests {
                 )
                 .expect("condensed width resolution")
                 .id(),
+            condensed.id()
+        );
+    }
+
+    #[test]
+    fn request_stretch_defaults_to_normal_and_drives_resolver_selection() {
+        let context = fixture_context();
+        let resource = Arc::new(
+            FontResourceSnapshot::from_bytes(crate::test_fonts::variable())
+                .expect("variable resource"),
+        );
+        let normal = Arc::new(
+            FaceSlot::from_resource(
+                context,
+                Arc::clone(&resource),
+                0,
+                VariationKey::new([(*b"wdth", 100.0)]),
+            )
+            .expect("normal width face"),
+        );
+        let condensed = Arc::new(
+            FaceSlot::from_resource(
+                context,
+                Arc::clone(&resource),
+                0,
+                VariationKey::new([(*b"wdth", 75.0)]),
+            )
+            .expect("condensed width face"),
+        );
+        let family = FontFamily::new("Variable Width");
+        let mut builder = FontCatalog::builder(context);
+        for slot in [&normal, &condensed] {
+            builder
+                .add_face(
+                    family.clone(),
+                    FontWeight::NORMAL,
+                    FontStyle::Normal,
+                    Arc::clone(slot),
+                )
+                .expect("add width face");
+        }
+        let catalog = builder.build();
+        let policy = FontPolicy::new();
+        let resolver = FontResolver::new(&catalog, &policy);
+
+        let normal_request =
+            FontSelectionRequest::new(family.clone(), FontWeight::NORMAL, FontStyle::Normal);
+        assert_eq!(normal_request.stretch(), FontStretch::NORMAL);
+        let condensed_request = normal_request.clone().with_stretch(FontStretch::CONDENSED);
+        assert_eq!(condensed_request.stretch(), FontStretch::CONDENSED);
+        assert_ne!(normal_request, condensed_request);
+
+        assert_eq!(
+            resolver
+                .candidates_for_request(&normal_request)
+                .first()
+                .expect("normal candidate")
+                .id(),
+            normal.id()
+        );
+        assert_eq!(
+            resolver
+                .candidates_for_request(&condensed_request)
+                .first()
+                .expect("condensed candidate")
+                .id(),
+            condensed.id()
+        );
+        assert_eq!(
+            resolver
+                .resolve_for_request(&condensed_request)
+                .expect("condensed resolution")
+                .face_id(),
+            condensed.id()
+        );
+        assert_eq!(
+            resolver
+                .resolve(
+                    &family,
+                    FontWeight::NORMAL,
+                    FontStyle::Normal,
+                    FontStretch::CONDENSED,
+                )
+                .expect("explicit stretch resolution")
+                .face_id(),
             condensed.id()
         );
     }
@@ -4054,7 +4321,7 @@ mod tests {
         let slot = fixture_face(context);
         assert_eq!(
             slot.stretch(),
-            FontStretch::from(
+            font_stretch_from_width(
                 ttf_parser::Face::parse(slot.data(), slot.face_index())
                     .expect("fixture face")
                     .width()
@@ -4481,7 +4748,7 @@ mod tests {
         .with_fallback(FontFallback::new([FontFamily::new("StyleFallback")]))
         .with_language(Some(language.clone()));
 
-        let candidates = resolver.candidates_for_request(&request, FontStretch::NORMAL);
+        let candidates = resolver.candidates_for_request(&request);
         assert_eq!(
             candidates
                 .iter()
@@ -4503,7 +4770,7 @@ mod tests {
         )
         .with_language(Some(language));
         let resolved = resolver
-            .resolve_for_request(&missing, FontStretch::NORMAL)
+            .resolve_for_request(&missing)
             .expect("language fallback");
         assert_eq!(resolved.family(), &FontFamily::new("Exact"));
         assert_eq!(resolved.face_id(), exact.id());
@@ -4515,19 +4782,16 @@ mod tests {
         )
         .with_language(Some(FontLanguage::parse("zh-HK").expect("zh-hk")));
         let resolved = resolver
-            .resolve_for_request(&parent_only, FontStretch::NORMAL)
+            .resolve_for_request(&parent_only)
             .expect("parent fallback");
         assert_eq!(resolved.family(), &FontFamily::new("Parent"));
         assert_eq!(resolved.face_id(), parent.id());
 
-        let neutral = resolver.candidates_for_request(
-            &FontSelectionRequest::new(
-                FontFamily::new("Missing"),
-                FontWeight::NORMAL,
-                FontStyle::Normal,
-            ),
-            FontStretch::NORMAL,
-        );
+        let neutral = resolver.candidates_for_request(&FontSelectionRequest::new(
+            FontFamily::new("Missing"),
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+        ));
         assert_eq!(
             neutral
                 .iter()
@@ -4556,5 +4820,32 @@ mod tests {
         );
         let changed_revision = context.set_policy(changed).expect("changed policy");
         assert_eq!(changed_revision.get(), 3);
+    }
+
+    #[test]
+    fn catalog_refresh_families_include_language_fallbacks_in_stable_order() {
+        let policy = FontPolicy::with_fallback(FontFallback::new([
+            FontFamily::new("Global"),
+            FontFamily::new("Requested"),
+        ]))
+        .with_language_fallback(
+            FontLanguage::parse("ja").expect("ja"),
+            FontFallback::new([FontFamily::new("Noto Sans JP"), FontFamily::new("Shared")]),
+        )
+        .with_language_fallback(
+            FontLanguage::parse("zh").expect("zh"),
+            FontFallback::new([FontFamily::new("Shared"), FontFamily::new("Noto Sans SC")]),
+        );
+        assert_eq!(
+            catalog_refresh_families(&FontFamily::new("Requested"), &policy),
+            vec![
+                FontFamily::new("Requested"),
+                FontFamily::new("Global"),
+                FontFamily::new("Noto Sans JP"),
+                FontFamily::new("Shared"),
+                FontFamily::new("Noto Sans SC"),
+            ],
+            "语言级 fallback 必须进入刷新集合，且全局请求字族与跨语言重复项只出现一次"
+        );
     }
 }

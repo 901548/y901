@@ -235,6 +235,10 @@ struct SliderState {
 }
 
 impl Widget for Slider {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -245,7 +249,7 @@ impl Widget for Slider {
     }
 
     fn focusable(&self) -> bool {
-        true
+        !self.disabled
     }
 
     fn is_disabled(&self) -> bool {
@@ -506,22 +510,26 @@ impl Widget for Slider {
     }
 
     fn semantics(&self) -> Semantics {
-        Semantics::default()
+        let mut semantics = Semantics::default()
             .exposed(true)
             // 不再把内部 id 拼进名字（见 `Switch::label` 的说明）。
             .label(self.label.clone())
             .value(format!("{:.2}", self.value))
             .orientation(Axis::Horizontal)
-            .action("click")
-            .action_spec("set_value", y901_ui::InputKind::Number)
-            // AccessKit 的 Increment/Decrement 回派成 `step(delta=±1)`；
-            // `value_step` 告诉读屏器"一步"实际是多少。
-            .action_spec_named("step", y901_ui::InputKind::Number, "delta")
             .prop("value", format!("{:.2}", self.value))
             // 滑杆的 value 是 0..=1 的比例，范围固定；步进必须与键盘/滚轮同源。
             .value_range(0.0, 1.0)
             .value_step(self.step as f64)
-            .disabled(self.disabled)
+            .disabled(self.disabled);
+        if !self.disabled {
+            // AccessKit 的 Increment/Decrement 回派成 `step(delta=±1)`；
+            // `value_step` 告诉读屏器"一步"实际是多少。
+            semantics = semantics
+                .action("click")
+                .action_spec("set_value", y901_ui::InputKind::Number)
+                .action_spec_named("step", y901_ui::InputKind::Number, "delta");
+        }
+        semantics
     }
 }
 
@@ -964,7 +972,9 @@ mod tests {
         assert!(ctx.focus_request.is_none());
         assert!(ctx.commands.is_empty());
         assert!((sl.value() - 0.4).abs() < 1e-6);
-        assert!(sl.semantics().disabled);
+        let semantics = sl.semantics();
+        assert!(semantics.disabled);
+        assert!(semantics.actions.is_empty());
     }
 
     #[test]

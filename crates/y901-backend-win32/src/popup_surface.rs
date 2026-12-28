@@ -22,7 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, IDC_ARROW, MA_ACTIVATE, MA_NOACTIVATE,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WA_INACTIVE,
-    WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED,
+    WM_ACTIVATE, WM_ACTIVATEAPP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_DROPFILES,
     WM_ERASEBKGND, WM_GETOBJECT, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
@@ -740,6 +740,28 @@ unsafe extern "system" fn popup_wndproc(
             0
         }
         WM_ERASEBKGND => 1,
+        WM_DROPFILES => {
+            // 落点是弹层客户区坐标；必须经屏幕坐标投回 owner，才能由主树命中。
+            // `take_file_drop` 同时负责 DragFinish，即使 owner 已失效也会释放载荷。
+            let (paths, local) = crate::window::take_file_drop(wparam as *mut std::ffi::c_void);
+            if !paths.is_empty() {
+                if let Some(owner) = owner_for_window(hwnd) {
+                    if let Some(pt) = local_to_owner(hwnd, owner, local.x, local.y) {
+                        crate::window::push(
+                            owner,
+                            RawEvent::FileDrop {
+                                paths,
+                                files: Vec::new(),
+                                x: pt.x as f32,
+                                y: pt.y as f32,
+                            },
+                        );
+                        crate::window::request_full_redraw(owner);
+                    }
+                }
+            }
+            0
+        }
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP | WM_CHAR => {
             if let Some(owner) = owner_for_window(hwnd) {
                 crate::window::dispatch_keyboard_message(owner, msg, wparam, lparam);
@@ -886,6 +908,7 @@ unsafe extern "system" fn popup_wndproc(
             let token = window_token(hwnd);
             if let Some(owner) = owner_for_window(hwnd) {
                 clear_popup_ime_source(hwnd, owner);
+                crate::ime::tsf_destroy_source(owner as isize, hwnd as isize);
                 crate::window::cancel_pointer_input_for_source(owner, hwnd);
             }
             unsafe {
@@ -985,6 +1008,9 @@ impl NativePopupSurface {
         }
         set_window_token(hwnd, token);
         register_owner(hwnd, owner, token);
+        // 原生弹层是覆盖在主窗口之上的独立顶层窗口；只给主窗口注册会让
+        // 指针位于弹层时 OS 直接拒绝文件拖放。
+        crate::window::enable_file_drop(hwnd);
         let base_font_size = if dpi_scale.is_finite() && dpi_scale > 0.0 {
             font.size() / dpi_scale
         } else {
@@ -1069,6 +1095,11 @@ impl NativePopupSurface {
 
     pub(crate) fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    #[cfg(feature = "a11y")]
+    pub(crate) fn physical_size(&self) -> (u32, u32) {
+        self.size
     }
 
     pub(crate) fn token_for_test(&self) -> u64 {
@@ -1528,7 +1559,11 @@ impl NativePopupSurface {
         Ok(())
     }
 
-    pub(crate) fn render(&mut self, tree: &mut UiTree) -> Result<(), String> {
+    pub(crate) fn render(
+        &mut self,
+        tree: &mut UiTree,
+        layout_metrics: &dyn y901_ui::TextMetrics,
+    ) -> Result<(), String> {
         if !self.identity_alive() {
             return Err(format!(
                 "原生弹层身份已失效，拒绝渲染：hwnd=0x{:X} token={}",
@@ -1543,7 +1578,7 @@ impl NativePopupSurface {
         if let Some(d3d) = self.d3d.as_mut() {
             d3d.begin();
             d3d.set_dirty_bounds(None);
-            if !tree.render_native_popup(&self.id, d3d) {
+            if !tree.render_native_popup_with_metrics(&self.id, d3d, layout_metrics) {
                 return Err(format!("native popup not renderable: {}", self.id));
             }
             let _ = unsafe { d3d.present(self.hwnd, w, h, 1) }?;
@@ -1552,7 +1587,7 @@ impl NativePopupSurface {
         if let Some(soft) = self.soft.as_mut() {
             soft.begin_frame();
             soft.clear();
-            if !tree.render_native_popup(&self.id, soft) {
+            if !tree.render_native_popup_with_metrics(&self.id, soft, layout_metrics) {
                 return Err(format!("native popup not renderable: {}", self.id));
             }
             crate::window::gdi_present(self.hwnd, soft.pixels(), soft.width(), soft.height())
@@ -1586,6 +1621,7 @@ impl Drop for NativePopupSurface {
         // 销毁前必须再次确认身份，且不能提前 unregister（WM_NCDESTROY 才是
         // 成功销毁的注销点）。
         if self.identity_alive() {
+            crate::ime::tsf_destroy_source(self.owner as isize, self.hwnd as isize);
             let _ = destroy_registered_popup(self.hwnd, self.owner, self.token, "弹层 Drop");
         }
     }
@@ -1594,10 +1630,10 @@ impl Drop for NativePopupSurface {
 #[cfg(test)]
 mod tests {
     use super::{
-        activation_target_is_internal, destroy_registered_popup, entry_for, mouse_activate_result,
-        mouse_activation_decision, next_popup_token, popup_class_ready, register_owner,
-        unregister_owner_if_token, wide, with_owners, NativePopupSurface, POPUP_SET_RECT_FLAGS,
-        POPUP_STYLE_REFRESH_FLAGS,
+        activation_target_is_internal, destroy_registered_popup, entry_for, local_to_owner,
+        mouse_activate_result, mouse_activation_decision, next_popup_token, popup_class_ready,
+        register_owner, unregister_owner_if_token, wide, with_owners, NativePopupSurface,
+        POPUP_SET_RECT_FLAGS, POPUP_STYLE_REFRESH_FLAGS,
     };
     use crate::window::Window;
     use std::sync::Mutex;
@@ -1801,6 +1837,20 @@ mod tests {
         let hwnd = popup.hwnd();
         let token = popup.token_for_test();
         assert!(popup.identity_alive(), "弹层刚创建后身份必须有效");
+        assert!(
+            crate::window::file_drop_enabled(owner.hwnd()),
+            "主窗口必须接受 WM_DROPFILES"
+        );
+        assert!(
+            crate::window::file_drop_enabled(hwnd),
+            "原生弹层必须单独注册 WS_EX_ACCEPTFILES，否则落在弹层上的文件没有目标"
+        );
+        let mapped = local_to_owner(hwnd, owner.hwnd(), 5, 7).expect("弹层落点必须可投回 owner");
+        assert_eq!(
+            (mapped.x, mapped.y),
+            (15, 17),
+            "弹层落点换算必须回到主树使用的 owner 客户区坐标系"
+        );
         assert!(
             entry_for(hwnd, token).is_some(),
             "弹层创建后必须有 owner registry 表项"

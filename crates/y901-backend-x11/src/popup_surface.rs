@@ -25,9 +25,9 @@ use y901_ui::{MouseButton, Rect, RenderCtx, UiTree};
 
 use crate::conn::{Connection, PointerGrabStatus};
 use crate::encode::{
-    encode_configure_window, encode_create_gc, encode_create_window, encode_destroy_window,
-    encode_free_gc, encode_map_window, ConfigureMask, CreateWindowArgs, GcMask, StackMode,
-    ValueMask, WindowClass,
+    encode_change_property, encode_configure_window, encode_create_gc, encode_create_window,
+    encode_destroy_window, encode_free_gc, encode_map_window, ConfigureMask, CreateWindowArgs,
+    GcMask, PropMode, StackMode, ValueMask, WindowClass,
 };
 use crate::keys::modifiers_from_state;
 
@@ -107,6 +107,11 @@ pub(crate) struct PopupPoll {
     /// 外部 DestroyNotify 会清空表面自己的焦点状态；调用方仍需要据此判断
     /// 被销毁的是否是焦点 owner，以便整栈回退时显式恢复主窗口焦点。
     pub(crate) keyboard_active_before: bool,
+    /// 本连接收到的 `ClientMessage`，交由 owner 的 XDND 路由器判断并回复。
+    ///
+    /// 弹层窗口在独立 X 连接上，源端把 `XdndEnter`/`Position`/`Drop` 发到
+    /// 弹层 XID 时只能从这里回到主连接统一处理，避免复制协议状态机。
+    pub(crate) client_messages: Vec<crate::X11Event>,
 }
 
 /// 弹层连接不可继续使用。
@@ -311,6 +316,7 @@ impl NativePopupSurface {
         rect: Rect,
         owner_origin: (i16, i16),
         soft: SoftBackend,
+        xdnd_aware_atom: Option<u32>,
     ) -> Result<Self, String> {
         let mut conn = Connection::connect(display)?;
         let info = conn.info().clone();
@@ -337,6 +343,18 @@ impl NativePopupSurface {
                 values: POPUP_VALUES,
             }))?;
             conn.send(&encode_create_gc(gc, wid, GC_VALUES))?;
+            if let Some(aware) = xdnd_aware_atom {
+                // 必须在 MapWindow 前声明：拖放源在指针进入时读取属性，
+                // 映射后再写会让第一次拖放落空。
+                conn.send(&encode_change_property(
+                    wid,
+                    aware,
+                    4, // ATOM
+                    32,
+                    PropMode::Replace,
+                    &crate::xdnd::XDND_VERSION.to_le_bytes(),
+                ))?;
+            }
             conn.send(&encode_map_window(wid))?;
             conn.flush()?;
             let errors = conn.sync()?;
@@ -785,12 +803,16 @@ impl NativePopupSurface {
         Ok(())
     }
 
-    /// 把弹层内部渲染到独立表面并上屏。
-    pub(crate) fn render(&mut self, tree: &mut UiTree) -> Result<(), String> {
+    /// 把弹层内部渲染到独立表面并上屏，随后恢复主窗口度量布局。
+    pub(crate) fn render(
+        &mut self,
+        tree: &mut UiTree,
+        layout_metrics: &dyn y901_ui::TextMetrics,
+    ) -> Result<(), String> {
         let (w, h) = (self.soft.width(), self.soft.height());
         self.soft.begin_frame();
         self.soft.clear();
-        if !tree.render_native_popup(&self.id, &mut self.soft) {
+        if !tree.render_native_popup_with_metrics(&self.id, &mut self.soft, layout_metrics) {
             return Err(format!("原生弹层不可渲染：{}", self.id));
         }
         self.conn.put_image_bgra(
@@ -821,6 +843,7 @@ impl NativePopupSurface {
                 unmapped: None,
                 focus_out: false,
                 keyboard_active_before,
+                client_messages: Vec::new(),
             });
         }
         if self.pointer_wanted && self.pointer.due() {
@@ -838,6 +861,7 @@ impl NativePopupSurface {
         let mut stale_dropped = 0usize;
         let mut focus_out = false;
         let mut unmapped_identity = None;
+        let mut client_messages = Vec::new();
         for event in events {
             match event {
                 crate::X11Event::Expose { .. } => self.needs_repaint = true,
@@ -942,6 +966,7 @@ impl NativePopupSurface {
                             unmapped: None,
                             focus_out: false,
                             keyboard_active_before,
+                            client_messages,
                         });
                     }
                 }
@@ -953,6 +978,17 @@ impl NativePopupSurface {
                         unmapped_identity = Some(identity);
                     }
                 }
+                crate::X11Event::ClientMessage {
+                    window,
+                    message_type,
+                    format,
+                    data,
+                } => client_messages.push(crate::X11Event::ClientMessage {
+                    window,
+                    message_type,
+                    format,
+                    data,
+                }),
                 _ => {}
             }
         }
@@ -963,6 +999,7 @@ impl NativePopupSurface {
             unmapped: unmapped_identity,
             focus_out,
             keyboard_active_before,
+            client_messages,
         })
     }
 }

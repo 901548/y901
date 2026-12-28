@@ -17,6 +17,26 @@ pub(crate) const LEGACY_ADVANCE: f32 = 10.0;
 pub(crate) const LEGACY_HEIGHT: f32 = 16.0;
 pub(crate) const STYLED_INK_DEPTH: f32 = 26.0;
 
+/// 测试替身记录到的 `fill_gaussian_shadow` 调用参数：
+/// `(rect, color, radius, offset, sigma)`。
+pub(crate) type GaussianShadowCall = (Rect, Color, f32, (f32, f32), f32);
+
+/// 默认主题投影在给定探针缩放下的脏区外溢边距。
+///
+/// 与生产 `style::popup_shadow_ink_overflow` 的公式独立核算：`sigma = blur / 2`，
+/// `offset_y` 与 `sigma` 随 DPI 缩放，高斯核按 `3 sigma` 向上取整截断。
+pub(crate) fn expected_popup_shadow_overflow(metrics: &dyn TextMetrics) -> f32 {
+    let shadow = metrics.theme_tokens().shadow;
+    let scale = metrics.scale();
+    let sigma = shadow.blur.max(0.0) * scale * 0.5;
+    let blur_halo = if sigma > 0.0 {
+        (3.0 * sigma).ceil()
+    } else {
+        0.0
+    };
+    shadow.offset_y.abs() * scale + blur_halo
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct StyledDrawCall {
     pub origin: Pos,

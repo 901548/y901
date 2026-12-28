@@ -573,6 +573,15 @@ impl fmt::Debug for SessionHandle {
 pub type SessionWindowFactory =
     Box<dyn FnMut(WindowId, Options, SessionHandle) -> (Box<dyn Host>, UiTree) + Send>;
 
+/// 可失败会话窗口工厂：与 [`SessionWindowFactory`] 相同，但允许在建窗前返回错误。
+///
+/// 工厂返回的 `Err(error)` 会作为该窗口线程的错误收尾：会话不会创建半初始化
+/// 的 Host/UiTree，错误进入 `SessionEvent::Closed { error }` 与会话最终返回值，
+/// 而不是通过 panic 传播。
+pub type TrySessionWindowFactory = Box<
+    dyn FnMut(WindowId, Options, SessionHandle) -> Result<(Box<dyn Host>, UiTree), String> + Send,
+>;
+
 /// 窗口控制动作：由会话协调器送到目标窗口线程。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowControlAction {
@@ -673,6 +682,12 @@ pub trait WindowControlSource {
 
     /// 记录一次 Host 否决的关闭请求；默认实现忽略。
     fn record_close_vetoed(&mut self) {}
+
+    /// 记录一次已入队但没有执行的关闭请求；默认实现忽略。
+    ///
+    /// 会话接收器会把它回写成 [`SessionEvent::CloseFailed`]，避免控制端
+    /// 在窗口线程退出或会话被中止时永远等不到关闭结果。
+    fn record_close_failure(&mut self, _error: String) {}
 
     /// 记录一次 Host 否决，并携带本轮实际被裁决的 Close token。
     ///
@@ -871,7 +886,13 @@ impl Drop for WindowControlReceiver {
                         error: "窗口线程已退出，状态切换请求未执行".to_string(),
                     });
                 }
-                WindowControlAction::Close | WindowControlAction::Abort => {}
+                WindowControlAction::Close => {
+                    self.session.record(SessionEvent::CloseFailed {
+                        id: self.id,
+                        error: "窗口线程已退出，关闭请求未执行".to_string(),
+                    });
+                }
+                WindowControlAction::Abort => {}
             }
         }
     }
@@ -919,6 +940,11 @@ impl WindowControlSource for WindowControlReceiver {
         self.record_window_update_failure(error);
     }
 
+    fn record_close_failure(&mut self, error: String) {
+        self.session
+            .record(SessionEvent::CloseFailed { id: self.id, error });
+    }
+
     fn record_close_vetoed(&mut self) {
         self.record_close_vetoed_with_tokens(&[]);
     }
@@ -963,6 +989,41 @@ pub trait SessionSpawner {
         control: WindowControlReceiver,
         on_exit: Box<dyn FnOnce(Result<(), String>) + Send>,
     ) -> Result<std::thread::JoinHandle<Result<(), String>>, String>;
+
+    /// 启动一个窗口线程，并允许窗口工厂返回初始化错误。
+    ///
+    /// 默认实现把可失败工厂适配成旧 [`SessionWindowFactory`] 后调用
+    /// [`SessionSpawner::spawn_session_window`]：工厂的 `Err` 会以 panic 传出，
+    /// 再由旧 spawner 的窗口线程收口逻辑转成错误。Win32、X11 与 Wayland 后端
+    /// 覆写本方法，直接以 `Result` 处理工厂错误，不触发 panic。
+    fn spawn_session_window_try(
+        &mut self,
+        id: WindowId,
+        options: Options,
+        session: SessionHandle,
+        make: Arc<Mutex<TrySessionWindowFactory>>,
+        control: WindowControlReceiver,
+        on_exit: Box<dyn FnOnce(Result<(), String>) + Send>,
+    ) -> Result<std::thread::JoinHandle<Result<(), String>>, String> {
+        let legacy: SessionWindowFactory = Box::new(move |id, options, session| {
+            let result = {
+                let mut guard = make.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard(id, options, session)
+            };
+            match result {
+                Ok((host, tree)) => (host, tree),
+                Err(error) => panic!("{error}"),
+            }
+        });
+        self.spawn_session_window(
+            id,
+            options,
+            session,
+            Arc::new(Mutex::new(legacy)),
+            control,
+            on_exit,
+        )
+    }
 }
 
 enum SessionMessage {
@@ -991,7 +1052,7 @@ fn join_window_thread(thread: std::thread::JoinHandle<Result<(), String>>) -> Re
 
 struct Coordinator<'a, S: SessionSpawner> {
     spawner: &'a mut S,
-    make: Arc<Mutex<SessionWindowFactory>>,
+    make: Arc<Mutex<TrySessionWindowFactory>>,
     tx: Sender<SessionMessage>,
     handle: SessionHandle,
     live: HashMap<WindowId, WindowControlSender>,
@@ -1028,7 +1089,7 @@ impl<S: SessionSpawner> Coordinator<'_, S> {
         let on_exit: Box<dyn FnOnce(Result<(), String>) + Send> = Box::new(move |result| {
             let _ = exit_tx.send(SessionMessage::Exited { id, result });
         });
-        match self.spawner.spawn_session_window(
+        match self.spawner.spawn_session_window_try(
             id,
             options,
             self.handle.clone(),
@@ -1235,10 +1296,32 @@ fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
 /// 回调可同步调用 [`SessionHandle::open`] 从空会话开始开窗；回调返回后若仍无
 /// 窗口请求，会话会关闭 open gate、排空已排队请求并立即正常结束。异步 open
 /// 不提供保活保证；需要外部线程开窗时，回调必须先提交一个同步请求。
+fn try_session_factory(mut make: SessionWindowFactory) -> TrySessionWindowFactory {
+    Box::new(move |id, options, session| Ok(make(id, options, session)))
+}
+
 pub(crate) fn run_with_spawner_with_handle<S, F>(
     spawner: &mut S,
     initial: Vec<Options>,
     make: SessionWindowFactory,
+    on_ready: F,
+) -> Result<(), String>
+where
+    S: SessionSpawner,
+    F: FnOnce(SessionHandle),
+{
+    run_with_spawner_with_handle_try(spawner, initial, try_session_factory(make), on_ready)
+}
+
+/// 用给定后端 spawner 运行一次应用会话，并接受可失败窗口工厂。
+///
+/// 除窗口工厂签名外，`initial` 与 `on_ready` 的语义与
+/// [`run_with_spawner_with_handle`] 完全一致。空 `initial` 仍会调用
+/// `on_ready` 并进入会话循环，便于启动协调器主动开窗。
+pub(crate) fn run_with_spawner_with_handle_try<S, F>(
+    spawner: &mut S,
+    initial: Vec<Options>,
+    make: TrySessionWindowFactory,
     on_ready: F,
 ) -> Result<(), String>
 where
@@ -1338,6 +1421,22 @@ pub fn run_with_spawner<S: SessionSpawner>(
         return Ok(());
     }
     run_with_spawner_with_handle(spawner, initial, make, |_| {})
+}
+
+/// 用给定后端 spawner 运行一次应用会话，并接受可失败窗口工厂。
+///
+/// 空 `initial` 与 [`run_with_spawner`] 保持相同兼容行为：直接返回 `Ok(())`，
+/// 不创建会话句柄。需要从空窗口开始主动开窗时使用
+/// [`PlatformRuntime::try_run_session_with_handle`](crate::PlatformRuntime::try_run_session_with_handle)。
+pub fn run_with_spawner_try<S: SessionSpawner>(
+    spawner: &mut S,
+    initial: Vec<Options>,
+    make: TrySessionWindowFactory,
+) -> Result<(), String> {
+    if initial.is_empty() {
+        return Ok(());
+    }
+    run_with_spawner_with_handle_try(spawner, initial, make, |_| {})
 }
 
 #[cfg(test)]
@@ -1680,6 +1779,60 @@ mod tests {
         }
     }
 
+    struct TryFactoryRejectSpawner;
+
+    impl SessionSpawner for TryFactoryRejectSpawner {
+        fn spawn_session_window(
+            &mut self,
+            _id: WindowId,
+            _options: Options,
+            _session: SessionHandle,
+            _make: Arc<Mutex<SessionWindowFactory>>,
+            _control: WindowControlReceiver,
+            _on_exit: Box<dyn FnOnce(Result<(), String>) + Send>,
+        ) -> Result<std::thread::JoinHandle<Result<(), String>>, String> {
+            panic!("可失败会话路径不得退回旧工厂");
+        }
+
+        fn spawn_session_window_try(
+            &mut self,
+            id: WindowId,
+            options: Options,
+            session: SessionHandle,
+            make: Arc<Mutex<TrySessionWindowFactory>>,
+            _control: WindowControlReceiver,
+            on_exit: Box<dyn FnOnce(Result<(), String>) + Send>,
+        ) -> Result<std::thread::JoinHandle<Result<(), String>>, String> {
+            Ok(std::thread::spawn(move || {
+                let result = {
+                    let mut factory = make.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    factory(id, options, session)
+                };
+                let result = match result {
+                    Ok(_) => Err("窗口工厂本应返回错误".to_string()),
+                    Err(error) => Err(error),
+                };
+                on_exit(result.clone());
+                result
+            }))
+        }
+    }
+
+    #[test]
+    fn try_session_factory_error_is_reported_without_panic() {
+        let mut spawner = TryFactoryRejectSpawner;
+        let factory: TrySessionWindowFactory =
+            Box::new(|_id, _options, _session| Err("app init failed".to_string()));
+
+        let error = run_with_spawner_try(&mut spawner, vec![Options::default()], factory)
+            .expect_err("窗口工厂错误必须传播到会话返回值");
+
+        assert!(
+            error.contains("app init failed"),
+            "错误文本应保留工厂错误：{error}"
+        );
+    }
+
     fn wait_for_opened(handle: &SessionHandle) -> WindowId {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
         loop {
@@ -1748,6 +1901,10 @@ mod tests {
                 UiTree::new(Box::new(NoopWidget)),
             )
         })
+    }
+
+    fn noop_try_factory() -> TrySessionWindowFactory {
+        try_session_factory(noop_factory())
     }
 
     #[test]
@@ -1965,7 +2122,7 @@ mod tests {
         };
         let mut coordinator = Coordinator {
             spawner: &mut spawner,
-            make: Arc::new(Mutex::new(noop_factory())),
+            make: Arc::new(Mutex::new(noop_try_factory())),
             tx,
             handle,
             live: HashMap::new(),
@@ -2763,6 +2920,70 @@ mod tests {
         );
     }
 
+    #[test]
+    fn queued_close_survives_receiver_drop_as_close_failed() {
+        let (tx, _rx) = mpsc::channel();
+        let handle = SessionHandle::new(tx);
+        let id = WindowId::from_raw(415).expect("非零 id");
+        let (control_tx, control_rx) = WindowControlSender::pair(id, handle.clone());
+
+        assert!(
+            control_tx.send(WindowControlAction::Close),
+            "关闭请求应先进入控制队列"
+        );
+        drop(control_rx);
+
+        let events = handle.drain_events();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [SessionEvent::CloseFailed { id: event_id, error }]
+                    if *event_id == id && error.contains("窗口线程已退出")
+            ),
+            "接收端退出时必须把已排队的 Close 回写为 CloseFailed：{events:?}"
+        );
+    }
+
+    #[test]
+    fn abort_only_receiver_drop_records_no_close_failure() {
+        let (tx, _rx) = mpsc::channel();
+        let handle = SessionHandle::new(tx);
+        let id = WindowId::from_raw(416).expect("非零 id");
+        let (control_tx, control_rx) = WindowControlSender::pair(id, handle.clone());
+
+        assert!(
+            control_tx.send(WindowControlAction::Abort),
+            "Abort 应先进入控制队列"
+        );
+        drop(control_rx);
+
+        assert!(
+            handle.drain_events().is_empty(),
+            "内部 Abort 不代表外部关闭请求，不应产生 CloseFailed"
+        );
+    }
+
+    #[test]
+    fn close_before_abort_reports_exactly_one_close_failure_on_receiver_drop() {
+        let (tx, _rx) = mpsc::channel();
+        let handle = SessionHandle::new(tx);
+        let id = WindowId::from_raw(417).expect("非零 id");
+        let (control_tx, control_rx) = WindowControlSender::pair(id, handle.clone());
+
+        assert!(control_tx.send(WindowControlAction::Close));
+        assert!(control_tx.send(WindowControlAction::Abort));
+        drop(control_rx);
+
+        let events = handle.drain_events();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [SessionEvent::CloseFailed { id: event_id, .. }] if *event_id == id
+            ),
+            "Close+Abort 同批丢弃时只能为一个已入队 Close 回报一次失败：{events:?}"
+        );
+    }
+
     fn test_coordinator<'a>(
         spawner: &'a mut FakeSpawner,
         handle: SessionHandle,
@@ -2770,7 +2991,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         Coordinator {
             spawner,
-            make: Arc::new(Mutex::new(noop_factory())),
+            make: Arc::new(Mutex::new(noop_try_factory())),
             tx,
             handle,
             live: HashMap::new(),
@@ -2788,7 +3009,7 @@ mod tests {
     ) -> Coordinator<'a, CapturingSpawner> {
         Coordinator {
             spawner,
-            make: Arc::new(Mutex::new(noop_factory())),
+            make: Arc::new(Mutex::new(noop_try_factory())),
             tx,
             handle,
             live: HashMap::new(),
@@ -3115,7 +3336,7 @@ mod tests {
         };
         let mut coordinator = Coordinator {
             spawner: &mut spawner,
-            make: Arc::new(Mutex::new(noop_factory())),
+            make: Arc::new(Mutex::new(noop_try_factory())),
             tx,
             handle,
             live: HashMap::new(),
@@ -3410,7 +3631,7 @@ mod tests {
         };
         let mut coordinator = Coordinator {
             spawner: &mut spawner,
-            make: Arc::new(Mutex::new(noop_factory())),
+            make: Arc::new(Mutex::new(noop_try_factory())),
             tx,
             handle,
             live: HashMap::new(),

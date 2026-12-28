@@ -2490,9 +2490,19 @@ impl<A: App> AppHost<A> {
                 Ok((root, registry)) => {
                     // 预检通过才提交命令表与控件树；状态在挂载后、恢复焦点前迁移，
                     // 这样控件收到 `Focus(true)` 时看到的是恢复后的内部状态。
-                    self.registry = registry;
-                    let _ = tree.replace_root_with_widget_states(root, states);
-                    tree.invalidate_all();
+                    match tree.try_replace_root_with_widget_states(root, states) {
+                        Ok(_) => {
+                            self.registry = registry;
+                            tree.invalidate_all();
+                        }
+                        Err(error) => {
+                            let error = AppError::DuplicateElementIds {
+                                ids: error.into_ids(),
+                            };
+                            eprintln!("[y901::app] 重建界面失败，保留旧控件树：{error}");
+                            self.last_error = Some(error);
+                        }
+                    }
                 }
                 Err(error) => {
                     eprintln!("[y901::app] 重建界面失败，保留旧控件树：{error}");
@@ -2690,6 +2700,10 @@ pub fn run_app<A: App>(app: A, options: y901_runtime::Options) -> Result<(), Str
 /// `Arc<Mutex<_>>` 等机制协调。Win32 / X11 可并行运行窗口，默认运行时实现串行；
 /// 工厂调用顺序与失败语义见 [`y901_runtime::PlatformRuntime::run_many`]。
 ///
+/// 窗口初始化违反应用契约（重复控件 id、重复命令名、重复自定义命令回退或
+/// init 消息循环超限）时，错误会以 `Err` 返回（由运行时加上窗口序号），不会
+/// 通过 panic 传播，也不会启动半初始化窗口。
+///
 /// wasm32 只有单个 page/canvas，本函数直接返回
 /// `Err("run_app_many: Web 后端只支持单 canvas")`，不会调用运行时多窗口入口。
 pub fn run_app_many<A, F>(options_list: Vec<y901_runtime::Options>, make: F) -> Result<(), String>
@@ -2705,16 +2719,29 @@ where
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let mut make = make;
         let mut runtime = crate::create_runtime();
-        runtime.run_many(
-            options_list,
-            Box::new(move |index| {
-                let (host, tree) = AppHost::new(make(index));
-                (Box::new(host), tree)
-            }),
-        )
+        run_app_many_on(runtime.as_mut(), options_list, make)
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_app_many_on<R, A, F>(
+    runtime: &mut R,
+    options_list: Vec<y901_runtime::Options>,
+    mut make: F,
+) -> Result<(), String>
+where
+    R: y901_runtime::PlatformRuntime + ?Sized,
+    A: App,
+    F: FnMut(usize) -> A + Send + 'static,
+{
+    runtime.try_run_many(
+        options_list,
+        Box::new(move |index| {
+            let (host, tree) = AppHost::try_new(make(index)).map_err(|error| error.to_string())?;
+            Ok((Box::new(host) as Box<dyn y901_runtime::Host>, tree))
+        }),
+    )
 }
 
 /// 用当前平台运行时启动一个可动态管理窗口的声明式应用会话。
@@ -2728,6 +2755,9 @@ where
 /// 负责。Win32 / X11 支持运行期多窗口会话，默认后端返回 unsupported；wasm32
 /// 固定为单 page/canvas，本函数直接返回不支持错误。空 `initial` 需要主动开窗时
 /// 请使用 [`run_app_session_with_handle`]。
+///
+/// 窗口初始化失败会作为该窗口的错误返回（`AppError` 文本进入会话错误汇总），
+/// 不会以 panic 终止窗口线程。
 pub fn run_app_session<A, F>(initial: Vec<y901_runtime::Options>, make: F) -> Result<(), String>
 where
     A: App,
@@ -2786,7 +2816,7 @@ where
     A: App,
     F: FnMut(WindowId, y901_runtime::Options, SessionHandle) -> A + Send + 'static,
 {
-    runtime.run_session(initial, app_session_factory(make))
+    runtime.try_run_session(initial, app_session_factory(make))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2802,19 +2832,20 @@ where
     F: FnMut(WindowId, y901_runtime::Options, SessionHandle) -> A + Send + 'static,
     C: FnOnce(SessionHandle) + 'static,
 {
-    runtime.run_session_with_handle(initial, app_session_factory(make), Box::new(on_ready))
+    runtime.try_run_session_with_handle(initial, app_session_factory(make), Box::new(on_ready))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn app_session_factory<A, F>(mut make: F) -> y901_runtime::session::SessionWindowFactory
+fn app_session_factory<A, F>(mut make: F) -> y901_runtime::session::TrySessionWindowFactory
 where
     A: App,
     F: FnMut(WindowId, y901_runtime::Options, SessionHandle) -> A + Send + 'static,
 {
     Box::new(move |window_id, options, session| {
         let app = make(window_id, options, session.clone());
-        let (host, tree) = AppHost::new_in_session(window_id, session, app);
-        (Box::new(host), tree)
+        let (host, tree) = AppHost::try_new_in_session(window_id, session, app)
+            .map_err(|error| error.to_string())?;
+        Ok((Box::new(host) as Box<dyn y901_runtime::Host>, tree))
     })
 }
 

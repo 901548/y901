@@ -70,10 +70,13 @@ const UNSIGNED_BYTE: u32 = 0x1401;
 const RGBA8: u32 = 0x8058;
 const TEXTURE0: u32 = 0x84C0;
 const TEXTURE1: u32 = 0x84C1;
+const TEXTURE2: u32 = 0x84C2;
+const TEXTURE3: u32 = 0x84C3;
 const TEXTURE_MIN_FILTER: u32 = 0x2801;
 const TEXTURE_MAG_FILTER: u32 = 0x2800;
 const NEAREST: u32 = 0x2600;
 const LINEAR: u32 = 0x2601;
+const LINEAR_MIPMAP_LINEAR: u32 = 0x2703;
 const TEXTURE_WRAP_S: u32 = 0x2802;
 const TEXTURE_WRAP_T: u32 = 0x2803;
 const CLAMP_TO_EDGE: u32 = 0x812F;
@@ -269,6 +272,19 @@ extern "C" {
         kind: u32,
         pixels: &[u8],
     );
+    #[wasm_bindgen(method, structural, js_name = "copyTexSubImage2D")]
+    #[allow(clippy::too_many_arguments)]
+    fn copy_tex_sub_image_2d(
+        this: &WebGl2RenderingContext,
+        target: u32,
+        level: i32,
+        x_offset: i32,
+        y_offset: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    );
 
     #[wasm_bindgen(method, structural, js_name = "viewport")]
     fn viewport(this: &WebGl2RenderingContext, x: i32, y: i32, width: i32, height: i32);
@@ -385,10 +401,14 @@ struct SceneResources {
     atlas_size: u32,
     images: std::collections::HashMap<u64, WebGlTexture>,
     layer_targets: Vec<LayerTarget>,
+    backdrop_target: Option<LayerTarget>,
+    blur_target: Option<LayerTarget>,
     layer_target_size: (u32, u32),
     u_viewport: WebGlUniformLocation,
     u_gamma: WebGlUniformLocation,
     u_image_mode: WebGlUniformLocation,
+    u_backdrop: WebGlUniformLocation,
+    u_mask: WebGlUniformLocation,
 }
 
 struct GlResources {
@@ -669,8 +689,27 @@ impl WebGlRenderer {
         release_images(&self.gl, scene_res, meta);
         let atlas_bytes = upload_atlas(&self.gl, scene_res, atlas, atlas_size, meta)?;
         upload_images(&self.gl, scene_res, meta)?;
-
         let viewport = scene.viewport();
+        let layered = if scene.has_layers() {
+            let ops = scene.render_ops();
+            let required = y901_render::gpu::validate_gpu_layer_ops(
+                scene.instances().len(),
+                &ops,
+                viewport.w.max(1.0),
+                viewport.h.max(1.0),
+                |id| scene_res.images.contains_key(&id),
+            )
+            .map_err(|reason| format!("WebGL2 图层指令无效：{reason}"))?;
+            Some((ops, required))
+        } else {
+            None
+        };
+        for unit in [TEXTURE0, TEXTURE1, TEXTURE2, TEXTURE3] {
+            self.gl.active_texture(unit);
+            self.gl.bind_texture(TEXTURE_2D, &scene_res.atlas);
+        }
+        self.gl.active_texture(TEXTURE0);
+
         self.gl.bind_framebuffer(FRAMEBUFFER, None);
         self.gl.bind_vertex_array(&scene_res.vertex_array);
         self.gl.bind_buffer(ARRAY_BUFFER, &scene_res.buffer);
@@ -690,8 +729,16 @@ impl WebGlRenderer {
         );
         self.gl.clear(COLOR_BUFFER_BIT);
 
-        if scene.has_layers() {
-            return render_layered_scene(&self.gl, scene_res, scene, viewport, atlas_bytes);
+        if let Some((ops, required)) = layered {
+            return render_layered_scene(
+                &self.gl,
+                scene_res,
+                scene,
+                viewport,
+                atlas_bytes,
+                required,
+                &ops,
+            );
         }
 
         let mut drawn_instances = 0u32;
@@ -782,6 +829,13 @@ fn delete_gl_resources(gl: &WebGl2RenderingContext, resources: GlResources) {
             gl.delete_texture(&texture);
         }
         for target in scene.layer_targets {
+            gl.delete_framebuffer(&target.framebuffer);
+            gl.delete_texture(&target.texture);
+        }
+        for target in [scene.backdrop_target, scene.blur_target]
+            .into_iter()
+            .flatten()
+        {
             gl.delete_framebuffer(&target.framebuffer);
             gl.delete_texture(&target.texture);
         }
@@ -965,9 +1019,12 @@ fn create_scene_resources(gl: &WebGl2RenderingContext) -> Result<SceneResources,
             gl.get_uniform_location(&program, "u_image_mode")?,
             gl.get_uniform_location(&program, "u_atlas")?,
             gl.get_uniform_location(&program, "u_image")?,
+            gl.get_uniform_location(&program, "u_backdrop")?,
+            gl.get_uniform_location(&program, "u_mask")?,
         ))
     })();
-    let Some((u_viewport, u_gamma, u_image_mode, u_atlas, u_image)) = uniforms else {
+    let Some((u_viewport, u_gamma, u_image_mode, u_atlas, u_image, u_backdrop, u_mask)) = uniforms
+    else {
         cleanup_gl_objects(
             gl,
             Some(&program),
@@ -980,6 +1037,8 @@ fn create_scene_resources(gl: &WebGl2RenderingContext) -> Result<SceneResources,
     gl.use_program(&program);
     gl.uniform1i(&u_atlas, 0);
     gl.uniform1i(&u_image, 1);
+    gl.uniform1i(&u_backdrop, 2);
+    gl.uniform1i(&u_mask, 3);
     gl.enable(BLEND);
     gl.blend_func(ONE, ONE_MINUS_SRC_ALPHA);
     gl.disable(DEPTH_TEST);
@@ -993,10 +1052,14 @@ fn create_scene_resources(gl: &WebGl2RenderingContext) -> Result<SceneResources,
         atlas_size: 0,
         images: std::collections::HashMap::new(),
         layer_targets: Vec::new(),
+        backdrop_target: None,
+        blur_target: None,
         layer_target_size: (0, 0),
         u_viewport,
         u_gamma,
         u_image_mode,
+        u_backdrop,
+        u_mask,
     })
 }
 
@@ -1083,6 +1146,11 @@ fn upload_images(
         if upload.width == 0 || upload.height == 0 || upload.rgba.len() < need {
             continue;
         }
+        let mip_levels = y901_render::mip::full_rgba_mip_levels(
+            upload.width,
+            upload.height,
+            &upload.rgba[..need],
+        );
         let texture = match scene.images.get(&upload.id) {
             Some(texture) => texture,
             None => {
@@ -1091,7 +1159,7 @@ fn upload_images(
                 };
                 gl.active_texture(TEXTURE1);
                 gl.bind_texture(TEXTURE_2D, &texture);
-                gl.tex_parameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, LINEAR as i32);
+                gl.tex_parameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, LINEAR_MIPMAP_LINEAR as i32);
                 gl.tex_parameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, LINEAR as i32);
                 gl.tex_parameteri(TEXTURE_2D, TEXTURE_WRAP_S, CLAMP_TO_EDGE as i32);
                 gl.tex_parameteri(TEXTURE_2D, TEXTURE_WRAP_T, CLAMP_TO_EDGE as i32);
@@ -1113,8 +1181,21 @@ fn upload_images(
             0,
             RGBA,
             UNSIGNED_BYTE,
-            &upload.rgba,
+            &upload.rgba[..need],
         );
+        for (index, level) in mip_levels.iter().enumerate() {
+            gl.tex_image_2d_rgba8(
+                TEXTURE_2D,
+                (index + 1) as i32,
+                RGBA8 as i32,
+                level.width as i32,
+                level.height as i32,
+                0,
+                RGBA,
+                UNSIGNED_BYTE,
+                &level.rgba,
+            );
+        }
     }
     Ok(())
 }
@@ -1141,8 +1222,8 @@ fn create_layer_target(
     };
     gl.active_texture(TEXTURE1);
     gl.bind_texture(TEXTURE_2D, &texture);
-    gl.tex_parameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, NEAREST as i32);
-    gl.tex_parameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, NEAREST as i32);
+    gl.tex_parameteri(TEXTURE_2D, TEXTURE_MIN_FILTER, LINEAR as i32);
+    gl.tex_parameteri(TEXTURE_2D, TEXTURE_MAG_FILTER, LINEAR as i32);
     gl.tex_parameteri(TEXTURE_2D, TEXTURE_WRAP_S, CLAMP_TO_EDGE as i32);
     gl.tex_parameteri(TEXTURE_2D, TEXTURE_WRAP_T, CLAMP_TO_EDGE as i32);
     gl.tex_image_2d_rgba8_empty(
@@ -1186,6 +1267,13 @@ fn clear_layer_targets(gl: &WebGl2RenderingContext, scene: &mut SceneResources) 
         gl.delete_framebuffer(&target.framebuffer);
         gl.delete_texture(&target.texture);
     }
+    for target in [scene.backdrop_target.take(), scene.blur_target.take()]
+        .into_iter()
+        .flatten()
+    {
+        gl.delete_framebuffer(&target.framebuffer);
+        gl.delete_texture(&target.texture);
+    }
 }
 
 fn ensure_layer_targets(
@@ -1205,6 +1293,28 @@ fn ensure_layer_targets(
         scene
             .layer_targets
             .push(create_layer_target(gl, size.0, size.1)?);
+    }
+    Ok(())
+}
+
+fn ensure_effect_targets(
+    gl: &WebGl2RenderingContext,
+    scene: &mut SceneResources,
+    width: u32,
+    height: u32,
+    needs_backdrop: bool,
+    needs_blur: bool,
+) -> Result<(), String> {
+    let size = (width.max(1), height.max(1));
+    if scene.layer_target_size != size {
+        clear_layer_targets(gl, scene);
+        scene.layer_target_size = size;
+    }
+    if needs_backdrop && scene.backdrop_target.is_none() {
+        scene.backdrop_target = Some(create_layer_target(gl, size.0, size.1)?);
+    }
+    if needs_blur && scene.blur_target.is_none() {
+        scene.blur_target = Some(create_layer_target(gl, size.0, size.1)?);
     }
     Ok(())
 }
@@ -1236,6 +1346,79 @@ fn layer_composite_instance(
     instance
 }
 
+fn generic_layer_composite_instance(
+    layer: &y901_render::GpuLayer,
+    composite: &y901_render::GpuLayerComposite,
+    viewport: y901_ui::Size,
+) -> Option<y901_render::GpuInstance> {
+    let viewport_w = viewport.w.max(1.0);
+    let viewport_h = viewport.h.max(1.0);
+    let bounds = composite.output_bounds;
+    if !bounds.x.is_finite()
+        || !bounds.y.is_finite()
+        || !bounds.w.is_finite()
+        || !bounds.h.is_finite()
+        || !bounds.right().is_finite()
+        || !bounds.bottom().is_finite()
+        || bounds.is_empty()
+    {
+        return None;
+    }
+    let blend_code = y901_render::composite::blend_mode_code(composite.blend)?;
+    let inverse = match composite.transform {
+        Some(transform) => transform.inverse()?,
+        None => y901_ui::Affine2D::IDENTITY,
+    };
+    let (mask_mode, invert, mask_rect) = match composite.mask {
+        Some(mask) if mask.is_valid() => (
+            y901_render::composite::mask_mode_code(mask.mode),
+            if mask.invert { 1.0 } else { 0.0 },
+            mask.rect,
+        ),
+        Some(_) => return None,
+        None => (-1, 0.0, y901_ui::Rect::ZERO),
+    };
+    let opacity = if layer.opacity.is_finite() {
+        layer.opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut instance = y901_render::GpuInstance::solid(
+        [bounds.x, bounds.y],
+        [bounds.w, bounds.h],
+        [
+            bounds.x / viewport_w,
+            bounds.y / viewport_h,
+            bounds.right() / viewport_w,
+            bounds.bottom() / viewport_h,
+        ],
+        [inverse.a, inverse.b, inverse.c, inverse.d],
+    );
+    instance.color_end = [mask_rect.x, mask_rect.y, mask_rect.w, mask_rect.h];
+    instance.gradient = [inverse.tx, inverse.ty, blend_code as f32, mask_mode as f32];
+    instance.params = [0.0, invert, 0.0, opacity];
+    Some(instance)
+}
+
+fn blur_pass_instance(
+    direction: [f32; 2],
+    sigma: f32,
+    step: f32,
+    viewport: y901_ui::Size,
+) -> y901_render::GpuInstance {
+    let width = viewport.w.max(1.0);
+    let height = viewport.h.max(1.0);
+    let mut instance = y901_render::GpuInstance::solid(
+        [0.0, 0.0],
+        [width, height],
+        [0.0, 0.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0, 1.0],
+    );
+    instance.gradient = [direction[0], direction[1], sigma, step];
+    instance.params = [0.0, 0.0, 0.0, 1.0];
+    instance
+}
+
 fn draw_layered_batch(
     gl: &WebGl2RenderingContext,
     scene_res: &SceneResources,
@@ -1254,6 +1437,8 @@ fn draw_layered_batch(
         }
         None => {
             gl.active_texture(TEXTURE0);
+            gl.bind_texture(TEXTURE_2D, &scene_res.atlas);
+            gl.active_texture(TEXTURE1);
             gl.bind_texture(TEXTURE_2D, &scene_res.atlas);
             gl.uniform1i(&scene_res.u_image_mode, 0);
         }
@@ -1279,25 +1464,48 @@ fn render_layered_scene(
     scene: &y901_render::GpuScene,
     viewport: y901_ui::Size,
     atlas_bytes: u64,
+    required: usize,
+    ops: &[y901_render::GpuRenderOp],
 ) -> Result<SceneSubmitStats, String> {
     let width = viewport.w.max(1.0) as i32;
     let height = viewport.h.max(1.0) as i32;
     let result = (|| -> Result<SceneSubmitStats, String> {
-        let required = scene
+        let needs_backdrop =
+            scene
+                .layers()
+                .iter()
+                .zip(scene.layer_composites())
+                .any(|(layer, composite)| {
+                    composite.mask.is_some()
+                        || composite.transform.is_some()
+                        || composite.blur != 0.0
+                        || composite.output_bounds != layer.bounds
+                        || !matches!(
+                            composite.blend,
+                            y901_ui::BlendMode::Normal | y901_ui::BlendMode::Add
+                        )
+                });
+        let needs_blur = scene
             .layers()
             .iter()
-            .map(|layer| usize::from(layer.depth).saturating_add(1))
-            .max()
-            .unwrap_or(0)
-            .min(MAX_LAYER_DEPTH);
+            .zip(scene.layer_composites())
+            .any(|(_, composite)| composite.blur > 0.0);
         ensure_layer_targets(gl, scene_res, width as u32, height as u32, required)?;
+        ensure_effect_targets(
+            gl,
+            scene_res,
+            width as u32,
+            height as u32,
+            needs_backdrop,
+            needs_blur,
+        )?;
         gl.viewport(0, 0, width, height);
 
         let mut active: Vec<y901_render::GpuLayer> = Vec::new();
         let mut drawn_instances = 0u32;
         let mut drawn_batches = 0u32;
-        for op in scene.render_ops() {
-            match op {
+        for op in ops {
+            let (layer, blend, composite) = match *op {
                 y901_render::GpuRenderOp::BeginLayer(layer) => {
                     let depth = layer.depth as usize;
                     if depth != active.len() || depth >= MAX_LAYER_DEPTH {
@@ -1313,43 +1521,154 @@ fn render_layered_scene(
                     gl.clear_color(0.0, 0.0, 0.0, 0.0);
                     gl.clear(COLOR_BUFFER_BIT);
                     active.push(layer);
+                    continue;
                 }
                 y901_render::GpuRenderOp::Draw(batch) => {
                     if let Some(count) = draw_layered_batch(gl, scene_res, scene, batch) {
                         drawn_instances = drawn_instances.saturating_add(count);
                         drawn_batches = drawn_batches.saturating_add(1);
                     }
+                    continue;
                 }
                 y901_render::GpuRenderOp::EndLayer(layer) => {
-                    let Some(opened) = active.pop() else {
-                        return Err("WebGL2 layer 结束指令缺少开始指令".to_string());
-                    };
-                    if opened != layer {
-                        return Err("WebGL2 layer 结束指令与栈顶不匹配".to_string());
+                    (layer, y901_ui::BlendMode::Normal, None)
+                }
+                y901_render::GpuRenderOp::EndLayerWithBlend(layer, blend) => (layer, blend, None),
+                y901_render::GpuRenderOp::EndLayerWithComposite(layer, composite) => {
+                    (layer, composite.blend, Some(composite))
+                }
+            };
+            let Some(opened) = active.pop() else {
+                return Err("WebGL2 layer 结束指令缺少开始指令".to_string());
+            };
+            if opened != layer {
+                return Err("WebGL2 layer 结束指令与栈顶不匹配".to_string());
+            }
+            let depth = layer.depth as usize;
+            let target = scene_res
+                .layer_targets
+                .get(depth)
+                .ok_or_else(|| "WebGL2 layer target 缺失".to_string())?;
+            let parent = active.last().and_then(|opened| {
+                scene_res
+                    .layer_targets
+                    .get(opened.depth as usize)
+                    .map(|parent| &parent.framebuffer)
+            });
+            if let Some(composite) = composite {
+                let Some(instance) = generic_layer_composite_instance(&layer, &composite, viewport)
+                else {
+                    return Err("WebGL2 layer 合成实例无效".to_string());
+                };
+                let mask_texture = match composite.mask {
+                    Some(mask) => {
+                        let Some(texture) = scene_res.images.get(&mask.texture.0) else {
+                            return Err("WebGL2 layer 遮罩纹理缺失".to_string());
+                        };
+                        Some(texture)
                     }
-                    let depth = layer.depth as usize;
-                    let target = scene_res
-                        .layer_targets
-                        .get(depth)
-                        .ok_or_else(|| "WebGL2 layer target 缺失".to_string())?;
-                    let parent = active.last().and_then(|opened| {
-                        scene_res
-                            .layer_targets
-                            .get(opened.depth as usize)
-                            .map(|parent| &parent.framebuffer)
-                    });
-                    gl.bind_framebuffer(FRAMEBUFFER, parent);
-                    gl.viewport(0, 0, width, height);
+                    None => None,
+                };
+                let blur_kernel = if composite.blur == 0.0 {
+                    None
+                } else {
+                    let Some(kernel) = y901_render::gaussian::gaussian_kernel(composite.blur)
+                    else {
+                        return Err("WebGL2 layer 模糊参数无效".to_string());
+                    };
+                    Some(kernel)
+                };
+                let Some(backdrop) = scene_res.backdrop_target.as_ref() else {
+                    return Err("WebGL2 backdrop target 缺失".to_string());
+                };
+                let blur_target = if blur_kernel.is_some() {
+                    match scene_res.blur_target.as_ref() {
+                        Some(target) => Some(target),
+                        None => return Err("WebGL2 blur target 缺失".to_string()),
+                    }
+                } else {
+                    None
+                };
 
-                    let instance = layer_composite_instance(&layer, viewport);
+                if let (Some(kernel), Some(blur_target)) = (blur_kernel, blur_target) {
+                    gl.bind_framebuffer(FRAMEBUFFER, Some(&blur_target.framebuffer));
+                    gl.viewport(0, 0, width, height);
+                    gl.disable(BLEND);
+                    gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                    gl.clear(COLOR_BUFFER_BIT);
                     gl.active_texture(TEXTURE1);
                     gl.bind_texture(TEXTURE_2D, &target.texture);
-                    gl.uniform1i(&scene_res.u_image_mode, 2);
-                    let bytes = y901_render::instances_as_bytes(core::slice::from_ref(&instance));
+                    gl.uniform1i(&scene_res.u_image_mode, 4);
+                    let horizontal =
+                        blur_pass_instance([1.0, 0.0], composite.blur, kernel.step, viewport);
+                    let bytes = y901_render::instances_as_bytes(core::slice::from_ref(&horizontal));
+                    gl.buffer_data_bytes(ARRAY_BUFFER, bytes, DYNAMIC_DRAW);
+                    gl.draw_arrays_instanced(TRIANGLES, 0, 6, 1);
+
+                    gl.active_texture(TEXTURE1);
+                    gl.bind_texture_optional(TEXTURE_2D, None);
+                    gl.bind_framebuffer(FRAMEBUFFER, Some(&target.framebuffer));
+                    gl.viewport(0, 0, width, height);
+                    gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                    gl.clear(COLOR_BUFFER_BIT);
+                    gl.active_texture(TEXTURE1);
+                    gl.bind_texture(TEXTURE_2D, &blur_target.texture);
+                    let vertical =
+                        blur_pass_instance([0.0, 1.0], composite.blur, kernel.step, viewport);
+                    let bytes = y901_render::instances_as_bytes(core::slice::from_ref(&vertical));
                     gl.buffer_data_bytes(ARRAY_BUFFER, bytes, DYNAMIC_DRAW);
                     gl.draw_arrays_instanced(TRIANGLES, 0, 6, 1);
                 }
+
+                gl.bind_framebuffer(FRAMEBUFFER, parent);
+                gl.viewport(0, 0, width, height);
+                gl.active_texture(TEXTURE2);
+                gl.bind_texture(TEXTURE_2D, &backdrop.texture);
+                gl.copy_tex_sub_image_2d(TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+                gl.bind_framebuffer(FRAMEBUFFER, parent);
+                gl.active_texture(TEXTURE1);
+                gl.bind_texture(TEXTURE_2D, &target.texture);
+                gl.active_texture(TEXTURE2);
+                gl.bind_texture(TEXTURE_2D, &backdrop.texture);
+                gl.active_texture(TEXTURE3);
+                match mask_texture {
+                    Some(texture) => gl.bind_texture(TEXTURE_2D, texture),
+                    None => {
+                        gl.bind_texture_optional(TEXTURE_2D, None);
+                        gl.uniform1i(&scene_res.u_mask, 0);
+                    }
+                }
+                gl.uniform1i(&scene_res.u_image_mode, 3);
+                gl.uniform1i(&scene_res.u_backdrop, 2);
+                gl.disable(BLEND);
+                let bytes = y901_render::instances_as_bytes(core::slice::from_ref(&instance));
+                gl.buffer_data_bytes(ARRAY_BUFFER, bytes, DYNAMIC_DRAW);
+                gl.draw_arrays_instanced(TRIANGLES, 0, 6, 1);
+                gl.active_texture(TEXTURE3);
+                gl.bind_texture(TEXTURE_2D, &scene_res.atlas);
+                gl.uniform1i(&scene_res.u_mask, 3);
+                gl.enable(BLEND);
+                gl.blend_func(ONE, ONE_MINUS_SRC_ALPHA);
+                continue;
             }
+
+            let (src_factor, dst_factor) = match blend {
+                y901_ui::BlendMode::Normal => (ONE, ONE_MINUS_SRC_ALPHA),
+                y901_ui::BlendMode::Add => (ONE, ONE),
+                _ => return Err("WebGL2 layer 混合模式不受支持".to_string()),
+            };
+            gl.bind_framebuffer(FRAMEBUFFER, parent);
+            gl.viewport(0, 0, width, height);
+
+            let instance = layer_composite_instance(&layer, viewport);
+            gl.active_texture(TEXTURE1);
+            gl.bind_texture(TEXTURE_2D, &target.texture);
+            gl.uniform1i(&scene_res.u_image_mode, 2);
+            gl.blend_func(src_factor, dst_factor);
+            let bytes = y901_render::instances_as_bytes(core::slice::from_ref(&instance));
+            gl.buffer_data_bytes(ARRAY_BUFFER, bytes, DYNAMIC_DRAW);
+            gl.draw_arrays_instanced(TRIANGLES, 0, 6, 1);
+            gl.blend_func(ONE, ONE_MINUS_SRC_ALPHA);
         }
         if !active.is_empty() {
             return Err("WebGL2 layer 指令流在帧末仍未闭合".to_string());
@@ -1367,6 +1686,13 @@ fn render_layered_scene(
     gl.active_texture(TEXTURE0);
     gl.bind_texture(TEXTURE_2D, &scene_res.atlas);
     gl.uniform1i(&scene_res.u_image_mode, 0);
+    gl.blend_func(ONE, ONE_MINUS_SRC_ALPHA);
+    gl.enable(BLEND);
+    for unit in [TEXTURE1, TEXTURE2, TEXTURE3] {
+        gl.active_texture(unit);
+        gl.bind_texture(TEXTURE_2D, &scene_res.atlas);
+    }
+    gl.active_texture(TEXTURE0);
     result
 }
 
@@ -1415,11 +1741,23 @@ mod tests {
             SCENE_FRAGMENT_SHADER.contains("out_color = texture(u_image, v_uv) * v_params.w;"),
             "图层合成只能乘一次组透明度，不能再次预乘 RGB"
         );
+        assert!(
+            SCENE_FRAGMENT_SHADER.contains("textureLod(u_image, v_uv, v_gradient.x)"),
+            "图片必须按实例 LOD 显式采样 mip"
+        );
+        assert!(SCENE_FRAGMENT_SHADER.contains("uniform sampler2D u_backdrop;"));
+        assert!(SCENE_FRAGMENT_SHADER.contains("uniform sampler2D u_mask;"));
+        assert!(SCENE_FRAGMENT_SHADER.contains("if (u_image_mode == 3)"));
+        assert!(SCENE_FRAGMENT_SHADER.contains("if (u_image_mode == 4)"));
     }
 
     #[test]
     fn constants_match_webgl2_enums() {
         assert_eq!(TEXTURE_2D, 0x0DE1);
+        assert_eq!(TEXTURE0, 0x84C0);
+        assert_eq!(TEXTURE1, 0x84C1);
+        assert_eq!(TEXTURE2, 0x84C2);
+        assert_eq!(TEXTURE3, 0x84C3);
         assert_eq!(RGBA8, 0x8058);
         assert_eq!(UNPACK_ROW_LENGTH, 0x0CF2);
         assert_eq!(TRIANGLE_STRIP, 0x0005);
@@ -1470,6 +1808,92 @@ mod tests {
     }
 
     #[test]
+    fn generic_composite_instance_encodes_inverse_transform_and_mask() {
+        let viewport = y901_ui::Size::new(200.0, 100.0);
+        let layer = y901_render::GpuLayer {
+            start: 0,
+            end: 1,
+            bounds: y901_ui::Rect::new(10.0, 20.0, 40.0, 30.0),
+            opacity: 0.75,
+            depth: 1,
+        };
+        let mask_rect = y901_ui::Rect::new(4.0, 6.0, 80.0, 90.0);
+        let composite = y901_render::GpuLayerComposite {
+            blend: y901_ui::BlendMode::Multiply,
+            mask: Some(y901_ui::LayerMask::new(
+                y901_ui::image::TextureId(7),
+                y901_ui::MaskMode::Luminance,
+                true,
+                mask_rect,
+            )),
+            transform: Some(y901_ui::Affine2D::new(2.0, 0.0, 0.0, 4.0, 10.0, 20.0)),
+            output_bounds: y901_ui::Rect::new(30.0, 40.0, 80.0, 50.0),
+            blur: 3.0,
+        };
+        let instance =
+            generic_layer_composite_instance(&layer, &composite, viewport).expect("有效合成");
+        assert_eq!(instance.pos, [30.0, 40.0]);
+        assert_eq!(instance.size, [80.0, 50.0]);
+        assert_eq!(
+            instance.uv_rect,
+            [30.0 / 200.0, 40.0 / 100.0, 110.0 / 200.0, 90.0 / 100.0]
+        );
+        assert_eq!(instance.color, [0.5, 0.0, 0.0, 0.25]);
+        assert_eq!(instance.color_end, [4.0, 6.0, 80.0, 90.0]);
+        assert_eq!(instance.gradient, [-5.0, -5.0, 2.0, 1.0]);
+        assert_eq!(instance.params, [0.0, 1.0, 0.0, 0.75]);
+
+        let plain = y901_render::GpuLayerComposite {
+            blend: y901_ui::BlendMode::Normal,
+            mask: None,
+            transform: None,
+            output_bounds: y901_ui::Rect::new(10.0, 20.0, 40.0, 30.0),
+            blur: 0.0,
+        };
+        let normalized = generic_layer_composite_instance(
+            &y901_render::GpuLayer {
+                opacity: f32::NAN,
+                ..layer
+            },
+            &plain,
+            viewport,
+        )
+        .expect("缺失遮罩仍需编码");
+        assert_eq!(normalized.color, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(normalized.gradient, [0.0, 0.0, 0.0, -1.0]);
+        assert_eq!(normalized.params[3], 0.0);
+
+        let invalid_mask = y901_render::GpuLayerComposite {
+            mask: Some(y901_ui::LayerMask::new(
+                y901_ui::image::TextureId(7),
+                y901_ui::MaskMode::Alpha,
+                false,
+                y901_ui::Rect::ZERO,
+            )),
+            ..plain
+        };
+        assert!(generic_layer_composite_instance(&layer, &invalid_mask, viewport).is_none());
+        let singular = y901_render::GpuLayerComposite {
+            transform: Some(y901_ui::Affine2D::new(0.0, 0.0, 0.0, 1.0, 0.0, 0.0)),
+            ..plain
+        };
+        assert!(generic_layer_composite_instance(&layer, &singular, viewport).is_none());
+    }
+
+    #[test]
+    fn blur_pass_instance_uses_shared_kernel_step_and_full_viewport() {
+        let viewport = y901_ui::Size::new(320.0, 200.0);
+        let kernel = y901_render::gaussian::gaussian_kernel(2.0).expect("有效 sigma");
+        let instance = blur_pass_instance([1.0, 0.0], 2.0, kernel.step, viewport);
+        assert_eq!(instance.pos, [0.0, 0.0]);
+        assert_eq!(instance.size, [320.0, 200.0]);
+        assert_eq!(instance.uv_rect, [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(instance.gradient, [1.0, 0.0, 2.0, kernel.step]);
+        assert_eq!(instance.params, [0.0, 0.0, 0.0, 1.0]);
+        assert!((kernel.step - 6.0 / 32.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn layered_render_uses_planar_ops_and_always_restores_default_target() {
         let src = include_str!("webgl.rs");
         let start = src
@@ -1481,11 +1905,14 @@ mod tests {
             .expect("compile_shader 紧随图层渲染");
         let body = &src[start..end];
         for required in [
-            "for op in scene.render_ops()",
+            "for op in ops",
             "GpuRenderOp::BeginLayer(layer)",
             "gl.clear_color(0.0, 0.0, 0.0, 0.0)",
             "gl.bind_texture_optional(TEXTURE_2D, None)",
             "GpuRenderOp::EndLayer(layer)",
+            "GpuRenderOp::EndLayerWithBlend(layer, blend)",
+            "BlendMode::Add => (ONE, ONE)",
+            "gl.blend_func(src_factor, dst_factor)",
             "gl.uniform1i(&scene_res.u_image_mode, 2)",
             "gl.bind_framebuffer(FRAMEBUFFER, parent)",
             "gl.bind_framebuffer(FRAMEBUFFER, None)",
@@ -1506,6 +1933,8 @@ mod tests {
             "gl.active_texture(TEXTURE0)",
             "gl.bind_texture(TEXTURE_2D, &scene_res.atlas)",
             "gl.uniform1i(&scene_res.u_image_mode, 0)",
+            "gl.blend_func(ONE, ONE_MINUS_SRC_ALPHA)",
+            "gl.enable(BLEND)",
         ] {
             let at = body[cursor..]
                 .find(required)
@@ -1513,6 +1942,134 @@ mod tests {
                 .unwrap_or_else(|| panic!("Result 闭包结束后缺少状态恢复：{required}"));
             cursor = at + required.len();
         }
+    }
+
+    #[test]
+    fn layered_render_validates_before_clearing_the_default_target() {
+        let src = include_str!("webgl.rs");
+        let start = src.find("pub fn render_scene").expect("render_scene 存在");
+        let body = &src[start..];
+        let validate = body
+            .find("validate_gpu_layer_ops(")
+            .expect("图层渲染必须先执行共享校验");
+        let clear = body
+            .find("self.gl.clear(COLOR_BUFFER_BIT)")
+            .expect("根目标清屏存在");
+        assert!(
+            validate < clear,
+            "图层指令校验必须发生在清空任何 framebuffer 之前"
+        );
+    }
+
+    #[test]
+    fn layered_render_supports_generic_composites_and_blur_passes() {
+        let src = include_str!("webgl.rs");
+        let start = src
+            .find("fn render_layered_scene")
+            .expect("render_layered_scene 存在");
+        let end = src[start..]
+            .find("fn compile_shader")
+            .map(|offset| start + offset)
+            .expect("compile_shader 紧随图层渲染");
+        let body = &src[start..end];
+        for required in [
+            "GpuRenderOp::EndLayerWithComposite(layer, composite)",
+            "ensure_effect_targets(",
+            "generic_layer_composite_instance(",
+            "scene_res.images.get(&mask.texture.0)",
+            "y901_render::gaussian::gaussian_kernel(composite.blur)",
+            "blur_pass_instance(",
+            "gl.disable(BLEND)",
+            "gl.enable(BLEND)",
+            "gl.active_texture(TEXTURE2)",
+            "gl.active_texture(TEXTURE3)",
+            "gl.uniform1i(&scene_res.u_mask, 0)",
+            "gl.uniform1i(&scene_res.u_mask, 3)",
+            "gl.uniform1i(&scene_res.u_image_mode, 4)",
+            "gl.uniform1i(&scene_res.u_image_mode, 3)",
+            "gl.copy_tex_sub_image_2d(TEXTURE_2D, 0, 0, 0, 0, 0, width, height)",
+        ] {
+            assert!(body.contains(required), "通用图层合成缺少：{required}");
+        }
+        let blur_at = body
+            .find("gl.uniform1i(&scene_res.u_image_mode, 4)")
+            .expect("模糊 pass 必须切到 mode 4");
+        let composite_at = body
+            .find("gl.uniform1i(&scene_res.u_image_mode, 3)")
+            .expect("通用合成必须切到 mode 3");
+        let copy_at = body
+            .find("gl.copy_tex_sub_image_2d(TEXTURE_2D, 0, 0, 0, 0, 0, width, height)")
+            .expect("通用合成必须复制父目标背景");
+        assert!(
+            blur_at < composite_at && copy_at < composite_at,
+            "必须先完成模糊/背景复制，再执行 mode 3 合成"
+        );
+    }
+
+    #[test]
+    fn effect_targets_use_linear_filter_and_shared_sampler_units() {
+        let src = include_str!("webgl.rs");
+        for required in [
+            "js_name = \"copyTexSubImage2D\"",
+            "fn copy_tex_sub_image_2d(",
+            "backdrop_target: Option<LayerTarget>",
+            "blur_target: Option<LayerTarget>",
+            "gl.get_uniform_location(&program, \"u_backdrop\")?",
+            "gl.get_uniform_location(&program, \"u_mask\")?",
+            "gl.uniform1i(&u_backdrop, 2)",
+            "gl.uniform1i(&u_mask, 3)",
+            "fn ensure_effect_targets(",
+        ] {
+            assert!(src.contains(required), "特效目标基础设施缺少：{required}");
+        }
+
+        let create_start = src
+            .find("fn create_layer_target")
+            .expect("create_layer_target 存在");
+        let create_end = src[create_start..]
+            .find("fn clear_layer_targets")
+            .map(|offset| create_start + offset)
+            .expect("clear_layer_targets 紧随目标创建");
+        let create = &src[create_start..create_end];
+        assert!(create.contains("TEXTURE_MIN_FILTER, LINEAR as i32"));
+        assert!(create.contains("TEXTURE_MAG_FILTER, LINEAR as i32"));
+        assert!(
+            !create.contains("NEAREST"),
+            "图层与特效目标必须使用线性过滤以支持仿射和模糊采样"
+        );
+
+        let clear_start = src
+            .find("fn clear_layer_targets")
+            .expect("clear_layer_targets 存在");
+        let clear_end = src[clear_start..]
+            .find("fn ensure_layer_targets")
+            .map(|offset| clear_start + offset)
+            .expect("ensure_layer_targets 紧随目标清理");
+        let clear = &src[clear_start..clear_end];
+        assert!(clear.contains("scene.backdrop_target.take()"));
+        assert!(clear.contains("scene.blur_target.take()"));
+
+        let ensure_start = src
+            .find("fn ensure_effect_targets")
+            .expect("ensure_effect_targets 存在");
+        let ensure_end = src[ensure_start..]
+            .find("fn layer_composite_instance")
+            .map(|offset| ensure_start + offset)
+            .expect("图层实例编码紧随特效目标");
+        let ensure = &src[ensure_start..ensure_end];
+        assert!(ensure.contains("scene.backdrop_target = Some(create_layer_target"));
+        assert!(ensure.contains("scene.blur_target = Some(create_layer_target"));
+
+        let drop_start = src
+            .find("fn delete_gl_resources")
+            .expect("delete_gl_resources 存在");
+        let drop_end = src[drop_start..]
+            .find("impl Drop for WebGlRenderer")
+            .map(|offset| drop_start + offset)
+            .expect("Drop 紧随资源清理");
+        let cleanup = &src[drop_start..drop_end];
+        assert!(cleanup.contains("backdrop_target"));
+        assert!(cleanup.contains("blur_target"));
     }
 
     #[test]
@@ -1539,6 +2096,25 @@ mod tests {
         let cleanup = &src[start..end];
         assert!(cleanup.contains("delete_framebuffer"));
         assert!(cleanup.contains("delete_texture(&target.texture)"));
+    }
+
+    #[test]
+    fn image_uploads_build_shared_full_mip_chain_with_explicit_lod_filter() {
+        let src = include_str!("webgl.rs");
+        assert!(
+            src.contains("let mip_levels ="),
+            "图片上传必须生成与 Soft/其他 GPU 后端一致的共享 mip 链"
+        );
+        assert!(src.contains("y901_render::mip::full_rgba_mip_levels("));
+        assert!(
+            src.contains("LINEAR_MIPMAP_LINEAR as i32"),
+            "显式 textureLod 采样要求 min filter 使用 mipmap 过滤模式"
+        );
+        assert!(src.contains("(index + 1) as i32"));
+        assert!(
+            src.contains("&level.rgba"),
+            "每一级降采样数据都必须上传到对应 mip level"
+        );
     }
 
     /// WebGL2 没有 StartInstance；多批次必须逐批上传 `GpuScene::batch_instances`

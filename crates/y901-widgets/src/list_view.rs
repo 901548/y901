@@ -141,6 +141,12 @@ pub struct ListView {
 /// 与 [`ListView`] 完全等价：只渲染可见行窗口，不持有业务数据。
 pub type VirtualizedList = ListView;
 
+/// 面向普通数据行的虚拟列表别名。
+///
+/// 与 [`VirtualizedList`] 指向同一个 [`ListView`]；保留两个名称用于区分
+/// “按行虚拟化”和通用虚拟化容器的语义入口，不引入第二套实现。
+pub type VirtualList = ListView;
+
 impl ListView {
     /// 无障碍名称（读屏器念的名字；空 = 不提供）。
     ///
@@ -880,6 +886,13 @@ impl ListView {
             .ok()
     }
 
+    fn row_is_exported(&self, row: usize) -> bool {
+        let Some(display) = self.display_of(row) else {
+            return false;
+        };
+        self.visible_range().contains(&display) && self.full_row_rect(row).is_some()
+    }
+
     /// 当前滚动偏移（像素）。
     pub fn offset(&self) -> f32 {
         self.offset
@@ -927,6 +940,9 @@ impl ListView {
     }
 
     fn set_offset(&mut self, v: f32) -> bool {
+        if !v.is_finite() {
+            return false;
+        }
         let v = v.clamp(0.0, self.max_offset());
         if (self.offset - v).abs() < 0.01 {
             return false;
@@ -1363,6 +1379,11 @@ impl Widget for ListView {
             UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
                 use y901_ui::Key;
                 let repeat = matches!(event, UiEvent::KeyRepeat { .. });
+                // Alt 组合键留给外层/平台快捷键，列表不得抢在其它分支之前消费
+                // Enter / Ctrl+A 等组合键。
+                if modifiers.alt {
+                    return EventResult::Ignored;
+                }
                 self.ensure_prefix();
                 if self.visible_count == 0 {
                     return EventResult::Ignored;
@@ -1419,11 +1440,6 @@ impl Widget for ListView {
                         }
                         return EventResult::Redraw;
                     }
-                    return EventResult::Ignored;
-                }
-
-                // Alt 组合键留给外层/平台快捷键，列表不抢。
-                if modifiers.alt {
                     return EventResult::Ignored;
                 }
 
@@ -1484,7 +1500,10 @@ impl Widget for ListView {
                 }
             }
             UiEvent::Action { name, args } if name == "scroll_to_ratio" => {
-                let ratio = args.get("ratio").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let Some(ratio) = crate::action_arg_finite_f32(args, "ratio") else {
+                    return EventResult::Ignored;
+                };
+                let ratio = ratio.clamp(0.0, 1.0);
                 if self.set_offset(ratio * self.max_offset()) {
                     EventResult::Relayout
                 } else {
@@ -1492,11 +1511,9 @@ impl Widget for ListView {
                 }
             }
             UiEvent::Action { name, args } if name == "select_row" => {
-                let index = args.get("index").and_then(|v| v.as_f64()).unwrap_or(-1.0);
-                if index < 0.0 {
+                let Some(index) = crate::action_arg_index(args, self.len) else {
                     return EventResult::Ignored;
-                }
-                let index = index as usize;
+                };
                 if !self.row_visible(index) {
                     return EventResult::Ignored;
                 }
@@ -1536,15 +1553,17 @@ impl Widget for ListView {
                 .map(|labeler| labeler(i))
                 .filter(|label| !label.is_empty())
                 .unwrap_or_else(|| format!("第 {} 项", i + 1));
-            let sem = Semantics::default()
+            let mut sem = Semantics::default()
                 .exposed(true)
                 .label(label)
-                .action("select_row")
                 .prop("index", i.to_string())
                 .prop("posinset", (display + 1).to_string())
                 .prop("setsize", self.visible_count.to_string())
                 .selected(self.selection.contains(&i))
                 .disabled(self.disabled);
+            if !self.disabled {
+                sem = sem.action("select_row");
+            }
             out.push(y901_ui::NodeInfo {
                 id: format!("{}#item{}", self.id, i),
                 role: Role::LIST_ITEM,
@@ -1560,7 +1579,7 @@ impl Widget for ListView {
 
     fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
         self.virtual_row(target)
-            .filter(|row| self.row_visible(*row))
+            .filter(|row| self.row_is_exported(*row))
             .map(|_| self.id.clone())
     }
 
@@ -1569,11 +1588,16 @@ impl Widget for ListView {
             return None;
         }
         let index = self.virtual_row(target)?;
+        if !self.row_is_exported(index) {
+            return None;
+        }
         match event {
-            UiEvent::Action { name, .. } if name == "click" => Some(UiEvent::Action {
-                name: "select_row".to_string(),
-                args: y901_ui::Json::obj().set("index", index as i32),
-            }),
+            UiEvent::Action { name, .. } if name == "click" || name == "select_row" => {
+                Some(UiEvent::Action {
+                    name: "select_row".to_string(),
+                    args: y901_ui::Json::obj().set("index", index as i32),
+                })
+            }
             _ => None,
         }
     }
@@ -1685,8 +1709,6 @@ impl Widget for ListView {
             .exposed(true)
             // 名字里不念行数（读屏器改成播报"列表，N 项"由 state 里的 rows 驱动）。
             .label(self.label.clone())
-            .action_spec_named("scroll_to_ratio", InputKind::Number, "ratio")
-            .action_spec_named("select_row", InputKind::Number, "index")
             .state("rows", self.len as u32)
             .state("visible_rows", self.visible_count as u32)
             .state("filtered", self.row_filter.is_some())
@@ -1700,6 +1722,11 @@ impl Widget for ListView {
                 self.selected.map(|i| i as u32).unwrap_or(u32::MAX),
             )
             .disabled(self.disabled);
+        if !self.disabled {
+            sem = sem
+                .action_spec_named("scroll_to_ratio", InputKind::Number, "ratio")
+                .action_spec_named("select_row", InputKind::Number, "index");
+        }
         // 活动后代 = 选中行（与 `a11y_virtual_children` 合成的项 id 同构）。
         // 无选中或选中行滚出可见区时不写悬空 id：ARIA 映射会丢弃它，
         // 但语义层仍会留下一个不存在的引用。
@@ -2548,6 +2575,195 @@ mod tests {
         );
         assert_eq!(list.selected_indices(), vec![3], "无修饰键移动替换为单选");
         assert_eq!(list.selected_index(), Some(3));
+    }
+
+    #[test]
+    fn alt_combinations_do_not_confirm_or_select_all() {
+        let confirmed = Rc::new(Cell::new(0usize));
+        let sink = confirmed.clone();
+        let mut list = ListView::new("list", 20.0)
+            .len(4)
+            .multi_select(true)
+            .selected(Some(1))
+            .on_row_selected(move |index| sink.set(sink.get() + index + 1));
+        layout_five_rows(&mut list);
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Modifiers::default()
+        };
+
+        assert_eq!(
+            list.event(
+                &mut ctx,
+                &UiEvent::Key {
+                    key: y901_ui::Key::Enter,
+                    modifiers: alt,
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(
+            list.event(
+                &mut ctx,
+                &UiEvent::Key {
+                    key: y901_ui::Key::Char('a'),
+                    modifiers: ctrl_alt,
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(list.selected_indices(), vec![1]);
+        assert_eq!(confirmed.get(), 0, "Alt 组合键不得触发确认回调");
+    }
+
+    #[test]
+    fn select_row_actions_use_strict_indices_and_match_virtual_contract() {
+        let mut list = ListView::new("list", 20.0).len(4).multi_select(true);
+        layout_five_rows(&mut list);
+
+        for bad in [
+            y901_ui::Json::from(1.5_f64),
+            y901_ui::Json::from(f64::NAN),
+            y901_ui::Json::from(f64::INFINITY),
+            y901_ui::Json::from(-1.0_f64),
+            y901_ui::Json::from(4.0_f64),
+            y901_ui::Json::from("0"),
+        ] {
+            let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+            assert_eq!(
+                list.event(
+                    &mut ctx,
+                    &UiEvent::Action {
+                        name: "select_row".to_string(),
+                        args: y901_ui::Json::obj().set("index", bad),
+                    }
+                ),
+                EventResult::Ignored
+            );
+            assert_eq!(list.selected_index(), None);
+        }
+
+        assert!(list.set_visible_rows([0, 2]));
+        let mut hidden_ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            list.event(
+                &mut hidden_ctx,
+                &UiEvent::Action {
+                    name: "select_row".to_string(),
+                    args: y901_ui::Json::obj().set("index", 1_i32),
+                }
+            ),
+            EventResult::Ignored,
+            "被过滤隐藏的数据行不能被无障碍选择"
+        );
+
+        let children = list.a11y_virtual_children();
+        assert!(children.iter().all(|node| node
+            .semantics
+            .actions
+            .iter()
+            .any(|a| a.name == "select_row")));
+        for action_name in ["click", "select_row"] {
+            let translated = list
+                .a11y_virtual_event(
+                    "list#item2",
+                    &UiEvent::Action {
+                        name: action_name.to_string(),
+                        args: y901_ui::Json::obj(),
+                    },
+                )
+                .expect("enabled virtual row must translate");
+            assert!(matches!(
+                translated,
+                UiEvent::Action { ref name, ref args }
+                    if name == "select_row"
+                        && args.get("index").and_then(|v| v.as_f64()) == Some(2.0)
+            ));
+        }
+
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        let translated = list
+            .a11y_virtual_event(
+                "list#item2",
+                &UiEvent::Action {
+                    name: "select_row".to_string(),
+                    args: y901_ui::Json::obj(),
+                },
+            )
+            .expect("canonical select_row");
+        assert_eq!(list.event(&mut ctx, &translated), EventResult::Relayout);
+        assert_eq!(list.selected_index(), Some(2));
+    }
+
+    #[test]
+    fn scroll_to_ratio_rejects_non_finite_offsets() {
+        let mut list = big_list(Rc::new(Cell::new(0)));
+        layout_five_rows(&mut list);
+        assert!(list.set_offset(800.0));
+        let before = list.offset();
+
+        for ratio in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+            assert_eq!(
+                list.event(
+                    &mut ctx,
+                    &UiEvent::Action {
+                        name: "scroll_to_ratio".to_string(),
+                        args: y901_ui::Json::obj().set("ratio", y901_ui::Json::from(ratio)),
+                    }
+                ),
+                EventResult::Ignored
+            );
+            assert_eq!(list.offset(), before);
+            assert!(list.offset().is_finite());
+        }
+
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            list.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "scroll_to_ratio".to_string(),
+                    args: y901_ui::Json::obj(),
+                }
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(list.offset(), before);
+    }
+
+    #[test]
+    fn virtual_rows_fail_closed_outside_the_current_viewport() {
+        let mut list = ListView::new("list", 20.0).len(20);
+        layout_five_rows(&mut list);
+        let click = UiEvent::Action {
+            name: "click".to_string(),
+            args: y901_ui::Json::obj(),
+        };
+        assert_eq!(
+            list.a11y_virtual_parent("list#item0").as_deref(),
+            Some("list")
+        );
+        assert!(list.a11y_virtual_event("list#item0", &click).is_some());
+
+        assert!(list.scroll_to_row(10));
+        layout_five_rows(&mut list);
+        assert_eq!(list.a11y_virtual_parent("list#item0"), None);
+        assert!(
+            list.a11y_virtual_event("list#item0", &click).is_none(),
+            "滚出视口后旧的虚拟行目标必须失效"
+        );
+        assert_eq!(
+            list.a11y_virtual_parent("list#item10").as_deref(),
+            Some("list")
+        );
+        assert!(list.a11y_virtual_event("list#item10", &click).is_some());
     }
 
     #[test]
@@ -3535,6 +3751,10 @@ mod tests {
         assert!(list.is_disabled());
         assert!(!list.focusable(), "禁用列表不得进入 Tab 顺序");
         assert!(list.semantics().disabled);
+        assert!(
+            list.semantics().actions.is_empty(),
+            "禁用列表不得声明不可执行的动作"
+        );
         assert_eq!(list.cursor(), y901_ui::Cursor::Default);
         assert!(list.show_bar);
 
@@ -3630,6 +3850,7 @@ mod tests {
         let rows = list.a11y_virtual_children();
         assert!(!rows.is_empty());
         assert!(rows.iter().all(|row| row.semantics.disabled));
+        assert!(rows.iter().all(|row| row.semantics.actions.is_empty()));
         assert!(list
             .a11y_virtual_event(
                 "list#item0",

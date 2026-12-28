@@ -146,6 +146,57 @@ impl ClusterResolution {
     pub fn missing_anywhere(&self) -> &[char] {
         &self.missing_anywhere
     }
+
+    /// 估算解析结果及其候选/缺字容器保留的字节数。
+    ///
+    /// 计入容量与变体轴数组，不包含共享字体资源字节或分配器元数据；
+    /// 该值供 fallback plan 缓存预算使用，不是进程 RSS 的精确测量。
+    #[doc(hidden)]
+    pub fn retained_bytes(&self) -> usize {
+        let variation_bytes = |face: &ResolvedFaceId| {
+            face.variation()
+                .len()
+                .saturating_mul(std::mem::size_of::<(u32, u32)>())
+        };
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(
+                self.candidate_faces
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<ResolvedFaceId>()),
+            )
+            .saturating_add(
+                self.missing_anywhere
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<char>()),
+            )
+            .saturating_add(variation_bytes(&self.primary_face))
+            .saturating_add(variation_bytes(&self.render_face));
+        for face in &self.candidate_faces {
+            bytes = bytes.saturating_add(variation_bytes(face));
+        }
+        match &self.coverage {
+            ClusterCoverage::FullyCovered { face }
+            | ClusterCoverage::SequenceUnsupported { face } => {
+                bytes = bytes.saturating_add(variation_bytes(face));
+            }
+            ClusterCoverage::PartiallyCovered { face, missing } => {
+                bytes = bytes.saturating_add(variation_bytes(face)).saturating_add(
+                    missing
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<char>()),
+                );
+            }
+            ClusterCoverage::Missing { missing } => {
+                bytes = bytes.saturating_add(
+                    missing
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<char>()),
+                );
+            }
+            ClusterCoverage::ContextUnsafe { .. } => {}
+        }
+        bytes
+    }
 }
 
 /// 图集脏矩形：告诉后端这一块像素变了，需要重新上传。
@@ -444,8 +495,9 @@ pub trait FontEngine {
     /// **显式 collection face index**（与 [`crate::text::GlyphKey::face`] 的
     /// fallback slot 语义不同）。
     ///
-    /// 默认 `None` 表示实现没有可表达的资源/face 身份；旧 DirectWrite 路径保持
-    /// `None`，不会被新 Typography 路径误用。新自研引擎应覆盖本方法。
+    /// 默认 `None` 表示实现没有可表达的资源/face 身份；只有主 face（slot 0）的
+    /// legacy 引擎会返回该 face 在字体文件内的 collection face index，其余 slot
+    /// 返回 `None`。新自研引擎应覆盖本方法，为每个已注册 face 返回对应索引。
     #[doc(hidden)]
     fn font_face_index_for(&self, _face: u16) -> Option<u32> {
         None
@@ -616,20 +668,25 @@ pub trait FontEngine {
         None
     }
 
-    /// **单字符覆盖查询**（诊断/缺字可观测化）。
+    /// **固定字体链上的单字符 cmap 覆盖查询**（legacy 标量诊断）。
     ///
     /// 默认 `Present`：旧实现与只关心“能出图”的引擎无需付出额外解析成本，
     /// 因而默认的 [`Self::coverage_report`] / [`Self::missing_chars`] 为空。
     /// 自研 [`MyFontEngine`](crate::MyFontEngine) 覆盖本方法，区分直接覆盖、
-    /// 替身覆盖与完全缺字。
+    /// 替身覆盖与完全缺字。它没有文本、run、script、language 或 styled
+    /// request 上下文，不能代表 shaped 选面、cluster sequence 支持或
+    /// [`y901_ui::TextLayoutReport`] 的诊断完整性；这些结论必须以同一次
+    /// 布局报告为准。
     fn glyph_coverage(&self, _ch: char) -> GlyphCoverage {
         GlyphCoverage::Present
     }
 
-    /// **文本覆盖报告**：返回去重后的非直接覆盖字符。
+    /// **固定字体链上的文本 cmap 覆盖报告**：返回去重后的非直接覆盖字符。
     ///
     /// 结果按字符首次出现顺序排列；同一字符只出现一次。
     /// 默认实现复用 [`Self::glyph_coverage`]，所以未覆盖该方法的引擎返回空表。
+    /// 空表不代表 shaped 布局没有 `PartialSequence`、
+    /// `ComplexScriptContextUnsafe` 或 glyph 0 诊断。
     fn coverage_report(&self, text: &str) -> Vec<GlyphCoverageEntry> {
         let mut seen = std::collections::BTreeSet::new();
         text.chars()
@@ -671,6 +728,11 @@ pub trait FontEngine {
     fn take_dirty(&mut self) -> (bool, Vec<DirtyRect>);
     /// 开始一帧。
     fn begin_frame(&mut self);
+    /// 释放实现持有的字体字节、图集与派生缓存（幂等）。
+    ///
+    /// 默认空实现保持第三方引擎兼容；仅在 runtime 终止时调用，调用后该引擎
+    /// 不再用于排版或光栅化。
+    fn release_resources(&mut self) {}
 
     /// 当前图集帧号（**诊断用**）。
     ///
@@ -773,6 +835,43 @@ pub fn glyph_top(origin_y: f32, ascent: f32, bearing_y: f32, height: f32) -> f32
 #[inline]
 pub fn strike_through_y(cell_h: f32) -> f32 {
     (cell_h * 0.55).floor()
+}
+
+/// legacy 文本在绘制变换缩放后的背景与装饰线几何。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LegacyTextGeometry {
+    /// 缩放后的行盒高度。
+    pub cell_h: f32,
+    /// 下划线顶部相对设备空间行顶的偏移。
+    pub underline_offset: f32,
+    /// 删除线顶部相对设备空间行顶的偏移。
+    pub strike_offset: f32,
+    /// 装饰线在设备空间的粗细。
+    pub thickness: f32,
+}
+
+/// 从逻辑 cell 高度与变换缩放推导 legacy 文本几何。
+///
+/// 等价于把逻辑 rect `(origin.y + cell.h - 2.0, 1.0)` 与
+/// `(origin.y + strike_through_y(cell.h), 1.0)` 整体经过同一缩放变换。
+#[inline]
+pub(crate) fn legacy_text_geometry(cell_h: f32, scale: f32) -> LegacyTextGeometry {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let cell_h = if cell_h.is_finite() && cell_h > 0.0 {
+        cell_h
+    } else {
+        1.0
+    };
+    LegacyTextGeometry {
+        cell_h: cell_h * scale,
+        underline_offset: (cell_h - 2.0) * scale,
+        strike_offset: strike_through_y(cell_h) * scale,
+        thickness: scale,
+    }
 }
 
 /// 文本装饰线（下划线/删除线）的可见长度。
@@ -1009,7 +1108,7 @@ fn line_font_metrics_for_engine_with_parts(
 
 #[cfg(test)]
 mod dpi_scale_tests {
-    use super::{ascent_at_size, cell_metrics_for, physical_text_px};
+    use super::{ascent_at_size, cell_metrics_for, legacy_text_geometry, physical_text_px};
 
     /// **DPI 缩放后，字号层级顺序必须保持**，且 cell 必须变大。
     ///
@@ -1041,5 +1140,26 @@ mod dpi_scale_tests {
     fn ascent_scales_from_the_engine_font_size() {
         let ascent = ascent_at_size(16.0, 20.0, 25.0);
         assert!((ascent - 20.0).abs() < 1e-6, "ascent = {ascent}");
+    }
+
+    #[test]
+    fn legacy_text_geometry_scales_cell_and_decorations_proportionally() {
+        let unscaled = legacy_text_geometry(16.0, 1.0);
+        assert_eq!(unscaled.cell_h, 16.0);
+        assert_eq!(unscaled.underline_offset, 14.0);
+        assert_eq!(unscaled.strike_offset, 8.0);
+        assert_eq!(unscaled.thickness, 1.0);
+
+        let doubled = legacy_text_geometry(16.0, 2.0);
+        assert_eq!(doubled.cell_h, 32.0);
+        assert_eq!(doubled.underline_offset, 28.0);
+        assert_eq!(doubled.strike_offset, 16.0);
+        assert_eq!(doubled.thickness, 2.0);
+
+        let halved = legacy_text_geometry(16.0, 0.5);
+        assert_eq!(halved.cell_h, 8.0);
+        assert_eq!(halved.underline_offset, 7.0);
+        assert_eq!(halved.strike_offset, 4.0);
+        assert_eq!(halved.thickness, 0.5);
     }
 }

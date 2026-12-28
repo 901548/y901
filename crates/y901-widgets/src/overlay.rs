@@ -242,6 +242,13 @@ impl Menu {
             .unwrap_or(0)
     }
 
+    fn last_enabled(&self) -> usize {
+        (0..self.items.len())
+            .rev()
+            .find(|index| !self.is_item_disabled(*index))
+            .unwrap_or(0)
+    }
+
     fn has_enabled_item(&self) -> bool {
         self.items
             .iter()
@@ -371,7 +378,7 @@ impl Menu {
         }
     }
 
-    /// 当前高亮的项下标（键盘 Up/Down 或悬停会改它）。
+    /// 当前高亮的项下标（键盘导航或悬停会改它）。
     ///
     /// 返回：`0..items.len()`；菜单为空时恒为 0。副作用：无。
     /// 注意：它是"键盘光标"不是"选中项"——选中要通过命令发给应用层。
@@ -439,13 +446,16 @@ impl Widget for Menu {
     }
 
     fn focusable(&self) -> bool {
-        self.open && self.has_enabled_item()
+        // 打开的菜单是仍可被 Escape/外部点击取消的浮层容器；即使所有菜单项都
+        // 被禁用，也必须能接收焦点与关闭手势，不能把用户困在浮层里。具体项
+        // 是否可选仍由 `has_enabled_item` / 每项 disabled 状态约束。
+        self.open
     }
 
     fn is_disabled(&self) -> bool {
-        // 与 `semantics().disabled` 保持同一口径：关闭态或没有任何可用项时，
-        // 菜单对用户没有可观察动作。树级门控必须与语义状态一致。
-        !self.open || !self.has_enabled_item()
+        // 只把关闭态视为禁用。开放中的菜单即使没有可用项，也仍需通过树级
+        // 门控接收 Escape 与外部 MouseDown 来正常关闭（P6.5 门控不能吞掉它）。
+        !self.open
     }
 
     fn flex(&self) -> FlexItem {
@@ -454,8 +464,7 @@ impl Widget for Menu {
 
     /// opt-in Typography 下的墨迹溢出（脏区外扩用）；未设置时保持默认 `None`。
     fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
-        let typography = self.typography.as_ref()?;
-        Some(crate::style::typography_ink_overflow(metrics, typography))
+        crate::style::popup_ink_overflow(metrics, self.typography.as_ref())
     }
 
     fn measure(
@@ -648,8 +657,18 @@ impl Widget for Menu {
                         self.ensure_highlight_visible();
                         EventResult::Redraw
                     }
-                    y901_ui::Key::Enter => {
-                        // 长按回车不能重复提交菜单命令。
+                    y901_ui::Key::Home => {
+                        self.highlighted = self.first_enabled();
+                        self.ensure_highlight_visible();
+                        EventResult::Redraw
+                    }
+                    y901_ui::Key::End => {
+                        self.highlighted = self.last_enabled();
+                        self.ensure_highlight_visible();
+                        EventResult::Redraw
+                    }
+                    y901_ui::Key::Enter | y901_ui::Key::Char(' ') => {
+                        // 长按确认键不能重复提交菜单命令。
                         if repeat {
                             return EventResult::Handled;
                         }
@@ -679,6 +698,8 @@ impl Widget for Menu {
         // 半透明遮罩：视觉上把注意力收到菜单上
         ctx.fill_rect(self.rect, y901_ui::Color::rgba(0.0, 0.0, 0.0, 0.25));
 
+        // 阴影在遮罩之上、面板背景之下绘制，避免压暗面板内容。
+        crate::style::paint_popup_shadow(ctx, self.panel, radius);
         let panel_style = ctx.theme().style(Role("panel"), State::Normal);
         let border_color = ctx.theme().divider_color();
         ctx.fill_round_rect(self.panel, panel_style.bg, radius);
@@ -738,7 +759,7 @@ impl Widget for Menu {
         let mut sem = Semantics::default()
             .exposed(true)
             .label(self.a11y_label.clone())
-            .disabled(!self.open || !self.has_enabled_item())
+            .disabled(!self.open)
             .state("open", self.open)
             .state("items", self.items.len() as u32);
         if self.open && self.has_enabled_item() {
@@ -801,10 +822,12 @@ impl Widget for Menu {
             return None;
         }
         match event {
-            UiEvent::Action { name, .. } if name == "click" => Some(UiEvent::Action {
-                name: "select".to_string(),
-                args: y901_ui::Json::obj().set("index", index as i32),
-            }),
+            UiEvent::Action { name, .. } if name == "click" || name == "select" => {
+                Some(UiEvent::Action {
+                    name: "select".to_string(),
+                    args: y901_ui::Json::obj().set("index", index as i32),
+                })
+            }
             _ => None,
         }
     }
@@ -1231,8 +1254,7 @@ impl Widget for Dialog {
 
     /// opt-in Typography 下的墨迹溢出（脏区外扩用）；未设置时保持默认 `None`。
     fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
-        let typography = self.typography.as_ref()?;
-        Some(crate::style::typography_ink_overflow(metrics, typography))
+        crate::style::popup_ink_overflow(metrics, self.typography.as_ref())
     }
 
     fn children(&self) -> &[Box<dyn Widget>] {
@@ -1552,6 +1574,12 @@ impl Widget for Dialog {
         }
         let panel_style = ctx.theme().style(Role("panel"), State::Normal);
         let panel_radius = non_negative_metric(tokens.radius.lg) * scale;
+        let shadow_radius = match self.panel_style {
+            Some(style) if style.radius.is_finite() => style.radius.max(0.0),
+            Some(_) => 0.0,
+            None => panel_radius,
+        };
+        crate::style::paint_popup_shadow(ctx, self.panel, shadow_radius);
         match self.panel_style {
             Some(style) => {
                 if style.has_bg() {
@@ -1769,10 +1797,12 @@ impl Widget for Dialog {
             return None;
         }
         match event {
-            UiEvent::Action { name, .. } if name == "click" => Some(UiEvent::Action {
-                name: "select".to_string(),
-                args: y901_ui::Json::obj().set("index", index as i32),
-            }),
+            UiEvent::Action { name, .. } if name == "click" || name == "select" => {
+                Some(UiEvent::Action {
+                    name: "select".to_string(),
+                    args: y901_ui::Json::obj().set("index", index as i32),
+                })
+            }
             _ => None,
         }
     }
@@ -1892,6 +1922,7 @@ pub fn menu_command(menu: &str, open: bool) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::typography_test_support::GaussianShadowCall;
     use y901_ui::layout::LayoutCache;
     use y901_ui::theme::{BorderTokens, ControlMetrics, FocusRing, RadiusTokens, SpacingTokens};
     use y901_ui::{Color, Modifiers, PointerCapture, Theme};
@@ -1995,6 +2026,8 @@ mod tests {
         theme: Theme,
         fills: Vec<(Rect, Color)>,
         round_fills: Vec<(Rect, Color, f32)>,
+        gaussian_shadows: Vec<GaussianShadowCall>,
+        paint_log: Vec<(&'static str, Rect)>,
         gradients: Vec<GradientRecord>,
         strokes: Vec<(Rect, Color, f32, f32)>,
         texts: Vec<(String, Pos, Color)>,
@@ -2007,6 +2040,8 @@ mod tests {
                 theme,
                 fills: Vec::new(),
                 round_fills: Vec::new(),
+                gaussian_shadows: Vec::new(),
+                paint_log: Vec::new(),
                 gradients: Vec::new(),
                 strokes: Vec::new(),
                 texts: Vec::new(),
@@ -2040,6 +2075,20 @@ mod tests {
 
         fn fill_round_rect(&mut self, rect: Rect, color: Color, radius: f32) {
             self.round_fills.push((rect, color, radius));
+            self.paint_log.push(("round", rect));
+        }
+
+        fn fill_gaussian_shadow(
+            &mut self,
+            rect: Rect,
+            color: Color,
+            radius: f32,
+            offset: (f32, f32),
+            sigma: f32,
+        ) {
+            self.gaussian_shadows
+                .push((rect, color, radius, offset, sigma));
+            self.paint_log.push(("shadow", rect));
         }
 
         fn fill_gradient_round_rect(
@@ -2432,6 +2481,16 @@ mod tests {
                 if name == "select"
                     && args.get("index").and_then(Json::as_f64) == Some(1.0)
         ));
+        let canonical = UiEvent::Action {
+            name: "select".to_string(),
+            args: Json::Null,
+        };
+        assert!(matches!(
+            menu.a11y_virtual_event("menu#item1", &canonical),
+            Some(UiEvent::Action { name, args })
+                if name == "select"
+                    && args.get("index").and_then(Json::as_f64) == Some(1.0)
+        ));
     }
 
     #[test]
@@ -2449,6 +2508,19 @@ mod tests {
             Some(UiEvent::Action {
                 name: "select".to_string(),
                 args: Json::obj().set("index", 0),
+            })
+        );
+        assert_eq!(
+            dialog.a11y_virtual_event(
+                "dialog#button1",
+                &UiEvent::Action {
+                    name: "select".to_string(),
+                    args: Json::Null,
+                }
+            ),
+            Some(UiEvent::Action {
+                name: "select".to_string(),
+                args: Json::obj().set("index", 1),
             })
         );
 
@@ -2971,7 +3043,7 @@ mod tests {
     }
 
     #[test]
-    fn all_disabled_menu_is_unfocusable_and_exposes_no_select_actions() {
+    fn all_disabled_open_menu_stays_dismissible_without_select_actions() {
         assert!(
             Menu::new("closed")
                 .items(vec!["A".to_string()])
@@ -2982,10 +3054,19 @@ mod tests {
             .items(vec!["A".to_string(), "B".to_string()])
             .disabled_items([0, 1]);
         menu.open();
-        assert!(!menu.focusable());
-        assert!(menu.is_disabled());
+        assert!(
+            menu.focusable(),
+            "打开的菜单必须能接收焦点，才能用 Escape/外部点击关闭"
+        );
+        assert!(
+            !menu.is_disabled(),
+            "打开中的容器不得被树级 disabled 门控吞掉关闭事件"
+        );
         let semantics = menu.semantics();
-        assert!(semantics.disabled);
+        assert!(
+            !semantics.disabled,
+            "禁用状态属于各个菜单项，而不是可关闭的菜单容器"
+        );
         assert!(semantics.active_descendant.is_none());
         assert!(!semantics
             .actions
@@ -2995,9 +3076,10 @@ mod tests {
         let mut ctx = EventCtx::new(None, Size::new(220.0, 100.0));
         assert_eq!(
             menu.event(&mut ctx, &UiEvent::Focus(true)),
-            EventResult::Handled
+            EventResult::Redraw
         );
-        assert!(ctx.focus_vetoed);
+        assert!(!ctx.focus_vetoed);
+        assert!(menu.focused);
 
         assert!(menu
             .a11y_virtual_children()
@@ -3010,6 +3092,128 @@ mod tests {
         assert!(menu.a11y_virtual_event("menu#item0", &click).is_none());
         assert!(menu.a11y_virtual_parent("menu#item99").is_none());
         assert!(menu.a11y_virtual_event("menu#item99", &click).is_none());
+    }
+
+    #[test]
+    fn all_disabled_open_menu_closes_through_a_real_ui_tree() {
+        let (host, _) = Probe::new("host");
+        let mut tree = y901_ui::UiTree::new(Box::new(host));
+        let viewport = Size::new(480.0, 320.0);
+        let metrics = Metrics(1.0);
+        tree.layout(viewport, &metrics);
+
+        let mut menu = Menu::new("menu")
+            .items(vec!["A".to_string(), "B".to_string()])
+            .disabled_items([0, 1]);
+        menu.open();
+        assert!(tree.open_popup(Box::new(menu), Rect::new(24.0, 24.0, 0.0, 0.0)));
+        tree.layout(viewport, &metrics);
+        assert_eq!(
+            tree.focus(),
+            Some("menu"),
+            "打开菜单应获得焦点，才能把 Escape 送到浮层"
+        );
+
+        let escape = UiEvent::Key {
+            key: y901_ui::Key::Escape,
+            modifiers: Modifiers::default(),
+        };
+        assert!(tree.dispatch(&escape).is_handled());
+        assert!(!tree.has_popup(), "全禁用菜单仍必须能用 Escape 关闭");
+
+        let mut menu = Menu::new("menu")
+            .items(vec!["A".to_string(), "B".to_string()])
+            .disabled_items([0, 1]);
+        menu.open();
+        assert!(tree.open_popup(Box::new(menu), Rect::new(24.0, 24.0, 0.0, 0.0)));
+        tree.layout(viewport, &metrics);
+        let panel = tree
+            .popup_as_mut::<Menu>("menu")
+            .expect("menu popup")
+            .panel_rect();
+        let outside_panel = Pos::new(
+            (panel.x + panel.w + 32.0).min(viewport.w - 2.0),
+            viewport.h - 2.0,
+        );
+        assert!(
+            !panel.contains(outside_panel),
+            "测试点必须在菜单面板外、浮层视口内"
+        );
+        assert!(tree
+            .dispatch(&UiEvent::MouseDown {
+                pos: outside_panel,
+                button: y901_ui::MouseButton::Left,
+                modifiers: Modifiers::default(),
+            })
+            .is_handled());
+        assert!(!tree.has_popup(), "点击面板外必须关闭全禁用菜单");
+    }
+
+    #[test]
+    fn menu_home_end_and_space_follow_enabled_items_and_swallow_repeat() {
+        let selected = Rc::new(Cell::new(None));
+        let observed = Rc::clone(&selected);
+        let mut menu = Menu::new("menu")
+            .items(vec![
+                "Disabled first".to_string(),
+                "Alpha".to_string(),
+                "Disabled middle".to_string(),
+                "Beta".to_string(),
+                "Disabled last".to_string(),
+            ])
+            .disabled_items([0, 2, 4])
+            .on_select(move |index, _label| observed.set(Some(index)));
+        menu.rect = Rect::new(0.0, 0.0, 220.0, 150.0);
+        menu.panel = Rect::new(0.0, 0.0, 220.0, 142.0);
+        menu.cached_scale = 1.0;
+        menu.open();
+        assert_eq!(menu.highlighted(), 1);
+
+        let key = |key| UiEvent::Key {
+            key,
+            modifiers: Modifiers::default(),
+        };
+        let mut end_ctx = EventCtx::new(None, Size::new(220.0, 150.0));
+        assert_eq!(
+            menu.event(&mut end_ctx, &key(y901_ui::Key::End)),
+            EventResult::Redraw
+        );
+        assert_eq!(menu.highlighted(), 3, "End 必须停在最后一个启用项");
+
+        let mut home_ctx = EventCtx::new(None, Size::new(220.0, 150.0));
+        assert_eq!(
+            menu.event(&mut home_ctx, &key(y901_ui::Key::Home)),
+            EventResult::Redraw
+        );
+        assert_eq!(menu.highlighted(), 1, "Home 必须停在第一个启用项");
+
+        let mut repeat_ctx = EventCtx::new(None, Size::new(220.0, 150.0));
+        assert_eq!(
+            menu.event(
+                &mut repeat_ctx,
+                &UiEvent::KeyRepeat {
+                    key: y901_ui::Key::Char(' '),
+                    modifiers: Modifiers::default(),
+                },
+            ),
+            EventResult::Handled
+        );
+        assert!(menu.is_open());
+        assert_eq!(selected.get(), None);
+        assert!(repeat_ctx.commands.is_empty());
+
+        let mut end_ctx = EventCtx::new(None, Size::new(220.0, 150.0));
+        menu.event(&mut end_ctx, &key(y901_ui::Key::End));
+        let mut space_ctx = EventCtx::new(None, Size::new(220.0, 150.0));
+        assert_eq!(
+            menu.event(&mut space_ctx, &key(y901_ui::Key::Char(' '))),
+            EventResult::Relayout
+        );
+        assert!(!menu.is_open());
+        assert_eq!(selected.get(), Some(3));
+        let commands = app_command_names(&space_ctx);
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].1.get("index").and_then(Json::as_f64), Some(3.0));
     }
 
     #[test]
@@ -3127,7 +3331,9 @@ mod tests {
 
     #[test]
     fn typography_menu_uses_styled_measure_and_render_hooks() {
-        use crate::typography_test_support::{probe_typography, StyledProbe, STYLED_HEIGHT};
+        use crate::typography_test_support::{
+            expected_popup_shadow_overflow, probe_typography, StyledProbe, STYLED_HEIGHT,
+        };
 
         let typography = probe_typography();
         let mut menu = Menu::new("styled.menu")
@@ -3147,7 +3353,12 @@ mod tests {
         let row1 = menu.item_rect_at(1).expect("row 1 visible");
         assert_eq!(row0, Rect::new(16.0, 22.0, 220.0, 26.0));
         assert_eq!(row1, Rect::new(16.0, 48.0, 220.0, 26.0));
-        assert_eq!(menu.ink_overflow(&probe), Some(6.0));
+        let shadow_overflow = expected_popup_shadow_overflow(&probe);
+        assert!(
+            shadow_overflow >= 6.0,
+            "默认主题投影应覆盖 Typography 墨迹外扩"
+        );
+        assert_eq!(menu.ink_overflow(&probe), Some(shadow_overflow));
 
         menu.render(&mut probe);
         assert_eq!(probe.legacy_draws.get(), 0);
@@ -3172,7 +3383,7 @@ mod tests {
 
     #[test]
     fn legacy_menu_without_typography_never_uses_styled_hooks() {
-        use crate::typography_test_support::StyledProbe;
+        use crate::typography_test_support::{expected_popup_shadow_overflow, StyledProbe};
 
         let mut menu =
             Menu::new("legacy.menu").items(vec!["Alpha".to_string(), "Beta".to_string()]);
@@ -3180,7 +3391,10 @@ mod tests {
         let mut cache = LayoutCache::new();
         menu.arrange(Rect::new(0.0, 0.0, 320.0, 200.0), &probe, &mut cache);
         menu.open();
-        assert_eq!(menu.ink_overflow(&probe), None);
+        assert_eq!(
+            menu.ink_overflow(&probe),
+            Some(expected_popup_shadow_overflow(&probe))
+        );
 
         menu.render(&mut probe);
         assert_eq!(probe.legacy_draws.get(), 2);
@@ -3192,7 +3406,9 @@ mod tests {
 
     #[test]
     fn typography_dialog_uses_styled_measure_and_render_hooks() {
-        use crate::typography_test_support::{probe_typography, StyledProbe};
+        use crate::typography_test_support::{
+            expected_popup_shadow_overflow, probe_typography, StyledProbe,
+        };
 
         let typography = probe_typography();
         let mut dialog = Dialog::new("styled.dialog", "Confirm")
@@ -3218,7 +3434,12 @@ mod tests {
             ]
         );
         assert!(probe.measure_styled_calls.get() >= 2);
-        assert_eq!(dialog.ink_overflow(&probe), Some(6.0));
+        let shadow_overflow = expected_popup_shadow_overflow(&probe);
+        assert!(
+            shadow_overflow >= 6.0,
+            "默认主题投影应覆盖 Typography 墨迹外扩"
+        );
+        assert_eq!(dialog.ink_overflow(&probe), Some(shadow_overflow));
 
         dialog.render(&mut probe);
         assert_eq!(probe.legacy_draws.get(), 0);
@@ -3246,7 +3467,7 @@ mod tests {
 
     #[test]
     fn legacy_dialog_without_typography_never_uses_styled_hooks() {
-        use crate::typography_test_support::StyledProbe;
+        use crate::typography_test_support::{expected_popup_shadow_overflow, StyledProbe};
 
         let mut dialog = Dialog::new("legacy.dialog", "Confirm")
             .buttons(vec![("Cancel", "cancel"), ("OK", "ok")]);
@@ -3254,7 +3475,10 @@ mod tests {
         let mut cache = LayoutCache::new();
         dialog.arrange(Rect::new(0.0, 0.0, 800.0, 600.0), &probe, &mut cache);
         dialog.open();
-        assert_eq!(dialog.ink_overflow(&probe), None);
+        assert_eq!(
+            dialog.ink_overflow(&probe),
+            Some(expected_popup_shadow_overflow(&probe))
+        );
 
         dialog.render(&mut probe);
         assert_eq!(probe.legacy_draws.get(), 3);
@@ -3349,5 +3573,88 @@ mod tests {
                 "不得回退旧的硬编码菜单边框色"
             );
         }
+    }
+
+    #[test]
+    fn menu_and_dialog_paint_theme_shadow_behind_panel_and_report_halo() {
+        for theme in [Theme::DARK, Theme::LIGHT] {
+            let tokens = *theme.tokens();
+            let shadow = tokens.shadow;
+
+            let mut menu = event_menu();
+            let mut rec = PaintRecorder::new(theme);
+            menu.render(&mut rec);
+            assert_eq!(rec.gaussian_shadows.len(), 1, "菜单应绘制一层主题投影");
+            let (rect, color, radius, offset, sigma) = rec.gaussian_shadows[0];
+            assert_eq!(rect, menu.panel);
+            assert_eq!(radius, tokens.radius.md);
+            assert_eq!(color, Color::rgba(0.0, 0.0, 0.0, shadow.alpha));
+            assert_eq!(offset, (0.0, shadow.offset_y));
+            assert_eq!(sigma, shadow.blur * 0.5, "blur 半径按 CSS 语义换算为 σ");
+            let shadow_at = rec
+                .paint_log
+                .iter()
+                .position(|(kind, rect)| *kind == "shadow" && *rect == menu.panel)
+                .expect("投影绘制记录");
+            let panel_at = rec
+                .paint_log
+                .iter()
+                .position(|(kind, rect)| *kind == "round" && *rect == menu.panel)
+                .expect("面板背景记录");
+            assert!(
+                shadow_at < panel_at,
+                "投影必须绘制在面板背景之前，不能压暗内容"
+            );
+
+            let mut dialog = arranged_dialog(1.0);
+            let mut rec = PaintRecorder::new(theme);
+            dialog.render(&mut rec);
+            assert_eq!(rec.gaussian_shadows.len(), 1, "对话框应绘制一层主题投影");
+            let (rect, color, radius, offset, sigma) = rec.gaussian_shadows[0];
+            assert_eq!(rect, dialog.panel);
+            assert_eq!(radius, tokens.radius.lg);
+            assert_eq!(color, Color::rgba(0.0, 0.0, 0.0, shadow.alpha));
+            assert_eq!(offset, (0.0, shadow.offset_y));
+            assert_eq!(sigma, shadow.blur * 0.5);
+            let shadow_at = rec
+                .paint_log
+                .iter()
+                .position(|(kind, rect)| *kind == "shadow" && *rect == dialog.panel)
+                .expect("投影绘制记录");
+            let panel_at = rec
+                .paint_log
+                .iter()
+                .position(|(kind, rect)| *kind == "round" && *rect == dialog.panel)
+                .expect("面板背景记录");
+            assert!(shadow_at < panel_at, "对话框投影必须在面板背景之前");
+
+            let metrics = ThemedMetrics { scale: 1.0, tokens };
+            let expected_halo = shadow.offset_y.abs() + (3.0 * shadow.blur * 0.5).ceil();
+            assert_eq!(menu.ink_overflow(&metrics), Some(expected_halo));
+            assert_eq!(dialog.ink_overflow(&metrics), Some(expected_halo));
+        }
+    }
+
+    #[test]
+    fn high_contrast_menu_and_dialog_skip_shadow_and_overflow() {
+        let theme = Theme::HIGH_CONTRAST;
+        let tokens = *theme.tokens();
+
+        let mut menu = event_menu();
+        let mut rec = PaintRecorder::new(theme);
+        menu.render(&mut rec);
+        assert!(rec.gaussian_shadows.is_empty(), "高对比菜单不得绘制投影");
+
+        let mut dialog = arranged_dialog(1.0);
+        let mut rec = PaintRecorder::new(theme);
+        dialog.render(&mut rec);
+        assert!(rec.gaussian_shadows.is_empty(), "高对比对话框不得绘制投影");
+
+        let metrics = ThemedMetrics { scale: 1.0, tokens };
+        assert!(
+            menu.ink_overflow(&metrics).is_none(),
+            "阴影关闭且未启用 Typography 时保持 None 兼容语义"
+        );
+        assert!(dialog.ink_overflow(&metrics).is_none());
     }
 }

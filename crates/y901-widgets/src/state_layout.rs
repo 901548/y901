@@ -15,18 +15,20 @@ pub(crate) const ACTION_W: f32 = 120.0;
 
 /// 期望高度：图标 48 + 标题 24 + 间距，可选说明/按钮各加一段。
 pub(crate) fn content_height(scale: f32, has_description: bool, has_action: bool) -> f32 {
-    let mut h = (ICON_D + 16.0 + 24.0) * scale;
+    let scale = crate::normalized_scale(scale);
+    let mut h = (8.0 + ICON_D + 16.0 + 24.0) * scale;
     if has_description {
         h += (8.0 + 18.0) * scale;
     }
     if has_action {
-        h += (16.0 + ACTION_H) * scale;
+        h += (16.0 + ACTION_H + 8.0) * scale;
     }
     h
 }
 
 /// 操作按钮矩形：居中、贴底。
 pub(crate) fn action_rect(rect: Rect, scale: f32) -> Rect {
+    let scale = crate::normalized_scale(scale);
     let w = ACTION_W * scale;
     Rect::new(
         rect.x + (rect.w - w) * 0.5,
@@ -71,6 +73,7 @@ pub(crate) fn paint_action_label(
     color: Color,
     typography: Option<&TypographyStyle>,
 ) {
+    let scale = crate::normalized_scale(scale);
     let (style, text_w, line_h) = match typography {
         Some(typography) => {
             let style = crate::style::typography_text_style(typography, color);
@@ -105,6 +108,16 @@ mod tests {
     /// 修改一边就会不对称；现在只要这里一致，两边就一定一致。
     #[test]
     fn both_state_widgets_share_one_geometry() {
+        assert_eq!(content_height(1.0, false, false), 96.0);
+        assert_eq!(content_height(1.0, true, false), 122.0);
+        assert_eq!(content_height(1.0, false, true), 152.0);
+        assert_eq!(content_height(1.0, true, true), 178.0);
+        assert_eq!(content_height(2.0, true, true), 356.0);
+        assert_eq!(
+            content_height(f32::NAN, true, true),
+            178.0,
+            "非法 scale 必须回退到单位逻辑几何"
+        );
         for &scale in &[1.0_f32, 1.25, 1.5] {
             for &(desc, act) in &[(false, false), (false, true), (true, false), (true, true)] {
                 let h = content_height(scale, desc, act);

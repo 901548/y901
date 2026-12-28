@@ -216,4 +216,21 @@ mod tests {
         release_registered("left", "canvas-left");
         assert!(reserve("left", "canvas-left").is_ok());
     }
+
+    #[test]
+    fn released_slot_can_be_reserved_and_committed_again() {
+        clear();
+        let guard = reserve("left", "canvas-left").expect("reserve");
+        guard.commit_with(|| Ok(())).expect("commit");
+        release_registered("left", "canvas-left");
+
+        let guard = reserve("left", "canvas-left").expect("slot must be reusable");
+        guard.commit_with(|| Ok(())).expect("second commit");
+
+        assert!(
+            reserve("left", "canvas-left").is_err(),
+            "重新登记后槽位必须再次生效"
+        );
+        release_registered("left", "canvas-left");
+    }
 }

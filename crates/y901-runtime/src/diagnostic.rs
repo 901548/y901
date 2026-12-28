@@ -50,26 +50,8 @@ const POPUP_HOSTINGS: &[&str] = &["inWindow", "nativeWhenClipped"];
 /// 焦点 / 指针 / IME owner 的种类。
 const OWNER_KINDS: &[&str] = &["main", "popup", "lost"];
 
-/// action trace 的事件类别；必须与 `UiEvent` 的稳定分类保持同步。
-const ACTION_CATEGORIES: &[&str] = &[
-    "key",
-    "keyRepeat",
-    "keyUp",
-    "text",
-    "composition",
-    "fileDrop",
-    "wheel",
-    "mouseDown",
-    "mouseEnter",
-    "mouseLeave",
-    "mouseUp",
-    "mouseMove",
-    "focus",
-    "resize",
-    "tick",
-    "action",
-    "event",
-];
+/// action trace 的事件类别；直接复用 `y901_ui` 的 trace 映射，避免两份列表漂移。
+const ACTION_CATEGORIES: &[&str] = y901_ui::tree::DEBUG_TRACE_CATEGORIES;
 
 /// 快捷键修饰键的规范字符串；顺序固定为 Ctrl、Shift、Alt。
 const SHORTCUT_MODIFIERS: &[&str] = &[
@@ -1709,6 +1691,42 @@ mod tests {
             other => panic!("entries must be an array, got {}", other.dump()),
         };
         assert_eq!(at(entry, &["category"]).as_str(), Some("event"));
+    }
+
+    #[test]
+    fn every_ui_trace_category_survives_diagnostic_sanitization() {
+        let entries = Json::Arr(
+            y901_ui::tree::DEBUG_TRACE_CATEGORIES
+                .iter()
+                .map(|category| Json::obj().set("category", *category))
+                .collect(),
+        );
+        let source = Json::obj().set("actionTrace", Json::obj().set("entries", entries));
+        let bundle = bundle_from_snapshot_json(&source, meta(false));
+        let Json::Arr(sanitized) = at(&bundle, &["actionTrace", "entries"]) else {
+            panic!("actionTrace.entries 必须是数组");
+        };
+        assert_eq!(sanitized.len(), y901_ui::tree::DEBUG_TRACE_CATEGORIES.len());
+        for (entry, category) in sanitized.iter().zip(y901_ui::tree::DEBUG_TRACE_CATEGORIES) {
+            assert_eq!(
+                at(entry, &["category"]).as_str(),
+                Some(*category),
+                "合法 trace 类别 `{category}` 不得被脱敏为 null"
+            );
+        }
+
+        let unknown = Json::obj().set(
+            "actionTrace",
+            Json::obj().set(
+                "entries",
+                Json::Arr(vec![Json::obj().set("category", "notARealCategory")]),
+            ),
+        );
+        let unknown = bundle_from_snapshot_json(&unknown, meta(false));
+        let Json::Arr(unknown_entries) = at(&unknown, &["actionTrace", "entries"]) else {
+            panic!("actionTrace.entries 必须是数组");
+        };
+        assert_eq!(at(&unknown_entries[0], &["category"]), &Json::Null);
     }
 
     #[test]

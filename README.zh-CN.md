@@ -1,5 +1,7 @@
 # Y901（中文说明）
 
+> 版本基线 / Version baseline: `0.16.0`
+
 [English README](https://github.com/901548/y901/blob/main/README.md) ·
 [快速开始](https://github.com/901548/y901/blob/main/docs/QUICKSTART.md) ·
 [平台支持](https://github.com/901548/y901/blob/main/docs/PLATFORMS.md) ·

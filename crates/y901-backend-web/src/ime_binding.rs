@@ -25,6 +25,7 @@
 //! `textarea` probes) and `scripts/web-editable-smoke.ps1`.
 
 use y901_ui::cluster;
+use y901_ui::{TextBuffer, TextStoreCapabilities, TextStoreDeleteRequest, TextStoreSnapshot};
 
 /// The native element kind used by the hidden IME proxy.
 ///
@@ -67,6 +68,215 @@ impl ProxyKind {
     pub fn is_mirror(self) -> bool {
         matches!(self, Self::Mirror)
     }
+}
+
+/// Capabilities claimed by the Web hidden-proxy `beforeinput` delete path.
+///
+/// The Web proxy exposes a bounded read-only snapshot and executes deletion
+/// through the widget's controlled `TextStoreDeleteRequest` transaction.
+pub(crate) fn web_delete_capabilities() -> TextStoreCapabilities {
+    TextStoreCapabilities::READ_ONLY_SURROUNDING.with_delete_surrounding_text(true)
+}
+
+/// Browser `beforeinput` delete intents that the Web proxy understands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BrowserDeleteKind {
+    /// `deleteContentBackward`: delete the previous grapheme cluster.
+    ContentBackward,
+    /// `deleteContentForward`: delete the next grapheme cluster.
+    ContentForward,
+    /// `deleteWordBackward`: delete the previous word run.
+    WordBackward,
+    /// `deleteWordForward`: delete the next word run.
+    WordForward,
+    /// `deleteSoftLineBackward`: delete to the start of the line. Only mapped
+    /// for single-line proxies where the whole value is one visual line.
+    SoftLineBackward,
+}
+
+/// Map a DOM `InputEvent.inputType` to a supported delete intent.
+///
+/// Unknown or non-text input types return `None` so the caller leaves the
+/// browser default behavior untouched.
+pub(crate) fn browser_delete_kind(input_type: &str) -> Option<BrowserDeleteKind> {
+    match input_type {
+        "deleteContentBackward" => Some(BrowserDeleteKind::ContentBackward),
+        "deleteContentForward" => Some(BrowserDeleteKind::ContentForward),
+        "deleteWordBackward" => Some(BrowserDeleteKind::WordBackward),
+        "deleteWordForward" => Some(BrowserDeleteKind::WordForward),
+        "deleteSoftLineBackward" => Some(BrowserDeleteKind::SoftLineBackward),
+        _ => None,
+    }
+}
+
+/// Gate the Web proxy `beforeinput` delete path before any DOM/snapshot work.
+///
+/// The path is only eligible for an active, non-sensitive, non-composing
+/// native full-value proxy whose focused widget kind still matches the active
+/// DOM proxy and has no unapplied full-value edit pending.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn proxy_delete_is_eligible(
+    active_kind: Option<ProxyKind>,
+    focused_kind: ProxyKind,
+    composing: bool,
+    value_proxy: bool,
+    sensitive: bool,
+    pending_edit: bool,
+) -> bool {
+    if composing || sensitive || pending_edit || !value_proxy {
+        return false;
+    }
+    if !matches!(active_kind, Some(ProxyKind::Input | ProxyKind::TextArea)) {
+        return false;
+    }
+    active_kind == Some(focused_kind) && !focused_kind.is_sensitive() && !focused_kind.is_mirror()
+}
+
+fn word_left_target(text: &str, cursor: usize) -> Option<usize> {
+    let mut buffer = TextBuffer::from_text(text);
+    buffer.set_cursor(cursor);
+    if buffer.cursor() != cursor || !buffer.move_word_left(false) {
+        return None;
+    }
+    let target = buffer.cursor();
+    (target < cursor).then_some(target)
+}
+
+fn word_right_target(text: &str, cursor: usize) -> Option<usize> {
+    let mut buffer = TextBuffer::from_text(text);
+    buffer.set_cursor(cursor);
+    if buffer.cursor() != cursor || !buffer.move_word_right(false) {
+        return None;
+    }
+    let target = buffer.cursor();
+    (target > cursor).then_some(target)
+}
+
+/// Validate a focused `TextStoreSnapshot` and map one browser delete intent to
+/// a controlled [`TextStoreDeleteRequest`].
+///
+/// Every input is checked fail-closed:
+/// - only `TextInput`/`TextArea` proxies are accepted (no password/mirror);
+/// - `document` must be the exact full proxy value matching the snapshot
+///   length and bounded window text;
+/// - the DOM selection must be collapsed, exact (no mid-surrogate or
+///   mid-grapheme caret), and equal to the snapshot cursor;
+/// - the deletion range is computed inside the bounded window with UAX #29
+///   grapheme/word boundaries and must not cross an unverified window edge;
+/// - `TextStoreDeleteRequest::from_wayland` performs the final revision,
+///   epoch, editable, capability, window and grapheme-boundary checks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_browser_delete(
+    snapshot: &TextStoreSnapshot,
+    document: &str,
+    proxy_kind: ProxyKind,
+    epoch: u64,
+    input_type: &str,
+    dom_start_utf16: usize,
+    dom_end_utf16: usize,
+    dom_direction: SelectionDirection,
+) -> Option<TextStoreDeleteRequest> {
+    let kind = browser_delete_kind(input_type)?;
+    if !matches!(proxy_kind, ProxyKind::Input | ProxyKind::TextArea) {
+        return None;
+    }
+    let capabilities = snapshot.capabilities();
+    if !snapshot.is_editable()
+        || !capabilities.surrounding_text
+        || !capabilities.delete_surrounding_text
+        || !snapshot.selection().is_collapsed()
+    {
+        return None;
+    }
+    if document.len() != snapshot.document_len() {
+        return None;
+    }
+    let window_start = snapshot.window_start();
+    let window_end = snapshot.window_end();
+    let window_text = snapshot.text();
+    if document.get(window_start..window_end) != Some(window_text) {
+        return None;
+    }
+
+    if dom_start_utf16 != dom_end_utf16 {
+        return None;
+    }
+    let dom = DomSelection {
+        start: dom_start_utf16,
+        end: dom_end_utf16,
+        direction: dom_direction,
+    };
+    let selection = selection_from_dom(document, dom).ok()?;
+    if selection.anchor() != selection.cursor() {
+        return None;
+    }
+    let cursor = selection.cursor();
+    if cursor != snapshot.selection().cursor() {
+        return None;
+    }
+    if byte_to_utf16(document, cursor).ok()? != dom_start_utf16 {
+        return None;
+    }
+
+    let local_cursor = cursor.checked_sub(window_start)?;
+    if local_cursor > window_text.len()
+        || !window_text.is_char_boundary(local_cursor)
+        || cluster::snap(window_text, local_cursor) != local_cursor
+    {
+        return None;
+    }
+
+    let (local_start, local_end) = match kind {
+        BrowserDeleteKind::ContentBackward => (
+            cluster::prev_boundary(window_text, local_cursor)?,
+            local_cursor,
+        ),
+        BrowserDeleteKind::ContentForward => (
+            local_cursor,
+            cluster::next_boundary(window_text, local_cursor)?,
+        ),
+        BrowserDeleteKind::WordBackward => {
+            let target = word_left_target(window_text, local_cursor)?;
+            if target == 0 && window_start > 0 {
+                return None;
+            }
+            (target, local_cursor)
+        }
+        BrowserDeleteKind::WordForward => {
+            let target = word_right_target(window_text, local_cursor)?;
+            if target == window_text.len() && window_end < snapshot.document_len() {
+                return None;
+            }
+            (local_cursor, target)
+        }
+        BrowserDeleteKind::SoftLineBackward => {
+            if proxy_kind != ProxyKind::Input {
+                return None;
+            }
+            let buffer = TextBuffer::from_text(window_text);
+            let target = buffer.line_start(local_cursor);
+            if target == 0 && window_start > 0 {
+                return None;
+            }
+            (target, local_cursor)
+        }
+    };
+    if local_start >= local_end {
+        return None;
+    }
+
+    let start = window_start.checked_add(local_start)?;
+    let end = window_start.checked_add(local_end)?;
+    let (before, after) = if end == cursor && start < cursor {
+        (cursor.checked_sub(start)?, 0usize)
+    } else if start == cursor && end > cursor {
+        (0usize, end.checked_sub(cursor)?)
+    } else {
+        return None;
+    };
+    let before = u32::try_from(before).ok()?;
+    let after = u32::try_from(after).ok()?;
+    TextStoreDeleteRequest::from_wayland(snapshot, epoch, before, after)
 }
 
 /// Normalize DOM text from a single-line editable mirror.
@@ -840,5 +1050,520 @@ mod tests {
         assert_ne!(epoch_b, epoch_c);
         assert!(!state.composition_start("field-b", epoch_b));
         assert!(state.composition_start("field-b", epoch_c));
+    }
+}
+
+#[cfg(test)]
+mod browser_delete_tests {
+    use super::*;
+    use std::ops::Range;
+    use y901_ui::{DocumentSelection, TextStoreRevision};
+
+    fn capabilities() -> TextStoreCapabilities {
+        web_delete_capabilities()
+    }
+
+    fn snapshot_range(text: &str, window: Range<usize>, cursor: usize) -> TextStoreSnapshot {
+        TextStoreSnapshot::capture(
+            TextStoreRevision::new(7),
+            text,
+            window,
+            DocumentSelection::new(cursor, cursor),
+            true,
+            false,
+            capabilities(),
+        )
+        .expect("valid snapshot")
+    }
+
+    fn snapshot_at(text: &str, cursor: usize) -> TextStoreSnapshot {
+        snapshot_range(text, 0..text.len(), cursor)
+    }
+
+    fn utf16(text: &str, byte: usize) -> usize {
+        byte_to_utf16(text, byte).expect("valid byte offset")
+    }
+
+    fn plan_at(
+        text: &str,
+        cursor: usize,
+        kind: ProxyKind,
+        epoch: u64,
+        input_type: &str,
+    ) -> Option<TextStoreDeleteRequest> {
+        let snapshot = snapshot_at(text, cursor);
+        plan_browser_delete(
+            &snapshot,
+            text,
+            kind,
+            epoch,
+            input_type,
+            utf16(text, cursor),
+            utf16(text, cursor),
+            SelectionDirection::None,
+        )
+    }
+
+    #[test]
+    fn supported_delete_types_are_explicit_and_unknown_types_fail_closed() {
+        assert_eq!(
+            browser_delete_kind("deleteContentBackward"),
+            Some(BrowserDeleteKind::ContentBackward)
+        );
+        assert_eq!(
+            browser_delete_kind("deleteContentForward"),
+            Some(BrowserDeleteKind::ContentForward)
+        );
+        assert_eq!(
+            browser_delete_kind("deleteWordBackward"),
+            Some(BrowserDeleteKind::WordBackward)
+        );
+        assert_eq!(
+            browser_delete_kind("deleteWordForward"),
+            Some(BrowserDeleteKind::WordForward)
+        );
+        assert_eq!(
+            browser_delete_kind("deleteSoftLineBackward"),
+            Some(BrowserDeleteKind::SoftLineBackward)
+        );
+        for input_type in [
+            "",
+            "insertText",
+            "deleteByCut",
+            "deleteByDrag",
+            "deleteHardLineBackward",
+            "historyUndo",
+        ] {
+            assert_eq!(browser_delete_kind(input_type), None, "{input_type}");
+        }
+    }
+
+    #[test]
+    fn proxy_delete_gate_requires_active_plain_full_value_proxy() {
+        assert!(proxy_delete_is_eligible(
+            Some(ProxyKind::Input),
+            ProxyKind::Input,
+            false,
+            true,
+            false,
+            false
+        ));
+        assert!(proxy_delete_is_eligible(
+            Some(ProxyKind::TextArea),
+            ProxyKind::TextArea,
+            false,
+            true,
+            false,
+            false
+        ));
+        for (active, focused, composing, value_proxy, sensitive, pending) in [
+            (
+                Some(ProxyKind::Input),
+                ProxyKind::Input,
+                true,
+                true,
+                false,
+                false,
+            ),
+            (
+                Some(ProxyKind::Input),
+                ProxyKind::Input,
+                false,
+                false,
+                false,
+                false,
+            ),
+            (
+                Some(ProxyKind::Input),
+                ProxyKind::Input,
+                false,
+                true,
+                true,
+                false,
+            ),
+            (
+                Some(ProxyKind::Input),
+                ProxyKind::Input,
+                false,
+                true,
+                false,
+                true,
+            ),
+            (None, ProxyKind::Input, false, true, false, false),
+            (
+                Some(ProxyKind::Password),
+                ProxyKind::Password,
+                false,
+                true,
+                false,
+                false,
+            ),
+            (
+                Some(ProxyKind::Mirror),
+                ProxyKind::Mirror,
+                false,
+                true,
+                false,
+                false,
+            ),
+            (
+                Some(ProxyKind::TextArea),
+                ProxyKind::Input,
+                false,
+                true,
+                false,
+                false,
+            ),
+        ] {
+            assert!(
+                !proxy_delete_is_eligible(
+                    active,
+                    focused,
+                    composing,
+                    value_proxy,
+                    sensitive,
+                    pending
+                ),
+                "{active:?} {focused:?} {composing} {value_proxy} {sensitive} {pending}"
+            );
+        }
+    }
+
+    #[test]
+    fn grapheme_boundaries_and_surrogate_pairs_are_never_split() {
+        let text = "a👩🏽‍💻b";
+        let emoji_end = byte_to_utf16(text, 16).unwrap();
+        assert_eq!(emoji_end, 8);
+        let snapshot = snapshot_at(text, 16);
+        let request = plan_browser_delete(
+            &snapshot,
+            text,
+            ProxyKind::Input,
+            5,
+            "deleteContentBackward",
+            emoji_end,
+            emoji_end,
+            SelectionDirection::None,
+        )
+        .expect("emoji cluster delete");
+        assert_eq!(request.range(), 1..16);
+        assert_eq!(request.cursor(), 16);
+        assert_eq!(request.revision(), TextStoreRevision::new(7));
+        assert_eq!(request.epoch(), 5);
+
+        let forward_snapshot = snapshot_at(text, 1);
+        let forward = plan_browser_delete(
+            &forward_snapshot,
+            text,
+            ProxyKind::Input,
+            6,
+            "deleteContentForward",
+            1,
+            1,
+            SelectionDirection::None,
+        )
+        .expect("forward cluster delete");
+        assert_eq!(forward.range(), 1..16);
+
+        // UTF-16 offset 1 lands inside the surrogate pair of 👩.
+        let inside_surrogate = snapshot_at("👩", 0);
+        assert!(plan_browser_delete(
+            &inside_surrogate,
+            "👩",
+            ProxyKind::Input,
+            7,
+            "deleteContentForward",
+            1,
+            1,
+            SelectionDirection::None,
+        )
+        .is_none());
+
+        // A code-unit boundary inside e + combining acute must not be snapped
+        // into an accepted delete. The DOM caret must be an exact grapheme
+        // boundary that matches the widget snapshot.
+        let combining = "e\u{0301}x";
+        let mid_cluster = snapshot_at(combining, 0);
+        assert!(plan_browser_delete(
+            &mid_cluster,
+            combining,
+            ProxyKind::Input,
+            8,
+            "deleteContentForward",
+            1,
+            1,
+            SelectionDirection::None,
+        )
+        .is_none());
+
+        let after_cluster = snapshot_at(combining, 3);
+        let request = plan_browser_delete(
+            &after_cluster,
+            combining,
+            ProxyKind::Input,
+            9,
+            "deleteContentBackward",
+            utf16(combining, 3),
+            utf16(combining, 3),
+            SelectionDirection::None,
+        )
+        .expect("whole cluster delete");
+        assert_eq!(request.range(), 0..3);
+    }
+
+    #[test]
+    fn content_backward_and_forward_delete_adjacent_graphemes() {
+        let backward = plan_at("abc", 2, ProxyKind::Input, 3, "deleteContentBackward")
+            .expect("backward delete");
+        assert_eq!(backward.range(), 1..2);
+        assert_eq!(backward.cursor(), 2);
+
+        let forward =
+            plan_at("abc", 2, ProxyKind::Input, 3, "deleteContentForward").expect("forward delete");
+        assert_eq!(forward.range(), 2..3);
+        assert_eq!(forward.cursor(), 2);
+
+        assert!(plan_at("abc", 0, ProxyKind::Input, 3, "deleteContentBackward").is_none());
+        assert!(plan_at("abc", 3, ProxyKind::Input, 3, "deleteContentForward").is_none());
+    }
+
+    #[test]
+    fn word_and_soft_line_deletes_use_widget_word_and_line_semantics() {
+        let text = "foo bar baz";
+        let backward = plan_at(
+            text,
+            text.len(),
+            ProxyKind::TextArea,
+            4,
+            "deleteWordBackward",
+        )
+        .expect("word backward");
+        assert_eq!(backward.range(), 8..11);
+
+        let text = "foo bar";
+        let forward =
+            plan_at(text, 4, ProxyKind::TextArea, 4, "deleteWordForward").expect("word forward");
+        assert_eq!(forward.range(), 4..7);
+        let forward_from_zero = plan_at(text, 0, ProxyKind::TextArea, 4, "deleteWordForward")
+            .expect("word forward over trailing separator");
+        assert_eq!(forward_from_zero.range(), 0..4);
+
+        assert!(plan_at("abc", 2, ProxyKind::TextArea, 4, "deleteSoftLineBackward").is_none());
+        let soft_line = plan_at("abc", 2, ProxyKind::Input, 4, "deleteSoftLineBackward")
+            .expect("single-line soft line delete");
+        assert_eq!(soft_line.range(), 0..2);
+        assert!(plan_at("abc", 0, ProxyKind::Input, 4, "deleteSoftLineBackward").is_none());
+    }
+
+    #[test]
+    fn bounded_window_edges_fail_closed_instead_of_truncating_word_or_line() {
+        let text = "xxxxfoo bar";
+        let window = 4..text.len();
+        let snapshot = snapshot_range(text, window.clone(), text.len());
+        let request = plan_browser_delete(
+            &snapshot,
+            text,
+            ProxyKind::TextArea,
+            5,
+            "deleteWordBackward",
+            utf16(text, text.len()),
+            utf16(text, text.len()),
+            SelectionDirection::None,
+        )
+        .expect("word inside bounded window");
+        assert_eq!(request.range(), 8..11);
+
+        // Cursor at the start of "bar": the previous word is outside the
+        // bounded window, so the request must fail closed.
+        let at_word_start = snapshot_range(text, window.clone(), 8);
+        assert!(plan_browser_delete(
+            &at_word_start,
+            text,
+            ProxyKind::TextArea,
+            5,
+            "deleteWordBackward",
+            utf16(text, 8),
+            utf16(text, 8),
+            SelectionDirection::None,
+        )
+        .is_none());
+
+        let text = "foo bar xxxx";
+        let snapshot = snapshot_range(text, 0..7, 4);
+        assert!(plan_browser_delete(
+            &snapshot,
+            text,
+            ProxyKind::TextArea,
+            5,
+            "deleteWordForward",
+            utf16(text, 4),
+            utf16(text, 4),
+            SelectionDirection::None,
+        )
+        .is_none());
+
+        let text = "xxxxabc";
+        let snapshot = snapshot_range(text, 4..7, 7);
+        assert!(plan_browser_delete(
+            &snapshot,
+            text,
+            ProxyKind::Input,
+            5,
+            "deleteSoftLineBackward",
+            utf16(text, 7),
+            utf16(text, 7),
+            SelectionDirection::None,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn mismatched_stale_composing_sensitive_and_read_only_states_fail_closed() {
+        let text = "abc";
+        let snapshot = snapshot_at(text, 2);
+        // DOM value disagrees with the snapshot document length or window.
+        assert!(plan_browser_delete(
+            &snapshot,
+            "abcd",
+            ProxyKind::Input,
+            1,
+            "deleteContentBackward",
+            2,
+            2,
+            SelectionDirection::None,
+        )
+        .is_none());
+        assert!(plan_browser_delete(
+            &snapshot,
+            "abd",
+            ProxyKind::Input,
+            1,
+            "deleteContentBackward",
+            2,
+            2,
+            SelectionDirection::None,
+        )
+        .is_none());
+        // DOM selection differs from the snapshot cursor or is not collapsed.
+        assert!(plan_browser_delete(
+            &snapshot,
+            text,
+            ProxyKind::Input,
+            1,
+            "deleteContentBackward",
+            1,
+            1,
+            SelectionDirection::None,
+        )
+        .is_none());
+        assert!(plan_browser_delete(
+            &snapshot,
+            text,
+            ProxyKind::Input,
+            1,
+            "deleteContentBackward",
+            1,
+            2,
+            SelectionDirection::None,
+        )
+        .is_none());
+
+        let non_collapsed = TextStoreSnapshot::capture(
+            TextStoreRevision::new(7),
+            text,
+            0..3,
+            DocumentSelection::new(0, 2),
+            true,
+            false,
+            capabilities(),
+        )
+        .expect("snapshot itself accepts a valid selection");
+        assert!(plan_browser_delete(
+            &non_collapsed,
+            text,
+            ProxyKind::Input,
+            1,
+            "deleteContentBackward",
+            2,
+            2,
+            SelectionDirection::None,
+        )
+        .is_none());
+
+        let read_only = TextStoreSnapshot::capture(
+            TextStoreRevision::new(7),
+            text,
+            0..3,
+            DocumentSelection::new(2, 2),
+            false,
+            false,
+            capabilities(),
+        )
+        .expect("snapshot captures editable=false");
+        assert!(plan_browser_delete(
+            &read_only,
+            text,
+            ProxyKind::Input,
+            1,
+            "deleteContentBackward",
+            2,
+            2,
+            SelectionDirection::None,
+        )
+        .is_none());
+
+        let no_delete_capability = TextStoreSnapshot::capture(
+            TextStoreRevision::new(7),
+            text,
+            0..3,
+            DocumentSelection::new(2, 2),
+            true,
+            false,
+            TextStoreCapabilities::READ_ONLY_SURROUNDING,
+        )
+        .expect("snapshot captures read-only capabilities");
+        assert!(plan_browser_delete(
+            &no_delete_capability,
+            text,
+            ProxyKind::Input,
+            1,
+            "deleteContentBackward",
+            2,
+            2,
+            SelectionDirection::None,
+        )
+        .is_none());
+
+        assert!(TextStoreSnapshot::capture(
+            TextStoreRevision::new(7),
+            text,
+            0..3,
+            DocumentSelection::new(2, 2),
+            true,
+            true,
+            capabilities(),
+        )
+        .is_none());
+
+        assert!(plan_at("abc", 2, ProxyKind::Password, 1, "deleteContentBackward").is_none());
+        assert!(plan_at("abc", 2, ProxyKind::Mirror, 1, "deleteContentBackward").is_none());
+
+        let request =
+            plan_at("abc", 2, ProxyKind::Input, 5, "deleteContentBackward").expect("valid request");
+        assert!(request.matches_buffer(
+            TextStoreRevision::new(7),
+            text,
+            DocumentSelection::new(2, 2)
+        ));
+        assert!(!request.matches_buffer(
+            TextStoreRevision::new(8),
+            text,
+            DocumentSelection::new(2, 2)
+        ));
+        assert!(!request.matches_buffer(
+            TextStoreRevision::new(7),
+            "abcd",
+            DocumentSelection::new(2, 2)
+        ));
     }
 }

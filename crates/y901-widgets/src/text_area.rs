@@ -821,7 +821,7 @@ pub struct TextArea {
     preedit_metrics: Option<PreeditMetricsCache>,
     clipboard: Box<dyn Clipboard>,
     version: u64,
-    /// IME surrounding-text 快照修订号；正文、选区或组合生命周期变化时递增。
+    /// IME surrounding-text 快照修订号；已提交正文或选区变化时递增，瞬时 preedit 不推进。
     text_store_revision: TextStoreRevision,
     dragging: bool,
     /// 本控件是否发起并仍持有指针捕获（与 `TextInput` 同口径）。
@@ -1184,9 +1184,9 @@ impl TextArea {
     /// `Tab`：插到下一个制表位（不足一个制表位也补齐）。
     fn indent(&mut self) -> bool {
         if let Some((start, end)) = self.buffer.selection() {
-            if let Some(changed) = self.indent_selected_lines(start, end) {
-                return changed;
-            }
+            // 有选区时只能走行缩进；选区仅覆盖段落分隔符（例如只选中 "\n"）时
+            // 没有可缩进的行，必须保持文本不变，不能落回单点插入把换行替换成空格。
+            return self.indent_selected_lines(start, end).unwrap_or(false);
         }
         let col = self.caret_column();
         let n = self.tab_width - (col % self.tab_width);
@@ -1521,8 +1521,8 @@ impl TextArea {
 
     /// 当前只读文本存储修订号。
     ///
-    /// 正文、可线性表达的正文选区或 IME 组合生命周期变化时递增；纯滚动、
-    /// DPI 与光标闪烁不推进。矩形选区存在时快照会 fail closed。
+    /// 已提交正文、可线性表达的正文选区或矩形选区存在状态变化时递增；瞬时
+    /// preedit 生命周期、纯滚动、DPI 与光标闪烁不推进。矩形选区存在时快照会 fail closed。
     pub fn text_store_revision(&self) -> TextStoreRevision {
         self.text_store_revision
     }
@@ -1591,13 +1591,15 @@ impl TextArea {
         self.text_store_revision = self.text_store_revision.next();
     }
 
-    /// 事件处理期间会被正文、线性选区、组合生命周期或矩形选区改变的最小状态。
-    fn text_store_signature(&self) -> (u64, usize, usize, bool, bool) {
+    /// 事件处理期间会被已提交正文、线性选区或矩形选区改变的最小状态。
+    ///
+    /// 瞬时 preedit 生命周期不推进已提交修订号；平台在组合前捕获的快照在
+    /// 组合期间仍可校验，活动组合态的新快照查询仍保持 fail closed。
+    fn text_store_signature(&self) -> (u64, usize, usize, bool) {
         (
             self.text_epoch,
             self.buffer.anchor(),
             self.buffer.cursor(),
-            self.preedit.is_active(),
             self.rect_selection.is_some(),
         )
     }
@@ -3770,7 +3772,7 @@ impl Widget for TextArea {
     }
 
     fn focusable(&self) -> bool {
-        true
+        !self.disabled
     }
 
     fn is_disabled(&self) -> bool {
@@ -3963,14 +3965,25 @@ impl Widget for TextArea {
             if matches!(event, UiEvent::Focus(false)) {
                 let was_focused = self.focused;
                 let was_visible = self.focus_visible;
+                let was_dragging = self.dragging;
+                let had_gutter_anchor = self.gutter_anchor.is_some();
                 let had_preedit = self.preedit.clear();
+                self.dragging = false;
+                self.gutter_anchor = None;
+                let released = self.release_own_capture(ctx);
                 self.focused = false;
                 self.focus_visible = false;
                 self.caret_visible = false;
                 self.last_blink = Instant::now();
                 ctx.clear_ime_candidate();
                 self.last_click = None;
-                return if was_focused || was_visible || had_preedit {
+                return if was_focused
+                    || was_visible
+                    || had_preedit
+                    || was_dragging
+                    || had_gutter_anchor
+                    || released
+                {
                     EventResult::Redraw
                 } else {
                     EventResult::Ignored
@@ -4236,6 +4249,77 @@ impl Widget for TextArea {
                         self.rect.y + self.padding_scaled(self.ui_scale).top + self.line_top(index);
                     ctx.set_ime_candidate(Pos::new(x, y + self.line_h));
                     EventResult::Redraw
+                }
+                UiEvent::DeleteSurroundingText(request) => {
+                    if !self.focused || self.password || self.rect_selection.is_some() {
+                        return EventResult::Ignored;
+                    }
+                    let selection =
+                        DocumentSelection::new(self.buffer.anchor(), self.buffer.cursor());
+                    if !request.matches_buffer(
+                        self.text_store_revision,
+                        self.buffer.text(),
+                        selection,
+                    ) {
+                        return EventResult::Ignored;
+                    }
+                    let had_preedit = self.preedit.is_active();
+                    let changed = {
+                        let mut edit = TextEdit::new(&mut self.buffer, &mut self.preedit);
+                        if had_preedit {
+                            let _ = edit.cancel_composition();
+                        }
+                        edit.delete_absolute_range(request.range()).text_changed()
+                    };
+                    if changed {
+                        self.gutter_anchor = None;
+                        self.goal_x = None;
+                        self.visual_caret_hint = None;
+                        self.touch_text();
+                        ctx.clear_ime_candidate();
+                        EventResult::Redraw
+                    } else if had_preedit {
+                        ctx.clear_ime_candidate();
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Ignored
+                    }
+                }
+                UiEvent::ReplaceTextRange(request) => {
+                    if !self.focused || self.password || self.rect_selection.is_some() {
+                        return EventResult::Ignored;
+                    }
+                    let selection =
+                        DocumentSelection::new(self.buffer.anchor(), self.buffer.cursor());
+                    if !request.matches_buffer(
+                        self.text_store_revision,
+                        self.buffer.text(),
+                        selection,
+                    ) {
+                        return EventResult::Ignored;
+                    }
+                    let had_preedit = self.preedit.is_active();
+                    let changed = {
+                        let mut edit = TextEdit::new(&mut self.buffer, &mut self.preedit);
+                        if had_preedit {
+                            let _ = edit.cancel_composition();
+                        }
+                        edit.replace_absolute_range(request.range(), request.replacement())
+                            .text_changed()
+                    };
+                    if changed {
+                        self.gutter_anchor = None;
+                        self.goal_x = None;
+                        self.visual_caret_hint = None;
+                        self.touch_text();
+                        ctx.clear_ime_candidate();
+                        EventResult::Redraw
+                    } else if had_preedit {
+                        ctx.clear_ime_candidate();
+                        EventResult::Redraw
+                    } else {
+                        EventResult::Ignored
+                    }
                 }
 
                 UiEvent::Wheel { delta, mods, .. } => {
@@ -4858,12 +4942,10 @@ impl Widget for TextArea {
             raw.to_string()
         };
         // **名字与内容分离**：名字来自 `.label(..)`；没设就留空（不再拿内容顶替）。
-        let sem = Semantics::default()
+        let mut sem = Semantics::default()
             .exposed(true)
             .label(self.a11y_label.clone())
             .value(text.clone())
-            .action_spec("set_text", y901_ui::InputKind::Text)
-            .action("focus")
             .prop("multiline", "true")
             .prop("cursor", self.buffer.cursor().to_string())
             .prop("anchor", self.buffer.anchor().to_string())
@@ -4881,6 +4963,11 @@ impl Widget for TextArea {
             .state("anchor", self.buffer.anchor())
             .disabled(self.disabled)
             .sensitive(self.password);
+        if !self.disabled {
+            sem = sem
+                .action_spec("set_text", y901_ui::InputKind::Text)
+                .action("focus");
+        }
         if self.password {
             sem
         } else {
@@ -8238,6 +8325,25 @@ mod tests {
     }
 
     #[test]
+    fn disabled_area_keeps_state_and_omits_actions() {
+        let enabled = TextArea::new("a").label("Notes").semantics();
+        assert!(enabled
+            .actions
+            .iter()
+            .any(|action| action.name == "set_text"));
+        assert!(enabled.actions.iter().any(|action| action.name == "focus"));
+
+        let disabled = TextArea::new("a")
+            .label("Notes")
+            .with_text("hello")
+            .disabled(true)
+            .semantics();
+        assert!(disabled.disabled);
+        assert_eq!(disabled.value, "hello");
+        assert!(disabled.actions.is_empty());
+    }
+
+    #[test]
     fn click_places_caret_on_clicked_line() {
         let mut area = TextArea::new("a").with_text("abc\ndef");
         mount(&mut area, 240.0, 100.0);
@@ -10387,6 +10493,23 @@ mod tests {
     }
 
     #[test]
+    fn tab_with_newline_only_selection_preserves_the_newline() {
+        let mut area = TextArea::new("editor").tab_indents(true).with_text("a\nb");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        area.buffer.set_selection(1, 2);
+        let depth = area.buffer.undo_depth();
+        assert_eq!(key(&mut area, Key::Tab), EventResult::Handled);
+        assert_eq!(
+            area.text(),
+            "a\nb",
+            "只选中换行符时 Tab 不得把换行替换成空格"
+        );
+        assert_eq!(area.selection(), Some((1, 2)));
+        assert_eq!(area.buffer.undo_depth(), depth, "无变化不得产生撤销记录");
+    }
+
+    #[test]
     fn composing_preedit_blocks_editing_navigation_and_pointer() {
         let mut area = TextArea::new("ime").with_text("abc");
         mount(&mut area, 240.0, 100.0);
@@ -10506,6 +10629,37 @@ mod tests {
         );
         assert_eq!(ignored, EventResult::Ignored);
         assert!(c.pointer_capture.is_none());
+    }
+
+    #[test]
+    fn focus_loss_releases_pointer_capture_and_clears_drag_state() {
+        let mut area = TextArea::new("editor").with_text("abcdef");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        let mut down = ctx();
+        area.event(
+            &mut down,
+            &UiEvent::MouseDown {
+                pos: Pos::new(24.0, 24.0),
+                button: MouseButton::Left,
+                modifiers: Default::default(),
+            },
+        );
+        assert!(area.capture_owned);
+        assert!(area.dragging);
+        area.gutter_anchor = Some((0, 1));
+        area.disabled = true;
+
+        let mut blur = ctx();
+        assert_eq!(
+            area.event(&mut blur, &UiEvent::Focus(false)),
+            EventResult::Redraw,
+            "失焦即使发生在禁用态也必须清理指针捕获与拖拽状态"
+        );
+        assert_eq!(blur.pointer_capture, Some(y901_ui::PointerCapture::Release));
+        assert!(!area.capture_owned);
+        assert!(!area.dragging);
+        assert!(area.gutter_anchor.is_none());
     }
 
     #[test]
@@ -11529,6 +11683,141 @@ mod tests {
             .disabled(true)
             .with_text("plain");
         assert!(Widget::ime_text_store_snapshot(&disabled, capabilities).is_none());
+    }
+
+    #[test]
+    fn ime_delete_surrounding_text_is_revision_checked_and_undoable_in_text_area() {
+        let mut area = TextArea::new("ime.delete.area").with_text("a中e\u{0301}x");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        let capabilities =
+            TextStoreCapabilities::READ_ONLY_SURROUNDING.with_delete_surrounding_text(true);
+        let revision = area.text_store_revision();
+        let snapshot = Widget::ime_text_store_snapshot(&area, capabilities)
+            .expect("focused text area must expose a writable snapshot");
+        let cursor = snapshot.selection().cursor();
+        let request = y901_ui::TextStoreDeleteRequest::from_wayland(&snapshot, 23, 1, 0)
+            .expect("deleting the trailing x is valid");
+
+        let mut event_ctx = ctx();
+        assert_eq!(
+            area.event(&mut event_ctx, &UiEvent::DeleteSurroundingText(request)),
+            EventResult::Redraw
+        );
+        assert_eq!(area.text(), "a中e\u{0301}");
+        assert_eq!(area.cursor(), cursor - 1);
+        assert!(area.text_store_revision() > revision);
+        assert!(area.buffer().can_undo());
+
+        let before_stale = area.text().to_owned();
+        assert_eq!(
+            area.event(&mut event_ctx, &UiEvent::DeleteSurroundingText(request)),
+            EventResult::Ignored
+        );
+        assert_eq!(area.text(), before_stale);
+
+        let next = Widget::ime_text_store_snapshot(&area, capabilities)
+            .expect("fresh revision after delete");
+        let delete_cluster = y901_ui::TextStoreDeleteRequest::from_wayland(&next, 24, 3, 0)
+            .expect("delete the complete e + combining acute cluster");
+        assert_eq!(
+            area.event(
+                &mut event_ctx,
+                &UiEvent::DeleteSurroundingText(delete_cluster)
+            ),
+            EventResult::Redraw
+        );
+        assert_eq!(area.text(), "a中");
+        assert_eq!(area.cursor(), 4);
+
+        let before_compose = area.text().to_owned();
+        let fresh = Widget::ime_text_store_snapshot(&area, capabilities)
+            .expect("snapshot before composition");
+        let stale_after_compose = y901_ui::TextStoreDeleteRequest::from_wayland(&fresh, 25, 3, 0)
+            .expect("delete 中 for the pre-composition revision");
+        let revision_before_composition = area.text_store_revision();
+        let _ = area.event(&mut event_ctx, &UiEvent::Compose("ni".into()));
+        assert_eq!(
+            area.text_store_revision(),
+            revision_before_composition,
+            "preedit lifecycle must not advance the committed revision"
+        );
+        assert_eq!(
+            area.event(
+                &mut event_ctx,
+                &UiEvent::DeleteSurroundingText(stale_after_compose)
+            ),
+            EventResult::Redraw
+        );
+        assert_ne!(area.text(), before_compose);
+        assert_eq!(area.text(), "a");
+        assert_eq!(area.cursor(), 1);
+        assert_eq!(area.preedit(), "");
+        assert!(area.text_store_revision() > revision_before_composition);
+    }
+
+    #[test]
+    fn ime_replace_text_range_supports_multiline_atomic_commit_and_fails_closed() {
+        let mut area = TextArea::new("ime.replace.area").with_text("a中b\nc");
+        mount(&mut area, 240.0, 100.0);
+        focus(&mut area);
+        let capabilities =
+            TextStoreCapabilities::READ_ONLY_SURROUNDING.with_delete_surrounding_text(true);
+        let revision = area.text_store_revision();
+        let snapshot = Widget::ime_text_store_snapshot(&area, capabilities)
+            .expect("focused text area must expose a writable snapshot");
+        let request = y901_ui::TextStoreReplaceRequest::from_snapshot(&snapshot, 23, 1..4, "文\n")
+            .expect("multiline replacement is valid in a text area");
+
+        let mut event_ctx = ctx();
+        assert_eq!(
+            area.event(&mut event_ctx, &UiEvent::ReplaceTextRange(request.clone())),
+            EventResult::Redraw
+        );
+        assert_eq!(area.text(), "a文\nb\nc");
+        assert_eq!(area.cursor(), 8);
+        assert!(area.text_store_revision() > revision);
+        assert!(area.buffer().can_undo());
+
+        let before_stale = area.text().to_owned();
+        assert_eq!(
+            area.event(&mut event_ctx, &UiEvent::ReplaceTextRange(request)),
+            EventResult::Ignored
+        );
+        assert_eq!(area.text(), before_stale);
+
+        let fresh = Widget::ime_text_store_snapshot(&area, capabilities)
+            .expect("fresh snapshot after multiline replacement");
+        let preedit_request =
+            y901_ui::TextStoreReplaceRequest::from_snapshot(&fresh, 24, 0..1, "甲")
+                .expect("replace leading scalar while composing");
+        let revision_before_compose = area.text_store_revision();
+        let _ = area.event(&mut event_ctx, &UiEvent::Compose("ni".into()));
+        assert_eq!(area.text_store_revision(), revision_before_compose);
+        assert_eq!(
+            area.event(&mut event_ctx, &UiEvent::ReplaceTextRange(preedit_request)),
+            EventResult::Redraw
+        );
+        assert_eq!(area.text(), "甲文\nb\nc");
+        assert_eq!(area.preedit(), "");
+        assert!(area.text_store_revision() > revision_before_compose);
+
+        let rect_snapshot = Widget::ime_text_store_snapshot(&area, capabilities)
+            .expect("snapshot before entering rectangular selection");
+        let rect_request =
+            y901_ui::TextStoreReplaceRequest::from_snapshot(&rect_snapshot, 25, 0..3, "乙")
+                .expect("replace first CJK scalar");
+        area.rect_selection = Some(RectangularSelection::new(
+            Pos::new(0.0, 0.0),
+            Pos::new(12.0, 16.0),
+        ));
+        let before_rect = area.text().to_owned();
+        assert_eq!(
+            area.event(&mut event_ctx, &UiEvent::ReplaceTextRange(rect_request)),
+            EventResult::Ignored,
+            "rectangular selections must fail closed for linear IME replacement"
+        );
+        assert_eq!(area.text(), before_rect);
     }
 
     #[test]

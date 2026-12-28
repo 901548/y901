@@ -9,6 +9,20 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use y901_ui::{CompositionAttribute, CompositionAttributeRange, CompositionClauseRange};
 
+mod tsf;
+mod tsf_display;
+mod tsf_metadata;
+mod tsf_state;
+
+pub(crate) use tsf::{
+    caret_screen_rect as tsf_caret_screen_rect, deactivate_owner as tsf_deactivate_owner,
+    deactivate_source as tsf_deactivate_source, destroy_owner as tsf_destroy_owner,
+    destroy_source as tsf_destroy_source, prepare_focus_change as tsf_prepare_focus_change,
+    screen_rect_for_window as tsf_screen_rect_for_window, source_is_owned as tsf_source_is_owned,
+    sync_document as tsf_sync_document, take_pending_selection as tsf_take_pending_selection,
+    TsfSyncRequest as TsfSync,
+};
+
 /// 开始组字（输入法开始拼一个候选串）。
 pub const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
 /// 结束组字。

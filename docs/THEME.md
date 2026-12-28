@@ -104,7 +104,7 @@
 | StatusBar | ✓ | | ✓ | | | | |
 | ProgressBar | | | | ✓ | | | |
 | Badge | ✓ | | | | | | |
-| Popover | | | ✓ | | ✓ | ✓ | |
+| Popover | | ✓ | ✓ | | ✓ | ✓ | |
 | EmptyState / ErrorState | | | ✓ | | ✓ | ✓ | |
 | ContextMenu | | ✓ | | | | ✓ | |
 | RichText | | | | ✓ | | | |
@@ -118,8 +118,18 @@
 等仍以各自的常量与 `Style` 表为主，不应假定所有控件已消费每一个字段；
 `StatusBar` 的圆角来自显式 `WidgetStyle`，不是 `RadiusTokens`。新增采用应同步
 更新本表。少数 ✓ 只覆盖该组中的一项（例如 SplitView/DockLayout 读取
-`radius.sm` 仅用于焦点环圆角，Popover 的按钮圆角仍是控件常量）；本表表示
+`radius.sm` 仅用于焦点环圆角）；本表表示
 “源码确实读取了该组令牌”，不表示该组所有视觉参数都已令牌化。
+
+**投影（`ShadowTokens`）**：`Menu`、`Dialog`、`CommandPalette`、`Tooltip`、
+`ComboList` 与 `Calendar` 在面板背景之前经 crate 私有的
+`style::paint_popup_shadow` 绘制主题投影，并读取同一令牌组：`shadow.blur` 按
+CSS box-shadow 习惯换算为高斯标准差 `sigma = blur / 2`，`offset_y` 与
+`sigma` 随 `ctx.scale()` 缩放；高对比主题 `alpha == 0` 时不绘制任何投影。
+这些弹出面板的 `Widget::ink_overflow` 返回 `|offset_y| + ceil(3 * sigma)` 与
+Typography 墨迹外扩的较大值，保证局部重绘覆盖高斯 halo（`ceil(3σ)` 与图层模糊
+截断半径一致）。支持 `LayerSpec::gaussian_blur` 的后端走精确卷积，旧后端由
+`fill_gaussian_shadow` 默认实现兜底；真实 GPU 像素验收仍为 **NOT VERIFIED**。
 
 **焦点环（`focus_ring`）**：`width`、`offset`、`color` 三个字段已由内建控件实际
 消费——Button、Checkbox、ComboBox、CommandPalette、DatePicker、NumberInput、
@@ -155,7 +165,8 @@ ComboBox 与 Table 的渲染测试直接断言这些组合路径。
 
 其余令牌：
 
-- `ShadowTokens` 仅被支持阴影的后端读取，并非所有控件都会绘制阴影；
+- `ShadowTokens` 已由 `Menu` / `Dialog` / `CommandPalette` / `Tooltip` /
+  `ComboList` / `Calendar` 的弹出面板消费，其余控件仍不绘制主题投影；
 - `TypographyTokens` 是字体刻度契约，实际字体族/字号由 `FontConfig` /
   `TypographyStyle` 决定，当前只有 CommandPalette 在布局时直接读取；
 - `disabled_opacity` 通过 `disabled_alpha()` 暴露，已由表中 Disabled 列为 ✓
@@ -210,7 +221,9 @@ let options = y901::Options::new("App", 800, 600)
 3. **通知**：应用若实现了 `Host::on_system_theme_changed`，会在主题成功应用后
    收到新主题（默认空实现）；
 4. **优先级**：同一帧内 `Host::take_theme_request` 的显式请求优先于自动更新；
-   自动更新仍会被取走，避免下一帧反过来覆盖用户选择；
+   自动更新仍会被取走，避免下一帧反过来覆盖用户选择；显式主题一旦成功应用，
+   runtime 会永久停用该窗口的自动系统跟随（`WindowBackend::suppress_system_theme_updates`），
+   后续系统变化不会再覆盖应用选择的固定或自定义主题；
 5. **互斥**：`.theme(..)` 与 `.theme_mode(..)` 后写者生效。固定主题不会跟随
    系统；`ThemeMode::Dark/Light/HighContrast` 是静态模式，只有 `System` 监听
    平台变化。
@@ -311,8 +324,8 @@ P10 同时评估了应用级资源与国际化能力；本轮**不扩大**公开
 - 实时跟随是 opt-in 且只覆盖内置主题；X11 依赖 1 秒 XSettings 轮询与桌面
   设置管理器，Win32/Web 由窗口/浏览器事件驱动；
 - 无主题序列化/反序列化格式（主题是 Rust 值）；
-- 焦点环令牌已覆盖 §2 列出的内建控件；其余令牌（间距/圆角/边框/阴影/控件度量/
-  禁用不透明度）尚未统一覆盖所有内建控件，具体以 §2 采用矩阵为准；
+- 焦点环令牌已覆盖 §2 列出的内建控件；间距/圆角/边框/阴影/控件度量/禁用不透明度
+  尚未统一覆盖所有内建控件，具体以 §2 采用矩阵与投影说明为准；
 - 图标系统、资源包、locale-aware 数字/日期格式与完整国际化运行时未实现，
   评估边界见 §6；
 - 真实 Windows 高对比模式、Narrator 与浏览器强制色彩验收为 **NOT VERIFIED**；

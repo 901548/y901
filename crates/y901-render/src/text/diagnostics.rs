@@ -254,7 +254,12 @@ impl MissingGlyphDiagnostic {
     }
 
     /// 估算该诊断被报告和缓存持有时占用的有界 payload 字节数。
-    pub(super) fn retained_payload_bytes(&self) -> usize {
+    ///
+    /// 计入结构体本身、变长数组长度与字体面变体轴，与诊断 sink 的 payload
+    /// 上限保持同一口径；不包含分配器元数据，供 backend shaped-layout 缓存
+    /// 预算作保守估算。
+    #[doc(hidden)]
+    pub fn retained_payload_bytes(&self) -> usize {
         let mut bytes = std::mem::size_of::<Self>();
         bytes = bytes.saturating_add(
             self.codepoints

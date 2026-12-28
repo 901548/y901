@@ -36,17 +36,22 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-[dev-dependencies]
-y901-widgets = { path = "../y901-widgets", version = "0.16.0" }
-
-[target.'cfg(windows)'.dev-dependencies]
+# TSF (ITextStoreACP) 适配层与 DirectWrite 字体测试辅助共用的 COM 绑定。
+# 必须放在常规 target dependencies：`src/ime/tsf.rs` 是生产代码，不再是
+# 仅测试可见的依赖。其余平台不会解析这里的 Windows 依赖。
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_DirectWrite",
     "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
     "Win32_UI_Accessibility",
+    "Win32_UI_TextServices",
 ] }
+windows-core = "0.62"
+
+[dev-dependencies]
+y901-widgets = { path = "../y901-widgets", version = "0.16.0" }
 
 [package.metadata.docs.rs]
 default-target = "x86_64-pc-windows-msvc"
@@ -54,7 +59,7 @@ features = ["a11y", "shaping", "desktop-debug"]
 
 [features]
 # 给窗口挂 UIA 无障碍树。开启后 Window::push_a11y 才存在。
-a11y = ["y901-a11y/windows-uia"]
+a11y = ["dep:y901-a11y", "y901-a11y/windows-uia"]
 # 复杂文本 shaping：启用后 D3D11 直通路径默认使用自研 MyFontEngine，
 # 并在绘制/度量/光标查询中消费同一份 shaped 布局。
 shaping = ["y901-render/shaping"]

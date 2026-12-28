@@ -2,8 +2,8 @@
 
 use y901_ui::image::{ImageFit, ImageStyle, TextureId};
 use y901_ui::{
-    Constraints, EventCtx, EventResult, Rect, RenderCtx, Semantics, Size, TextMetrics, UiEvent,
-    Widget,
+    Constraints, EventCtx, EventResult, Rect, RenderCtx, Role, Semantics, Size, TextMetrics,
+    UiEvent, Widget,
 };
 
 /// 单边上限（像素）。
@@ -185,10 +185,20 @@ impl Image {
         // **`Cursor` 而不是裸 `&[u8]`**：`png` 0.18 的 `Decoder::new` 要求
         // `R: Read + Seek`，而 `&[u8]` 只实现 `Read`/`BufRead`（0.17 时代够用）。
         // `Cursor<&[u8]>` 不复制字节，只是加了个位置指针。
-        let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        // 统一把调色板、低位深灰度、tRNS 与 16 位样本规范化成 8 位输出。
+        // 若保留 IDENTITY，调用方需要分别处理所有颜色/位深组合，且 16 位
+        // 图像会按双倍宽度进入随后的线性转换。
+        decoder.set_transformations(png::Transformations::normalize_to_color8());
         let mut reader = decoder
             .read_info()
             .map_err(|e| format!("PNG 读取失败: {e}"))?;
+        let (w, h) = (reader.info().width, reader.info().height);
+        if !is_supported_size(w, h) {
+            return Err(format!(
+                "PNG 尺寸超限：{w}x{h}（单边上限 {MAX_IMAGE_SIDE}，总字节上限 {MAX_IMAGE_BYTES}）"
+            ));
+        }
         // **`None` 不 panic**：0.18 在尺寸溢出 `usize`（或头部信息不足）时返回 `None`，
         // 而调用方拿到的是 `Result`，就该报错而不是炸掉整个 UI。
         let need = reader
@@ -199,17 +209,65 @@ impl Image {
             .next_frame(&mut buf)
             .map_err(|e| format!("PNG 解码失败: {e}"))?;
         let (w, h) = (info.width, info.height);
-        // 统一转 RGBA8：灰度/调色板/16 位都由 png crate 负责展开
+        if !is_supported_size(w, h) {
+            return Err(format!(
+                "PNG 解码尺寸超限：{w}x{h}（单边上限 {MAX_IMAGE_SIDE}，总字节上限 {MAX_IMAGE_BYTES}）"
+            ));
+        }
+        let pixel_count = (w as usize)
+            .checked_mul(h as usize)
+            .ok_or_else(|| format!("PNG 像素乘法溢出：{w}x{h}"))?;
+        // 规范化后只会出现四种 8 位输出格式；这里统一转成 RGBA8，保证
+        // 上传纹理的布局与 Image::from_rgba 的契约一致。
         let rgba = match info.color_type {
-            png::ColorType::Rgba => buf[..(w as usize * h as usize * 4)].to_vec(),
+            png::ColorType::Rgba => {
+                let len = pixel_count
+                    .checked_mul(4)
+                    .ok_or_else(|| "PNG RGBA 缓冲长度溢出".to_string())?;
+                let pixels = buf
+                    .get(..len)
+                    .ok_or_else(|| "PNG 解码结果短于 RGBA 所需长度".to_string())?;
+                pixels.to_vec()
+            }
             png::ColorType::Rgb => {
-                let mut out = Vec::with_capacity(w as usize * h as usize * 4);
-                for px in buf[..(w as usize * h as usize * 3)].chunks_exact(3) {
+                let len = pixel_count
+                    .checked_mul(3)
+                    .ok_or_else(|| "PNG RGB 缓冲长度溢出".to_string())?;
+                let pixels = buf
+                    .get(..len)
+                    .ok_or_else(|| "PNG 解码结果短于 RGB 所需长度".to_string())?;
+                let mut out = Vec::with_capacity(pixel_count * 4);
+                for px in pixels.chunks_exact(3) {
                     out.extend_from_slice(&[px[0], px[1], px[2], 255]);
                 }
                 out
             }
-            other => return Err(format!("暂不支持的 PNG 颜色类型: {other:?}")),
+            png::ColorType::Grayscale => {
+                let pixels = buf
+                    .get(..pixel_count)
+                    .ok_or_else(|| "PNG 解码结果短于灰度所需长度".to_string())?;
+                let mut out = Vec::with_capacity(pixel_count * 4);
+                for &gray in pixels {
+                    out.extend_from_slice(&[gray, gray, gray, 255]);
+                }
+                out
+            }
+            png::ColorType::GrayscaleAlpha => {
+                let len = pixel_count
+                    .checked_mul(2)
+                    .ok_or_else(|| "PNG 灰度透明缓冲长度溢出".to_string())?;
+                let pixels = buf
+                    .get(..len)
+                    .ok_or_else(|| "PNG 解码结果短于灰度透明所需长度".to_string())?;
+                let mut out = Vec::with_capacity(pixel_count * 4);
+                for px in pixels.chunks_exact(2) {
+                    out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+                }
+                out
+            }
+            png::ColorType::Indexed => {
+                return Err("PNG 索引色在规范化后仍未被展开".to_string());
+            }
         };
         Ok(Self::from_rgba(id, w, h, &rgba))
     }
@@ -249,6 +307,10 @@ impl Image {
 impl Widget for Image {
     fn id(&self) -> &str {
         &self.id
+    }
+
+    fn role(&self) -> Role {
+        Role::IMAGE
     }
 
     fn measure(
@@ -363,6 +425,142 @@ mod tests {
         image.arrange(Rect::new(0.0, 0.0, 16.0, 16.0), metrics, &mut cache);
     }
 
+    fn encode_png(
+        width: u32,
+        height: u32,
+        color: png::ColorType,
+        depth: png::BitDepth,
+        pixels: &[u8],
+        palette: Option<&[u8]>,
+        transparency: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, width, height);
+            encoder.set_color(color);
+            encoder.set_depth(depth);
+            if let Some(palette) = palette {
+                encoder.set_palette(palette.to_vec());
+            }
+            if let Some(transparency) = transparency {
+                encoder.set_trns(transparency.to_vec());
+            }
+            let mut writer = encoder.write_header().expect("PNG header");
+            writer.write_image_data(pixels).expect("PNG pixels");
+            writer.finish().expect("PNG finish");
+        }
+        out
+    }
+
+    #[test]
+    fn png_decodes_grayscale_and_grayscale_alpha() {
+        let gray = encode_png(
+            2,
+            1,
+            png::ColorType::Grayscale,
+            png::BitDepth::Eight,
+            &[10, 200],
+            None,
+            None,
+        );
+        let image = Image::from_png("gray", &gray).expect("grayscale PNG");
+        assert_eq!(image.image_size(), (2, 1));
+        assert_eq!(image.rgba, vec![10, 10, 10, 255, 200, 200, 200, 255]);
+
+        let gray_alpha = encode_png(
+            2,
+            1,
+            png::ColorType::GrayscaleAlpha,
+            png::BitDepth::Eight,
+            &[64, 128, 220, 32],
+            None,
+            None,
+        );
+        let image = Image::from_png("gray-alpha", &gray_alpha).expect("grayscale-alpha PNG");
+        assert_eq!(image.rgba, vec![64, 64, 64, 128, 220, 220, 220, 32]);
+    }
+
+    #[test]
+    fn png_decodes_indexed_palette_and_transparency() {
+        let opaque = encode_png(
+            2,
+            1,
+            png::ColorType::Indexed,
+            png::BitDepth::Eight,
+            &[0, 1],
+            Some(&[255, 0, 0, 0, 255, 0]),
+            None,
+        );
+        let image = Image::from_png("indexed", &opaque).expect("indexed PNG");
+        assert_eq!(image.rgba, vec![255, 0, 0, 255, 0, 255, 0, 255]);
+
+        let transparent = encode_png(
+            2,
+            1,
+            png::ColorType::Indexed,
+            png::BitDepth::Eight,
+            &[0, 1],
+            Some(&[255, 0, 0, 0, 255, 0]),
+            Some(&[255, 128]),
+        );
+        let image = Image::from_png("indexed-alpha", &transparent).expect("indexed-alpha PNG");
+        assert_eq!(image.rgba, vec![255, 0, 0, 255, 0, 255, 0, 128]);
+    }
+
+    #[test]
+    fn png_normalizes_sixteen_bit_samples_to_eight_bit_rgba() {
+        let gray = encode_png(
+            2,
+            1,
+            png::ColorType::Grayscale,
+            png::BitDepth::Sixteen,
+            &[0x12, 0xFF, 0xAB, 0xCD],
+            None,
+            None,
+        );
+        let image = Image::from_png("gray16", &gray).expect("16-bit grayscale PNG");
+        assert_eq!(
+            image.rgba,
+            vec![0x12, 0x12, 0x12, 255, 0xAB, 0xAB, 0xAB, 255]
+        );
+
+        let rgba = encode_png(
+            2,
+            1,
+            png::ColorType::Rgba,
+            png::BitDepth::Sixteen,
+            &[
+                0x12, 0xFF, 0x34, 0x00, 0x80, 0x01, 0xFF, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0xFF,
+                0x7F, 0x00,
+            ],
+            None,
+            None,
+        );
+        let image = Image::from_png("rgba16", &rgba).expect("16-bit RGBA PNG");
+        assert_eq!(
+            image.rgba,
+            vec![0x12, 0x34, 0x80, 0xFF, 0x00, 0xFF, 0x00, 0x7F]
+        );
+    }
+
+    #[test]
+    fn png_rejects_dimensions_over_the_image_limit() {
+        let pixels = vec![0u8; (MAX_IMAGE_SIDE as usize + 1) * 4];
+        let oversized = encode_png(
+            MAX_IMAGE_SIDE + 1,
+            1,
+            png::ColorType::Rgba,
+            png::BitDepth::Eight,
+            &pixels,
+            None,
+            None,
+        );
+        let error = Image::from_png("too-wide", &oversized)
+            .err()
+            .expect("oversized PNG must be rejected");
+        assert!(error.contains("尺寸超限"), "unexpected error: {error}");
+    }
+
     #[test]
     fn adopted_texture_is_not_released_before_it_is_retained_by_render() {
         let mut image = Image::from_texture("icon", TextureId(42), 1, 1);
@@ -405,5 +603,13 @@ mod tests {
 
         image.release_textures(&mut released);
         assert_eq!(released.len(), 1, "release must be one-shot");
+    }
+
+    #[test]
+    fn image_reports_the_image_role() {
+        assert_eq!(
+            Image::from_rgba("pixel", 1, 1, &[0, 0, 0, 255]).role(),
+            Role::IMAGE
+        );
     }
 }

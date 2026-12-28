@@ -88,8 +88,9 @@ cargo doc --locked --workspace --no-deps
 - [ ] Linux/X11：check/clippy/单测/shaping/a11y 与 X11 编译通过。
 - [ ] WASM：`cargo check --workspace --all-targets --target wasm32-unknown-unknown`
       与 feature 矩阵通过。
-- [ ] `scripts/check-feature-graph.ps1 -RequireWasm` 通过（无 feature cycle、
-      默认依赖隔离、WASM 不拉原生后端；CI/Release 缺 wasm target 直接失败）。
+- [ ] `scripts/check-feature-graph.ps1 -SelfTest` 与 `-RequireWasm` 通过（179 项检查；完整
+      feature-key 白名单、无 feature cycle、默认依赖隔离、`docs/FEATURES.md` §2
+      覆盖与 WASM 不拉原生后端；CI/Release 缺 wasm target 直接失败）。
 - [ ] 平台状态与 [PLATFORMS.md](PLATFORMS.md) 一致：Windows T1、Linux/X11 T2、
       Linux 原生 Wayland（Experimental，opt-in）、Web T3；macOS 明确不支持。
 - [ ] 以下项目若本轮未重跑，明确记录 **NOT VERIFIED**：真实 GPU/D3D11/EGL/
@@ -107,7 +108,7 @@ cargo doc --locked --workspace --no-deps
 
 ## 6. 字体 fixture、许可证与哈希
 
-- [ ] `crates/y901-render/testdata/fonts/SHA256SUMS` 覆盖全部 17 个字体
+- [ ] `crates/y901-render/testdata/fonts/SHA256SUMS` 覆盖全部 19 个字体
       payload，且 `test_fonts` fixture 测试校验通过。
 - [ ] `LICENSE-DejaVu.txt`、`LICENSE-OFL-1.1.txt` 与
       `testdata/fonts/README.md` 记录来源、生成方式、版权和用途。
@@ -118,19 +119,22 @@ cargo doc --locked --workspace --no-deps
 
 ## 7. 依赖、许可证与安全
 
-- [ ] `cargo deny --all-features check` 通过；`deny.toml` 的 6 条 ignore 与
-      [DEPENDENCIES.md](DEPENDENCIES.md) 一一对应，未把 ignore 写成“无公告”。
+- [ ] `cargo deny --locked --all-features check` 通过；`deny.toml` 的 3 条维护性
+      ignore 与 [DEPENDENCIES.md](DEPENDENCIES.md)、`SECURITY.md` 及 CI/Release
+      `cargo audit` 一一对应，未把 ignore 写成“无公告”。
 - [ ] 依赖来源只允许 crates.io；未知 git/registry 被拒绝。
 - [ ] `fontdb 0.24` 为仅 Linux、纯 Rust、关闭默认 feature 的已记录依赖；
       没有引入 C/C++ build script 或未白名单 `-sys`。
 - [ ] 零 C 守卫和 [ZERO_C_PROOF.md](ZERO_C_PROOF.md) 的口径一致：零 C 指不编译
       C/C++ 源码，不是运行时无系统库。
-- [ ] [SECURITY.md](../SECURITY.md) 与当前 CI 的 `cargo-deny` 流程一致。
+- [ ] [SECURITY.md](../SECURITY.md) 与当前 CI 的 `cargo-deny`（`--all-features --locked`）
+      流程一致；`scripts/check-release-governance.ps1 -SelfTest`/正式扫描通过。
 
 ## 8. 文档与开发者体验
 
 - [ ] [docs/README.md](README.md) 的链接全部存在；
-      `scripts/check-doc-links.ps1` 通过。
+      `scripts/check-doc-links.ps1` 与 `scripts/check-release-governance.ps1`
+      的发布入口版本基线/索引检查通过。
 - [ ] Getting Started、Installation、Architecture、App、Window、Layout、
       Widget、Typography、Text Editing、Renderer、Runtime、Backend、
       Accessibility、Feature、Migration、Troubleshooting 与 Platform Matrix
@@ -203,7 +207,7 @@ cargo doc --locked --workspace --no-deps
 | 依赖/许可证/安全 | PASS WITH CAVEATS | 离线 `cargo deny --locked --all-features check` exit 0；`cargo audit` 1662 advisories / 203 deps / 0 vulnerabilities；secret 与绝对路径扫描通过 | 在线 RustSec 刷新因 `Connection was reset` 失败；4 处预期测试常量命中位于 smoke 测试/页面 |
 | 打包与发布顺序 | PASS | `check-packaging.ps1` 13/13 crate 通过；4.05 MiB 归档内容审计通过；发布顺序与 `publish-crates.ps1`/`CRATES_IO.md` 一致 | 发布时 Release Readiness 6/6 通过（见 §13） |
 | Web release 预算 | PASS | `web-build.ps1 -Profile release -A11y -Shaping -WebGl` exit 0；1,582,476 / 1,919,322 / 2,208,175 / 1,678,258 B | 构建默认 `LTO=fat` + `codegen-units=1`；预算 1.75 / 2.1 / 2.5 / 1.9 MiB |
-| 文档/性能 | PASS | 文档链接 111 files / 629 links（542 local / 87 external）；文档一致性、15 项 benchmark smoke 与 fixture 17 payload 校验通过 | 真实浏览器/GPU/性能验收仍 **NOT VERIFIED** |
+| 文档/性能 | PASS | 文档链接 111 files / 629 links（542 local / 87 external）；文档一致性、15 项 benchmark smoke 与 fixture 17 payload 校验通过（0.16 快照；随后工作树增至 19） | 真实浏览器/GPU/性能验收仍 **NOT VERIFIED** |
 | 托管 CI/真实平台 | PASS（托管 CI）/ NOT VERIFIED（真实平台） | Release Readiness 6/6 job 通过（见 §13）；真实 GPU、X11/Wayland 桌面、系统 IME、Narrator/Orca/浏览器读屏器与 Chrome e2e 未执行 | 不得用编译或本机单测替代 |
 
 ## 13. 0.16.0 发布结果（2026-12-26）

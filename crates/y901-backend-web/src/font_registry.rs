@@ -16,7 +16,8 @@ use std::sync::Arc;
 
 use y901_render::backend_font::{
     FaceSlot, FaceSlotError, FontCatalog, FontCatalogError, FontContextError, FontContextIdentity,
-    FontContextRevision, FontResourceSnapshot, FontSource, ResolvedFaceId, VariationKey,
+    FontContextRevision, FontContextSnapshot, FontResourceSnapshot, FontSource, ResolvedFaceId,
+    VariationKey,
 };
 use y901_render::font_engine::MyFontEngine;
 use y901_render::soft::SoftBackend;
@@ -513,7 +514,11 @@ impl ExplicitFontRegistry {
             return Ok(soft.font_context().revision());
         }
 
-        let (mut engine, engine_cell) = self.build_engine(size_px, cell)?;
+        let candidate_snapshot = soft
+            .font_context()
+            .preview_catalog_replacement(candidate_catalog.clone())
+            .map_err(FontRegistryError::from)?;
+        let (mut engine, engine_cell) = self.build_engine(candidate_snapshot, size_px, cell)?;
         // 先验证引擎能绑定到目标上下文，再发布任何上下文变化，保证失败时零副作用。
         engine
             .rebind_font_context(self.context)
@@ -531,10 +536,14 @@ impl ExplicitFontRegistry {
         } else {
             after
         };
-        if chain_changed || presence_changed {
+        // catalog-only changes (for example family/weight metadata) still need a
+        // fresh snapshot in the live engine so styled requests observe the update.
+        let install_result = if chain_changed || presence_changed {
             soft.install_font_engine(engine, engine_cell)
-                .map_err(FontRegistryError::from)?;
-        }
+        } else {
+            soft.install_font_engine_snapshot(engine, engine_cell)
+        };
+        install_result.map_err(FontRegistryError::from)?;
 
         self.published_catalog = candidate_catalog;
         self.published_chain = candidate_chain;
@@ -642,14 +651,17 @@ impl ExplicitFontRegistry {
 
     fn build_engine(
         &self,
+        snapshot: FontContextSnapshot,
         size_px: f32,
         cell: Size,
     ) -> Result<(Box<dyn FontEngine>, Size), FontRegistryError> {
+        let context = snapshot.catalog().context();
         let Some((_, primary)) = self.primary_entry() else {
             return Ok((Box::new(WasmFontEngine::new()), cell));
         };
         build_engine_from_faces(
-            primary.slot.id().context(),
+            context,
+            snapshot,
             std::iter::once(&primary.slot).chain(self.fallback_entries().map(|(_, f)| &f.slot)),
             size_px,
             cell,
@@ -665,6 +677,7 @@ impl ExplicitFontRegistry {
 /// 重建引擎，因此资源身份、collection face index 与回退顺序都保持不变。
 fn build_engine_from_faces<'a>(
     context: FontContextIdentity,
+    snapshot: FontContextSnapshot,
     mut faces: impl Iterator<Item = &'a Arc<FaceSlot>>,
     size_px: f32,
     cell: Size,
@@ -675,8 +688,9 @@ fn build_engine_from_faces<'a>(
     if primary.id().context() != context {
         return Err(FaceSlotError::ContextMismatch);
     }
-    let mut engine = MyFontEngine::from_face_slot(Arc::clone(primary), size_px, cell)
-        .map_err(FaceSlotError::InvalidData)?;
+    let mut engine =
+        MyFontEngine::from_face_slot_with_snapshot(Arc::clone(primary), snapshot, size_px, cell)
+            .map_err(FaceSlotError::InvalidData)?;
     for face in faces {
         engine.push_face_slot(Arc::clone(face))?;
     }
@@ -696,11 +710,36 @@ fn build_engine_from_faces<'a>(
 ///
 /// 返回 `true` 表示引擎已提交；`false` 表示没有可重建的字体链或引擎绑定失败
 /// （此时旧引擎保持可用，调用方仍可继续布局，只是字号暂时停留在旧 DPR）。
-pub(crate) fn rebuild_engine_for_scale(soft: &mut SoftBackend, logical_size_px: f32) -> bool {
-    let physical_size_px = (logical_size_px * soft.dpi_scale()).max(1.0);
+/// 候选的 DPI 缩放字体引擎。
+///
+/// 由 [`prepare_engine_for_scale`] 在**不修改** [`SoftBackend`] 的前提下构建；
+/// 调用方确认尺寸/DPR 事务可以提交后，再用 [`SoftBackend::install_font_engine`]
+/// 原子替换旧引擎。
+pub(crate) struct ScaleEngineCandidate {
+    pub(crate) engine: Box<dyn FontEngine>,
+    pub(crate) cell: Size,
+}
+
+/// 按目标 DPR 构建新的字体引擎候选，但不提交任何状态。
+///
+/// 读取当前 `SoftBackend` 的字体上下文快照与 face 链，按 `logical_size_px ×
+/// dpi_scale` 物理化字号与单元格。失败时返回错误字符串，`SoftBackend` 的
+/// DPR、引擎、图集和缓存均保持原样。
+pub(crate) fn prepare_engine_for_scale(
+    soft: &SoftBackend,
+    logical_size_px: f32,
+    dpi_scale: f32,
+) -> Result<ScaleEngineCandidate, String> {
+    let dpi = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let physical_size_px = (logical_size_px * dpi).max(1.0);
     let (cell_w, cell_h) = y901_render::cell_metrics_for(physical_size_px);
     let cell = Size::new(cell_w, cell_h);
-    let catalog = soft.font_context().catalog();
+    let snapshot = soft.font_context().snapshot();
+    let catalog = snapshot.catalog();
     let context = soft.font_context().identity();
     let mut chain: Vec<Arc<FaceSlot>> = Vec::new();
     for face in 0..u16::MAX {
@@ -713,25 +752,31 @@ pub(crate) fn rebuild_engine_for_scale(soft: &mut SoftBackend, logical_size_px: 
             break;
         };
         let Some(slot) = catalog.face(face_id) else {
-            crate::bindings::console_log(&format!(
-                "[y901] DPI 变化后找不到 face {:?}，保留旧引擎",
-                face_id
-            ));
-            return false;
+            return Err(format!("DPI 变化后找不到 face {face_id:?}"));
         };
         chain.push(Arc::clone(slot));
     }
-    let (engine, engine_cell) =
-        match build_engine_from_faces(context, chain.iter(), physical_size_px, cell) {
-            Ok(built) => built,
-            Err(error) => {
-                crate::bindings::console_log(&format!(
-                    "[y901] DPI 变化后重建字体引擎失败，保留旧引擎：{error}"
-                ));
-                return false;
-            }
-        };
-    if soft.install_font_engine(engine, engine_cell).is_err() {
+    let (engine, cell) =
+        build_engine_from_faces(context, snapshot, chain.iter(), physical_size_px, cell)
+            .map_err(|error| error.to_string())?;
+    Ok(ScaleEngineCandidate { engine, cell })
+}
+
+#[cfg(test)]
+pub(crate) fn rebuild_engine_for_scale(soft: &mut SoftBackend, logical_size_px: f32) -> bool {
+    let candidate = match prepare_engine_for_scale(soft, logical_size_px, soft.dpi_scale()) {
+        Ok(candidate) => candidate,
+        Err(error) => {
+            crate::bindings::console_log(&format!(
+                "[y901] DPI 变化后重建字体引擎失败，保留旧引擎：{error}"
+            ));
+            return false;
+        }
+    };
+    if soft
+        .install_font_engine(candidate.engine, candidate.cell)
+        .is_err()
+    {
         crate::bindings::console_log("[y901] DPI 变化后字体引擎上下文绑定失败，保留旧引擎");
         return false;
     }
@@ -741,6 +786,7 @@ pub(crate) fn rebuild_engine_for_scale(soft: &mut SoftBackend, logical_size_px: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use y901_render::backend_font::FontSelectionRequest;
     use y901_ui::TextMetrics;
 
     const LATIN: &[u8] = include_bytes!("../../y901-render/testdata/fonts/DejaVuSans.ttf");
@@ -1043,11 +1089,32 @@ mod tests {
             .id()
             .resource();
         let legacy_before = TextMetrics::font_revision(&soft);
+        assert!(
+            soft.font_engine().styled_font_selection_supported(),
+            "registry engine must expose the published catalog snapshot"
+        );
+        let old_request = FontSelectionRequest::new(
+            FontFamily::new("DejaVu Sans"),
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+        );
+        assert_eq!(
+            soft.font_engine()
+                .font_selection_faces(&old_request)
+                .map(|faces| faces.len()),
+            Some(1)
+        );
 
         assert!(registry
             .replace(
                 primary,
-                spec(FontRole::Primary, "Renamed", None),
+                FontRegistrationSpec {
+                    family: FontFamily::new("Renamed"),
+                    weight: FontWeight::BOLD,
+                    style: FontStyle::Italic,
+                    role: FontRole::Primary,
+                    face_index: None,
+                },
                 LATIN.to_vec()
             )
             .expect("metadata change"));
@@ -1064,6 +1131,23 @@ mod tests {
             resource_before
         );
         assert_eq!(TextMetrics::font_revision(&soft), legacy_before);
+        let engine = soft.font_engine();
+        assert!(engine.styled_font_selection_supported());
+        assert!(
+            engine.font_selection_faces(&old_request).is_none(),
+            "metadata-only sync must replace the engine snapshot"
+        );
+        let renamed_request = FontSelectionRequest::new(
+            FontFamily::new("Renamed"),
+            FontWeight::BOLD,
+            FontStyle::Italic,
+        );
+        assert_eq!(
+            engine
+                .font_selection_faces(&renamed_request)
+                .map(|faces| faces.len()),
+            Some(1)
+        );
     }
 
     #[test]
@@ -1095,6 +1179,21 @@ mod tests {
 
         assert_eq!(soft.font_engine().size_px(), SIZE_PX * 2.0);
         assert_eq!(soft.cell_size(), Size::new(16.0, 32.0));
+        assert!(
+            soft.font_engine().styled_font_selection_supported(),
+            "DPI rebuild must preserve styled-selection capability"
+        );
+        let request = FontSelectionRequest::new(
+            FontFamily::new("DejaVu Sans"),
+            FontWeight::NORMAL,
+            FontStyle::Normal,
+        );
+        assert_eq!(
+            soft.font_engine()
+                .font_selection_faces(&request)
+                .map(|faces| faces.len()),
+            Some(1)
+        );
         let ids_after: Vec<_> = (0..2)
             .filter_map(|face| {
                 soft.font_engine()
@@ -1118,6 +1217,54 @@ mod tests {
         assert_eq!(soft.cell_size(), Size::new(16.0, 32.0));
         assert_eq!(soft.font_engine().ascent(), 32.0 * 0.8);
         assert_eq!(soft.font_engine().descent(), 32.0 * 0.2);
+    }
+
+    #[test]
+    fn prepare_engine_for_scale_is_side_effect_free_until_commit() {
+        let mut soft = soft();
+        let mut registry = ExplicitFontRegistry::new(soft.font_context().identity());
+        registry
+            .register(spec(FontRole::Primary, "DejaVu Sans", None), LATIN.to_vec())
+            .expect("primary");
+        sync(&mut registry, &mut soft);
+        let revision_before = TextMetrics::font_revision(&soft);
+
+        let candidate = prepare_engine_for_scale(&soft, SIZE_PX, 2.0).expect("candidate at dpr 2");
+        assert_eq!(soft.dpi_scale(), 1.0, "prepare must not change soft dpr");
+        assert_eq!(
+            soft.font_engine().size_px(),
+            SIZE_PX,
+            "prepare must not replace the engine"
+        );
+        assert_eq!(soft.cell_size(), CELL);
+        assert_eq!(
+            TextMetrics::font_revision(&soft),
+            revision_before,
+            "prepare must not bump the legacy font revision"
+        );
+        assert_eq!(candidate.engine.size_px(), SIZE_PX * 2.0);
+        assert_eq!(candidate.cell, Size::new(16.0, 32.0));
+        let candidate_ascent = candidate.engine.ascent();
+        assert!(
+            candidate_ascent > soft.font_engine().ascent(),
+            "candidate metrics must already be physicalized for the target dpr"
+        );
+
+        soft.set_dpi_scale(2.0);
+        soft.install_font_engine(candidate.engine, candidate.cell)
+            .expect("commit candidate");
+        assert_eq!(soft.font_engine().size_px(), SIZE_PX * 2.0);
+        assert_eq!(soft.font_engine().ascent(), candidate_ascent);
+        assert_eq!(soft.cell_size(), Size::new(16.0, 32.0));
+        assert_eq!(TextMetrics::font_revision(&soft), revision_before + 1);
+
+        let invalid = prepare_engine_for_scale(&soft, SIZE_PX, f32::NAN)
+            .expect("invalid dpr falls back to 1x");
+        assert_eq!(
+            invalid.engine.size_px(),
+            SIZE_PX,
+            "non-finite dpr must fall back to 1.0"
+        );
     }
 
     fn primary_soft_with_variation(weight: f32) -> (SoftBackend, ExplicitFontRegistry) {

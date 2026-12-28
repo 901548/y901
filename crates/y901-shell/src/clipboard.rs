@@ -120,7 +120,7 @@ impl Clipboard for NullClipboard {
 #[cfg(target_os = "windows")]
 mod win {
     use super::Clipboard;
-    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
     };
@@ -137,6 +137,41 @@ mod win {
 
     /// Windows 剪贴板句柄（无状态，每次调用开关一次）。
     pub struct WinClipboard;
+
+    /// 持有 `GlobalAlloc` 内存块，直到剪贴板成功接管所有权。
+    ///
+    /// `SetClipboardData` 只有在成功时才取得 `HGLOBAL` 所有权；任何较早的
+    /// 失败返回都必须释放内存。把释放放进 `Drop` 后，所有分支共用同一条
+    /// 清理路径，不会再因新增早退路径而泄漏。
+    pub(super) struct GlobalClipboardBuffer {
+        handle: HGLOBAL,
+    }
+
+    impl GlobalClipboardBuffer {
+        pub(super) fn new(handle: HGLOBAL) -> Self {
+            Self { handle }
+        }
+
+        pub(super) fn handle(&self) -> HGLOBAL {
+            self.handle
+        }
+
+        pub(super) fn disarm(&mut self) {
+            self.handle = std::ptr::null_mut();
+        }
+    }
+
+    impl Drop for GlobalClipboardBuffer {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: `handle` 由 `GlobalAlloc` 返回，且尚未成功交给剪贴板；
+                // 释放一次即可与分配配对。
+                unsafe {
+                    let _ = GlobalFree(self.handle);
+                }
+            }
+        }
+    }
 
     impl Clipboard for WinClipboard {
         fn get_text(&self) -> Result<String, String> {
@@ -192,20 +227,22 @@ mod win {
                     CloseClipboard();
                     return Err("剪贴板内存分配失败".to_string());
                 }
-                let p = GlobalLock(h) as *mut u16;
+                let mut buffer = GlobalClipboardBuffer::new(h);
+                let p = GlobalLock(buffer.handle()) as *mut u16;
                 if p.is_null() {
+                    let err = std::io::Error::last_os_error();
                     CloseClipboard();
-                    return Err("剪贴板内存锁定失败".to_string());
+                    return Err(format!("剪贴板内存锁定失败（错误 {err}）"));
                 }
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
-                GlobalUnlock(h);
-                if SetClipboardData(CF_UNICODETEXT, h as HANDLE).is_null() {
+                GlobalUnlock(buffer.handle());
+                if SetClipboardData(CF_UNICODETEXT, buffer.handle() as HANDLE).is_null() {
+                    let err = std::io::Error::last_os_error();
                     CloseClipboard();
-                    return Err(format!(
-                        "SetClipboardData 失败（错误 {}）",
-                        std::io::Error::last_os_error()
-                    ));
+                    return Err(format!("SetClipboardData 失败（错误 {err}）"));
                 }
+                // 所有权已转移给剪贴板；守卫不得再释放该句柄。
+                buffer.disarm();
                 CloseClipboard();
                 Ok::<(), String>(())
             };
@@ -374,5 +411,37 @@ mod tests {
         let _guard = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let cb = system_clipboard();
         let _ = cb.get_text();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clipboard_global_guard_disarm_preserves_buffer_for_ownership_transfer() {
+        use windows_sys::Win32::Foundation::GlobalFree;
+        use windows_sys::Win32::System::Memory::{
+            GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+        };
+
+        let raw = unsafe { GlobalAlloc(GMEM_MOVEABLE, 16) };
+        assert!(!raw.is_null(), "GlobalAlloc must succeed for test buffer");
+        let mut buffer = super::win::GlobalClipboardBuffer::new(raw);
+        unsafe {
+            let ptr = GlobalLock(buffer.handle()) as *mut u8;
+            assert!(!ptr.is_null(), "GlobalLock must succeed");
+            *ptr = 0x5A;
+            GlobalUnlock(buffer.handle());
+        }
+        let handle = buffer.handle();
+        buffer.disarm();
+        drop(buffer);
+        unsafe {
+            let ptr = GlobalLock(handle) as *const u8;
+            assert!(!ptr.is_null(), "disarmed buffer must remain valid");
+            assert_eq!(*ptr, 0x5A);
+            GlobalUnlock(handle);
+            assert!(
+                GlobalFree(handle).is_null(),
+                "test cleanup must release the buffer"
+            );
+        }
     }
 }

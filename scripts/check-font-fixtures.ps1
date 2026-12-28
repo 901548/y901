@@ -48,11 +48,15 @@ foreach ($raw in Get-Content -LiteralPath $sumsPath) {
 }
 
 $payloads = @(Get-ChildItem -LiteralPath $fixtureDir -File |
-    Where-Object { $_.Extension -in @(".ttf", ".ttc", ".otc") } |
+    Where-Object { $_.Extension -in @(".ttf", ".ttc", ".otc", ".otf") } |
     Sort-Object Name)
 $payloadNames = @{}
+$maxFixtureBytes = 8MB
 foreach ($payload in $payloads) {
     $payloadNames[$payload.Name] = $true
+    if ($payload.Length -gt $maxFixtureBytes) {
+        Fail "font payload exceeds the 8 MiB fixture bound: $($payload.Name) ($($payload.Length) bytes)"
+    }
     if (-not $entries.ContainsKey($payload.Name)) {
         Fail "font payload has no SHA256SUMS entry: $($payload.Name)"
         continue
@@ -74,10 +78,25 @@ foreach ($required in @("README.md", "LICENSE-DejaVu.txt", "LICENSE-OFL-1.1.txt"
     }
 }
 
+$readmePath = Join-Path $fixtureDir "README.md"
+if (Test-Path -LiteralPath $readmePath -PathType Leaf) {
+    $readme = [System.IO.File]::ReadAllText($readmePath)
+    foreach ($payload in $payloads) {
+        if ($readme -notmatch [regex]::Escape($payload.Name)) {
+            Fail "README.md does not document font payload: $($payload.Name)"
+        }
+    }
+    foreach ($license in @("LICENSE-DejaVu.txt", "LICENSE-OFL-1.1.txt")) {
+        if ($readme -notmatch [regex]::Escape($license)) {
+            Fail "README.md does not reference fixture license: $license"
+        }
+    }
+}
+
 if ($failures -gt 0) {
     Write-Host "[fonts] $failures failure(s)"
     exit 1
 }
 
-Write-Host "[fonts] ok: $($payloads.Count) payloads match SHA256SUMS; metadata present"
+Write-Host "[fonts] ok: $($payloads.Count) payloads match SHA256SUMS; README/license coverage and size bound present"
 exit 0

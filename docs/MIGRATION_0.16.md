@@ -1,5 +1,7 @@
 # Y901 0.15 → 0.16 迁移说明
 
+> 版本基线 / Version baseline: `0.16.0`
+
 > **状态：`v0.16.0` 发布。** 本文记录 `0.15.0` → `0.16.0` 的公开 API 与行为变化；
 > 发布状态与发布后验证以 [STATUS.md](STATUS.md) 和
 > [RELEASE_NOTES_v0.16.0.md](RELEASE_NOTES_v0.16.0.md) 为准。
@@ -84,10 +86,13 @@
   （`Role::TEXT_INPUT` 与 `Role::SEARCH_INPUT`）。下游不能把这两个名字当作
   可自行写字段字面量的独立 struct，也不应依赖它们的 `TypeId` 或类型名称。
 - `Clipboard`、`MemoryClipboard`、`NullClipboard` 的规范定义迁到
-  `y901_ui::clipboard`，并由 `y901_ui` 根、`y901-widgets::clipboard`、
-  `y901-widgets::text_input` 与 `y901-widgets` 根继续重导出。旧导入路径与
-  自定义 `Clipboard` 实现保持源兼容；跨 `y901_ui` / `y901-widgets` 共享
-  自定义剪贴板时，应使用同一 trait 身份（即上述重导出的 `Clipboard`）。
+  `y901_ui::clipboard`，并由 `y901_ui` 根、`y901-widgets::text_input` 与
+  `y901-widgets` 根重导出。`y901-widgets::clipboard` 模块是私有的，因此
+  `y901-widgets::clipboard::Clipboard` 不是受支持的公开导入路径；应使用
+  `y901-widgets::Clipboard`、`y901-widgets::text_input::Clipboard` 或
+  `y901_ui::Clipboard`。旧公开导入路径与自定义 `Clipboard` 实现保持源兼容；
+  跨 `y901_ui` / `y901-widgets` 共享自定义剪贴板时，应使用同一 trait 身份
+  （即上述重导出的 `Clipboard`）。
 
 ### 3.2 文本、字体与诊断
 

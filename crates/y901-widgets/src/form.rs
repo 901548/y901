@@ -415,3 +415,220 @@ fn push_unique(fields: &mut Vec<String>, field: &str) {
         fields.push(field.to_string());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use y901_ui::layout::Flex;
+    use y901_ui::{Size, TextMetrics, TextStyle};
+
+    use crate::{Button, FormField, TextLabel};
+
+    struct Metrics;
+
+    impl TextMetrics for Metrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 7.0, 14.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            14.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    fn layout(tree: &mut UiTree) {
+        tree.layout(Size::new(600.0, 400.0), &Metrics);
+    }
+
+    fn sample_tree() -> UiTree {
+        let root = Flex::column("form.root")
+            .push(Box::new(
+                FormField::new("form.name")
+                    .label("Name")
+                    .child(Button::new("form.name.input", "Name")),
+            ))
+            .push(Box::new(
+                FormField::new("form.email")
+                    .label("Email")
+                    .child(Button::new("form.email.input", "Email")),
+            ));
+        let mut tree = UiTree::new(Box::new(root));
+        layout(&mut tree);
+        tree
+    }
+
+    fn field_state(tree: &mut UiTree, id: &str) -> (bool, Option<String>) {
+        let field = tree
+            .node_as_mut::<FormField>(id)
+            .unwrap_or_else(|| panic!("缺少 FormField {id}"));
+        (field.is_invalid(), field.error_text().map(str::to_string))
+    }
+
+    #[test]
+    fn validation_orders_registered_fields_then_unregistered_and_deduplicates() {
+        let mut form = Form::new().field("email").field("name").field("email");
+        assert_eq!(
+            form.fields().iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["email", "name"]
+        );
+
+        let report = form.validate(|v| {
+            v.error("ghost", "extra");
+            v.error("name", " ");
+            v.error("", "ignored");
+            v.required("email", "   ", "required");
+            v.required("email", "a@b", "ignored");
+            v.ensure("name", false, "name failed");
+            v.max_chars("ghost", "abcdef", 3, "duplicate ignored");
+            v.error("ghost", "duplicate ignored");
+        });
+
+        assert!(!report.is_valid());
+        assert_eq!(report.len(), 3);
+        assert_eq!(
+            report.first_error().map(FormFieldError::field),
+            Some("email")
+        );
+        assert_eq!(
+            report.messages().collect::<Vec<_>>(),
+            vec!["required", "name failed", "extra"]
+        );
+        assert_eq!(report.summary(), "required；name failed；extra");
+        assert_eq!(report.summary_with(" | "), "required | name failed | extra");
+        let json = report.to_json();
+        assert_eq!(json.get("valid").and_then(Json::as_bool), Some(false));
+        assert_eq!(json.get("count").and_then(Json::as_f64), Some(3.0));
+
+        let cleared = form.validate(|v| {
+            v.ensure("email", true, "unused");
+            v.ensure("name", true, "unused");
+        });
+        assert!(cleared.is_valid());
+        assert!(cleared.is_empty());
+        assert!(cleared.messages().next().is_none());
+        assert_eq!(cleared.summary(), "");
+    }
+
+    #[test]
+    fn validators_enforce_length_and_predicate_rules() {
+        let mut form = Form::new().field("short").field("long").field("ok");
+        let report = form.validate(|v| {
+            v.min_chars("short", "ab", 3, "too short");
+            v.max_chars("long", "abcd", 3, "too long");
+            v.ensure("ok", true, "never recorded");
+        });
+        assert_eq!(
+            report.messages().collect::<Vec<_>>(),
+            vec!["too short", "too long"]
+        );
+    }
+
+    #[test]
+    fn apply_writes_errors_idempotently_and_validate_and_apply_refocuses() {
+        let mut tree = sample_tree();
+        let mut form = Form::new().field("form.name").field("form.email");
+
+        assert_eq!(form.apply(&mut tree), None);
+        assert_eq!(field_state(&mut tree, "form.name"), (false, None));
+        assert_eq!(field_state(&mut tree, "form.email"), (false, None));
+
+        form.validate(|v| {
+            v.error("form.name", "Required");
+            v.error("form.email", "Bad email");
+        });
+        assert_eq!(form.apply(&mut tree).as_deref(), Some("form.name.input"));
+        assert_eq!(tree.focus(), Some("form.name.input"));
+        assert_eq!(
+            field_state(&mut tree, "form.name"),
+            (true, Some("Required".to_string()))
+        );
+        assert_eq!(
+            field_state(&mut tree, "form.email"),
+            (true, Some("Bad email".to_string()))
+        );
+
+        assert!(tree.set_focus(Some("form.email.input".to_string())).is_ok());
+        assert_eq!(
+            form.apply(&mut tree),
+            None,
+            "报告未变化时 apply 不得反复抢走焦点"
+        );
+        assert_eq!(tree.focus(), Some("form.email.input"));
+
+        assert!(!form.validate_and_apply(&mut tree, |v| {
+            v.error("form.email", "Bad email");
+            v.error("form.name", "Required");
+        }));
+        assert_eq!(
+            tree.focus(),
+            Some("form.name.input"),
+            "提交入口即使错误未变化也应聚焦首个无效字段"
+        );
+
+        assert!(form.validate_and_apply(&mut tree, |_| {}));
+        assert_eq!(tree.focus(), Some("form.name.input"));
+        assert_eq!(field_state(&mut tree, "form.name"), (false, None));
+        assert_eq!(field_state(&mut tree, "form.email"), (false, None));
+    }
+
+    #[test]
+    fn apply_skips_fields_without_focus_targets_and_ignores_missing_nodes() {
+        let root = Flex::column("form.root")
+            .push(Box::new(
+                FormField::new("form.label")
+                    .label("Label")
+                    .child(TextLabel::new("form.label.text", "Label")),
+            ))
+            .push(Box::new(
+                FormField::new("form.input")
+                    .label("Input")
+                    .child(Button::new("form.input.control", "Input")),
+            ));
+        let mut tree = UiTree::new(Box::new(root));
+        layout(&mut tree);
+        let mut form = Form::new().field("form.label").field("form.input");
+
+        form.validate(|v| {
+            v.error("form.label", "first but not focusable");
+            v.error("form.input", "second");
+        });
+        assert_eq!(form.apply(&mut tree).as_deref(), Some("form.input.control"));
+        assert_eq!(tree.focus(), Some("form.input.control"));
+
+        form.validate(|v| v.error("form.missing", "not mounted"));
+        assert_eq!(form.apply(&mut tree), None);
+    }
+
+    #[test]
+    fn clear_keeps_mounted_errors_until_next_apply() {
+        let mut tree = sample_tree();
+        let mut form = Form::new().field("form.name");
+        form.validate(|v| v.error("form.name", "Required"));
+        let _ = form.apply(&mut tree);
+        assert_eq!(
+            field_state(&mut tree, "form.name"),
+            (true, Some("Required".to_string()))
+        );
+
+        form.clear();
+        assert!(form.report().is_valid());
+        assert_eq!(
+            field_state(&mut tree, "form.name"),
+            (true, Some("Required".to_string())),
+            "clear 只清报告，不直接修改已挂载控件"
+        );
+
+        form.apply_without_focus(&mut tree);
+        assert_eq!(field_state(&mut tree, "form.name"), (false, None));
+
+        form.validate(|v| v.error("form.name", "Again"));
+        let _ = form.apply(&mut tree);
+        form.reset(&mut tree);
+        assert!(form.report().is_valid());
+        assert_eq!(field_state(&mut tree, "form.name"), (false, None));
+    }
+}

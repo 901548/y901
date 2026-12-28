@@ -66,11 +66,32 @@ if (-not $local) {
 if (-not $WorkDir) {
     # **必须在仓库之外**：cargo 会把仓库目录内新建的 package 当成 workspace 成员
     # （实测 `cargo init target/consumer-smoke` 会往根 Cargo.toml 的 members 里追加一项，
-    # 并让主 Cargo.lock 混入 registry 版本的 y901-*）。用系统临时目录最干净。
+    # 并让主 Cargo.lock 混入 registry 版本的 y901-*）。用仓库外独立目录最干净。
+    # 目标仓库的构建工作目录不能落在 C 盘（用户/环境约束）：只在 D/E/F
+    # 中挑选剩余空间至少 2 GiB 的磁盘；都不可用时要求显式 `-WorkDir`。
     $leaf = if ($local) { 'y901-consumer-local' } else { 'y901-consumer-smoke' }
-    $WorkDir = Join-Path ([System.IO.Path]::GetTempPath()) $leaf
+    $candidates = @('D', 'E', 'F') | ForEach-Object {
+        $driveName = $_
+        $psDrive = Get-PSDrive -Name $driveName -PSProvider FileSystem -ErrorAction SilentlyContinue
+        if ($null -eq $psDrive -or -not (Test-Path -LiteralPath "${driveName}:\")) {
+            return
+        }
+        [pscustomobject]@{
+            Drive = $driveName
+            Free = [int64]$psDrive.Free
+        }
+    } | Sort-Object Free -Descending
+    $chosen = $candidates | Where-Object { $_.Free -ge 2GB } | Select-Object -First 1
+    if ($null -eq $chosen) {
+        Fail '未找到 D/E/F 中剩余空间 >= 2 GiB 的磁盘；请显式传入非 C 盘的 -WorkDir。'
+    }
+    $WorkDir = Join-Path -Path "$($chosen.Drive):\" -ChildPath $leaf
 }
 $WorkDir = [System.IO.Path]::GetFullPath($WorkDir)
+$workDrive = [System.IO.Path]::GetPathRoot($WorkDir)
+if ($workDrive.StartsWith('C', [System.StringComparison]::OrdinalIgnoreCase)) {
+    Fail "WorkDir 不得位于 C 盘（当前：$WorkDir）；请传入 D/E/F 盘目录。"
+}
 if (Test-Path $WorkDir) { Remove-Item $WorkDir -Recurse -Force }
 New-Item -ItemType Directory -Path $WorkDir | Out-Null
 
@@ -237,6 +258,7 @@ fn inspect_event(event: SessionEvent) {
         SessionEvent::CloseFailed { id, error } => drop((id, error)),
         SessionEvent::FocusFailed { id, error } => drop((id, error)),
         SessionEvent::WindowUpdateFailed { id, error } => drop((id, error)),
+        SessionEvent::WindowStateFailed { id, state: _, error } => drop((id, error)),
     }
 }
 

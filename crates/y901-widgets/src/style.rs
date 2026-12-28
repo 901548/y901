@@ -88,6 +88,114 @@ pub(crate) fn typography_ink_overflow(
     (ink_depth - line_h).max(2.0).min(line_h)
 }
 
+/// 归一化 DPI 缩放：非有限或非正值按 1 处理。
+fn normalized_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// 主题阴影参数投影：`(offset_y, sigma, alpha)`。
+///
+/// `ShadowTokens::blur` 按 CSS box-shadow 语义换算为标准差 `sigma = blur / 2`；
+/// 偏移与模糊随 DPI 缩放。主题关闭阴影（`alpha <= 0`）或几何上无可见外溢
+/// （模糊与偏移均为 0）时返回 `None`。
+fn popup_shadow_params(
+    shadow: y901_ui::theme::ShadowTokens,
+    scale: f32,
+) -> Option<(f32, f32, f32)> {
+    let alpha = if shadow.alpha.is_finite() {
+        shadow.alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if alpha <= 0.0 {
+        return None;
+    }
+    let scale = normalized_scale(scale);
+    let offset_y = if shadow.offset_y.is_finite() {
+        shadow.offset_y * scale
+    } else {
+        0.0
+    };
+    let blur = if shadow.blur.is_finite() {
+        shadow.blur.max(0.0) * scale
+    } else {
+        0.0
+    };
+    let sigma = blur * 0.5;
+    if sigma <= 0.0 && offset_y == 0.0 {
+        return None;
+    }
+    Some((offset_y, sigma, alpha))
+}
+
+/// 在面板背景之前绘制主题投影。
+///
+/// 支持图层模糊的后端（Soft/GPU/D3D11 等）通过 `fill_gaussian_shadow` 走精确的
+/// `LayerSpec::gaussian_blur` 路径；旧后端自动回退到嵌套壳层近似。高对比主题的
+/// 阴影令牌为 0，因此不会产生任何绘制。
+pub(crate) fn paint_popup_shadow(ctx: &mut dyn RenderCtx, rect: Rect, radius: f32) {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.w.is_finite()
+        || !rect.h.is_finite()
+        || rect.w <= 0.0
+        || rect.h <= 0.0
+    {
+        return;
+    }
+    let Some((offset_y, sigma, alpha)) =
+        popup_shadow_params(ctx.theme().tokens().shadow, ctx.scale())
+    else {
+        return;
+    };
+    let radius = if radius.is_finite() {
+        radius.max(0.0)
+    } else {
+        0.0
+    };
+    ctx.fill_gaussian_shadow(
+        rect,
+        Color::rgba(0.0, 0.0, 0.0, alpha),
+        radius,
+        (0.0, offset_y),
+        sigma,
+    );
+}
+
+/// [`paint_popup_shadow`] 的脏区外扩边距。
+///
+/// 高斯核按 `3σ` 截断（与图层模糊边界外扩一致，向上取整），再加上投影偏移量。
+/// 没有可见阴影时返回 `None`，让调用方回退到树级默认墨迹边距。
+pub(crate) fn popup_shadow_ink_overflow(metrics: &dyn TextMetrics) -> Option<f32> {
+    let (offset_y, sigma, _) = popup_shadow_params(metrics.theme_tokens().shadow, metrics.scale())?;
+    let blur_halo = if sigma > 0.0 {
+        (3.0 * sigma).ceil()
+    } else {
+        0.0
+    };
+    let halo = offset_y.abs() + blur_halo;
+    (halo.is_finite() && halo > 0.0).then_some(halo)
+}
+
+/// 弹出面板的统一墨迹边距：合并主题阴影外溢与可选 Typography 墨迹外扩。
+pub(crate) fn popup_ink_overflow(
+    metrics: &dyn TextMetrics,
+    typography: Option<&TypographyStyle>,
+) -> Option<f32> {
+    let shadow = popup_shadow_ink_overflow(metrics);
+    let text = typography.map(|typography| typography_ink_overflow(metrics, typography));
+    match (shadow, text) {
+        (Some(shadow), Some(text)) => Some(shadow.max(text)),
+        (Some(shadow), None) => Some(shadow),
+        (None, Some(text)) => Some(text),
+        (None, None) => None,
+    }
+}
+
 /// 单个控件的可选样式覆盖。
 ///
 /// 设置 `WidgetStyle` 后：
@@ -300,6 +408,7 @@ impl WidgetStyle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::typography_test_support::GaussianShadowCall;
     use y901_ui::theme::ThemeTokens;
     use y901_ui::{Pos, Size, TextMetrics, TextStyle, Theme};
 
@@ -315,6 +424,7 @@ mod tests {
         theme: Theme,
         scale: f32,
         strokes: Vec<Stroke>,
+        gaussian_shadows: Vec<GaussianShadowCall>,
     }
 
     impl RingRecorder {
@@ -323,6 +433,7 @@ mod tests {
                 theme,
                 scale: 1.0,
                 strokes: Vec::new(),
+                gaussian_shadows: Vec::new(),
             }
         }
     }
@@ -338,6 +449,10 @@ mod tests {
 
         fn scale(&self) -> f32 {
             self.scale
+        }
+
+        fn theme_tokens(&self) -> ThemeTokens {
+            *self.theme.tokens()
         }
     }
 
@@ -364,6 +479,18 @@ mod tests {
                 width,
                 radius,
             });
+        }
+
+        fn fill_gaussian_shadow(
+            &mut self,
+            rect: Rect,
+            color: Color,
+            radius: f32,
+            offset: (f32, f32),
+            sigma: f32,
+        ) {
+            self.gaussian_shadows
+                .push((rect, color, radius, offset, sigma));
         }
 
         fn draw_text(&mut self, _origin: Pos, text: &str, _style: &TextStyle) -> f32 {
@@ -478,5 +605,78 @@ mod tests {
             ctx.strokes[0].rect, tiny,
             "控件小于环间距时应退回贴边，保证焦点仍可见"
         );
+    }
+
+    #[test]
+    fn popup_shadow_uses_theme_tokens_and_dpi_scale() {
+        let rect = Rect::new(10.0, 20.0, 120.0, 80.0);
+        let mut ctx = RingRecorder::new(Theme::DARK);
+        paint_popup_shadow(&mut ctx, rect, 8.0);
+
+        let shadow = ThemeTokens::DEFAULT.shadow;
+        assert_eq!(ctx.gaussian_shadows.len(), 1);
+        let (actual_rect, color, radius, offset, sigma) = ctx.gaussian_shadows[0];
+        assert_eq!(actual_rect, rect);
+        assert_eq!(radius, 8.0);
+        assert_eq!(color, Color::rgba(0.0, 0.0, 0.0, shadow.alpha));
+        assert_eq!(offset, (0.0, shadow.offset_y));
+        assert_eq!(sigma, shadow.blur * 0.5, "blur 半径按 CSS 语义换算为 σ");
+
+        ctx.gaussian_shadows.clear();
+        ctx.scale = 2.0;
+        paint_popup_shadow(&mut ctx, rect, 16.0);
+        let (_, _, _, offset, sigma) = ctx.gaussian_shadows[0];
+        assert_eq!(offset, (0.0, shadow.offset_y * 2.0));
+        assert_eq!(sigma, shadow.blur, "σ 必须随 DPI 缩放");
+    }
+
+    #[test]
+    fn popup_shadow_is_disabled_by_high_contrast_and_rejects_empty_rects() {
+        let mut ctx = RingRecorder::new(Theme::HIGH_CONTRAST);
+        paint_popup_shadow(&mut ctx, Rect::new(0.0, 0.0, 100.0, 60.0), 4.0);
+        assert!(
+            ctx.gaussian_shadows.is_empty(),
+            "高对比主题的阴影令牌为 0，不得绘制投影"
+        );
+        assert!(
+            popup_shadow_ink_overflow(&ctx).is_none(),
+            "没有可见阴影时不得伪造外溢边距"
+        );
+
+        let mut dark = RingRecorder::new(Theme::DARK);
+        paint_popup_shadow(&mut dark, Rect::ZERO, 4.0);
+        paint_popup_shadow(&mut dark, Rect::new(f32::NAN, 0.0, 10.0, 10.0), 4.0);
+        assert!(dark.gaussian_shadows.is_empty(), "空/非有限矩形必须忽略");
+    }
+
+    #[test]
+    fn popup_ink_overflow_covers_shadow_halo_and_typography() {
+        let mut ctx = RingRecorder::new(Theme::DARK);
+        let shadow = ThemeTokens::DEFAULT.shadow;
+        let expected_halo = shadow.offset_y.abs() + (3.0 * shadow.blur * 0.5).ceil();
+        assert_eq!(popup_shadow_ink_overflow(&ctx), Some(expected_halo));
+        assert_eq!(popup_ink_overflow(&ctx, None), Some(expected_halo));
+
+        ctx.scale = 2.0;
+        let scaled = shadow.offset_y.abs() * 2.0 + (3.0 * shadow.blur).ceil();
+        assert_eq!(popup_shadow_ink_overflow(&ctx), Some(scaled));
+
+        let typography = TypographyStyle::default();
+        let combined = popup_ink_overflow(&ctx, Some(&typography)).expect("合并边距");
+        assert!(
+            combined >= scaled && combined >= typography_ink_overflow(&ctx, &typography),
+            "合并边距必须覆盖阴影与文字墨迹中的较大者"
+        );
+
+        let mut high = RingRecorder::new(Theme::HIGH_CONTRAST);
+        let text_only =
+            popup_ink_overflow(&high, Some(&typography)).expect("高对比仍保留文字墨迹边距");
+        assert_eq!(
+            text_only,
+            typography_ink_overflow(&high, &typography),
+            "阴影关闭时只能由文字墨迹决定边距"
+        );
+        high.scale = 1.0;
+        assert!(popup_shadow_ink_overflow(&high).is_none());
     }
 }

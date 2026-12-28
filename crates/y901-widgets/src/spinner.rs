@@ -27,8 +27,6 @@ pub struct Spinner {
     phase: usize,
     rect: Rect,
     item: FlexItem,
-    /// 缩放后的直径（0.0 = 尚未测量）。
-    size_scaled: f32,
 }
 
 impl Spinner {
@@ -41,7 +39,6 @@ impl Spinner {
             phase: 0,
             rect: Rect::ZERO,
             item: FlexItem::default(),
-            size_scaled: 0.0,
         }
     }
 
@@ -57,7 +54,11 @@ impl Spinner {
 
     /// 设置直径（逻辑像素）。
     pub fn size(mut self, size: f32) -> Self {
-        self.size = size.max(8.0);
+        self.size = if size.is_finite() {
+            size.max(8.0)
+        } else {
+            DEFAULT_SIZE
+        };
         self
     }
 
@@ -88,8 +89,8 @@ impl Widget for Spinner {
         c: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        self.size_scaled = self.size * m.scale();
-        c.constrain(Size::new(self.size_scaled, self.size_scaled))
+        let side = self.size * crate::normalized_scale(m.scale());
+        c.constrain(Size::new(side, side))
     }
 
     fn arrange(
@@ -124,11 +125,7 @@ impl Widget for Spinner {
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
-        let want = if self.size_scaled > 0.0 {
-            self.size_scaled
-        } else {
-            self.size * ctx.scale()
-        };
+        let want = self.size * crate::normalized_scale(ctx.scale());
         let side = want.min(self.rect.w).min(self.rect.h);
         if side <= 0.0 {
             return;
@@ -169,6 +166,7 @@ impl Widget for Spinner {
 mod tests {
     use super::*;
     use y901_ui::layout::LayoutCache;
+    use y901_ui::{Color, TextStyle, Theme};
 
     struct Metrics;
     impl TextMetrics for Metrics {
@@ -194,6 +192,99 @@ mod tests {
         );
         assert_eq!(size.w, 32.0);
         assert_eq!(size.h, 32.0);
+    }
+
+    struct ScaledMetrics(f32);
+    impl TextMetrics for ScaledMetrics {
+        fn measure_text(&self, _t: &str, _s: &TextStyle) -> Size {
+            Size::new(0.0, 14.0 * self.0)
+        }
+        fn line_height(&self, _s: &TextStyle) -> f32 {
+            14.0 * self.0
+        }
+        fn scale(&self) -> f32 {
+            self.0
+        }
+    }
+
+    struct SpinnerRecorder {
+        theme: Theme,
+        scale: f32,
+        fills: Vec<(Rect, Color, f32)>,
+    }
+
+    impl SpinnerRecorder {
+        fn new(scale: f32) -> Self {
+            Self {
+                theme: Theme::DARK,
+                scale,
+                fills: Vec::new(),
+            }
+        }
+    }
+
+    impl TextMetrics for SpinnerRecorder {
+        fn measure_text(&self, _t: &str, _s: &TextStyle) -> Size {
+            Size::ZERO
+        }
+        fn line_height(&self, _s: &TextStyle) -> f32 {
+            0.0
+        }
+        fn scale(&self) -> f32 {
+            self.scale
+        }
+    }
+
+    impl RenderCtx for SpinnerRecorder {
+        fn size(&self) -> Size {
+            Size::new(100.0, 100.0)
+        }
+        fn fill_rect(&mut self, rect: Rect, color: Color) {
+            self.fills.push((rect, color, 0.0));
+        }
+        fn fill_round_rect(&mut self, rect: Rect, color: Color, radius: f32) {
+            self.fills.push((rect, color, radius));
+        }
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+        fn draw_text(&mut self, _origin: y901_ui::Pos, _text: &str, _style: &TextStyle) -> f32 {
+            0.0
+        }
+        fn push_clip(&mut self, _rect: Rect) {}
+        fn pop_clip(&mut self) {}
+        fn theme(&self) -> &Theme {
+            &self.theme
+        }
+    }
+
+    #[test]
+    fn render_uses_current_dpi_scale_instead_of_stale_measured_diameter() {
+        let mut cache = LayoutCache::new();
+        let mut spinner = Spinner::new("sp").size(24.0);
+        let measured = spinner.measure(
+            &ScaledMetrics(1.0),
+            Constraints::loose(Size::new(100.0, 100.0)),
+            &mut cache,
+        );
+        assert_eq!(measured, Size::new(24.0, 24.0));
+        spinner.arrange(
+            Rect::new(0.0, 0.0, 48.0, 48.0),
+            &ScaledMetrics(1.0),
+            &mut cache,
+        );
+
+        let mut one_x = SpinnerRecorder::new(1.0);
+        spinner.render(&mut one_x);
+        let mut two_x = SpinnerRecorder::new(2.0);
+        spinner.render(&mut two_x);
+
+        assert_eq!(one_x.fills.len(), DOTS);
+        assert_eq!(two_x.fills.len(), DOTS);
+        let one_dot = one_x.fills[0].0.w;
+        let two_dot = two_x.fills[0].0.w;
+        assert!(
+            (two_dot - one_dot * 2.0).abs() < 0.01,
+            "render 必须按当前 2x scale 重算圆点尺寸：{one_dot} -> {two_dot}"
+        );
     }
 
     #[test]

@@ -27,11 +27,33 @@
 //!
 //! 参考：freedesktop.org《XDND Protocol》（版本 5）。
 
+use std::time::{Duration, Instant};
+
 /// 我们声明的 XDND 协议版本（5 是当前标准；版本 ≥ 4 才支持 `XdndFinished` 回执）。
 pub const XDND_VERSION: u32 = 5;
 
 /// 我们接受的拖放数据格式：文件 URI 列表（`\r\n` 分隔的 `file://` URI）。
 pub const MIME_URI_LIST: &str = "text/uri-list";
+
+/// 没有进入 drop 阶段时，空闲会话的兜底清理上限。
+///
+/// 指针停在目标窗口上不动时，源不会持续发 `XdndPosition`；不能按短超时
+/// 取消，否则用户停一会儿再松手就会丢 drop。新会话的 `XdndEnter` 会立即
+/// 替换旧会话，这里只负责最终回收失去源的空闲状态。
+pub(crate) const XDND_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// `XdndDrop` 到 `SelectionNotify` 的等待上限。
+///
+/// 源可能崩溃、拒绝转换或永远不回 SelectionNotify；没有上限会让 sentinel
+/// 状态和隐藏 requestor 窗口永久残留。
+pub(crate) const XDND_DROP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// XDND 隐藏 requestor 窗口的 XID 偏移起点。
+///
+/// 主窗口连接已占用 `0x01`/`0x02`、`0x10..0x18`（MIT-SHM）和 `0x20`
+/// （光标字体）；从 `0x40` 开始按 0x40 步进轮换，避免与这些资源冲突。
+#[cfg(any(unix, test))]
+pub(crate) const XDND_REQUESTOR_OFFSET_START: u32 = 0x40;
 
 /// XDND 用到的原子名（由 `window.rs` 在启动时 intern）。
 ///
@@ -120,6 +142,233 @@ pub(crate) fn parse_position(data: [u32; 5]) -> PositionInfo {
         time: data[3],
         action: data[4],
     }
+}
+
+/// X11 服务器时间戳是否不早于 `previous`。
+///
+/// X11 时间戳是 32 位毫秒计数并会回绕；用有符号差比较，可正确处理回绕。
+/// `0` 是 `CurrentTime`（未知时间），不能据此判定陈旧，保守接受。
+pub(crate) fn x11_time_is_not_older(candidate: u32, previous: u32) -> bool {
+    candidate == 0 || previous == 0 || (candidate.wrapping_sub(previous) as i32) >= 0
+}
+
+/// 一次等待 `SelectionNotify` 的请求身份。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingDrop {
+    /// 本次 drop 专用的隐藏 requestor 窗口。
+    pub requestor: u32,
+    /// `XdndDrop` 携带的时间戳（继续传给 `ConvertSelection`）。
+    pub time: u32,
+    /// 放弃等待并回复 `XdndFinished(false)` 的最后期限。
+    pub deadline: Instant,
+}
+
+/// 需要通知源失败并销毁隐藏 requestor 的一次 drop。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DroppedRequest {
+    pub source: u32,
+    pub version: u32,
+    pub requestor: u32,
+}
+
+/// `XdndPosition` 的会话处理结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PositionResponse {
+    /// 来源不匹配、时间戳陈旧或正在等待 drop 数据；不更新状态也不回执。
+    Ignore,
+    /// 应发送 `XdndStatus`；`accepted` 决定 accept 位与 action 字段。
+    Respond { accepted: bool },
+}
+
+/// `XdndDrop` 的会话处理结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DropDecision {
+    /// 没有匹配会话、来源不匹配或已有待完成 drop。
+    Ignore,
+    /// 格式/action 不允许，或 drop 时间戳比已接受的位置更旧。
+    Fail { source: u32, version: u32 },
+    /// 允许发起 `ConvertSelection`，调用方需创建 requestor 并登记 pending。
+    Request {
+        source: u32,
+        version: u32,
+        time: u32,
+    },
+}
+
+/// 会话超时清理结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpireOutcome {
+    /// 尚未超时。
+    None,
+    /// 空闲会话已过期，调用方丢弃整个会话即可，无需协议回执。
+    SessionExpired,
+    /// drop 等待超时，调用方必须回复失败并销毁 requestor 窗口。
+    PendingDropExpired(DroppedRequest),
+}
+
+/// 一次 XDND 拖放会话的状态机（与 X 连接无关，可跨平台单测）。
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) struct Session {
+    source: u32,
+    version: u32,
+    accept: bool,
+    action_copy: bool,
+    drop_pos: (f32, f32),
+    last_position_time: Option<u32>,
+    last_activity: Instant,
+    pending_drop: Option<PendingDrop>,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl Session {
+    pub(crate) fn new(info: EnterInfo, accept: bool, now: Instant) -> Self {
+        Self {
+            source: info.source,
+            version: info.version,
+            accept,
+            // v0/v1 没有 action 字段，默认就是 copy。
+            action_copy: info.version < 2,
+            drop_pos: (0.0, 0.0),
+            last_position_time: None,
+            last_activity: now,
+            pending_drop: None,
+        }
+    }
+
+    pub(crate) fn source(&self) -> u32 {
+        self.source
+    }
+
+    pub(crate) fn version(&self) -> u32 {
+        self.version
+    }
+
+    pub(crate) fn drop_pos(&self) -> (f32, f32) {
+        self.drop_pos
+    }
+
+    pub(crate) fn set_drop_pos(&mut self, pos: (f32, f32)) {
+        self.drop_pos = pos;
+    }
+
+    pub(crate) fn pending_drop(&self) -> Option<PendingDrop> {
+        self.pending_drop
+    }
+
+    /// 处理 `XdndPosition`；陈旧的时间戳必须先于坐标/action 更新被拒绝，
+    /// 否则乱序消息会让 drop 落在旧位置。
+    pub(crate) fn position(
+        &mut self,
+        info: PositionInfo,
+        now: Instant,
+        action_copy_atom: u32,
+    ) -> PositionResponse {
+        if self.pending_drop.is_some() || info.source != self.source {
+            return PositionResponse::Ignore;
+        }
+        if self
+            .last_position_time
+            .is_some_and(|previous| !x11_time_is_not_older(info.time, previous))
+        {
+            return PositionResponse::Ignore;
+        }
+        if info.time != 0 {
+            self.last_position_time = Some(info.time);
+        }
+        self.last_activity = now;
+        self.action_copy = self.version < 2 || info.action == action_copy_atom;
+        PositionResponse::Respond {
+            accepted: self.accept && self.action_copy,
+        }
+    }
+
+    /// 校验 `XdndDrop` 是否仍属于当前会话且可以继续请求数据。
+    pub(crate) fn prepare_drop(&mut self, source: u32, time: u32, now: Instant) -> DropDecision {
+        if self.pending_drop.is_some() || source != self.source {
+            return DropDecision::Ignore;
+        }
+        if !(self.accept && self.action_copy) {
+            return DropDecision::Fail {
+                source: self.source,
+                version: self.version,
+            };
+        }
+        if self
+            .last_position_time
+            .is_some_and(|previous| time != 0 && !x11_time_is_not_older(time, previous))
+        {
+            return DropDecision::Fail {
+                source: self.source,
+                version: self.version,
+            };
+        }
+        self.last_activity = now;
+        DropDecision::Request {
+            source: self.source,
+            version: self.version,
+            time,
+        }
+    }
+
+    /// 登记已发出的 `ConvertSelection` 请求。成功返回 `true`。
+    pub(crate) fn start_drop(
+        &mut self,
+        source: u32,
+        requestor: u32,
+        time: u32,
+        now: Instant,
+    ) -> bool {
+        if self.pending_drop.is_some() || source != self.source || requestor == 0 {
+            return false;
+        }
+        self.pending_drop = Some(PendingDrop {
+            requestor,
+            time,
+            deadline: now + XDND_DROP_TIMEOUT,
+        });
+        true
+    }
+
+    /// 清理待完成 drop，返回其 requestor；`SelectionNotify` 或失败路径使用。
+    pub(crate) fn take_pending_drop(&mut self) -> Option<PendingDrop> {
+        self.pending_drop.take()
+    }
+
+    pub(crate) fn expire(&mut self, now: Instant) -> ExpireOutcome {
+        if let Some(pending) = self.pending_drop {
+            if now >= pending.deadline {
+                self.pending_drop = None;
+                return ExpireOutcome::PendingDropExpired(DroppedRequest {
+                    source: self.source,
+                    version: self.version,
+                    requestor: pending.requestor,
+                });
+            }
+            return ExpireOutcome::None;
+        }
+        if now.saturating_duration_since(self.last_activity) >= XDND_SESSION_IDLE_TIMEOUT {
+            return ExpireOutcome::SessionExpired;
+        }
+        ExpireOutcome::None
+    }
+}
+
+/// 为本轮 drop 分配新的隐藏 requestor XID。
+///
+/// 每次 drop 使用不同 requestor，迟到的 `SelectionNotify` 即使仍被留在
+/// socket 队列中，也会因 requestor 不匹配被忽略，不会结束下一次拖放。
+#[cfg(any(unix, test))]
+pub(crate) fn next_requestor_window_id(base: u32, mask: u32, next_offset: &mut u32) -> u32 {
+    let start = XDND_REQUESTOR_OFFSET_START;
+    let limit = (mask & !0x3f).max(start);
+    let offset = (*next_offset).clamp(start, limit);
+    let mut next = offset.saturating_add(0x40);
+    if next >= limit {
+        next = start;
+    }
+    *next_offset = next;
+    base | (offset & mask)
 }
 
 /// 一组格式原子里有没有我们想要的（`text/uri-list`）。
@@ -515,5 +764,207 @@ mod tests {
         assert!(parse_uri_list(b"").is_empty());
         assert!(parse_uri_list(b"\x00\xff\xfe").is_empty());
         assert!(parse_uri_list(b"file:///\x00bad").len() <= 1); // 不 panic 即可
+    }
+
+    // ---- XDND 会话状态机 ----
+
+    fn new_session(now: Instant) -> Session {
+        Session::new(
+            EnterInfo {
+                source: 0x100,
+                version: 5,
+                has_type_list: false,
+            },
+            true,
+            now,
+        )
+    }
+
+    fn position(source: u32, time: u32, action: u32) -> PositionInfo {
+        PositionInfo {
+            source,
+            root: (10, 20),
+            time,
+            action,
+        }
+    }
+
+    #[test]
+    fn x11_time_order_handles_wraparound_and_current_time() {
+        assert!(x11_time_is_not_older(101, 100));
+        assert!(x11_time_is_not_older(100, 100));
+        assert!(!x11_time_is_not_older(99, 100));
+
+        assert!(
+            x11_time_is_not_older(5, u32::MAX - 5),
+            "wrap must stay fresh"
+        );
+        assert!(
+            !x11_time_is_not_older(u32::MAX - 5, 5),
+            "reverse wrap is stale"
+        );
+
+        assert!(
+            x11_time_is_not_older(0, 100),
+            "CurrentTime cannot prove staleness"
+        );
+        assert!(
+            x11_time_is_not_older(100, 0),
+            "unknown previous time is accepted"
+        );
+    }
+
+    #[test]
+    fn position_rejects_older_timestamps_before_updating_action() {
+        let t0 = Instant::now();
+        let mut session = new_session(t0);
+        assert_eq!(
+            session.position(position(0x100, 500, 7), t0, 7),
+            PositionResponse::Respond { accepted: true }
+        );
+        assert_eq!(
+            session.position(position(0x100, 450, 9), t0, 7),
+            PositionResponse::Ignore
+        );
+        assert_eq!(
+            session.position(position(0x100, 500, 9), t0, 7),
+            PositionResponse::Respond { accepted: false },
+            "被拒绝的旧 position 不能覆盖 action 状态"
+        );
+        assert_eq!(
+            session.position(position(0x100, 600, 7), t0, 7),
+            PositionResponse::Respond { accepted: true }
+        );
+        assert_eq!(
+            session.position(position(0x999, 700, 7), t0, 7),
+            PositionResponse::Ignore,
+            "其他源的 position 必须忽略"
+        );
+    }
+
+    #[test]
+    fn drop_rejects_stale_timestamp_and_unsupported_action() {
+        let t0 = Instant::now();
+        let mut session = new_session(t0);
+        assert_eq!(
+            session.position(position(0x100, 100, 7), t0, 7),
+            PositionResponse::Respond { accepted: true }
+        );
+        assert_eq!(
+            session.prepare_drop(0x100, 90, t0),
+            DropDecision::Fail {
+                source: 0x100,
+                version: 5
+            },
+            "drop 时间不能早于已经接受的位置"
+        );
+
+        assert_eq!(
+            session.position(position(0x100, 200, 8), t0, 7),
+            PositionResponse::Respond { accepted: false }
+        );
+        assert_eq!(
+            session.prepare_drop(0x100, 210, t0),
+            DropDecision::Fail {
+                source: 0x100,
+                version: 5
+            }
+        );
+
+        assert_eq!(
+            session.prepare_drop(0x999, 210, t0),
+            DropDecision::Ignore,
+            "其他源的 drop 不得结束当前会话"
+        );
+    }
+
+    #[test]
+    fn legacy_source_defaults_to_copy_without_action_atom() {
+        let now = Instant::now();
+        let mut session = Session::new(
+            EnterInfo {
+                source: 0x100,
+                version: 1,
+                has_type_list: false,
+            },
+            true,
+            now,
+        );
+        assert_eq!(
+            session.position(position(0x100, 0, 0), now, 7),
+            PositionResponse::Respond { accepted: true }
+        );
+        assert_eq!(
+            session.prepare_drop(0x100, 0, now),
+            DropDecision::Request {
+                source: 0x100,
+                version: 1,
+                time: 0
+            }
+        );
+    }
+
+    #[test]
+    fn pending_drop_is_single_shot_and_expires_with_receipt() {
+        let t0 = Instant::now();
+        let mut session = new_session(t0);
+        assert!(session.start_drop(0x100, 0x4040, 123, t0));
+        assert_eq!(
+            session.position(position(0x100, 130, 7), t0, 7),
+            PositionResponse::Ignore,
+            "等待 SelectionNotify 时不得用 position 改写 drop 状态"
+        );
+        assert_eq!(
+            session.prepare_drop(0x100, 123, t0),
+            DropDecision::Ignore,
+            "同一次 drop 不能被重复发起"
+        );
+        assert_eq!(
+            session.expire(t0 + XDND_DROP_TIMEOUT),
+            ExpireOutcome::PendingDropExpired(DroppedRequest {
+                source: 0x100,
+                version: 5,
+                requestor: 0x4040
+            })
+        );
+        assert_eq!(session.pending_drop(), None);
+        assert_eq!(
+            session.expire(t0 + XDND_DROP_TIMEOUT + Duration::from_millis(1)),
+            ExpireOutcome::None,
+            "已过期的 pending drop 只回执一次"
+        );
+    }
+
+    #[test]
+    fn idle_session_expires_without_changing_pending_drop_timeout() {
+        let t0 = Instant::now();
+        let mut session = new_session(t0);
+        assert_eq!(
+            session.expire(t0 + XDND_SESSION_IDLE_TIMEOUT - Duration::from_millis(1)),
+            ExpireOutcome::None
+        );
+        assert_eq!(
+            session.expire(t0 + XDND_SESSION_IDLE_TIMEOUT),
+            ExpireOutcome::SessionExpired
+        );
+    }
+
+    #[test]
+    fn requestor_window_ids_rotate_inside_the_client_mask() {
+        let base = 0x2000;
+        let mask = 0x1F_FFFF;
+        let mut next = XDND_REQUESTOR_OFFSET_START;
+        let first = next_requestor_window_id(base, mask, &mut next);
+        let second = next_requestor_window_id(base, mask, &mut next);
+        assert_ne!(first, second);
+        assert_eq!(first, base | XDND_REQUESTOR_OFFSET_START);
+        assert_eq!(second, base | (XDND_REQUESTOR_OFFSET_START + 0x40));
+        assert_eq!(first & !mask, base & !mask);
+
+        let mut near_end = mask & !0x3f;
+        let last = next_requestor_window_id(base, mask, &mut near_end);
+        let wrapped = next_requestor_window_id(base, mask, &mut near_end);
+        assert_ne!(last, wrapped);
+        assert_eq!(wrapped, base | XDND_REQUESTOR_OFFSET_START);
     }
 }

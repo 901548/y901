@@ -1268,12 +1268,12 @@ impl Table {
     /// 第 `column` 列当前的有效逻辑宽度（含程序设置与拖拽结果）。
     pub fn column_width(&self, column: usize) -> Option<f32> {
         let (_, width) = self.column_layout().get(column).copied()?;
-        Some(width / self.scale.max(f32::EPSILON))
+        Some(width / crate::normalized_scale(self.scale))
     }
 
     /// 全部列的当前有效逻辑宽度。
     pub fn column_widths(&self) -> Vec<f32> {
-        let scale = self.scale.max(f32::EPSILON);
+        let scale = crate::normalized_scale(self.scale);
         self.column_layout()
             .into_iter()
             .map(|(_, width)| width / scale)
@@ -1293,7 +1293,8 @@ impl Table {
     }
 
     fn resize_hit_slop(&self) -> f32 {
-        token_metric_or(self.tokens.spacing.xs, RESIZE_HIT_SLOP) * self.scale.max(0.5)
+        token_metric_or(self.tokens.spacing.xs, RESIZE_HIT_SLOP)
+            * crate::normalized_scale(self.scale).max(0.5)
     }
 
     fn resize_key_step(&self) -> f32 {
@@ -1324,14 +1325,15 @@ impl Table {
     }
 
     fn apply_layout_metrics(&mut self, m: &dyn TextMetrics) {
-        if self.scale != m.scale() {
+        let scale = crate::normalized_scale(m.scale());
+        if self.scale != scale {
             self.invalidate_ime_anchor();
         }
-        self.scale = m.scale();
+        self.scale = scale;
         self.layout_generation = Some(m.font_generation());
         self.tokens = m.theme_tokens();
-        let header_h = token_metric_or(self.tokens.control.height, HEADER_H) * self.scale;
-        let row_h = ROW_H * self.scale;
+        let header_h = token_metric_or(self.tokens.control.height, HEADER_H) * scale;
+        let row_h = ROW_H * scale;
         if let Some(typography) = &self.typography {
             let line_h = m.line_height_styled(typography);
             if line_h.is_finite() && line_h > 0.0 {
@@ -1393,6 +1395,7 @@ impl Table {
         if n == 0 {
             return Vec::new();
         }
+        let scale = crate::normalized_scale(self.scale);
         let mut fixed = 0.0f32;
         let mut flex_weight = 0.0f32;
         let avail = self.inner.w.max(0.0);
@@ -1406,15 +1409,15 @@ impl Table {
                 .flatten()
                 .filter(|w| w.is_finite() && *w >= 0.0)
             {
-                fixed += width * self.scale;
+                fixed += width * scale;
                 has_manual_width = true;
                 continue;
             }
             match c.width {
-                Dimension::Px(v) => fixed += v.max(0.0) * self.scale,
+                Dimension::Px(v) => fixed += v.max(0.0) * scale,
                 Dimension::Flex(f) => flex_weight += f.max(0.0),
                 Dimension::Percent(p) => percent_total += avail * p.max(0.0) / 100.0,
-                Dimension::Auto => fixed += FLEX_MIN_W,
+                Dimension::Auto => fixed += FLEX_MIN_W * scale,
             }
         }
         let rest = (avail - fixed - percent_total).max(0.0);
@@ -1423,7 +1426,7 @@ impl Table {
         // 第二列被视口裁掉、表头命中测试还会指向被裁的区域。
         // 现在的规则：share 先按权重分；只有当**所有 flex 列都分不到 80** 时才用
         // "每列 80 但整体按比例压缩"，保证 Σflex ≤ rest。
-        let min_per_flex = FLEX_MIN_W.min(rest / (flex_weight.max(1.0)).max(1.0));
+        let min_per_flex = (FLEX_MIN_W * scale).min(rest / (flex_weight.max(1.0)).max(1.0));
 
         let mut out = Vec::with_capacity(n);
         let mut x = self.inner.x;
@@ -1435,10 +1438,10 @@ impl Table {
                 .flatten()
                 .filter(|w| w.is_finite() && *w >= 0.0)
             {
-                width * self.scale
+                width * scale
             } else {
                 match c.width {
-                    Dimension::Px(v) => v.max(0.0) * self.scale,
+                    Dimension::Px(v) => v.max(0.0) * scale,
                     Dimension::Percent(p) => avail * p.max(0.0) / 100.0,
                     Dimension::Flex(f) if flex_weight > 0.0 => {
                         // 按权重分份额，再保证不小于"每列最小宽"，但**总量不超过 rest**：
@@ -1447,7 +1450,7 @@ impl Table {
                         let share = rest * f.max(0.0) / flex_weight;
                         share.max(min_per_flex).min(rest)
                     }
-                    _ => rest.max(FLEX_MIN_W.min(rest)),
+                    _ => rest.max((FLEX_MIN_W * scale).min(rest)),
                 }
             };
             out.push((x, w));
@@ -1541,6 +1544,24 @@ impl Table {
     /// 合成表头行（`<id>#hdr`）。
     fn virtual_header_row(&self, target: &str) -> bool {
         target == format!("{}#hdr", self.id)
+    }
+
+    fn virtual_area_available(&self) -> bool {
+        !self.columns.is_empty() && self.inner.h > 0.0
+    }
+
+    fn virtual_row_is_exported(&self, display: usize) -> bool {
+        self.virtual_area_available()
+            && display < self.visible_count
+            && self.display_row_intersects_inner(display)
+    }
+
+    fn virtual_cell_is_exported(&self, display: usize, column: usize) -> bool {
+        self.virtual_row_is_exported(display) && column < self.columns.len()
+    }
+
+    fn virtual_header_is_exported(&self, column: usize) -> bool {
+        self.virtual_area_available() && column < self.columns.len()
     }
 
     /// 可见的显示行范围（半开区间）。
@@ -2269,7 +2290,8 @@ impl Table {
             return false;
         }
         edit.preedit = text;
-        self.touch_ime_text_state();
+        // 仅 preedit 内容变化：保持已提交修订号，只使上一帧 IME 坐标失效。
+        self.invalidate_ime_anchor();
         true
     }
 
@@ -2637,9 +2659,6 @@ impl Widget for Table {
                 if let Some(edit) = self.edit.as_mut() {
                     edit.preedit.clear();
                 }
-                if had_preedit {
-                    self.bump_text_store_revision();
-                }
                 self.invalidate_ime_anchor();
                 ctx.clear_ime_candidate();
             }
@@ -2872,6 +2891,76 @@ impl Widget for Table {
                 if let Some(anchor) = anchor {
                     ctx.set_ime_candidate(anchor);
                 }
+                EventResult::Redraw
+            }
+            UiEvent::DeleteSurroundingText(request) => {
+                if !self.editable || !self.focused {
+                    return EventResult::Ignored;
+                }
+                let Some(edit) = self.edit.as_ref() else {
+                    return EventResult::Ignored;
+                };
+                let selection = DocumentSelection::new(edit.cursor, edit.cursor);
+                if !request.matches_buffer(self.text_store_revision, &edit.text, selection) {
+                    return EventResult::Ignored;
+                }
+                let range = request.range();
+                let removed = range.end - range.start;
+                let next_cursor = if edit.cursor <= range.start {
+                    edit.cursor
+                } else if edit.cursor >= range.end {
+                    edit.cursor - removed
+                } else {
+                    range.start
+                };
+                if let Some(edit) = self.edit.as_mut() {
+                    edit.text.replace_range(range, "");
+                    edit.cursor = next_cursor;
+                    edit.preedit.clear();
+                    edit.error = None;
+                }
+                self.touch_ime_text_state();
+                ctx.clear_ime_candidate();
+                EventResult::Redraw
+            }
+            UiEvent::ReplaceTextRange(request) => {
+                if !self.editable || !self.focused {
+                    return EventResult::Ignored;
+                }
+                let Some(edit) = self.edit.as_ref() else {
+                    return EventResult::Ignored;
+                };
+                let replacement = single_line_text(request.replacement().to_owned());
+                if replacement != request.replacement() {
+                    return EventResult::Ignored;
+                }
+                let selection = DocumentSelection::new(edit.cursor, edit.cursor);
+                if !request.matches_buffer(self.text_store_revision, &edit.text, selection) {
+                    return EventResult::Ignored;
+                }
+                let range = request.range();
+                let removed = range.end - range.start;
+                let added = replacement.len();
+                let next_cursor = if edit.cursor < range.start {
+                    edit.cursor
+                } else if edit.cursor >= range.end {
+                    edit.cursor - removed + added
+                } else {
+                    range.start + added
+                };
+                if let Some(edit) = self.edit.as_mut() {
+                    edit.text.replace_range(range, &replacement);
+                    let settled = if y901_ui::snap(&edit.text, next_cursor) == next_cursor {
+                        next_cursor
+                    } else {
+                        y901_ui::next_boundary(&edit.text, next_cursor).unwrap_or(edit.text.len())
+                    };
+                    edit.cursor = settled;
+                    edit.preedit.clear();
+                    edit.error = None;
+                }
+                self.touch_ime_text_state();
+                ctx.clear_ime_candidate();
                 EventResult::Redraw
             }
             UiEvent::Key { key, modifiers } | UiEvent::KeyRepeat { key, modifiers } => {
@@ -3287,21 +3376,37 @@ impl Widget for Table {
     }
 
     fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
-        let known = self.virtual_cell(target).is_some()
-            || self.virtual_row(target).is_some()
-            || self.virtual_header(target).is_some()
-            || self.virtual_header_row(target);
-        known.then(|| self.id.clone())
+        if let Some((display, column)) = self.virtual_cell(target) {
+            return self
+                .virtual_cell_is_exported(display, column)
+                .then(|| self.id.clone());
+        }
+        if let Some(display) = self.virtual_row(target) {
+            return self
+                .virtual_row_is_exported(display)
+                .then(|| self.id.clone());
+        }
+        if let Some(column) = self.virtual_header(target) {
+            return self
+                .virtual_header_is_exported(column)
+                .then(|| self.id.clone());
+        }
+        (self.virtual_area_available() && self.virtual_header_row(target)).then(|| self.id.clone())
     }
 
     fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
         if self.disabled {
             return None;
         }
-        if !matches!(event, UiEvent::Action { name, .. } if name == "click") {
+        let UiEvent::Action { name, .. } = event else {
             return None;
-        }
+        };
         if let Some((display, column)) = self.virtual_cell(target) {
+            if !self.virtual_cell_is_exported(display, column)
+                || !matches!(name.as_str(), "click" | "select_cell")
+            {
+                return None;
+            }
             let row = self.order.get(display).copied().unwrap_or(display);
             return Some(UiEvent::Action {
                 name: "select_cell".to_string(),
@@ -3311,6 +3416,11 @@ impl Widget for Table {
             });
         }
         if let Some(display) = self.virtual_row(target) {
+            if !self.virtual_row_is_exported(display)
+                || !matches!(name.as_str(), "click" | "select_row")
+            {
+                return None;
+            }
             let row = self.order.get(display).copied().unwrap_or(display);
             return Some(UiEvent::Action {
                 name: "select_row".to_string(),
@@ -3318,6 +3428,13 @@ impl Widget for Table {
             });
         }
         if let Some(column) = self.virtual_header(target) {
+            if !self.virtual_header_is_exported(column)
+                || self.visible_count == 0
+                || !self.columns[column].sortable
+                || !matches!(name.as_str(), "click" | "sort_column")
+            {
+                return None;
+            }
             return Some(UiEvent::Action {
                 name: "sort_column".to_string(),
                 args: y901_ui::Json::obj().set("column", column as i32),
@@ -3335,7 +3452,7 @@ impl Widget for Table {
         let ctx_tokens = *ctx.theme().tokens();
         // arrange 之后窗口可能只缩放 / 换字体而不重新分配 rect；此时必须先用
         // 当前度量重建派生几何，否则表头、行、滚动条与正文会混用两套尺度。
-        if self.scale != ctx.scale()
+        if self.scale != crate::normalized_scale(ctx.scale())
             || self.layout_generation != Some(ctx.font_generation())
             || self.tokens != ctx_tokens
         {
@@ -5867,6 +5984,56 @@ mod tests {
     }
 
     #[test]
+    fn column_layout_scales_auto_and_flex_minimum_widths_with_dpi() {
+        fn auto_column(title: &str) -> TableColumn {
+            let mut column = TableColumn::flex(title);
+            column.width = Dimension::Auto;
+            column
+        }
+
+        let mut auto_one = Table::new("auto-one")
+            .column(auto_column("a"))
+            .column(TableColumn::flex("b"))
+            .column(TableColumn::flex("c"));
+        let mut auto_two = Table::new("auto-two")
+            .column(auto_column("a"))
+            .column(TableColumn::flex("b"))
+            .column(TableColumn::flex("c"));
+        arrange_scaled(&mut auto_one, 800.0, 120.0, 1.0);
+        arrange_scaled(&mut auto_two, 1600.0, 240.0, 2.0);
+        let one = auto_one.column_layout();
+        let two = auto_two.column_layout();
+        for (left, right) in one.iter().zip(two.iter()) {
+            assert!(
+                (right.1 - left.1 * 2.0).abs() < 0.01,
+                "Auto/Flex 列宽必须随 DPI 等比缩放：{left:?} -> {right:?}"
+            );
+        }
+
+        let low_weight = |title: &str, weight: f32| {
+            let mut column = TableColumn::flex(title);
+            column.width = Dimension::Flex(weight);
+            column
+        };
+        let mut flex_one = Table::new("flex-one")
+            .column(low_weight("low", 0.5))
+            .column(low_weight("high", 10.0));
+        let mut flex_two = Table::new("flex-two")
+            .column(low_weight("low", 0.5))
+            .column(low_weight("high", 10.0));
+        arrange_scaled(&mut flex_one, 900.0, 120.0, 1.0);
+        arrange_scaled(&mut flex_two, 1800.0, 240.0, 2.0);
+        let one = flex_one.column_layout();
+        let two = flex_two.column_layout();
+        for (left, right) in one.iter().zip(two.iter()) {
+            assert!(
+                (right.1 - left.1 * 2.0).abs() < 0.01,
+                "Flex 最小宽度参与计算时仍须按 DPI 缩放：{left:?} -> {right:?}"
+            );
+        }
+    }
+
+    #[test]
     fn exposes_select_and_sort_actions() {
         let t = Table::new("t")
             .column(TableColumn::flex("a"))
@@ -7333,7 +7500,11 @@ mod tests {
         );
         let after_compose =
             Widget::ime_text_store_snapshot(&t, capabilities).expect("取消组合后必须恢复只读快照");
-        assert!(after_compose.revision() > moved.revision());
+        assert_eq!(
+            after_compose.revision(),
+            moved.revision(),
+            "preedit lifecycle must not advance the committed revision"
+        );
         assert!(after_compose.is_full_document());
 
         assert_eq!(
@@ -7375,6 +7546,209 @@ mod tests {
 
         t.cancel_cell_edit();
         assert!(Widget::ime_text_store_snapshot(&t, capabilities).is_none());
+    }
+
+    #[test]
+    fn ime_delete_surrounding_text_updates_cell_buffer_and_rejects_stale_requests() {
+        let mut t = editable_table(vec![vec!["a中e\u{0301}x".into(), "two".into()]]);
+        arrange(&mut t, 300.0, 100.0);
+        select_cell(&mut t, 0, 0);
+        assert!(t.begin_cell_edit(0, 0));
+        let capabilities =
+            TextStoreCapabilities::READ_ONLY_SURROUNDING.with_delete_surrounding_text(true);
+        let revision = t.text_store_revision;
+        let snapshot = Widget::ime_text_store_snapshot(&t, capabilities)
+            .expect("editing cell must expose a writable snapshot");
+        let request = y901_ui::TextStoreDeleteRequest::from_wayland(&snapshot, 41, 1, 0)
+            .expect("delete trailing x");
+
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::DeleteSurroundingText(request)),
+            EventResult::Ignored,
+            "未聚焦的表格不得接受直接投递的 IME 写回"
+        );
+        assert_eq!(t.editing_text(), Some("a中e\u{0301}x"));
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::DeleteSurroundingText(request)),
+            EventResult::Redraw
+        );
+        assert_eq!(t.editing_text(), Some("a中e\u{0301}"));
+        assert_eq!(t.editing_cursor(), Some(snapshot.selection().cursor() - 1));
+        assert!(t.text_store_revision > revision);
+
+        let before_stale = t.editing_text().map(str::to_owned);
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::DeleteSurroundingText(request)),
+            EventResult::Ignored
+        );
+        assert_eq!(t.editing_text().map(str::to_owned), before_stale);
+
+        let next =
+            Widget::ime_text_store_snapshot(&t, capabilities).expect("fresh snapshot after delete");
+        let delete_cluster = y901_ui::TextStoreDeleteRequest::from_wayland(&next, 42, 3, 0)
+            .expect("delete full combining cluster");
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::DeleteSurroundingText(delete_cluster)),
+            EventResult::Redraw
+        );
+        assert_eq!(t.editing_text(), Some("a中"));
+        assert_eq!(t.editing_cursor(), Some(4));
+
+        let before_focus_loss = t.editing_text().map(str::to_owned);
+        let unfocused_snapshot =
+            Widget::ime_text_store_snapshot(&t, capabilities).expect("snapshot before focus loss");
+        let during_unfocused =
+            y901_ui::TextStoreDeleteRequest::from_wayland(&unfocused_snapshot, 43, 3, 0)
+                .expect("delete 中 while the revision is still current");
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::Focus(false)),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::DeleteSurroundingText(during_unfocused)),
+            EventResult::Ignored
+        );
+        assert_eq!(t.editing_text().map(str::to_owned), before_focus_loss);
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+
+        let before_compose = t.editing_text().map(str::to_owned);
+        let fresh =
+            Widget::ime_text_store_snapshot(&t, capabilities).expect("snapshot before composition");
+        let stale_after_compose = y901_ui::TextStoreDeleteRequest::from_wayland(&fresh, 44, 3, 0)
+            .expect("delete 中 against pre-composition revision");
+        let revision_before_composition = t.text_store_revision;
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::Compose("ni".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            t.text_store_revision, revision_before_composition,
+            "preedit lifecycle must not advance the committed revision"
+        );
+        assert_eq!(
+            t.event(
+                &mut ctx,
+                &UiEvent::DeleteSurroundingText(stale_after_compose)
+            ),
+            EventResult::Redraw
+        );
+        assert_ne!(t.editing_text().map(str::to_owned), before_compose);
+        assert_eq!(t.editing_text(), Some("a"));
+        assert_eq!(t.editing_cursor(), Some(1));
+        assert_eq!(t.editing_preedit(), Some(""));
+        assert!(t.text_store_revision > revision_before_composition);
+    }
+
+    #[test]
+    fn ime_replace_text_range_updates_cell_buffer_and_fails_closed_when_invalid() {
+        let mut t = editable_table(vec![vec!["a中e\u{0301}x".into(), "two".into()]]);
+        arrange(&mut t, 300.0, 100.0);
+        select_cell(&mut t, 0, 0);
+        assert!(t.begin_cell_edit(0, 0));
+        let capabilities =
+            TextStoreCapabilities::READ_ONLY_SURROUNDING.with_delete_surrounding_text(true);
+        let revision = t.text_store_revision;
+        let snapshot = Widget::ime_text_store_snapshot(&t, capabilities)
+            .expect("editing cell must expose a writable snapshot");
+        let request = y901_ui::TextStoreReplaceRequest::from_snapshot(&snapshot, 41, 1..4, "文")
+            .expect("replace a complete CJK cluster");
+
+        let mut ctx = EventCtx::new(None, Size::new(300.0, 100.0));
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::ReplaceTextRange(request.clone())),
+            EventResult::Ignored,
+            "未聚焦的表格不得接受直接投递的 IME 写回"
+        );
+        assert_eq!(t.editing_text(), Some("a中e\u{0301}x"));
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::ReplaceTextRange(request.clone())),
+            EventResult::Redraw
+        );
+        assert_eq!(t.editing_text(), Some("a文e\u{0301}x"));
+        assert_eq!(t.editing_cursor(), Some(8));
+        assert!(t.text_store_revision > revision);
+
+        let before_stale = t.editing_text().map(str::to_owned);
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::ReplaceTextRange(request)),
+            EventResult::Ignored
+        );
+        assert_eq!(t.editing_text().map(str::to_owned), before_stale);
+
+        let fresh = Widget::ime_text_store_snapshot(&t, capabilities)
+            .expect("fresh snapshot after replace");
+        let newline = y901_ui::TextStoreReplaceRequest::from_snapshot(&fresh, 42, 0..1, "\n")
+            .expect("request is range-valid; single-line cell must reject it");
+        let before_invalid = t.text_store_revision;
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::ReplaceTextRange(newline)),
+            EventResult::Ignored
+        );
+        assert_eq!(t.editing_text().map(str::to_owned), before_stale);
+        assert_eq!(t.text_store_revision, before_invalid);
+
+        let cluster = y901_ui::TextStoreReplaceRequest::from_snapshot(&fresh, 43, 4..7, "好")
+            .expect("replace combining cluster");
+        let revision_before_compose = t.text_store_revision;
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::Compose("ni".into())),
+            EventResult::Redraw
+        );
+        assert_eq!(t.text_store_revision, revision_before_compose);
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::ReplaceTextRange(cluster)),
+            EventResult::Redraw
+        );
+        assert_eq!(t.editing_text(), Some("a文好x"));
+        assert_eq!(t.editing_cursor(), Some(8));
+        assert_eq!(t.editing_preedit(), Some(""));
+        assert!(t.text_store_revision > revision_before_compose);
+
+        let insert_snapshot =
+            Widget::ime_text_store_snapshot(&t, capabilities).expect("snapshot before insertion");
+        let insert =
+            y901_ui::TextStoreReplaceRequest::from_snapshot(&insert_snapshot, 44, 8..8, "中")
+                .expect("insert at the collapsed caret");
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::ReplaceTextRange(insert)),
+            EventResult::Redraw
+        );
+        assert_eq!(t.editing_text(), Some("a文好x中"));
+        assert_eq!(t.editing_cursor(), Some(11));
+
+        let delete_snapshot =
+            Widget::ime_text_store_snapshot(&t, capabilities).expect("snapshot before deletion");
+        let delete =
+            y901_ui::TextStoreReplaceRequest::from_snapshot(&delete_snapshot, 45, 7..11, "")
+                .expect("delete x and trailing CJK scalar");
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::ReplaceTextRange(delete)),
+            EventResult::Redraw
+        );
+        assert_eq!(t.editing_text(), Some("a文好"));
+        assert_eq!(t.editing_cursor(), Some(7));
+
+        t.cancel_cell_edit();
+        let non_editing =
+            y901_ui::TextStoreReplaceRequest::from_snapshot(&delete_snapshot, 46, 0..1, "z")
+                .expect("range remains structurally valid");
+        assert_eq!(
+            t.event(&mut ctx, &UiEvent::ReplaceTextRange(non_editing)),
+            EventResult::Ignored,
+            "non-editing tables must reject direct IME replacement"
+        );
     }
 
     #[test]
@@ -8550,6 +8924,102 @@ mod tests {
                 .iter()
                 .any(|action| action.name == "sort_column"),
             "可排序列仍应保留 sort_column 动作"
+        );
+    }
+
+    #[test]
+    fn table_a11y_virtual_actions_accept_canonical_names_and_validate_targets() {
+        let mut t = Table::new("t")
+            .column(TableColumn::fixed("A", 100.0))
+            .column(TableColumn::fixed("B", 100.0).not_sortable())
+            .row(vec!["r0".into(), "b0".into()])
+            .row(vec!["r1".into(), "b1".into()])
+            .row(vec!["r2".into(), "b2".into()]);
+        assert!(t.set_visible_rows([1, 2]));
+        arrange(&mut t, 200.0, HEADER_H + 2.0 * ROW_H + 4.0);
+        assert_eq!(t.visible_len(), 2);
+
+        for name in ["click", "select_row"] {
+            let translated = t
+                .a11y_virtual_event(
+                    "t#r0",
+                    &UiEvent::Action {
+                        name: name.to_string(),
+                        args: y901_ui::Json::obj(),
+                    },
+                )
+                .expect("visible row must accept click/select_row");
+            assert!(matches!(
+                translated,
+                UiEvent::Action { ref name, ref args }
+                    if name == "select_row"
+                        && args.get("row").and_then(|v| v.as_f64()) == Some(1.0)
+            ));
+        }
+        for name in ["click", "select_cell"] {
+            let translated = t
+                .a11y_virtual_event(
+                    "t#r1c1",
+                    &UiEvent::Action {
+                        name: name.to_string(),
+                        args: y901_ui::Json::obj(),
+                    },
+                )
+                .expect("visible cell must accept click/select_cell");
+            assert!(matches!(
+                translated,
+                UiEvent::Action { ref name, ref args }
+                    if name == "select_cell"
+                        && args.get("row").and_then(|v| v.as_f64()) == Some(2.0)
+                        && args.get("column").and_then(|v| v.as_f64()) == Some(1.0)
+            ));
+        }
+        for name in ["click", "sort_column"] {
+            let translated = t
+                .a11y_virtual_event(
+                    "t#hc0",
+                    &UiEvent::Action {
+                        name: name.to_string(),
+                        args: y901_ui::Json::obj(),
+                    },
+                )
+                .expect("sortable header must accept click/sort_column");
+            assert!(matches!(
+                translated,
+                UiEvent::Action { ref name, ref args }
+                    if name == "sort_column"
+                        && args.get("column").and_then(|v| v.as_f64()) == Some(0.0)
+            ));
+        }
+
+        let click = |name: &str| UiEvent::Action {
+            name: name.to_string(),
+            args: y901_ui::Json::obj(),
+        };
+        assert!(
+            t.a11y_virtual_event("t#hc1", &click("click")).is_none(),
+            "不可排序列不得翻译默认激活"
+        );
+        assert!(t.a11y_virtual_parent("t#hc1").is_some());
+        assert!(t
+            .a11y_virtual_event("t#hc0", &click("select_row"))
+            .is_none());
+        assert!(t.a11y_virtual_event("t#r2", &click("click")).is_none());
+        assert!(t.a11y_virtual_parent("t#r2").is_none());
+        assert!(t
+            .a11y_virtual_event("t#r0c2", &click("select_cell"))
+            .is_none());
+        assert!(t.a11y_virtual_parent("t#r0c2").is_none());
+        assert!(t.a11y_virtual_event("t#hdr", &click("click")).is_none());
+        assert!(t.a11y_virtual_parent("t#hdr").is_some());
+
+        let mut empty = Table::new("empty").column(TableColumn::fixed("A", 100.0));
+        arrange(&mut empty, 200.0, 100.0);
+        assert!(
+            empty
+                .a11y_virtual_event("empty#hc0", &click("click"))
+                .is_none(),
+            "零行表的表头不声明默认激活，翻译层也不得放行"
         );
     }
 

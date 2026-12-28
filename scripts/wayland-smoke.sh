@@ -202,10 +202,16 @@ run_with_weston popup \
 run_with_weston popup-stack \
   wayland_smoke_keeps_lower_native_xdg_popup_when_top_closes \
   --backend=headless-backend.so
+run_with_weston popup-nested \
+  wayland_smoke_nests_native_xdg_popup_under_mapped_parent \
+  --backend=headless-backend.so
 
 if [ -n "${DISPLAY:-}" ]; then
   run_with_weston seat \
     wayland_smoke_exposes_pointer_and_keyboard_when_seat_present \
+    --backend=x11-backend.so --use-pixman
+  run_with_weston popup-grab \
+    wayland_smoke_forwards_popup_grabs_through_nested_chain \
     --backend=x11-backend.so --use-pixman
   run_with_weston clipboard \
     wayland_smoke_clipboard_roundtrips_between_focused_windows \

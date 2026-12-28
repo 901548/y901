@@ -1,5 +1,7 @@
 # 运行时权威指南
 
+> 版本基线 / Version baseline: `0.16.0`
+
 > 事实基线：crates.io 最新已发布版本为 `0.16.0`（上一版 `0.15.0`）；`y901::app` 为实验性声明式应用层 v1。本文与
 > [design/runtime-architecture.md](design/runtime-architecture.md) 保持一致，并按
 > 当前 `y901-runtime` 与 `y901::app` 源码核对；两者冲突时以源码与平台状态文档
@@ -188,6 +190,20 @@ Task          y901_runtime::task（TaskRuntime / TaskSpawner / JoinHandle）
 窗口可以失活但未挂起，也可以在前台时被系统挂起后恢复。`Deactivated` / `Suspended`
 会通知控件 `pointer_capture_lost`。`App` 对应钩子为 `on_background` /
 `on_foreground` 与 `on_suspend` / `on_resume`。
+
+平台来源均按轴独立去重：
+
+| 平台 | Active 轴 | Suspended 轴 |
+|---|---|---|
+| Win32 | `WM_ACTIVATEAPP` / 前台窗口归属 | `WM_POWERBROADCAST` 的 `PBT_APMSUSPEND` 与恢复 |
+| X11 | `FocusIn` / `FocusOut` + input focus 复查 | `WM_STATE = Iconic`（最小化）与离开最小化 |
+| Wayland | `xdg_toplevel.configure` 的 `activated` | `xdg_toplevel.configure` 的 `suspended` |
+| Web | window focus / blur | `visibilitychange` |
+
+X11 没有跨桌面一致的“系统挂起”信号，因此把权威的窗口最小化（`WM_STATE =
+IconicState`）投影为 `Suspended`；恢复/最大化/普通状态投影为 `Resumed`。该来源
+只表示窗口对用户不可见，不声称系统电源挂起；真实桌面多窗口管理器时序仍为
+**NOT VERIFIED**。
 
 ### 4.4 窗口几何与状态事件
 

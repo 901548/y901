@@ -1037,39 +1037,75 @@ pub(crate) struct BuiltSelfEngine {
     pub(crate) source: SelfEngineSource,
 }
 
-/// Win32 生产字体策略：请求字族之后按固定顺序尝试常见系统多语言字族。
-///
-/// 不存在的字族由目录解析自动跳过；表本身不查询宿主状态，顺序固定以保持
-/// 候选链、缓存身份和缺字诊断可复现。
-pub(crate) fn platform_font_policy() -> y901_ui::FontPolicy {
-    y901_ui::FontPolicy::with_fallback(y901_ui::FontFallback::new(
-        [
-            "Segoe UI",
-            "Segoe UI Symbol",
-            "Segoe UI Emoji",
-            "Segoe UI Historic",
-            "Tahoma",
+/// Win32 生产字体策略的全局回退顺序。
+const WIN32_FALLBACK_FAMILY_NAMES: &[&str] = &[
+    "Segoe UI",
+    "Segoe UI Symbol",
+    "Segoe UI Emoji",
+    "Segoe UI Historic",
+    "Tahoma",
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "SimSun",
+    "NSimSun",
+    "Malgun Gothic",
+    "Yu Gothic UI",
+    "Microsoft JhengHei UI",
+    "Nirmala UI",
+    "Mangal",
+    "Leelawadee UI",
+    "Myanmar Text",
+    "Khmer UI",
+    "Lao UI",
+    "Ebrima",
+    "Microsoft Himalaya",
+    "Mongolian Baiti",
+    "Arial Unicode MS",
+];
+
+/// Win32 语言级回退映射：只引用全局表内真实覆盖对应文字的族。
+const WIN32_LANGUAGE_FALLBACKS: &[(&str, &[&str])] = &[
+    (
+        "zh-hans",
+        &["Microsoft YaHei UI", "Microsoft YaHei", "SimSun", "NSimSun"],
+    ),
+    ("zh-hant", &["Microsoft JhengHei UI"]),
+    (
+        "zh",
+        &[
             "Microsoft YaHei UI",
             "Microsoft YaHei",
             "SimSun",
             "NSimSun",
-            "Malgun Gothic",
-            "Yu Gothic UI",
             "Microsoft JhengHei UI",
-            "Nirmala UI",
-            "Mangal",
-            "Leelawadee UI",
-            "Myanmar Text",
-            "Khmer UI",
-            "Lao UI",
-            "Ebrima",
-            "Microsoft Himalaya",
-            "Mongolian Baiti",
-            "Arial Unicode MS",
-        ]
-        .into_iter()
-        .map(y901_ui::FontFamily::new),
-    ))
+        ],
+    ),
+    ("ja", &["Yu Gothic UI"]),
+    ("ko", &["Malgun Gothic"]),
+    ("ar", &["Segoe UI", "Tahoma", "Arial Unicode MS"]),
+    ("he", &["Segoe UI", "Tahoma", "Arial Unicode MS"]),
+    ("hi", &["Nirmala UI", "Mangal"]),
+    ("th", &["Leelawadee UI", "Tahoma"]),
+];
+
+fn platform_fallback(names: &[&str]) -> y901_ui::FontFallback {
+    y901_ui::FontFallback::new(names.iter().map(|name| y901_ui::FontFamily::new(*name)))
+}
+
+/// Win32 生产字体策略：请求字族之后按固定顺序尝试常见系统多语言字族。
+///
+/// 不存在的字族由目录解析自动跳过；表本身不查询宿主状态，顺序固定以保持
+/// 候选链、缓存身份和缺字诊断可复现。语言级映射同样只取自固定全局表，使
+/// 显式语言请求按 exact → 语法父级 → 全局 fallback 确定性命中。
+pub(crate) fn platform_font_policy() -> y901_ui::FontPolicy {
+    let mut policy =
+        y901_ui::FontPolicy::with_fallback(platform_fallback(WIN32_FALLBACK_FAMILY_NAMES));
+    for (language, families) in WIN32_LANGUAGE_FALLBACKS {
+        let language = y901_ui::FontLanguage::parse(language)
+            .expect("Win32 内置语言标签必须通过 FontLanguage 校验");
+        policy.set_language_fallback(language, platform_fallback(families));
+    }
+    policy
 }
 
 /// 创建带 Win32 生产字体策略的新上下文。
@@ -1092,9 +1128,7 @@ pub(crate) fn build_self_font_engine(
 ) -> Result<BuiltSelfEngine, String> {
     let requested = y901_ui::FontFamily::new(family);
     let policy = context.policy();
-    let mut selected = Vec::with_capacity(1 + policy.fallback().len());
-    selected.push(requested.clone());
-    selected.extend(policy.fallback().families().iter().cloned());
+    let selected = y901_render::backend_font::catalog_refresh_families(&requested, &policy);
 
     if refresh_catalog || context.catalog().is_empty() {
         if let Err(error) = locator::refresh_production_catalog(context, &selected) {
@@ -1137,21 +1171,15 @@ fn build_legacy_self_font_engine(
     size_px: f32,
     cell: y901_ui::Size,
 ) -> Result<y901_render::MyFontEngine, String> {
-    let path = y901_render::resolve_font_path(family);
+    let (path, face_index) = y901_render::resolve_font_face(family);
     let data = y901_render::load_font(&path)?;
-    let mut engine = y901_render::MyFontEngine::new(data, size_px, cell)?.with_font_selection(
-        y901_ui::FontFamily::new(family),
-        y901_ui::FontWeight::NORMAL,
-        y901_ui::FontStyle::Normal,
-    );
-    for fallback_path in y901_render::platform_fallback_paths() {
-        if fallback_path == path {
-            continue;
-        }
-        if let Ok(bytes) = y901_render::load_font(&fallback_path) {
-            engine.push_fallback(bytes);
-        }
-    }
+    let mut engine = y901_render::MyFontEngine::new_with_face(data, face_index, size_px, cell)?
+        .with_font_selection(
+            y901_ui::FontFamily::new(family),
+            y901_ui::FontWeight::NORMAL,
+            y901_ui::FontStyle::Normal,
+        );
+    y901_render::register_platform_fallback_faces(&mut engine, &path, face_index);
     Ok(engine)
 }
 
@@ -1166,7 +1194,13 @@ impl FontEngine for TextEngine {
         let slot = ch as usize & 0xFF;
         if let Some((cached_ch, cached)) = self.scaled_cache[slot] {
             if cached_ch == ch {
-                return Some(cached);
+                let key = (ch, px_key(self.font_size).max(1));
+                if let Some(glyph) = self.cache.get_mut(&key) {
+                    glyph.last_used = self.frame;
+                    return Some(cached);
+                }
+                // 缓存表与直接映射表失配时宁可重查，也不返回可能已失效的坐标。
+                self.scaled_cache[slot] = None;
             }
         }
         let g = TextEngine::glyph(self, ch)?;
@@ -1202,6 +1236,9 @@ impl FontEngine for TextEngine {
     fn begin_frame(&mut self) {
         TextEngine::begin_frame(self)
     }
+    fn frame(&self) -> u64 {
+        self.frame
+    }
     fn size_px(&self) -> f32 {
         self.font_size
     }
@@ -1217,6 +1254,9 @@ impl FontEngine for TextEngine {
     }
     fn cell_height(&self) -> f32 {
         self.cell_height
+    }
+    fn font_face_index_for(&self, face: u16) -> Option<u32> {
+        (face == 0).then_some(self.face_index)
     }
     fn glyph_coverage(&self, ch: char) -> y901_render::font::GlyphCoverage {
         classify_text_coverage(ch, |candidate| self.probe_glyph_index(candidate))
@@ -1311,6 +1351,8 @@ impl std::fmt::Display for RasterizeError {
 pub struct TextEngine {
     factory: Factory,
     face: FontFace,
+    /// 主 face 在字体文件内的 collection face index；普通字体为 `0`。
+    face_index: u32,
     #[cfg(test)]
     _collection: FontCollection,
     font_size: f32,
@@ -1447,10 +1489,11 @@ impl TextEngine {
     ) -> Result<Self, String> {
         // SAFETY：`factory`/`collection` 是拥有型 COM 包装，输出指针均为栈上局部；
         // 返回负 HRESULT 时不会读取未初始化输出。
-        let (face, units_per_em, ascent, descent, ascii, cjk) = unsafe {
+        let (face, face_index, units_per_em, ascent, descent, ascii, cjk) = unsafe {
             let family = collection.find_family(&wide(family_name))?;
             let font = family.first_font()?;
             let face = font.create_face()?;
+            let face_index = face.index();
 
             let metrics = face.metrics();
             let units_per_em = metrics.design_units_per_em as f32;
@@ -1473,7 +1516,7 @@ impl TextEngine {
             let ascii = advance_of('M');
             let cjk = advance_of('\u{4e2d}');
 
-            (face, units_per_em, ascent, descent, ascii, cjk)
+            (face, face_index, units_per_em, ascent, descent, ascii, cjk)
         };
 
         // 字体度量与"格"的偏差只警告、不拒绝启动：
@@ -1496,6 +1539,7 @@ impl TextEngine {
         Ok(Self {
             factory,
             face,
+            face_index,
             #[cfg(test)]
             _collection: collection,
             font_size,
@@ -1544,8 +1588,9 @@ impl TextEngine {
         {
             self.cache_probes = self.cache_probes.saturating_add(1);
         }
-        if let Some(glyph) = self.cache.get(&key) {
-            // SAFETY：命中分支立即返回，本函数不会在返回前修改 cache；
+        if let Some(glyph) = self.cache.get_mut(&key) {
+            glyph.last_used = self.frame;
+            // SAFETY：命中分支立即返回，本函数不会在返回前再修改 cache；
             // 返回引用的生命周期绑定到 `&mut self`，调用方在引用存活期间
             // 无法再可变借用 self（因此 cache 不会重排/搬移这块 GlyphInfo）。
             // 标准 NLL 仍把 `self.cache` 的借用延伸到 miss 分支，导致后续
@@ -1728,7 +1773,7 @@ impl TextEngine {
             Some(spot) => spot,
             None => {
                 self.evict_lru(0.70);
-                self.compact_atlas();
+                let _ = self.compact_atlas();
                 self.packer
                     .insert(width + PADDING, height + PADDING)
                     .ok_or_else(|| {
@@ -1823,15 +1868,17 @@ impl TextEngine {
 
     /// 按使用时间淘汰，直到占用降到 `target` 以下。
     fn evict_lru(&mut self, target: f32) {
+        let current = self.frame;
         let mut guard = 0;
         let mut removed = false;
         while self.atlas_occupancy() > target && !self.cache.is_empty() && guard < 100_000 {
             guard += 1;
-            // 最久未使用的那个（frame 最小）
+            // 最久未使用且不在当前帧固定集里的那个（frame 最小）
             // key 现在是 `(char, px)`：**直接按完整 key 删**（不能只按 char）。
             let victim = self
                 .cache
                 .iter()
+                .filter(|(_, glyph)| glyph.last_used != current)
                 .min_by_key(|(_, g)| g.last_used)
                 .map(|(k, _)| *k);
             match victim {
@@ -1850,41 +1897,92 @@ impl TextEngine {
     /// 压缩搬移：把所有存活字形重新紧凑排布，只做一次全量上传。
     ///
     /// 与"清空重画"的本质区别：**不重新光栅化**，只移动像素。
-    fn compact_atlas(&mut self) {
-        // 压缩会重排所有存活字形坐标；任何已缓存的 ScaledGlyph 都立即失效。
-        self.clear_scaled_cache();
+    /// 当前帧已返回的字形必须留在原坐标，避免已录制实例的 UV 失效。
+    fn compact_atlas(&mut self) -> bool {
         if self.cache.is_empty() {
+            self.clear_scaled_cache();
             self.packer.reset();
-            return;
+            return true;
         }
 
         // 快照旧像素（搬移期间要读旧位置）
         let snapshot = self.atlas.clone();
-        let mut entries: Vec<((char, u32), GlyphInfo)> =
-            self.cache.iter().map(|(k, v)| (*k, v.clone())).collect();
+        let mut pinned: Vec<((char, u32), GlyphInfo)> = self
+            .cache
+            .iter()
+            .filter(|(_, glyph)| glyph.last_used == self.frame)
+            .map(|(key, glyph)| (*key, glyph.clone()))
+            .collect();
+        pinned.sort_by_key(|(_, glyph)| (glyph.atlas_y, glyph.atlas_x));
+
+        let mut packer = SkylinePacker::new(self.atlas_size);
+        for (_, glyph) in &pinned {
+            if !packer.reserve(
+                glyph.atlas_x,
+                glyph.atlas_y,
+                glyph.width + PADDING,
+                glyph.height + PADDING,
+            ) {
+                return false;
+            }
+        }
+
+        let mut fresh = vec![0u8; self.atlas.len()];
+        let mut rebuilt: HashMap<(char, u32), GlyphInfo> = HashMap::with_capacity(self.cache.len());
+        for (key, glyph) in &pinned {
+            let bytes = (glyph.width * 4) as usize;
+            for row in 0..glyph.height {
+                let start =
+                    (((glyph.atlas_y + row) * self.atlas_size + glyph.atlas_x) * 4) as usize;
+                let (Some(src), Some(dst)) = (
+                    snapshot.get(start..start + bytes),
+                    fresh.get_mut(start..start + bytes),
+                ) else {
+                    return false;
+                };
+                dst.copy_from_slice(src);
+            }
+            rebuilt.insert(*key, glyph.clone());
+        }
+
+        let mut entries: Vec<((char, u32), GlyphInfo)> = self
+            .cache
+            .iter()
+            .filter(|(_, glyph)| glyph.last_used != self.frame)
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
         entries.sort_by_key(|(_, g)| (g.atlas_y, g.atlas_x));
 
-        self.atlas.fill(0);
-        self.packer.reset();
-
         for (key, mut info) in entries {
-            let Some((x, y)) = self
-                .packer
-                .insert(info.width + PADDING, info.height + PADDING)
-            else {
+            let Some((x, y)) = packer.insert(info.width + PADDING, info.height + PADDING) else {
                 continue;
             };
             let bytes = (info.width * 4) as usize;
+            let mut copied = true;
             for row in 0..info.height {
                 let src = (((info.atlas_y + row) * self.atlas_size + info.atlas_x) * 4) as usize;
                 let dst = (((y + row) * self.atlas_size + x) * 4) as usize;
-                self.atlas[dst..dst + bytes].copy_from_slice(&snapshot[src..src + bytes]);
+                let (Some(src), Some(dst)) = (
+                    snapshot.get(src..src + bytes),
+                    fresh.get_mut(dst..dst + bytes),
+                ) else {
+                    copied = false;
+                    break;
+                };
+                dst.copy_from_slice(src);
+            }
+            if !copied {
+                continue;
             }
             info.atlas_x = x;
             info.atlas_y = y;
-            self.cache.insert(key, info);
+            rebuilt.insert(key, info);
         }
 
+        self.cache = rebuilt;
+        self.packer = packer;
+        self.atlas = fresh;
+        self.clear_scaled_cache();
         self.dirty.clear();
         self.reset_pending = true;
         println!(
@@ -1892,6 +1990,7 @@ impl TextEngine {
             self.cache.len(),
             self.atlas_occupancy() * 100.0
         );
+        true
     }
 }
 
@@ -2026,9 +2125,58 @@ mod options_tests {
 
 #[cfg(test)]
 mod platform_policy_tests {
-    use super::{new_font_context, platform_font_policy};
-    use y901_render::backend_font::FontContextRevision;
-    use y901_ui::FontFamily;
+    use super::{new_font_context, platform_font_policy, WIN32_FALLBACK_FAMILY_NAMES};
+    use std::sync::Arc;
+    use y901_render::backend_font::{
+        catalog_refresh_families, FaceSlot, FontCatalog, FontContext, FontContextRevision,
+        FontResolver, FontStretch, VariationKey,
+    };
+    use y901_ui::{FontFamily, FontLanguage, FontPolicy, FontStyle, FontWeight};
+
+    fn language(tag: &str) -> FontLanguage {
+        FontLanguage::parse(tag).expect("valid language tag")
+    }
+
+    fn names(families: &[FontFamily]) -> Vec<&str> {
+        families.iter().map(FontFamily::as_str).collect()
+    }
+
+    fn language_names<'a>(policy: &'a FontPolicy, tag: &str) -> Vec<&'a str> {
+        policy
+            .language_fallback(&language(tag))
+            .unwrap_or_else(|| panic!("missing language fallback for {tag}"))
+            .families()
+            .iter()
+            .map(FontFamily::as_str)
+            .collect()
+    }
+
+    fn chain_names<'a>(policy: &'a FontPolicy, tag: &str) -> Vec<&'a str> {
+        policy
+            .language_fallback_chain(&language(tag))
+            .flat_map(|fallback| fallback.families())
+            .map(FontFamily::as_str)
+            .collect()
+    }
+
+    fn fixture_catalog(context: &FontContext, families: &[(&str, &[u8])]) -> FontCatalog {
+        let mut builder = FontCatalog::builder(context.identity());
+        for (family, bytes) in families {
+            let slot = Arc::new(
+                FaceSlot::from_bytes(context.identity(), bytes.to_vec(), 0, VariationKey::empty())
+                    .expect("fixture face slot"),
+            );
+            builder
+                .add_face(
+                    FontFamily::new(*family),
+                    FontWeight::NORMAL,
+                    FontStyle::Normal,
+                    slot,
+                )
+                .expect("fixture catalog face");
+        }
+        builder.build()
+    }
 
     #[test]
     fn production_policy_is_deterministic_and_seeds_an_empty_context() {
@@ -2048,6 +2196,157 @@ mod platform_policy_tests {
         assert_eq!(context.revision(), FontContextRevision::INITIAL);
         assert!(context.catalog().is_empty());
     }
+
+    #[test]
+    fn production_policy_maps_languages_within_the_global_family_list() {
+        let policy = platform_font_policy();
+        assert_eq!(
+            language_names(&policy, "zh-hans"),
+            ["Microsoft YaHei UI", "Microsoft YaHei", "SimSun", "NSimSun"]
+        );
+        assert_eq!(
+            language_names(&policy, "zh-hant"),
+            ["Microsoft JhengHei UI"]
+        );
+        assert_eq!(
+            language_names(&policy, "zh"),
+            [
+                "Microsoft YaHei UI",
+                "Microsoft YaHei",
+                "SimSun",
+                "NSimSun",
+                "Microsoft JhengHei UI",
+            ]
+        );
+        assert_eq!(language_names(&policy, "ja"), ["Yu Gothic UI"]);
+        assert_eq!(language_names(&policy, "ko"), ["Malgun Gothic"]);
+        assert_eq!(
+            language_names(&policy, "ar"),
+            ["Segoe UI", "Tahoma", "Arial Unicode MS"]
+        );
+
+        let global = names(policy.fallback().families());
+        for (_, fallback) in policy.language_fallbacks() {
+            let mapped = names(fallback.families());
+            let mut unique = mapped.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            assert_eq!(
+                unique.len(),
+                mapped.len(),
+                "language fallback must not repeat a family"
+            );
+            for family in mapped {
+                assert!(
+                    global.contains(&family),
+                    "mapped family {family} must exist in the Win32 fallback list"
+                );
+            }
+        }
+        assert!(policy
+            .language_fallbacks()
+            .windows(2)
+            .all(|pair| pair[0].0 < pair[1].0));
+    }
+
+    #[test]
+    fn language_chain_prefers_exact_then_parent_and_unknown_languages_stay_global() {
+        let policy = platform_font_policy();
+        let zh = language_names(&policy, "zh");
+        let zh_hant = language_names(&policy, "zh-hant");
+        let zh_hant_tw = chain_names(&policy, "zh-hant-tw");
+        assert_eq!(&zh_hant_tw[..zh_hant.len()], zh_hant.as_slice());
+        assert_eq!(&zh_hant_tw[zh_hant.len()..], zh.as_slice());
+        assert_eq!(zh_hant_tw.first(), Some(&"Microsoft JhengHei UI"));
+
+        let zh_hans = language_names(&policy, "zh-hans");
+        let zh_hans_cn = chain_names(&policy, "zh-hans-cn");
+        assert_eq!(&zh_hans_cn[..zh_hans.len()], zh_hans.as_slice());
+        assert_eq!(&zh_hans_cn[zh_hans.len()..], zh.as_slice());
+
+        for unknown in ["eo", "und", "xx-unknown"] {
+            assert!(policy
+                .language_fallback_chain(&language(unknown))
+                .next()
+                .is_none());
+        }
+
+        let refreshed = catalog_refresh_families(&FontFamily::new("Requested"), &policy);
+        let mut expected = vec!["Requested"];
+        expected.extend(WIN32_FALLBACK_FAMILY_NAMES);
+        assert_eq!(
+            names(&refreshed),
+            expected,
+            "language mappings must not duplicate or reorder the global refresh families"
+        );
+    }
+
+    #[test]
+    fn resolver_candidates_follow_exact_parent_and_global_language_order() {
+        let policy = platform_font_policy();
+        let context = FontContext::with_policy(policy.clone()).expect("font context");
+        let catalog = fixture_catalog(
+            &context,
+            &[
+                ("Segoe UI", crate::test_fonts::LATIN),
+                ("Tahoma", crate::test_fonts::LATIN),
+                ("Microsoft YaHei UI", crate::test_fonts::CJK),
+                ("Microsoft JhengHei UI", crate::test_fonts::CJK),
+                ("Yu Gothic UI", crate::test_fonts::CJK),
+                ("Malgun Gothic", crate::test_fonts::CJK),
+            ],
+        );
+        let resolver = FontResolver::new(&catalog, &policy);
+        let missing = FontFamily::new("Definitely Missing Family");
+        let first = |tag: Option<&str>| {
+            resolver
+                .resolve_for_language(
+                    &missing,
+                    FontWeight::NORMAL,
+                    FontStyle::Normal,
+                    FontStretch::NORMAL,
+                    tag.map(language).as_ref(),
+                )
+                .expect("language fallback resolution")
+                .family()
+                .as_str()
+                .to_string()
+        };
+
+        assert_eq!(first(None), "Segoe UI");
+        assert_eq!(first(Some("zh-hans-cn")), "Microsoft YaHei UI");
+        assert_eq!(first(Some("zh-hant-tw")), "Microsoft JhengHei UI");
+        assert_eq!(first(Some("ja")), "Yu Gothic UI");
+        assert_eq!(first(Some("ko")), "Malgun Gothic");
+        assert_eq!(first(Some("eo")), "Segoe UI");
+
+        let ids = |tag: Option<&str>| {
+            resolver
+                .candidates_for_language(
+                    &missing,
+                    FontWeight::NORMAL,
+                    FontStyle::Normal,
+                    FontStretch::NORMAL,
+                    tag.map(language).as_ref(),
+                )
+                .iter()
+                .map(|slot| slot.id().clone())
+                .collect::<Vec<_>>()
+        };
+        let global = ids(None);
+        assert_eq!(
+            ids(Some("eo")),
+            global,
+            "unknown language must keep the global candidate order"
+        );
+        let zh_hans = ids(Some("zh-hans-cn"));
+        assert_ne!(zh_hans.first(), global.first());
+        assert_eq!(
+            zh_hans.len(),
+            global.len(),
+            "language reordering must not drop or duplicate faces"
+        );
+    }
 }
 
 /// 最小字体探针：**Debug 与 Release 都必须能查到字形**。
@@ -2062,8 +2361,8 @@ mod font_probe {
         cell_metrics_for, classify_text_coverage, px_key, MissingGlyphCache, RasterizeError,
         TextEngine, MISSING_GLYPH_CACHE_CAPACITY,
     };
-    use crate::test_fonts::{fixture_engine, FixtureFace};
-    use y901_render::font::{FontEngine, GlyphCoverage};
+    use crate::test_fonts::{fixture_collection, fixture_engine, FixtureFace};
+    use y901_render::font::{FontEngine, GlyphCoverage, GlyphInfo};
     use y901_render::soft::SoftBackend;
     use y901_ui::{Color, Pos, RenderCtx, Size, TextStyle};
 
@@ -2114,6 +2413,36 @@ mod font_probe {
             );
             eprintln!("[probe] {ch:?} U+{:04X} -> glyph {}", ch as u32, g);
         }
+    }
+
+    #[test]
+    fn directwrite_engine_reports_primary_collection_face_index() {
+        let fixture =
+            fixture_collection(&[FixtureFace::Collection]).expect("collection fixture collection");
+        let (factory, collection) = fixture.into_parts();
+        let (cell_width, cell_height) = cell_metrics_for(16.0);
+        let mono = TextEngine::new_with_collection(
+            factory,
+            collection,
+            "DejaVu Sans Mono",
+            16.0,
+            cell_width,
+            cell_height,
+        )
+        .expect("legacy engine for non-zero collection face");
+        assert_eq!(
+            mono.font_face_index_for(0),
+            Some(1),
+            "the legacy DirectWrite engine must retain the collection face index"
+        );
+        assert_eq!(
+            mono.font_face_index_for(1),
+            None,
+            "the legacy engine has no fallback slots"
+        );
+
+        let single = test_engine(FixtureFace::Latin, 16.0);
+        assert_eq!(single.font_face_index_for(0), Some(0));
     }
 
     #[test]
@@ -2403,11 +2732,184 @@ mod font_probe {
             "测试前提：直接映射缓存必须已有条目"
         );
 
+        // 下一帧命中直接映射缓存时，也必须刷新底层 cache 的当前帧 pin。
+        engine.begin_frame();
+        assert!(engine.glyph_at_scale('A', 1.0).is_some());
+        engine.evict_lru(0.0);
+        assert!(
+            !engine.cache.is_empty(),
+            "当前帧刚使用的字形不能在同一帧被驱逐"
+        );
+        assert!(
+            engine.scaled_cache.iter().any(Option::is_some),
+            "固定字形仍保留，直接映射缓存不应被无谓清空"
+        );
+
+        engine.begin_frame();
         engine.evict_lru(0.0);
         assert!(engine.cache.is_empty(), "target=0 应淘汰全部字形");
         assert!(
             engine.scaled_cache.iter().all(Option::is_none),
             "字形被驱逐后，直接映射缓存必须清空，不能返回陈旧图集坐标"
+        );
+    }
+
+    #[test]
+    fn cache_hit_refreshes_current_frame_pin() {
+        let mut engine = test_engine(FixtureFace::Latin, 16.0);
+        engine.begin_frame();
+        assert!(engine.glyph('A').is_some());
+        engine.begin_frame();
+        assert!(engine.glyph('A').is_some(), "第二次调用应命中缓存");
+        engine.evict_lru(0.0);
+        assert!(
+            !engine.cache.is_empty(),
+            "普通 glyph 缓存命中必须刷新 last_used，当前帧仍受 pin 保护"
+        );
+        engine.begin_frame();
+        engine.evict_lru(0.0);
+        assert!(engine.cache.is_empty());
+    }
+
+    struct SyntheticGlyph {
+        ch: char,
+        px: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        coverage: u8,
+        last_used: u64,
+    }
+
+    fn install_synthetic_glyph(engine: &mut TextEngine, glyph: SyntheticGlyph) {
+        assert!(
+            glyph.x + glyph.width <= engine.atlas_size
+                && glyph.y + glyph.height <= engine.atlas_size
+        );
+        for row in 0..glyph.height {
+            for col in 0..glyph.width {
+                let i = (((glyph.y + row) * engine.atlas_size + glyph.x + col) * 4) as usize;
+                engine.atlas[i..i + 4].copy_from_slice(&[
+                    glyph.coverage,
+                    glyph.coverage,
+                    glyph.coverage,
+                    255,
+                ]);
+            }
+        }
+        engine.cache.insert(
+            (glyph.ch, glyph.px),
+            GlyphInfo {
+                width: glyph.width,
+                height: glyph.height,
+                bearing_x: 0,
+                bearing_y: 0,
+                advance: glyph.width as f32,
+                atlas_x: glyph.x,
+                atlas_y: glyph.y,
+                last_used: glyph.last_used,
+                ink: 0.0,
+                mips: [None, None, None],
+            },
+        );
+    }
+
+    fn synthetic_coverage(engine: &TextEngine, x: u32, y: u32, width: u32, height: u32) -> Vec<u8> {
+        let mut pixels = Vec::with_capacity((width * height) as usize);
+        for row in 0..height {
+            for col in 0..width {
+                let i = (((y + row) * engine.atlas_size + x + col) * 4) as usize;
+                pixels.push(engine.atlas[i]);
+            }
+        }
+        pixels
+    }
+
+    #[test]
+    fn compaction_pins_current_frame_glyphs_until_the_next_frame() {
+        let mut engine = test_engine(FixtureFace::Latin, 16.0);
+        engine.begin_frame();
+        let frame = engine.frame();
+        install_synthetic_glyph(
+            &mut engine,
+            SyntheticGlyph {
+                ch: '\u{E000}',
+                px: 16,
+                x: 100,
+                y: 50,
+                width: 12,
+                height: 10,
+                coverage: 0x77,
+                last_used: frame,
+            },
+        );
+        install_synthetic_glyph(
+            &mut engine,
+            SyntheticGlyph {
+                ch: '\u{E001}',
+                px: 16,
+                x: 200,
+                y: 0,
+                width: 40,
+                height: 20,
+                coverage: 0x11,
+                last_used: frame.saturating_sub(1),
+            },
+        );
+
+        assert!(engine.compact_atlas(), "固定槽应能在原坐标预留并完成压缩");
+        let pinned = engine.cache[&('\u{E000}', 16)].clone();
+        assert_eq!(
+            (pinned.atlas_x, pinned.atlas_y),
+            (100, 50),
+            "当前帧字形必须保持原坐标"
+        );
+        assert_eq!(
+            synthetic_coverage(&engine, 100, 50, 12, 10),
+            vec![0x77; 120],
+            "当前帧字形像素必须保持不变"
+        );
+        let unpinned = engine.cache[&('\u{E001}', 16)].clone();
+        assert_ne!(
+            (unpinned.atlas_x, unpinned.atlas_y),
+            (200, 0),
+            "未固定字形应被重打包"
+        );
+        assert_eq!(
+            synthetic_coverage(
+                &engine,
+                unpinned.atlas_x,
+                unpinned.atlas_y,
+                unpinned.width,
+                unpinned.height,
+            ),
+            vec![0x11; 800],
+            "重打包后的原字形像素不得丢失"
+        );
+        assert!(
+            engine.scaled_cache.iter().all(Option::is_none),
+            "坐标发生搬移后直接映射缓存必须失效"
+        );
+
+        engine.begin_frame();
+        assert!(engine.compact_atlas());
+        let released = engine.cache[&('\u{E000}', 16)].clone();
+        assert_ne!(
+            (released.atlas_x, released.atlas_y),
+            (100, 50),
+            "进入下一帧后固定解除，字形应可重新紧凑排布"
+        );
+        assert_eq!(
+            synthetic_coverage(
+                &engine,
+                released.atlas_x,
+                released.atlas_y,
+                released.width,
+                released.height,
+            ),
+            vec![0x77; 120],
+            "解除固定后移动仍必须保持像素完整"
         );
     }
 }

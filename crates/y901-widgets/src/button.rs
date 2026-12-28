@@ -86,7 +86,9 @@ impl Button {
     /// 运行时切换选中态。
     ///
     /// 副作用：只改字段——**不自动标脏**（组件碰不到 `UiTree`）。
-    /// 调用方随后必须 `tree.invalidate(id)`。
+    /// 仅改变视觉/语义状态且不改变几何时，应经
+    /// `y901_ui::UiTree::with_node_state_mut` 事务调用；若可能改变布局或结构，
+    /// 改用 `y901_ui::UiTree::with_node_mut`，或随后显式 `invalidate(id)`。
     pub fn set_selected(&mut self, on: bool) {
         self.selected = on;
     }
@@ -182,7 +184,7 @@ impl Widget for Button {
     }
 
     fn focusable(&self) -> bool {
-        true
+        !self.disabled
     }
 
     fn is_disabled(&self) -> bool {
@@ -483,14 +485,13 @@ impl Widget for Button {
     }
 
     fn semantics(&self) -> Semantics {
-        Semantics::default()
+        let mut semantics = Semantics::default()
             .exposed(true)
             .label(self.label.clone())
             // **不要把命令名放进 `value`**：UIA 的 Value 是被读屏器念出来的内容，
             // 放进去就成了"保存（Ctrl+S），a11y.save"——把实现细节念给用户听。
             // 外部工具要走命令名请读 `prop("command")`。
             .prop("command", self.command.clone())
-            .action("click")
             // disabled 是**顶层语义字段**，不进 state：
             // 两处重复会让外部工具困惑"哪个是真的"，也会让哈希范围含糊。
             .disabled(self.disabled)
@@ -498,7 +499,11 @@ impl Widget for Button {
             .prop("pressed", self.pressed.to_string())
             // 选中态是**持久状态**：放 state（结构化），供外部工具判断
             // "当前是哪个主题/模式"。hovered/pressed 是瞬时的，留在 prop。
-            .state("selected", self.selected)
+            .state("selected", self.selected);
+        if !self.disabled {
+            semantics = semantics.action("click");
+        }
+        semantics
     }
 }
 
@@ -1064,6 +1069,11 @@ mod tests {
         );
         assert_eq!(ctx.pointer_capture, None);
         assert!(ctx.commands.is_empty());
+        let enabled = Button::new("save-enabled", "Save").semantics();
+        assert!(enabled.actions.iter().any(|action| action.name == "click"));
+        let semantics = button.semantics();
+        assert!(semantics.disabled);
+        assert!(semantics.actions.is_empty());
     }
 
     const STYLED_PROBE_ADVANCE: f32 = 7.0;

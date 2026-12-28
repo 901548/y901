@@ -203,6 +203,88 @@ impl SkylinePacker {
         Some((x, y))
     }
 
+    /// 在精确位置预留一个固定矩形，供压缩时保留本帧已录制 UV 的字形。
+    ///
+    /// 为什么不能重新 `insert`：已经提交到 GPU 实例里的 UV 绑定的是旧坐标；
+    /// 压缩若把它们搬走，旧实例就会采样空白或被其他字形覆盖的像素。
+    ///
+    /// 返回：`false` = 越界、与已占用区域重叠，或矩形非法。失败时打包器状态不变。
+    /// 成功时会把覆盖到的天际线抬到矩形底边；若矩形悬空，二者之间的空隙也会被
+    /// 计为已占用，因为 skyline 无法在固定矩形下方继续分配。
+    pub fn reserve(&mut self, x: u32, y: u32, w: u32, h: u32) -> bool {
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let Some(right) = x.checked_add(w) else {
+            return false;
+        };
+        let Some(bottom) = y.checked_add(h) else {
+            return false;
+        };
+        if right > self.size || bottom > self.size {
+            return false;
+        }
+
+        // 先完整校验再做任何修改，失败时打包器保持原状。
+        let mut covered = false;
+        for node in &self.nodes {
+            let node_right = node.x + node.w;
+            if node_right <= x || node.x >= right {
+                continue;
+            }
+            covered = true;
+            if node.y > y {
+                return false;
+            }
+        }
+        if !covered {
+            return false;
+        }
+
+        self.split_at(x);
+        self.split_at(right);
+
+        let mut consumed = 0u64;
+        for node in &mut self.nodes {
+            let node_right = node.x + node.w;
+            if node_right <= x || node.x >= right {
+                continue;
+            }
+            let overlap_left = node.x.max(x);
+            let overlap_right = node_right.min(right);
+            consumed += u64::from(bottom - node.y) * u64::from(overlap_right - overlap_left);
+            node.y = bottom;
+        }
+        self.used_area = self.used_area.saturating_add(consumed);
+        self.merge();
+        true
+    }
+
+    /// 在 `x` 处切开包含该位置的天际线平台；已存在边界时为无操作。
+    fn split_at(&mut self, x: u32) {
+        if x == 0 || x >= self.size {
+            return;
+        }
+        let Some(index) = self
+            .nodes
+            .iter()
+            .position(|node| node.x < x && x < node.x + node.w)
+        else {
+            return;
+        };
+        let old = self.nodes[index];
+        let left_w = x - old.x;
+        self.nodes[index].w = left_w;
+        self.nodes.insert(
+            index + 1,
+            SkyNode {
+                x,
+                y: old.y,
+                w: old.w - left_w,
+            },
+        );
+    }
+
     fn merge(&mut self) {
         let mut i = 0;
         while i + 1 < self.nodes.len() {
@@ -428,11 +510,14 @@ impl Atlas {
     /// 淘汰最久未使用的字形，直到占用降到 `target` 以下。
     ///
     /// 淘汰只是移除记录；真正的空间回收发生在随后的 `compact()`。
+    /// 当前帧使用过的槽位可能已被实例引用，不参与本帧驱逐。
     pub fn evict_to(&mut self, target: f32) {
+        let current = self.frame;
         while self.occupancy() > target && !self.slots.is_empty() {
             let victim = self
                 .slots
                 .iter()
+                .filter(|(_, slot)| slot.last_used != current)
                 .min_by_key(|(_, s)| s.last_used)
                 .map(|(k, _)| *k);
             match victim {
@@ -446,7 +531,8 @@ impl Atlas {
 
     /// 压缩搬移：把所有存活字形重新排版到干净缓冲。
     ///
-    /// **不会丢失任何仍在用的字形**：只改坐标，不改内容。
+    /// 当前帧的槽位原位保留；其余槽位重排，放不下的才丢弃。
+    /// **不会丢失任何仍在用的当前帧字形**：只改未固定槽位坐标，不改内容。
     /// 搬移后需要一次全量上传（`take_dirty` 会返回 reset=true）。
     pub fn compact(&mut self) {
         if self.slots.is_empty() {
@@ -454,23 +540,43 @@ impl Atlas {
             return;
         }
 
-        // 按 (y, x) 排序，保持空间局部性，减少搬移后的碎片
-        let mut entries: Vec<(GlyphKey, Slot)> = self.slots.iter().map(|(k, v)| (*k, *v)).collect();
+        let mut pinned: Vec<(GlyphKey, Slot)> = self
+            .slots
+            .iter()
+            .filter(|(_, slot)| slot.last_used == self.frame)
+            .map(|(key, slot)| (*key, *slot))
+            .collect();
+        pinned.sort_by_key(|(_, slot)| (slot.y, slot.x));
+
+        let mut packer = SkylinePacker::new(self.size);
+        for (_, slot) in &pinned {
+            if !packer.reserve(slot.x, slot.y, slot.padded_w(), slot.padded_h()) {
+                return;
+            }
+        }
+
+        let mut rebuilt: HashMap<GlyphKey, Slot> = HashMap::with_capacity(self.slots.len());
+        let mut fresh = vec![0u8; pixels_of(self.size)];
+        for (key, old) in &pinned {
+            for row in 0..old.h {
+                let start = ((old.y + row) * self.size + old.x) as usize;
+                let end = start + old.w as usize;
+                fresh[start..end].copy_from_slice(&self.data[start..end]);
+            }
+            rebuilt.insert(*key, *old);
+        }
+
+        // 按 (y, x) 排序，保持空间局部性，减少搬移后的碎片。
+        let mut entries: Vec<(GlyphKey, Slot)> = self
+            .slots
+            .iter()
+            .filter(|(_, slot)| slot.last_used != self.frame)
+            .map(|(k, v)| (*k, *v))
+            .collect();
         entries.sort_by_key(|(_, s)| (s.y, s.x));
 
-        let mut fresh = vec![0u8; pixels_of(self.size)];
-        self.packer.reset();
-
-        // **重建 `slots`，而不是就地 `insert` 覆盖**。
-        //
-        // 旧实现：插入失败时 `continue` ——注释说"保留原槽位"，但 `self.slots`
-        // 里那条记录的坐标指向**旧图集**，而 `self.data` 已经被 `fresh` 换掉，
-        // 中途还被别的条目覆盖过。结果那个字形之后会画出一块"别人的像素"。
-        // 现在：失败的直接从表里删掉（当作未命中，下次按需重画），语义干净。
-        let mut rebuilt: std::collections::HashMap<GlyphKey, Slot> =
-            std::collections::HashMap::with_capacity(entries.len());
         for (key, old) in entries {
-            let Some((x, y)) = self.packer.insert(old.padded_w(), old.padded_h()) else {
+            let Some((x, y)) = packer.insert(old.padded_w(), old.padded_h()) else {
                 // 打包失败：丢弃该槽位（数据已是新的，保留旧坐标必然指错）
                 continue;
             };
@@ -493,6 +599,7 @@ impl Atlas {
             );
         }
 
+        self.packer = packer;
         self.slots = rebuilt;
         self.data = fresh;
         self.dirty.clear();
@@ -634,7 +741,8 @@ mod tests {
             })
             .collect();
 
-        // 强制压缩
+        // 推进一帧，让所有字形解除当前帧 pin；再强制压缩。
+        atlas.begin_frame();
         atlas.compact();
         assert_eq!(atlas.compact_count(), 1);
 
@@ -667,6 +775,40 @@ mod tests {
         // 压缩后需要一次全量上传
         let (reset, _) = atlas.take_dirty();
         assert!(reset, "compact 之后必须标记整张重传");
+    }
+
+    #[test]
+    fn compact_and_eviction_pin_current_frame_slots() {
+        let mut atlas = Atlas::new(128);
+        atlas.begin_frame();
+        let key_a = GlyphKey::from_char('A');
+        atlas.place(key_a, 8, 8).expect("A");
+        atlas.write(key_a, &[0x11; 64]);
+
+        atlas.begin_frame();
+        let key_b = GlyphKey::from_char('B');
+        atlas.place(key_b, 8, 8).expect("B");
+        atlas.write(key_b, &[0x22; 64]);
+        let b_before = *atlas.slot(key_b).expect("B slot");
+        assert_ne!(b_before.x + b_before.y, 0, "测试前提：B 不在原点");
+
+        atlas.compact();
+        let b_after = *atlas.slot(key_b).expect("B slot after compact");
+        assert_eq!(
+            (b_after.x, b_after.y),
+            (b_before.x, b_before.y),
+            "当前帧槽位在压缩后必须保持坐标"
+        );
+        assert_eq!(atlas.read(key_b).expect("B pixels"), vec![0x22; 64]);
+        assert!(atlas.slot(key_a).is_some(), "未固定且放得下的槽位必须保留");
+
+        atlas.evict_to(0.0);
+        assert!(atlas.slot(key_b).is_some(), "当前帧槽位不能在本帧被驱逐");
+        assert!(atlas.slot(key_a).is_none(), "非当前帧槽位应可被 LRU 驱逐");
+
+        atlas.begin_frame();
+        atlas.evict_to(0.0);
+        assert!(atlas.slot(key_b).is_none(), "进入下一帧后应可驱逐");
     }
 
     #[test]
@@ -721,6 +863,49 @@ mod tests {
         let b = atlas.place(GlyphKey::from_char('b'), 8, 8).unwrap();
         assert_eq!(b.x, 9, "右 padding 应为 1px");
         assert_eq!(b.y, 0);
+    }
+
+    #[test]
+    fn reserve_blocks_exact_rect_and_rejects_overlap() {
+        let mut packer = SkylinePacker::new(64);
+        assert!(packer.reserve(10, 8, 12, 10));
+        assert!(
+            !packer.reserve(15, 8, 12, 10),
+            "与已预留矩形在 x 方向重叠时必须失败"
+        );
+        assert!(
+            !packer.reserve(10, 12, 12, 10),
+            "与已预留矩形在 y 方向重叠时必须失败"
+        );
+        assert!(
+            packer.reserve(22, 8, 8, 10),
+            "紧邻预留矩形右侧的矩形应可保留"
+        );
+
+        // 新分配不得落进预留矩形内部；它只能放在其他空闲区域或预留矩形下方。
+        let (x, y) = packer.insert(20, 20).expect("仍有足够空闲区域");
+        let overlaps = x < 30 && x + 20 > 10 && y < 28 && y + 20 > 8;
+        assert!(!overlaps, "新分配 ({x},{y}) 不得覆盖已预留区域");
+        let (x, y) = packer.insert(10, 10).expect("预留区域下方或右侧仍可分配");
+        assert!(
+            !(x < 30 && x + 10 > 10 && y < 28 && y + 10 > 8),
+            "后续分配 ({x},{y}) 不得覆盖已预留区域"
+        );
+    }
+
+    #[test]
+    fn reserve_rejects_out_of_bounds_and_zero_sized_rects() {
+        let mut packer = SkylinePacker::new(64);
+        assert!(!packer.reserve(0, 0, 0, 10));
+        assert!(!packer.reserve(0, 0, 10, 0));
+        assert!(!packer.reserve(60, 0, 5, 4));
+        assert!(!packer.reserve(0, 62, 4, 5));
+        assert!(!packer.reserve(64, 64, 0, 0));
+        assert_eq!(
+            packer.stats().used_area,
+            0,
+            "失败或非法预留不得改变已用面积"
+        );
     }
 
     #[test]

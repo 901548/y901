@@ -7,6 +7,7 @@
 
 use crate::clipboard::Clipboard;
 use crate::text::{Composition, CompositionAttributeRange, CompositionClauseRange, TextBuffer};
+use std::ops::Range;
 
 /// 正文选区（UTF-8 字节偏移，保留 anchor/focus 方向）。
 ///
@@ -198,6 +199,37 @@ impl<'a> TextEdit<'a> {
     pub fn delete_forward(&mut self) -> EditOutcome {
         let before = State::capture(self.buffer);
         let text_changed = self.buffer.delete_forward();
+        self.outcome(before, text_changed)
+    }
+
+    /// 删除完整文档中的指定绝对字节区间，并形成一个独立撤销步骤。
+    ///
+    /// 活动组合态下 fail closed：返回未处理结果且不改变正文。区间必须落
+    /// 在 UTF-8 与字素簇边界；具体失败条件见 [`TextBuffer::delete_range`]。
+    pub fn delete_absolute_range(&mut self, range: Range<usize>) -> EditOutcome {
+        if self.composition.is_active() {
+            return EditOutcome::default();
+        }
+        let before = State::capture(self.buffer);
+        let text_changed = self.buffer.delete_range(range);
+        self.outcome(before, text_changed)
+    }
+
+    /// 替换完整文档中的指定绝对字节区间，并形成一个独立撤销步骤。
+    ///
+    /// 活动组合态下 fail closed：返回未处理结果且不改变正文。区间必须落在
+    /// UTF-8 与字素簇边界，空区间表示插入，空替换串表示删除；成功时文本、
+    /// 光标或选区变化都体现在同一个 [`EditOutcome`] 中。
+    pub fn replace_absolute_range(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+    ) -> EditOutcome {
+        if self.composition.is_active() {
+            return EditOutcome::default();
+        }
+        let before = State::capture(self.buffer);
+        let text_changed = self.buffer.replace_range(range, replacement);
         self.outcome(before, text_changed)
     }
 
@@ -559,5 +591,49 @@ mod tests {
         assert_eq!(session.buffer().text(), "abc");
         assert_eq!(session.selection(), DocumentSelection::new(3, 3));
         assert_eq!(session.buffer().undo_depth(), 0);
+    }
+
+    #[test]
+    fn delete_absolute_range_is_atomic_and_fails_closed_during_composition() {
+        let mut buffer = TextBuffer::from_text("a中b");
+        let mut composition = Composition::empty();
+        let mut session = edit(&mut buffer, &mut composition);
+        let outcome = session.delete_absolute_range(1..4);
+        assert!(outcome.handled());
+        assert!(outcome.text_changed());
+        assert_eq!(session.buffer().text(), "ab");
+        assert_eq!(
+            session.selection(),
+            DocumentSelection::new(2, 2),
+            "a caret after the deleted range shifts left and stays collapsed"
+        );
+        assert_eq!(session.buffer().undo_depth(), 1);
+
+        assert!(session.set_composition("ni", None, None));
+        let before = session.buffer().text().to_owned();
+        let ignored = session.delete_absolute_range(0..1);
+        assert!(!ignored.handled());
+        assert_eq!(session.buffer().text(), before);
+        assert_eq!(session.buffer().undo_depth(), 1);
+    }
+
+    #[test]
+    fn replace_absolute_range_is_atomic_and_fails_closed_during_composition() {
+        let mut buffer = TextBuffer::from_text("a中b");
+        let mut composition = Composition::empty();
+        let mut session = edit(&mut buffer, &mut composition);
+        let outcome = session.replace_absolute_range(1..4, "文x");
+        assert!(outcome.handled());
+        assert!(outcome.text_changed());
+        assert_eq!(session.buffer().text(), "a文xb");
+        assert_eq!(session.selection(), DocumentSelection::new(6, 6));
+        assert_eq!(session.buffer().undo_depth(), 1);
+
+        assert!(session.set_composition("ni", None, None));
+        let before = session.buffer().text().to_owned();
+        let ignored = session.replace_absolute_range(0..1, "x");
+        assert!(!ignored.handled());
+        assert_eq!(session.buffer().text(), before);
+        assert_eq!(session.buffer().undo_depth(), 1);
     }
 }

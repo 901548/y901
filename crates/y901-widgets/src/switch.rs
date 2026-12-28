@@ -170,7 +170,7 @@ impl Widget for Switch {
     }
 
     fn focusable(&self) -> bool {
-        true
+        !self.disabled
     }
 
     fn is_disabled(&self) -> bool {
@@ -370,7 +370,7 @@ impl Widget for Switch {
     }
 
     fn semantics(&self) -> Semantics {
-        Semantics::default()
+        let mut semantics = Semantics::default()
             .exposed(true)
             // **不再把内部 id 拼进名字**：`switch switch-ctl` 会被读屏器原样念出来，
             // 属于"念实现细节"。没设 label 时不编名字，由使用方补 `.label(..)`。
@@ -378,8 +378,11 @@ impl Widget for Switch {
             .value(if self.checked { "on" } else { "off" })
             .prop("checked", self.checked.to_string())
             .checked(self.checked)
-            .action("toggle")
-            .disabled(self.disabled)
+            .disabled(self.disabled);
+        if !self.disabled {
+            semantics = semantics.action("toggle");
+        }
+        semantics
     }
 }
 
@@ -755,7 +758,9 @@ mod tests {
         assert!(ctx.focus_request.is_none());
         assert!(ctx.commands.is_empty());
         assert!(sw.is_disabled());
-        assert!(sw.semantics().disabled);
+        let semantics = sw.semantics();
+        assert!(semantics.disabled);
+        assert!(semantics.actions.is_empty());
     }
 
     #[derive(Clone, Copy)]

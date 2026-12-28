@@ -83,8 +83,9 @@ mod imp {
     /// 为什么用 `windows-sys` 而不是 `windows`：后者带 RAII 包装（更友好），
     /// 但 `y901-shell` 是跳平台层，只需最小表达；而且 `windows-sys` 已在工作区里。
     pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+        let cb_data = checked_blob_len(plain.len())?;
         let in_blob = CRYPT_INTEGER_BLOB {
-            cbData: plain.len() as u32,
+            cbData: cb_data,
             pbData: plain.as_ptr() as *mut u8,
         };
         let mut out_blob = CRYPT_INTEGER_BLOB {
@@ -115,8 +116,9 @@ mod imp {
 
     /// 用 DPAPI 解密。
     pub fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+        let cb_data = checked_blob_len(cipher.len())?;
         let in_blob = CRYPT_INTEGER_BLOB {
-            cbData: cipher.len() as u32,
+            cbData: cb_data,
             pbData: cipher.as_ptr() as *mut u8,
         };
         let mut out_blob = CRYPT_INTEGER_BLOB {
@@ -142,6 +144,10 @@ mod imp {
             ));
         }
         Ok(take_blob(&mut out_blob))
+    }
+
+    pub(super) fn checked_blob_len(len: usize) -> Result<u32, String> {
+        u32::try_from(len).map_err(|_| format!("DPAPI 输入过大：{len} 字节，超过 u32 上限"))
     }
 
     /// 把 DPAPI 返回的 blob 拷贝出来并释放。
@@ -187,5 +193,17 @@ mod tests {
     #[test]
     fn backend_name_is_never_empty() {
         assert!(!backend_name().is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn dpapi_rejects_lengths_that_exceed_the_ffi_counter() {
+        assert_eq!(imp::checked_blob_len(0), Ok(0));
+        assert_eq!(imp::checked_blob_len(u32::MAX as usize), Ok(u32::MAX));
+        if (u32::MAX as usize) < usize::MAX {
+            let error = imp::checked_blob_len(u32::MAX as usize + 1)
+                .expect_err("超过 u32::MAX 的输入必须在进入 FFI 前失败");
+            assert!(error.contains("u32"), "{error}");
+        }
     }
 }

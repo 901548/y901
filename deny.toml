@@ -18,17 +18,9 @@ all-features = true
 # optional `shaping` feature (pure-Rust HarfBuzz port); the alternatives are a
 # C++ dependency (harfbuzz-sys, breaks the zero-C guard) or reimplementing
 # OpenType shaping. Not a known vuln; see docs/DEPENDENCIES.md.
-# RUSTSEC-2026-0370 / -0371 / -0372: zvariant, zbus_names, zvariant_derive.
-# These are the D-Bus type/name layer under zbus, pulled in only by the
-# optional `unix-atspi` bridge (accesskit_unix). No C dependency, no known vuln;
-# the alternative is hand-writing AT-SPI over our own D-Bus client. Re-evaluate
-# when zbus moves off the archived zvariant. See docs/DEPENDENCIES.md.
 ignore = [
     "RUSTSEC-2026-0192",
     "RUSTSEC-2026-0206",
-    "RUSTSEC-2026-0370",
-    "RUSTSEC-2026-0371",
-    "RUSTSEC-2026-0372",
     "RUSTSEC-2026-0441",
 ]
 

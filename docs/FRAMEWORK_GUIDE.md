@@ -1,5 +1,7 @@
 # Y901 开发指南
 
+> 版本基线 / Version baseline: `0.16.0`
+
 本文面向使用 Y901 开发应用或自定义控件的开发者。历史案例和完整测试记录保存在
 Git 标签 `v0.14.0`。
 
@@ -287,19 +289,61 @@ python -m http.server 8000 --directory www
 
 调试构建使用 `-DevTools`，生产发布不要启用。详见 `WASM.md` 和 `runbooks/web.md`。
 
-## 11. 调试
+## 11. 主题、诊断与调试
 
-- 原生：启用 `desktop-debug` / `devtools`，使用 `DebugProbe` 读取完成帧快照。
-- Web：`www/debug.html` 提供统一快照、语义树查询和有界 action trace。
-- 静态检查：`cargo check --workspace --all-targets`。
-- 零 C 守卫：`cargo test -p y901-shell --test no_c_deps`。
+主题通过内置 `Theme::DARK` / `LIGHT` / `HIGH_CONTRAST`、`Options::theme(..)`、
+`Options::theme_mode(ThemeMode::System)` 运行时跟随以及
+`Host::take_theme_request()` 一次性主题切换接入；控件消费语义 token，而不是
+硬编码颜色。自定义控件应优先读取 `RenderCtx::theme()` / 语义 token，完整
+槽位与已知覆盖边界见 [THEME.md](THEME.md)。
 
-## 12. 提交前检查
+- 原生：启用 `devtools`（转发到 `desktop-debug`），绑定 `DebugProbe` 读取完成帧
+  快照，并用 `InspectorOptions` 配置 F12 Inspector / F2 脱敏导出；
+- F2/Export JSON 只把允许列表重建的脱敏诊断包提交给
+  `DebugProbe::set_diagnostic_sink`（或由 `take_diagnostic_bundle` 取走），
+  不会自动写磁盘；示例 `developer_tools` 的 sink 只打印 bundle 字节数；
+- Web：`www/debug.html` 提供统一快照、语义树查询和有界 action trace；
+- 完整接口、快捷键、隐私脱敏与“不是五个独立面板”的能力边界见
+  [DEVELOPER_TOOLS.md](DEVELOPER_TOOLS.md)；
+- 可编译入口：`cargo run --locked -p y901 --example developer_tools --features devtools`。
+- 静态检查：`cargo check --locked --workspace --all-targets`。
+- 零 C 守卫：`cargo test --locked -p y901-shell --test no_c_deps`。
+
+## 12. 高级控件与图表
+
+当前工作树在基础控件之外提供以下可组合控件；它们全部复用同一 `Widget`/
+Layout/Event/Rendering/Typography/Accessibility 契约，不依赖独立文本或绘制系统：
+
+- `CodeEditor`：`TextArea` 的轻量代码编辑预设（默认行号、Tab 缩进、自动缩进、
+  关闭软换行），保留 IME、选区与文本事务，不含语法高亮/补全/LSP；
+- `RichTextEditor`：基于 `Block`/`Span` 的字素安全编辑、粗斜体、段落拆分合并、
+  撤销重做与纯文本剪贴板；支持鼠标点击/拖拽、`Shift` 选区与平台双击选词、
+  `Ctrl+←/→` UAX #29 按词导航、`Ctrl+Backspace/Delete` 按词删除、按 shaped
+  几何绘制选区高亮、IME composition/preedit 覆盖层与候选锚点、状态快照迁移，
+  以及修订号化只读 TextStore 快照与当前可编辑段落组内的受控删除/替换（代码块、
+  跨组与陈旧请求 fail-closed）；上下/Home/End 按共享折行/Bidi 视觉几何导航，
+  连续上下保留目标 X 并在软折行/Bidi 边界保留插入符亲和（布局未建立时回退
+  逻辑行），preedit 为基础文本样式与单行语义；
+- `MarkdownViewer`：受限 Markdown 子集只读预览（标题/段落/列表/引用/围栏代码/
+  行内样式），不执行脚本、不解析 HTML、不抓图、不导航链接；
+- `LineChart` / `BarChart` / `ChartSeries`：轻量 `Role::IMAGE` 静态图表，支持
+  图例、刻度、网格、折线裁剪/缺失断线、含零柱图域、主题/DPI、禁用透明度和
+  `.typography(..)`；没有缩放、平移或悬浮提示；
+- `FileExplorer` / `FileEntry`：包装 `TreeView` 的纯内存文件树，不访问
+  `std::fs`、不监视/排序/过滤磁盘；应用负责把存储/文件系统转换成模型。
+
+官方 `component_gallery` 示例展示基础控件、`Form` / `FormField` 校验、
+`ListView` / `Table` / `TreeView`、上述高级控件与 `DockLayout`；
+`developer_tools` 展示原生 DebugProbe/Inspector 与主题请求。当前新增控件和示例位于
+未发布工作树，不在已发布 `0.16.0` 包里。完整限制与示例指向见
+[COMPONENT_CATALOG.md](COMPONENT_CATALOG.md) 与 [../examples/README.md](../examples/README.md)。
+
+## 13. 提交前检查
 
 ```powershell
 cargo fmt --all -- --check
-cargo check --workspace --all-targets
-cargo test -p y901-shell --test no_c_deps
+cargo check --locked --workspace --all-targets
+cargo test --locked -p y901-shell --test no_c_deps
 pwsh -NoProfile -File scripts/check-version-consistency.ps1
 pwsh -NoProfile -File scripts/check-doc-links.ps1
 ```

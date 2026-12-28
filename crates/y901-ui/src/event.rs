@@ -528,6 +528,17 @@ pub enum UiEvent {
     /// `Composition::text` 是 UTF-8 文本，光标和选区是相对它的 UTF-8
     /// 字节偏移。后端不能提供元数据时仍应使用 [`UiEvent::Compose`]。
     ComposeSnapshot(crate::text::Composition),
+    /// IME 请求删除插入符周围的文档文本。
+    ///
+    /// 请求已绑定正文修订号、折叠光标、绝对 UTF-8 字节区间与平台世代；
+    /// 接收控件必须重新核对当前状态后才能写回，不匹配时 fail closed。
+    DeleteSurroundingText(crate::text_store::TextStoreDeleteRequest),
+    /// IME 请求原子替换文档中的绝对 UTF-8 字节区间。
+    ///
+    /// 请求已绑定正文修订号、完整选区（含方向）、绝对半开区间、替换文本与
+    /// 平台世代；接收控件必须重新核对当前状态后才能写回，不匹配时 fail
+    /// closed。替换文本可能包含敏感输入，诊断轨迹只能记录长度与区间。
+    ReplaceTextRange(crate::text_store::TextStoreReplaceRequest),
     /// 拖拽开始：源控件接受了指针拖拽手势。
     ///
     /// 由树在源控件调用 [`EventCtx::begin_drag`](crate::widget::EventCtx::begin_drag)
@@ -727,4 +738,170 @@ pub struct DispatchOutcome {
     pub result: EventResult,
     /// 默认动作是否被取消。
     pub default_prevented: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text::Composition;
+    use crate::text_edit::DocumentSelection;
+    use crate::text_store::{
+        TextStoreCapabilities, TextStoreDeleteRequest, TextStoreReplaceRequest, TextStoreRevision,
+        TextStoreSnapshot,
+    };
+    use crate::tree::{debug_event_category, DEBUG_TRACE_CATEGORIES};
+
+    #[test]
+    fn every_event_category_is_declared_in_the_shared_allowlist() {
+        let pos = Pos::new(1.0, 2.0);
+        let payload = DragPayload::new("audit", 0u8);
+        let selection = DocumentSelection::new(1, 1);
+        let snapshot = TextStoreSnapshot::capture(
+            TextStoreRevision::new(1),
+            "ab",
+            0..2,
+            selection,
+            true,
+            false,
+            TextStoreCapabilities::READ_ONLY_SURROUNDING.with_delete_surrounding_text(true),
+        )
+        .expect("valid audit snapshot");
+        let delete =
+            TextStoreDeleteRequest::from_wayland(&snapshot, 0, 1, 0).expect("valid delete request");
+        let replace = TextStoreReplaceRequest::from_snapshot(&snapshot, 0, 1..1, "x")
+            .expect("valid replace request");
+
+        let events = vec![
+            UiEvent::Key {
+                key: Key::Char('a'),
+                modifiers: Modifiers::default(),
+            },
+            UiEvent::KeyRepeat {
+                key: Key::Char('a'),
+                modifiers: Modifiers::default(),
+            },
+            UiEvent::KeyUp {
+                key: Key::Char('a'),
+                modifiers: Modifiers::default(),
+            },
+            UiEvent::Text("x".to_string()),
+            UiEvent::FileDrop {
+                paths: Vec::new(),
+                files: vec![DroppedFile {
+                    name: "a.txt".to_string(),
+                    size: 1,
+                    mime: "text/plain".to_string(),
+                }],
+                pos,
+            },
+            UiEvent::Wheel {
+                delta: 1.0,
+                pos,
+                mods: Modifiers::default(),
+            },
+            UiEvent::Scroll {
+                delta: ScrollDelta::vertical(1.0),
+                pos,
+                source: ScrollSource::Wheel,
+            },
+            UiEvent::MouseDown {
+                pos,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            UiEvent::MouseEnter,
+            UiEvent::MouseLeave,
+            UiEvent::MouseUp {
+                pos,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            UiEvent::MouseMove { pos },
+            UiEvent::PointerDown {
+                pointer: PointerId::new(1),
+                kind: PointerKind::Touch,
+                pos,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            UiEvent::PointerMove {
+                pointer: PointerId::new(1),
+                kind: PointerKind::Touch,
+                pos,
+            },
+            UiEvent::PointerUp {
+                pointer: PointerId::new(1),
+                kind: PointerKind::Touch,
+                pos,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+            },
+            UiEvent::PointerCancel {
+                pointer: PointerId::new(1),
+                kind: PointerKind::Touch,
+                pos,
+            },
+            UiEvent::Focus(true),
+            UiEvent::Resize,
+            UiEvent::Tick,
+            UiEvent::Action {
+                name: "audit".to_string(),
+                args: crate::json::Json::Null,
+            },
+            UiEvent::SetTextSelection {
+                anchor: 0,
+                focus: 1,
+            },
+            UiEvent::Compose("a".to_string()),
+            UiEvent::ComposeSnapshot(Composition::empty()),
+            UiEvent::DeleteSurroundingText(delete),
+            UiEvent::ReplaceTextRange(replace),
+            UiEvent::DragStart {
+                payload: payload.clone(),
+                pos,
+            },
+            UiEvent::DragMove {
+                payload: payload.clone(),
+                pos,
+            },
+            UiEvent::DragEnter {
+                payload: payload.clone(),
+                pos,
+            },
+            UiEvent::DragOver {
+                payload: payload.clone(),
+                pos,
+            },
+            UiEvent::DragLeave {
+                payload: payload.clone(),
+            },
+            UiEvent::Drop {
+                payload: payload.clone(),
+                pos,
+            },
+            UiEvent::DragEnd {
+                payload,
+                dropped: true,
+            },
+        ];
+
+        let mut actual: Vec<&str> = events
+            .iter()
+            .map(debug_event_category)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        actual.sort_unstable();
+
+        let mut expected: Vec<&str> = DEBUG_TRACE_CATEGORIES
+            .iter()
+            .copied()
+            .filter(|category| *category != "event")
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(
+            actual, expected,
+            "UiEvent 分类与共享诊断 allowlist 必须保持一一对应"
+        );
+    }
 }

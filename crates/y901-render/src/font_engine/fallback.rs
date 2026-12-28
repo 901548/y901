@@ -12,23 +12,26 @@
 //! * Emoji clusters are independent fallback units, but every scalar inside
 //!   one extended grapheme cluster uses the same face.
 //!
-//! There is no language-tag input in the current typography surface yet.  The
-//! language stage is therefore a deterministic single bucket; when a locale
-//! request is added, it must be inserted here before face selection.
+//! Font language requests are carried separately in the selection request and
+//! shaping/cache identity; fallback itemization itself stays script/context
+//! based and does not invent locale-specific segmentation.
 
 use std::ops::Range;
 
 use unicode_script::{Script, UnicodeScript};
 
 use crate::font::ClusterResolution;
+#[cfg(feature = "shaping")]
+pub(super) use crate::text::script::is_rtl_script;
+pub(super) use crate::text::script::{dominant_script, is_indic_script, is_joining_script};
 
 /// Context grouping used by the fallback resolver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FallbackContext {
     /// One face per extended grapheme cluster (Latin, CJK, emoji, ...).
     PerGrapheme,
-    /// Maximal Arabic-script joining context.
-    Arabic,
+    /// Maximal joining-script context (Arabic, Syriac, Mongolian, ...).
+    Joining,
     /// Maximal same-script Indic context (conservative boundary).
     Indic(Script),
 }
@@ -84,110 +87,6 @@ pub(super) enum FullFaceChoice {
     },
 }
 
-/// Whether a script participates in Arabic-style joining context.
-pub(super) fn is_arabic_script(script: Script) -> bool {
-    matches!(
-        script.short_name(),
-        "Arab"
-            | "Syrc"
-            | "Thaa"
-            | "Nkoo"
-            | "Mand"
-            | "Adlm"
-            | "Rohg"
-            | "Sogd"
-            | "Sogo"
-            | "Elym"
-            | "Chrs"
-            | "Mani"
-            | "Phlp"
-            | "Phli"
-            | "Prti"
-            | "Nbat"
-            | "Palm"
-            | "Hatr"
-            | "Sarb"
-            | "Narb"
-            | "Khar"
-    )
-}
-
-/// Whether a script belongs to the conservative Brahmic/Indic context set.
-pub(super) fn is_indic_script(script: Script) -> bool {
-    matches!(
-        script.short_name(),
-        "Deva"
-            | "Beng"
-            | "Guru"
-            | "Gujr"
-            | "Orya"
-            | "Taml"
-            | "Telu"
-            | "Knda"
-            | "Mlym"
-            | "Sinh"
-            | "Mymr"
-            | "Khmr"
-            | "Laoo"
-            | "Thai"
-            | "Tibt"
-            | "Java"
-            | "Bali"
-            | "Batk"
-            | "Bugi"
-            | "Cham"
-            | "Kali"
-            | "Lepc"
-            | "Limb"
-            | "Mtei"
-            | "Newa"
-            | "Rjng"
-            | "Saur"
-            | "Sund"
-            | "Sylo"
-            | "Tagb"
-            | "Tale"
-            | "Talu"
-            | "Tavt"
-            | "Tglg"
-            | "Tirh"
-    )
-}
-
-/// Whether a script is written right-to-left for sequence probes.
-#[cfg(feature = "shaping")]
-pub(super) fn is_rtl_script(script: Script) -> bool {
-    matches!(
-        script.short_name(),
-        "Arab"
-            | "Hebr"
-            | "Syrc"
-            | "Thaa"
-            | "Nkoo"
-            | "Adlm"
-            | "Mand"
-            | "Mend"
-            | "Samr"
-            | "Sarb"
-            | "Narb"
-            | "Phnx"
-            | "Lydi"
-            | "Avst"
-            | "Armi"
-            | "Khar"
-    )
-}
-
-/// Dominant specific script of a cluster or text fragment.
-///
-/// Common/Inherited/Unknown scalars do not decide the script; the first
-/// specific script wins deterministically.
-pub(super) fn dominant_script(text: &str) -> Option<Script> {
-    text.chars()
-        .map(|ch| ch.script())
-        .find(|script| !matches!(script, Script::Common | Script::Inherited | Script::Unknown))
-}
-
 fn is_emoji_codepoint(ch: char) -> bool {
     let cp = ch as u32;
     (0x1F000..=0x1FAFF).contains(&cp)
@@ -202,13 +101,13 @@ fn is_emoji_cluster(cluster: &str) -> bool {
 
 /// Whether the cluster exercises emoji sequence shaping rather than
 /// independent per-scalar glyph lookup (ZWJ, keycap, flags, skin tone).
-#[cfg(feature = "shaping")]
 pub(super) fn is_emoji_sequence_cluster(cluster: &str) -> bool {
     let mut emoji_scalars = 0usize;
     let mut regional_indicators = 0usize;
     let mut has_zwj = false;
     let mut has_emoji_modifier = false;
     let mut has_keycap = false;
+    let mut has_emoji_variation_selector = false;
     for ch in cluster.chars() {
         let cp = ch as u32;
         if cp == 0x200D {
@@ -220,6 +119,9 @@ pub(super) fn is_emoji_sequence_cluster(cluster: &str) -> bool {
         if (0x1F3FB..=0x1F3FF).contains(&cp) {
             has_emoji_modifier = true;
         }
+        if matches!(cp, 0xFE0E | 0xFE0F) {
+            has_emoji_variation_selector = true;
+        }
         if (0x1F1E6..=0x1F1FF).contains(&cp) {
             regional_indicators += 1;
             emoji_scalars += 1;
@@ -227,7 +129,9 @@ pub(super) fn is_emoji_sequence_cluster(cluster: &str) -> bool {
             emoji_scalars += 1;
         }
     }
-    has_keycap || regional_indicators >= 2 || (emoji_scalars > 0 && (has_zwj || has_emoji_modifier))
+    has_keycap
+        || regional_indicators >= 2
+        || (emoji_scalars > 0 && (has_zwj || has_emoji_modifier || has_emoji_variation_selector))
 }
 
 fn is_attachable_neutral(cluster: &str) -> bool {
@@ -252,7 +156,7 @@ fn context_for_cluster(cluster: &str, script: Option<Script>) -> FallbackContext
         return FallbackContext::PerGrapheme;
     }
     match script {
-        Some(script) if is_arabic_script(script) => FallbackContext::Arabic,
+        Some(script) if is_joining_script(script) => FallbackContext::Joining,
         Some(script) if is_indic_script(script) => FallbackContext::Indic(script),
         _ => FallbackContext::PerGrapheme,
     }
@@ -413,13 +317,13 @@ mod tests {
         assert!(
             segments
                 .iter()
-                .all(|segment| segment.context != FallbackContext::Arabic
+                .all(|segment| segment.context != FallbackContext::Joining
                     || !segment.cluster_indices.is_empty()),
             "Arabic clusters must never be split inside a grapheme"
         );
         let arabic: Vec<_> = segments
             .iter()
-            .filter(|segment| segment.context == FallbackContext::Arabic)
+            .filter(|segment| segment.context == FallbackContext::Joining)
             .collect();
         assert_eq!(arabic.len(), 2, "space must break joining context");
         assert_eq!(arabic[0].cluster_indices.len(), 3);
@@ -475,6 +379,112 @@ mod tests {
             assert_eq!(segment.range, pair[0]..pair[1]);
             assert_eq!(segment.context, FallbackContext::PerGrapheme);
             assert_eq!(segment.cluster_indices.len(), 1);
+        }
+    }
+
+    #[test]
+    fn fallback_context_direction_and_shaping_gate_agree() {
+        let cases: &[(Script, &str, FallbackContext)] = &[
+            (Script::Arabic, "\u{0628}", FallbackContext::Joining),
+            (Script::Syriac, "\u{0710}", FallbackContext::Joining),
+            (Script::Nko, "\u{07CA}", FallbackContext::Joining),
+            (Script::Adlam, "\u{1E900}", FallbackContext::Joining),
+            (
+                Script::Hanifi_Rohingya,
+                "\u{10D00}",
+                FallbackContext::Joining,
+            ),
+            (Script::Mandaic, "\u{0840}", FallbackContext::Joining),
+            (Script::Manichaean, "\u{10AC0}", FallbackContext::Joining),
+            (Script::Chorasmian, "\u{10FB0}", FallbackContext::Joining),
+            (Script::Old_Uyghur, "\u{10F70}", FallbackContext::Joining),
+            (
+                Script::Psalter_Pahlavi,
+                "\u{10B80}",
+                FallbackContext::Joining,
+            ),
+            (Script::Sogdian, "\u{10F30}", FallbackContext::Joining),
+            (Script::Mongolian, "\u{1820}", FallbackContext::Joining),
+            (Script::Phags_Pa, "\u{A840}", FallbackContext::Joining),
+            // RTL but not joining: direction/shaping stay true, fallback must not
+            // pretend they need a joining-preserving face segment.
+            (Script::Thaana, "\u{0780}", FallbackContext::PerGrapheme),
+            (Script::Hebrew, "\u{05D0}", FallbackContext::PerGrapheme),
+            (Script::Cypriot, "\u{10800}", FallbackContext::PerGrapheme),
+            (
+                Script::Meroitic_Cursive,
+                "\u{109A0}",
+                FallbackContext::PerGrapheme,
+            ),
+            (
+                Script::Meroitic_Hieroglyphs,
+                "\u{10980}",
+                FallbackContext::PerGrapheme,
+            ),
+            (
+                Script::Old_Turkic,
+                "\u{10C00}",
+                FallbackContext::PerGrapheme,
+            ),
+            (Script::Sidetic, "\u{10940}", FallbackContext::PerGrapheme),
+            // Brahmic/Indic contexts, including the RTL Kharoshthi script.
+            (
+                Script::Devanagari,
+                "\u{0915}",
+                FallbackContext::Indic(Script::Devanagari),
+            ),
+            (
+                Script::Thai,
+                "\u{0E01}",
+                FallbackContext::Indic(Script::Thai),
+            ),
+            (
+                Script::Kharoshthi,
+                "\u{10A00}",
+                FallbackContext::Indic(Script::Kharoshthi),
+            ),
+            (
+                Script::Tagalog,
+                "\u{1700}",
+                FallbackContext::Indic(Script::Tagalog),
+            ),
+            (
+                Script::Tagbanwa,
+                "\u{1760}",
+                FallbackContext::Indic(Script::Tagbanwa),
+            ),
+            (
+                Script::Zanabazar_Square,
+                "\u{11A00}",
+                FallbackContext::Indic(Script::Zanabazar_Square),
+            ),
+            // Simple LTR scripts must stay outside both shaped and joining paths.
+            (Script::Latin, "a", FallbackContext::PerGrapheme),
+            (Script::Tifinagh, "\u{2D30}", FallbackContext::PerGrapheme),
+        ];
+
+        for &(script, text, expected_context) in cases {
+            let full = 0..text.len();
+            let analysis = analyze_text(text, std::slice::from_ref(&full));
+            assert_eq!(analysis.clusters.len(), 1, "{script:?}");
+            let cluster = &analysis.clusters[0];
+            assert_eq!(cluster.script, Some(script), "{script:?}");
+            assert_eq!(cluster.context, expected_context, "{script:?}");
+
+            let properties = crate::text::script::script_properties(script);
+            assert_eq!(is_joining_script(script), properties.joining, "{script:?}");
+            assert_eq!(
+                is_indic_script(script),
+                properties.indic_context,
+                "{script:?}"
+            );
+            assert_eq!(
+                crate::text::needs_shaping(text),
+                properties.rtl || properties.complex_layout,
+                "{script:?}"
+            );
+            #[cfg(feature = "shaping")]
+            assert_eq!(is_rtl_script(script), properties.rtl, "{script:?}");
         }
     }
 

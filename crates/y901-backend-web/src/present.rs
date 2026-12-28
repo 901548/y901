@@ -402,6 +402,25 @@ impl Present {
         }
     }
 
+    /// 释放 canvas 上下文、WebGL 资源与 CPU 上屏缓存（幂等）。
+    ///
+    /// 仅用于 runtime 终止。`WebGlRenderer` 的 `Drop` 会在上下文未丢失时删除
+    /// program/VAO/buffer/texture/FBO；随后丢弃上一帧 BGRA、前缓冲与转换 scratch。
+    pub fn release_resources(&mut self) {
+        #[cfg(feature = "webgl")]
+        {
+            self.webgl = None;
+            self.gpu_scene_reupload_pending = false;
+        }
+        self.ctx = None;
+        self.front = None;
+        self.front_size = (0, 0);
+        self.last_bgra = Vec::new();
+        self.scratch = Vec::new();
+        self.last_plan = UploadPlan::Skip;
+        self.last_upload = UploadPlan::Skip;
+    }
+
     // ---- 分阶段统计（A 阶段第 5 步：Web）----
     //
     // 规则集中在本 crate 依赖的 `render_stats::Collector`（三个软后端共用）。
@@ -1481,5 +1500,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn release_resources_drops_contexts_and_caches_idempotently() {
+        use wasm_bindgen::{JsCast, JsValue};
+
+        let canvas: HtmlCanvasElement = JsValue::NULL.unchecked_into();
+        let ctx: CanvasRenderingContext2d = JsValue::NULL.unchecked_into();
+        let front: ImageData = JsValue::NULL.unchecked_into();
+        let mut present = Present {
+            canvas,
+            ctx: Some(ctx),
+            #[cfg(feature = "webgl")]
+            webgl: None,
+            #[cfg(feature = "webgl")]
+            webgl_error: Some("test".to_string()),
+            #[cfg(feature = "webgl")]
+            gpu_scene_disabled: true,
+            #[cfg(feature = "webgl")]
+            gpu_scene_reupload_pending: true,
+            #[cfg(feature = "webgl")]
+            seen_scene_generation: 7,
+            #[cfg(feature = "webgl")]
+            gpu_scene_frames: 1,
+            #[cfg(feature = "webgl")]
+            gpu_scene_instances: 2,
+            #[cfg(feature = "webgl")]
+            gpu_scene_drawn: 2,
+            #[cfg(feature = "webgl")]
+            gpu_scene_batches: 1,
+            #[cfg(feature = "webgl")]
+            gpu_scene_atlas_bytes: 3,
+            #[cfg(feature = "webgl")]
+            gpu_scene_atlas_uploads: 4,
+            #[cfg(feature = "webgl")]
+            gpu_scene_atlas_bytes_total: 5,
+            last_bgra: vec![1; 64],
+            front: Some(front),
+            front_size: (4, 4),
+            scratch: vec![2; 64],
+            last_plan: UploadPlan::Full,
+            last_upload: UploadPlan::Full,
+            uploaded_frames: 1,
+            present_calls: 1,
+            render_calls: 1,
+            skipped_frames: 0,
+            collector: render_stats::Collector::new(BackendKind::Web),
+            debug_stats: true,
+        };
+
+        present.release_resources();
+
+        assert!(present.ctx.is_none());
+        #[cfg(feature = "webgl")]
+        {
+            assert!(present.webgl.is_none());
+            assert!(!present.gpu_scene_reupload_pending);
+        }
+        assert!(present.front.is_none());
+        assert_eq!(present.front_size, (0, 0));
+        assert!(present.last_bgra.is_empty());
+        assert_eq!(present.last_bgra.capacity(), 0);
+        assert!(present.scratch.is_empty());
+        assert_eq!(present.scratch.capacity(), 0);
+        assert_eq!(present.last_plan, UploadPlan::Skip);
+        assert_eq!(present.last_upload, UploadPlan::Skip);
+        assert_eq!(present.renderer_name(), "none");
+
+        present.release_resources();
+
+        assert!(present.ctx.is_none());
+        assert!(present.front.is_none());
+        assert!(present.last_bgra.is_empty());
+        assert!(present.scratch.is_empty());
     }
 }

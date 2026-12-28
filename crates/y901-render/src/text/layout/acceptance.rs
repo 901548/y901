@@ -936,7 +936,20 @@ fn emoji_matrix_uses_sequences_fallback_and_reports_missing_evidence() {
 
     let variation = shape_build(&engine, "❤️", TextDirection::Auto);
     assert_build_contract(&variation, "❤️", GraphemeAssociationCompleteness::Complete);
-    assert_no_diagnostics(&variation);
+    assert_eq!(
+        variation.diagnostics.diagnostics.len(),
+        1,
+        "fixture 没有 U+2764 U+FE0F 的 UVS 或替换时，必须报告序列证据不足"
+    );
+    let variation_diagnostic = &variation.diagnostics.diagnostics[0];
+    assert_eq!(variation_diagnostic.source_range.as_range(), 0..6);
+    assert_eq!(
+        variation_diagnostic.reason,
+        MissingGlyphReason::PartialSequence
+    );
+    assert_eq!(variation_diagnostic.codepoints, vec![0x2764, 0xFE0F]);
+    assert_eq!(variation_diagnostic.notdef_count, 0);
+    assert_eq!(variation.diagnostics.dropped_events, 0);
     assert_eq!(glyph_ids(&variation.layout), vec![4076, 3]);
     assert_eq!(glyph_anchors(&variation.layout), vec![0, 0]);
     assert_eq!(variation.mapping.graphemes[0].range, 0..6);
@@ -1219,7 +1232,11 @@ fn fallback_context_keeps_arabic_and_indic_segments_on_one_face() {
         [crate::test_fonts::devanagari()],
     );
     let lone_ka = indic.resolve_cluster("क").expect("lone ka");
-    assert_eq!(lone_ka.render_slot(), 0, "primary still covers ka alone");
+    assert_eq!(
+        lone_ka.render_slot(),
+        1,
+        "cmap-only primary lacks shaping support; fallback face must win"
+    );
 
     let indic_text = "कष";
     let indic_build = shape_build_in_text(&indic, indic_text, TextDirection::Auto);
@@ -1281,6 +1298,19 @@ fn context_unsafe_reports_diagnostic_and_never_switches_face_mid_context() {
     );
 
     let text = "مر";
+    assert_eq!(
+        engine.glyph_coverage('م'),
+        crate::font::GlyphCoverage::Present
+    );
+    assert_eq!(
+        engine.glyph_coverage('ر'),
+        crate::font::GlyphCoverage::Present,
+        "scalar cmap coverage may be complete on the fallback face"
+    );
+    assert!(
+        engine.coverage_report(text).is_empty(),
+        "scalar cmap coverage has no shaping-context dimension"
+    );
     let build = shape_build_in_text(&engine, text, TextDirection::Auto);
     assert_build_contract(&build, text, GraphemeAssociationCompleteness::Complete);
     assert!(
@@ -1317,6 +1347,13 @@ fn sequence_unsupported_is_reported_and_sequence_fallback_beats_cmap_only_face()
         [crate::test_fonts::emoji_family_no_zwj()],
     );
     let family = "👨‍👩‍👧‍👦";
+    for scalar in ['👨', '👩', '👧', '👦'] {
+        assert_eq!(
+            engine.glyph_coverage(scalar),
+            crate::font::GlyphCoverage::Present,
+            "cmap-only face must still report scalar coverage for {scalar:?}"
+        );
+    }
     let unsupported = shape_build_in_text(&engine, family, TextDirection::Auto);
     assert_build_contract(
         &unsupported,

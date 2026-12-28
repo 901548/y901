@@ -1,5 +1,10 @@
 # 渲染器指南
 
+> 版本基线 / Version baseline: `0.16.0`
+>
+> 本文对应当前源码工作树（`0.16.0` 已发布基线加未提交变更）；未提交实现不属于
+> 已发布包承诺，发布状态见 [STATUS.md](STATUS.md)。
+
 本文说明 Y901 渲染层的公共契约、各后端共享的语义、允许的像素差异，以及资源生命周期。
 它描述的是当前代码的真实行为，不把尚未实现的能力写成"已支持"。
 
@@ -61,12 +66,61 @@ x0 <= x < x1 且 y0 <= y < y1
 `push_clip` 同为设备像素坐标，不跟随变换缩放。`push_layer` 返回 `false` 表示该
 后端不支持、bounds 无效、与当前裁剪交集为空或嵌套过深（上限 8 层）；调用方仍
 必须配对 `pop_layer`，并跳过该层内容绘制（不得退化成逐图元透明度）。
-`SoftBackend` 是确定性参考实现（视口等大直线 alpha 缓冲、无效 layer 内容丢弃）；
-共享 `GpuScene`/`GpuCanvas` 与 WebGL2、EGL-GLES3、D3D11 后端执行同一图层契约：
-按 depth 复用视口等大预乘离屏目标，透明清屏，组透明度只在父子合成时乘一次。
-当前生产控件与 `UiTree` 绘制路径仍没有调用 `push_layer`；GPU/D3D11 侧由单测、
-指令规划、着色器编译、资源生命周期守卫与跨目标检查覆盖，真实 GPU 像素验收为
-**NOT VERIFIED**。遮罩不在本契约内，详见
+需要指定合成模式时使用 `push_layer_with_blend(bounds, opacity, BlendMode)`：
+`BlendMode::Normal` 与 `push_layer` 的 source-over 语义相同，`BlendMode::Add`
+在预乘 alpha 下按 `clamp(dst + src, 0, 1)` 逐通道相加（RGB 与 alpha 都相加）。
+`BlendMode` 为 `#[non_exhaustive]`，含 `Normal`、Y901 扩展 `Add`（预乘逐通道
+相加）及完整 W3C `mix-blend-mode` 集合（Multiply/Screen/Overlay/Darken/
+Lighten/ColorDodge/ColorBurn/HardLight/SoftLight/Difference/Exclusion/Hue/
+Saturation/Color/Luminosity）。旧后端默认只把 `Normal` 委托给 `push_layer`，
+其他模式返回 `false`；内置 Soft/GPU 后端遇到未知模式同样 fail closed，不得
+静默退化为 `Normal`。
+
+需要遮罩、仿射变换、高斯模糊或完整混合模式时使用
+`push_layer_spec(LayerSpec)`（快捷方法 `push_layer_with_mask` /
+`push_layer_with_affine` 也收敛到同一入口）。`LayerSpec` 携带：
+设备像素 `bounds`、组 `opacity`、`blend`、可选 `LayerMask`（Alpha/Luminance
+采样、`invert` 与父设备像素放置 `rect`）、可选 `Affine2D`（有限且可逆，只
+作用于最终合成）与 `gaussian_blur`（图层局部空间 σ，截断 3σ，共享 65-tap
+归一化可分离核）。普通图层的 `bounds` 与 clip 求交；扩展图层（遮罩/仿射/
+模糊）录制时只与视口求交，外层 clip 只在最终合成时作用于 `output_bounds`，
+避免先截断再模糊或变换造成边缘缺失。`gaussian_blur > 0` 时还先在源/局部空间
+按实际核截断半径 `ceil(3σ)`（至少 1 像素）外扩边界，再应用仿射变换并与
+视口/外层 clip 求交，保证原始边界外的光晕不被裁掉。任一非法字段、缺失遮罩
+纹理、奇异仿射、负/非有限 σ 或超过 8 层嵌套都会 fail closed：返回 `false`、
+压入占位层并丢弃层内内容，调用方仍必须配对 `pop_layer`。
+
+`fill_gaussian_shadow` / `fill_gaussian_shadow_with_spread` 提供真正的 σ 高斯
+圆角外阴影：先按 `spread` 外扩/内收并调整半径，再平移 `offset`，最后以
+图层隔离 + 共享 65-tap 可分离卷积实现；`sigma <= 0` 退化为普通抗锯边圆角填充。
+不实现图层模糊的旧后端仍有按高斯 CDF 分层的可移植兜底。
+
+主题侧，`Menu` / `Dialog` / `CommandPalette` / `Tooltip` / `ComboList` /
+`Calendar` 在面板背景之前经 `RenderCtx::fill_gaussian_shadow` 绘制
+`ShadowTokens` 投影：`blur` 按 CSS box-shadow 习惯换算为
+`sigma = blur / 2`，`offset_y` 与 `sigma` 随 DPI 缩放，高对比主题
+`alpha == 0` 时不绘制；其 `Widget::ink_overflow` 返回
+`|offset_y| + ceil(3σ)` 与 Typography 墨迹外扩的较大值，保证局部重绘覆盖
+高斯 halo。
+
+`SoftBackend` 是确定性参考实现（视口等大直线 alpha 缓冲、逐像素遮罩/仿射/W3C
+混合/模糊、无效 layer 内容丢弃）；共享 `GpuScene`/`GpuCanvas` 与 WebGL2、
+EGL-GLES3、D3D11 后端执行同一图层契约：按 depth 复用视口等大预乘离屏目标，
+按需创建 `backdrop` / `blur` 效果目标，透明清屏，组透明度只在父子合成时乘一次；
+`Normal` 使用 `ONE / ONE_MINUS_SRC_ALPHA`，`Add` 在合成 draw 使用 `ONE / ONE`
+并立即恢复默认混合状态；通用合成在 mode 3 中按逆仿射采样图层、应用遮罩并
+按 W3C 公式与背景快照混合，高斯模糊由两段 mode 4（水平→垂直）完成。
+三个 GPU 后端在清屏或绑定、写入任何渲染目标前，先用共享
+`validate_gpu_layer_ops` 校验完整指令流与遮罩可用性（D3D11 另检遮罩 SRV）；
+非法指令直接返回错误，不会静默跳过或留下半帧。
+
+当前生产控件仍不直接调用 `push_layer_spec`；`UiTree` 的弹层开启动画已通过
+`LayerSpec` 在隔离图层中一次完成组透明度与仿射缩放，不支持的后端在配对弹出
+占位层后回退到 `push_transform` + 背景膜。局部脏区的失效扩展、节点消失/移动
+清理与候选筛选统一以 `Widget::ink_overflow` 作为图层外溢（含 blur halo）的
+边距契约，并有树级回归测试。Soft 端由像素 oracle 单测覆盖，共享录制/规划与
+三个 GPU 后端由单测、指令校验、D3D11 HLSL 编译、着色器源码守卫与资源生命周期
+测试覆盖；真实 GPU 像素与上下文丢失验收仍为 **NOT VERIFIED**。详见
 [design/gpu-layer-isolation.md](design/gpu-layer-isolation.md)。
 
 ## 3. 图元
@@ -83,13 +137,18 @@ x0 <= x < x1 且 y0 <= y < y1
 | `fill_radial_gradient` | 径向渐变；逻辑圆心与半径，裁剪后保持原始圆心与半径 |
 | `fill_conical_gradient` | 锥形渐变；`0` 指向 `+x` 且视觉顺时针，裁剪后保持原始圆心与起始角 |
 | `fill_shadow` | 圆角外阴影；平移形状后按 SDF 距离做线性衰减，裁剪后保持原形状 |
+| `fill_shadow_with_spread` | 带 `spread` 的圆角外阴影；投射形状先四边外扩/内收并调整半径，再做线性衰减 |
 | `fill_inner_shadow` | 圆角内阴影；裁剪到原形状内部，按平移形状的 SDF 距离做线性衰减 |
+| `fill_inner_shadow_with_spread` | 带 `spread` 的圆角内阴影；原形状仍为裁剪区，投射孔洞按 `spread` 收缩/扩大 |
+| `fill_gaussian_shadow` / `fill_gaussian_shadow_with_spread` | 真正的 σ 高斯圆角外阴影；Soft/GPU 走图层隔离 + 65-tap 可分离卷积，旧后端按高斯 CDF 壳层兜底 |
 | `draw_text` | 逐字形绘制；受主题前景色、透明度与裁剪影响 |
 | 图像 (`upload_texture` / `draw_image`) | RGBA 纹理、`ImageFit` 适配与 tint；引用计数管理生命周期 |
 | `push_clip` / `pop_clip` | 相交裁剪栈 |
 | `push_transform` / `pop_transform` | 平移 + 均匀缩放栈 |
 | `push_opacity` / `pop_opacity` | 逐图元透明度乘栈 |
 | `push_layer` / `pop_layer` | 图层隔离 + 组透明度；默认返回 `false`，Soft 参考实现与 `GpuCanvas`/WebGL2/GLES3/D3D11 后端已实现（真实 GPU 像素验收未验证） |
+| `push_layer_with_blend` | 图层隔离 + 组透明度 + `Normal`/`Add` 合成；旧后端仅 `Normal` 委托 `push_layer`，其余模式 fail closed |
+| `push_layer_spec` | `LayerSpec` 统一入口：遮罩、可逆仿射、σ 高斯模糊与完整 W3C 混合模式；旧后端仅转发无扩展的请求，其余 fail closed 且仍压入占位层 |
 
 不容忍的输入：
 
@@ -143,7 +202,10 @@ x0 <= x < x1 且 y0 <= y < y1
 ### 3.2 阴影
 
 `fill_shadow(rect, color, radius, offset, blur)` 绘制平移后圆角矩形的**外阴影**，
-不是高斯模糊，也不提供 CSS 式 spread。对平移后的圆角矩形有向距离 `d`
+不是高斯模糊。`fill_shadow_with_spread(..., spread)` 在平移前先把投射形状四边
+外扩 `spread`（负值内收），半径先按原形状钳制、再加 `spread` 并钳制到扩展后
+短边一半；收缩后宽或高不大于 0 时不绘制。它不是完整 CSS box-shadow 实现。
+对平移后的圆角矩形有向距离 `d`
 （内部为负、外部为正）：
 
 ```text
@@ -156,7 +218,10 @@ coverage = clamp(0.5 - d / softness, 0, 1)
 缩放变换缩放。非有限输入、空矩形、`blur < 0` 或 `color.a <= 0` 不产生实例。
 
 Soft、共享 GPU 场景与 D3D11 都只把可见四边形扩到平移形状外向 `blur + 1` 像素
-并与裁剪链求交；SDF 始终使用未裁剪的原形状，避免沿裁剪边生成虚假圆角。默认
+（带正 `spread` 时包含形状外扩并随变换缩放）并与裁剪链求交；SDF 始终使用
+未裁剪的原形状，避免沿裁剪边生成虚假圆角。内阴影仍以原形状为裁剪区；正
+`spread` 缩小未阴影孔洞，孔洞收缩为空时整个原形状内部按 falloff=1 处理。
+默认
 `RenderCtx::fill_shadow` 用嵌套圆角层近似同一衰减，供自定义后端兜底。对应测试：
 
 - `sdf::tests::shadow_coverage_is_a_linear_outward_decay`
@@ -224,16 +289,24 @@ Soft、共享 GPU 场景（mode 5）与 D3D11 的可见四边形只取原形状�
   合成（视口等大目标池按 depth 复用、预乘合成、组透明度只乘一次；实时 GPU
   像素验收仍为 **NOT VERIFIED**）；
 - 纹理 tint、适配模式与引用计数；
-- 线性、径向与锥形渐变、圆角 SDF、描边、线性衰减外/内阴影。
+- 线性、径向与锥形渐变、圆角 SDF、描边、带 `spread` 的线性衰减外/内阴影；
+- 真正的 σ 高斯圆角外阴影（`fill_gaussian_shadow` /
+  `fill_gaussian_shadow_with_spread`）；
+- 图层 `LayerSpec`：Alpha/Luminance/invert 遮罩（放置矩形、父设备像素坐标）、
+  可逆仿射变换（旋转/错切/非均匀缩放）、σ 高斯模糊（共享 65-tap 可分离核）；
+- 图层组合成支持 `Normal`、预乘 `Add` 与完整 W3C 混合模式集合（见 §2.4），
+  未知模式 fail closed。
 
-明确未实现（不应在文档或 PR 中声称完成）：
+仍明确未完成（不应在文档或 PR 中声称完成）：
 
-- 遮罩（mask）；
-- 高斯模糊阴影与扩散（spread）；
-- 旋转、错切、非均匀缩放等一般仿射；
-- 混合模式（加色、乘色等）。
+- 生产控件尚未直接使用任意遮罩/模糊图层（`UiTree` 仅弹层开启动画使用组
+  透明度 + 仿射的 `LayerSpec`，并保留旧后端回退）；
+- 真实 D3D11/WARP、EGL/GLES3 与 WebGL2 上下文中的像素对拍、GLSL 实际编译和
+  上下文丢失恢复验收（**NOT VERIFIED**）；
+- 目标池的显式预算/降级策略与 macOS 后端。
 
-这些能力的缺口是**设计边界**，不是当前缺陷；需要时另行设计并接入全部后端。
+图层合成数学、坐标方向、资源生命周期与各后端验证矩阵详见
+[design/gpu-layer-isolation.md](design/gpu-layer-isolation.md)。
 
 ## 6. 后端一致性与允许差异
 
@@ -250,7 +323,9 @@ Soft、共享 GPU 场景（mode 5）与 D3D11 的可见四边形只取原形状�
    两者都不得改变字形布局与墨迹包围盒语义。
 4. **圆角与阴影抗锯齿量化**：Soft 与 GPU 都保留原始 SDF 形状，只把可见绘制
    四边形裁剪到裁剪链内；GPU 的浮点覆盖率可能因驱动与 8 位量化产生一级差异，
-   但不得改变形状边界，也不得沿裁剪边重新生成圆角或阴影衰减。
+   但不得改变形状边界，也不得沿裁剪边重新生成圆角或阴影衰减。高斯模糊按共享
+   65-tap 核离散化，GPU 线性采样与 Soft 逐像素采样允许 8 位量化级差异，但核
+   权重归一化、3σ 截断、H→V 可分离顺序与图层局部坐标必须一致。
 5. **WebGL2**：没有独立 scissor 状态，裁剪由 CPU 端四边形求交完成；图片纹理在
    该批次前按需上传。上下文丢失时只丢弃易失 GL 资源与句柄，不清空持久
    `GpuScene`；恢复并重建全部 GL 对象后才推进资源代次，下一帧以原 `TextureId`
@@ -395,9 +470,13 @@ Soft、共享 GPU 场景（mode 5）与 D3D11 的可见四边形只取原形状�
 
 - 纯 CPU 路径的非缩放/旋转能力有限，动画大面积重绘受软光栅吞吐限制；
 - GPU 端没有独立的多采样抗锯齿配置，圆角与斜线依赖 SDF/覆盖度近似；
-- GPU/D3D11 离屏图层隔离已按上述契约实现，但尚无生产 `UiTree` 调用者，真实
-  GPU/WARP 像素与多驱动验收仍为 **NOT VERIFIED**；遮罩、高斯/扩散阴影与一般
-  仿射尚未实现；
+- 图层隔离、遮罩、可逆仿射、σ 高斯模糊/阴影与 W3C 混合模式已在 Soft、共享
+  GPU 场景与 D3D11/GLES3/WebGL2 源码路径实现；`UiTree` 弹层开启动画已使用
+  组透明度 + 仿射图层，`ink_overflow` 已接入图层外溢的脏区扩展与候选筛选，
+  `Menu` / `Dialog` / `CommandPalette` / `Tooltip` / `ComboList` / `Calendar`
+  已通过 `fill_gaussian_shadow` 消费 `ShadowTokens` 主题投影，但生产控件尚未
+  直接使用任意遮罩/模糊图层；真实 GPU/WARP/EGL/WebGL 像素、GLSL 实际编译与
+  多驱动验收仍为 **NOT VERIFIED**；
 - 真实 GPU 设备、不同驱动版本与高分屏混合 DPI 的像素验收仍需在目标机器上执行；
 - 图形后端不解析字体文件；字体解析、回退与 collection 支持属于字体系统文档范围。
 

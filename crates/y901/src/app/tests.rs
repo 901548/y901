@@ -2077,6 +2077,49 @@ fn run_app_many_has_expected_api() {
     let _ = make_window;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct TryManyRuntime;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl y901_runtime::PlatformRuntime for TryManyRuntime {
+    fn run(
+        &mut self,
+        _host: Box<dyn y901_runtime::Host>,
+        _build: Box<dyn FnOnce() -> UiTree>,
+        _options: y901_runtime::Options,
+    ) -> Result<(), String> {
+        Err("工厂失败后不得启动窗口事件循环".to_string())
+    }
+
+    fn try_run_many(
+        &mut self,
+        options_list: Vec<y901_runtime::Options>,
+        mut make: y901_runtime::TryWindowFactory,
+    ) -> Result<(), String> {
+        for (index, _options) in options_list.into_iter().enumerate() {
+            make(index).map_err(|error| format!("窗口 {index}: {error}"))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn run_app_many_on_returns_init_error_without_panic() {
+    let mut runtime = TryManyRuntime;
+
+    let error = run_app_many_on(&mut runtime, vec![y901_runtime::Options::default()], |_| {
+        DuplicateIdsApp
+    })
+    .expect_err("重复 id 应作为结构化错误返回，而不是 panic");
+
+    assert!(error.contains("窗口 0"), "错误应带窗口序号：{error}");
+    assert!(
+        error.contains("duplicate"),
+        "错误应保留 AppError 文本：{error}"
+    );
+}
+
 #[test]
 fn plain_app_host_has_no_session_window_context() {
     let (host, _tree) = AppHost::new(ScrollApp);

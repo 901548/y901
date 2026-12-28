@@ -22,10 +22,16 @@
 # 用法：
 #   pwsh -NoProfile -File scripts/check-semver-bump.ps1
 #   pwsh -NoProfile -File scripts/check-semver-bump.ps1 -Tag v0.2.5
+#   pwsh -NoProfile -File scripts/check-semver-bump.ps1 -BaselineTag v0.15.0
 #   pwsh -NoProfile -File scripts/check-semver-bump.ps1 -RequireApiDiff
 #   pwsh -NoProfile -File scripts/check-semver-bump.ps1 -RequireApiDiff -Online
+#   pwsh -NoProfile -File scripts/check-semver-bump.ps1 -StrictSignoff `
+#       -AllowNewCrate y901-backend-wayland -ReportPath semver-signoff.json
 param(
     [string]$Tag = '',
+    # 显式指定 API/提交比较基线；优先级高于 -Tag，且不做“当前发布 tag
+    # 回溯到上一个 tag”的自动改写，便于复现某个固定版本的 SemVer 审计。
+    [string]$BaselineTag = '',
     # 首次发布且尚无 v* tag 时，必须显式选择 bootstrap；CI 用仓库变量
     # Y901_SEMVER_BOOTSTRAP=1 传入，日志可审计。
     [switch]$Bootstrap,
@@ -34,15 +40,96 @@ param(
     [switch]$RequireApiDiff,
     # 干净 CI runner 没有预热的 registry 索引；使用本开关时不再强制
     # CARGO_NET_OFFLINE，让 cargo-semver-checks 能联网解析依赖。
-    [switch]$Online
+    [switch]$Online,
+    # 发布签核模式：要求 API diff 工具可用、所有新 crate 显式列在
+    # -AllowNewCrate，并强制写出可归档的 JSON 清单（-ReportPath）。
+    [switch]$StrictSignoff,
+    # 基线 tag 中尚不存在的 crate；只允许这些名字在签核中按“新增 crate”
+    # 跳过 API diff。未列入的新增 crate 在 -StrictSignoff 下阻断。
+    [string[]]$AllowNewCrate = @(),
+    # 结构化签核清单输出路径；相对路径按仓库根解析，父目录自动创建。
+    [string]$ReportPath = ''
 )
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 
+if ($StrictSignoff) {
+    $RequireApiDiff = $true
+}
+
+$script:semverReport = [ordered]@{
+    schemaVersion = 1
+    status = 'failed'
+    passed = $false
+    baselineTag = $null
+    baselineVersion = $null
+    workspaceVersion = $null
+    bump = 'none'
+    breakingCommits = @()
+    apiDiff = [ordered]@{
+        required = [bool]$RequireApiDiff
+        tool = $null
+        checkedCrates = @()
+        breakingCrates = @()
+        toolErrors = @()
+        newCrates = @()
+        allowedNewCrates = @()
+        unapprovedNewCrates = @()
+    }
+    failures = @()
+}
+$script:semverFailures = New-Object 'System.Collections.Generic.List[string]'
+$script:semverReportPath = ''
+if ($ReportPath) {
+    $script:semverReportPath = if ([System.IO.Path]::IsPathRooted($ReportPath)) {
+        [System.IO.Path]::GetFullPath($ReportPath)
+    } else {
+        [System.IO.Path]::GetFullPath((Join-Path $root $ReportPath))
+    }
+}
+
+function Write-SemverManifest([string]$status, [bool]$passed) {
+    if (-not $script:semverReportPath) { return }
+    $script:semverReport.status = $status
+    $script:semverReport.passed = $passed
+    $script:semverReport.failures = @($script:semverFailures)
+    $parent = Split-Path -Parent $script:semverReportPath
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        [void](New-Item -ItemType Directory -Path $parent -Force)
+    }
+    $json = $script:semverReport | ConvertTo-Json -Depth 10
+    [System.IO.File]::WriteAllText(
+        $script:semverReportPath,
+        $json + [Environment]::NewLine,
+        [System.Text.UTF8Encoding]::new($false)
+    )
+    Write-Host "[semver] manifest: $($script:semverReportPath)"
+}
+
 function Fail([string]$msg) {
     Write-Host "[semver] FAIL: $msg"
+    $script:semverFailures.Add($msg)
+    Write-SemverManifest 'failed' $false
     exit 1
+}
+
+if ($StrictSignoff -and -not $script:semverReportPath) {
+    Fail '-StrictSignoff 需要显式 -ReportPath，以便归档可审计签核清单'
+}
+$allowedNewCrates = @(
+    $AllowNewCrate |
+        ForEach-Object { $_ -split ',' } |
+        ForEach-Object { $_.Trim() } |
+        Where-Object { $_ } |
+        Sort-Object -Unique
+)
+$script:semverReport.apiDiff.allowedNewCrates = @($allowedNewCrates)
+$allowedNewSet = [System.Collections.Generic.HashSet[string]]::new(
+    [System.StringComparer]::Ordinal
+)
+foreach ($name in $allowedNewCrates) {
+    [void]$allowedNewSet.Add($name)
 }
 
 function Get-WorkspaceVersion {
@@ -65,6 +152,7 @@ function Parse-Semver([string]$v) {
 
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     Write-Host '[semver] 跳过：没有 git（发布包/CI 解压目录下不适用）'
+    Write-SemverManifest 'skipped' $true
     exit 0
 }
 
@@ -72,13 +160,23 @@ $current = Get-WorkspaceVersion
 if (-not $current) { Fail '读不到 workspace 版本号' }
 $currentSem = Parse-Semver $current
 if (-not $currentSem) { Fail "workspace 版本不是稳定 SemVer：$current" }
+$script:semverReport.workspaceVersion = $current
 
-if (-not $Tag) {
+$explicitBaseline = $false
+if ($BaselineTag) {
+    if ($Tag -and $Tag -ne $BaselineTag) {
+        Write-Host "[semver] WARNING: -BaselineTag $BaselineTag overrides -Tag $Tag"
+    }
+    $Tag = $BaselineTag
+    $explicitBaseline = $true
+}
+elseif (-not $Tag) {
     $Tag = (git describe --tags --abbrev=0 --match 'v[0-9]*' 2>$null)
 }
 if (-not $Tag) {
     if ($Bootstrap -or $env:Y901_SEMVER_BOOTSTRAP -eq '1') {
         Write-Host '[semver] bootstrap：找不到任何 v* tag；已由显式 bootstrap 允许（非日常路径）'
+        Write-SemverManifest 'skipped' $true
         exit 0
     }
     Fail '找不到任何 v* tag；首次发布必须显式设置 Y901_SEMVER_BOOTSTRAP=1（或传 -Bootstrap）'
@@ -87,7 +185,7 @@ if (-not $Tag) {
 # 发布 tag 触发 CI 时，最近 tag 就是待发布版本自身；回溯到它的父提交找
 # 上一个版本 tag（例如 v0.16.0 -> v0.15.0），避免把当前版本与自身比较、
 # 并让 `git log $Tag..HEAD` 覆盖真实发布差异。
-if ($Tag.TrimStart('v') -eq $current) {
+if (-not $explicitBaseline -and $Tag.TrimStart('v') -eq $current) {
     $previousTag = (git describe --tags --abbrev=0 --match 'v[0-9]*' "${Tag}^{commit}^" 2>$null)
     if ($previousTag -and $previousTag -ne $Tag) {
         Write-Host "[semver] current release tag $Tag matches workspace version $current; comparing against previous tag $previousTag"
@@ -99,8 +197,12 @@ $tagVersion = $Tag.TrimStart('v')
 $tagSem = Parse-Semver $tagVersion
 if (-not $tagSem) {
     Write-Host "[semver] 跳过：最近 tag $Tag 不是稳定的 vX.Y.Z（预发布/临时 tag 不参与比较）"
+    $script:semverReport.baselineTag = $Tag
+    Write-SemverManifest 'skipped' $true
     exit 0
 }
+$script:semverReport.baselineTag = $Tag
+$script:semverReport.baselineVersion = $tagVersion
 
 $bump = 'none'
 if ($currentSem.Major -gt $tagSem.Major) { $bump = 'major' }
@@ -109,6 +211,7 @@ elseif ($currentSem.Major -eq $tagSem.Major -and $currentSem.Minor -eq $tagSem.M
 elseif ($currentSem.Major -lt $tagSem.Major -or ($currentSem.Major -eq $tagSem.Major -and $currentSem.Minor -lt $tagSem.Minor)) {
     Fail "workspace 版本 $current 比最近 tag $Tag 还旧（版本号不能回退）"
 }
+$script:semverReport.bump = $bump
 
 $logLines = & git log "$Tag..HEAD" --format='%s%x1f%b%x1e' 2>$null
 $logExit = $LASTEXITCODE
@@ -135,6 +238,7 @@ $breakingAllowed = (($tagSem.Major -eq 0) -and ($bump -eq 'minor' -or $bump -eq 
     (($tagSem.Major -ge 1) -and ($bump -eq 'major'))
 if ($breaking.Count -gt 0 -and -not $breakingAllowed) {
     $failureCount++
+    $script:semverFailures.Add("破坏性提交标记未由 $Tag -> $current（$bump）覆盖")
     Write-Host '[semver] FAIL: 找到破坏性提交标记：'
     $breaking | ForEach-Object { Write-Host "  - $_" }
     Write-Host "[semver] 当前版本只从 $tagVersion 到 $current（$bump）——应升 minor，或撤销/修正破坏性变更"
@@ -145,13 +249,22 @@ elseif ($breaking.Count -gt 0) {
 else {
     Write-Host "[semver] ok: $Tag -> $current（$bump，无破坏性提交标记）"
 }
+$script:semverReport.breakingCommits = @($breaking)
 
 # 真实公共 API diff：提交信息可能漏写 `!` 或谎报“无破坏性变更”，因此有工具
 # 时始终实际对比最近 tag；发布门禁用 -RequireApiDiff 强制。
+$versionLine = $null
+$apiBreaking = New-Object 'System.Collections.Generic.List[string]'
+$apiToolErrors = New-Object 'System.Collections.Generic.List[string]'
+$apiCheckedNames = New-Object 'System.Collections.Generic.List[string]'
+$apiNewNames = New-Object 'System.Collections.Generic.List[string]'
+$apiUnapprovedNew = New-Object 'System.Collections.Generic.List[string]'
 $semverChecks = Get-Command cargo-semver-checks -ErrorAction SilentlyContinue
 if (-not $semverChecks) {
+    $script:semverReport.apiDiff.tool = 'missing'
     if ($RequireApiDiff) {
         $failureCount++
+        $script:semverFailures.Add('cargo-semver-checks 未安装，无法执行要求的 API diff')
         Write-Host '[semver] FAIL: -RequireApiDiff 需要 cargo-semver-checks，但 PATH 上找不到它'
         Write-Host '[semver] 安装：cargo install --locked cargo-semver-checks --version 0.49.0'
     }
@@ -161,6 +274,7 @@ if (-not $semverChecks) {
 }
 else {
     $versionLine = (& $semverChecks.Source --version 2>$null | Out-String).Trim()
+    $script:semverReport.apiDiff.tool = $versionLine
     Write-Host "[semver] running API diff: $versionLine vs $Tag"
 
     # 逐 crate 运行：`cargo semver-checks --workspace` 遇到基线标签中还不存在的
@@ -186,8 +300,6 @@ else {
         }
     }
 
-    $apiBreaking = New-Object 'System.Collections.Generic.List[string]'
-    $apiToolErrors = New-Object 'System.Collections.Generic.List[string]'
     $apiChecked = 0
     $apiSkippedNew = 0
     # 默认离线：cargo-semver-checks 在 facade/all-features 场景会嵌套
@@ -206,7 +318,17 @@ else {
     foreach ($crate in $crateManifests) {
         & git cat-file -e "${Tag}:$($crate.Rel)" 2>$null
         if ($LASTEXITCODE -ne 0) {
-            Write-Host "[semver] skip new crate $($crate.Name) (not present in $Tag)"
+            [void]$apiNewNames.Add($crate.Name)
+            $allowedNew = $allowedNewSet.Contains($crate.Name)
+            if ($allowedNew) {
+                Write-Host "[semver] skip allowed new crate $($crate.Name) (not present in $Tag)"
+            }
+            else {
+                Write-Host "[semver] skip new crate $($crate.Name) (not present in $Tag)"
+                if ($StrictSignoff) {
+                    [void]$apiUnapprovedNew.Add($crate.Name)
+                }
+            }
             $apiSkippedNew++
             continue
         }
@@ -214,11 +336,40 @@ else {
         & $semverChecks.Source -p $crate.Name --all-features --baseline-rev $Tag --release-type patch --color never
         $crateExit = $LASTEXITCODE
         $apiChecked++
+        [void]$apiCheckedNames.Add($crate.Name)
         if ($crateExit -eq 100) {
             [void]$apiBreaking.Add($crate.Name)
         }
         elseif ($crateExit -ne 0) {
             [void]$apiToolErrors.Add("$($crate.Name) (exit $crateExit)")
+        }
+    }
+    $currentNames = @($crateManifests | ForEach-Object { $_.Name })
+    if ($StrictSignoff) {
+        $actualNewSet = [System.Collections.Generic.HashSet[string]]::new(
+            [System.StringComparer]::Ordinal
+        )
+        foreach ($name in $apiNewNames) {
+            [void]$actualNewSet.Add($name)
+        }
+        foreach ($name in $allowedNewCrates) {
+            if (-not $actualNewSet.Contains($name)) {
+                $failureCount++
+                $script:semverFailures.Add(
+                    "-AllowNewCrate 中的 `"$name`" 不是相对 $Tag 的新增 crate"
+                )
+                Write-Host "[semver] FAIL: -AllowNewCrate 中的 `"$name`" 不是相对 $Tag 的新增 crate"
+            }
+        }
+        if ($apiUnapprovedNew.Count -gt 0) {
+            $failureCount++
+            $script:semverFailures.Add(
+                "未获 -AllowNewCrate 批准的新增 crate：$($apiUnapprovedNew -join ', ')"
+            )
+            Write-Host (
+                "[semver] FAIL: 未获 -AllowNewCrate 批准的新增 crate：" +
+                "$($apiUnapprovedNew -join ', ')"
+            )
         }
     }
     if ($null -eq $previousCargoNetOffline) {
@@ -230,7 +381,6 @@ else {
 
     # 基线里有、当前 workspace 已不存在的 crate 也必须报出来（删除公共 crate
     # 属于破坏性变更；上面的逐 crate 循环不会自然看到它）。
-    $currentNames = @($crateManifests | ForEach-Object { $_.Name })
     $baselineDirs = @(& git ls-tree -d --name-only $Tag crates 2>$null)
     foreach ($entry in $baselineDirs) {
         if (-not $entry) { continue }
@@ -247,10 +397,14 @@ else {
 
     if ($apiToolErrors.Count -gt 0) {
         $failureCount++
+        $script:semverFailures.Add(
+            "cargo-semver-checks 工具错误：$($apiToolErrors -join ', ')"
+        )
         Write-Host "[semver] FAIL: cargo-semver-checks 工具错误：$($apiToolErrors -join ', ')"
     }
     if ($RequireApiDiff -and $apiChecked -eq 0) {
         $failureCount++
+        $script:semverFailures.Add('-RequireApiDiff 未实际检查任何既有 crate')
         Write-Host '[semver] FAIL: -RequireApiDiff 未实际检查任何既有 crate'
     }
 
@@ -263,10 +417,16 @@ else {
     }
     elseif ($apiBreaking.Count -gt 0 -and $bump -eq 'patch') {
         $failureCount++
+        $script:semverFailures.Add(
+            "API 破坏不能进入 patch 版本：$($apiBreaking -join ', ')"
+        )
         Write-Host "[semver] FAIL: cargo-semver-checks 报告的 API 破坏不能进入 patch 版本：$($apiBreaking -join ', ')"
     }
     elseif ($apiBreaking.Count -gt 0 -and $RequireApiDiff) {
         $failureCount++
+        $script:semverFailures.Add(
+            "API 破坏未被版本 $current（$bump）覆盖：$($apiBreaking -join ', ')"
+        )
         Write-Host "[semver] FAIL: cargo-semver-checks 报告真实 API 破坏，但版本仍为 $current（相对 $Tag 为 $bump）——发布前必须提升到允许破坏的版本：$($apiBreaking -join ', ')"
     }
     elseif ($apiBreaking.Count -gt 0) {
@@ -274,8 +434,15 @@ else {
     }
 }
 
+$script:semverReport.apiDiff.checkedCrates = @($apiCheckedNames)
+$script:semverReport.apiDiff.breakingCrates = @($apiBreaking)
+$script:semverReport.apiDiff.toolErrors = @($apiToolErrors)
+$script:semverReport.apiDiff.newCrates = @($apiNewNames)
+$script:semverReport.apiDiff.unapprovedNewCrates = @($apiUnapprovedNew)
+
 if ($failureCount -gt 0) {
     Fail "$failureCount 项 SemVer 检查未通过"
 }
 Write-Host '[semver] ok: 提交标记与可用的 API diff 检查通过'
+Write-SemverManifest 'passed' $true
 exit 0

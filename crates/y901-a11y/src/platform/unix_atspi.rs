@@ -1,6 +1,9 @@
 //! Linux AT-SPI 桥（`unix-atspi` feature）。
 //!
-//! `accesskit_unix` 在内部起一条 **D-Bus** 连接，把 AccessKit 树暴露成 AT-SPI 对象，
+//! 依赖在 crate 内仍以 `accesskit_unix` 别名导入；实际固定为 crates.io 上
+//! API 相同、基于 zbus 6.9 的 `nexaccess-unix 0.3.11` 端口，以避开上游
+//! `accesskit_unix 0.24.x` 所锁定的 zbus 5.19 安全公告（RUSTSEC-2026-0724）。
+//! 待官方 AccessKit 支持 zbus 6 后切回。适配器内部起一条 **D-Bus** 连接，把 AccessKit 树暴露成 AT-SPI 对象，
 //! 供 Orca 等读屏器读取。它不绑 HWND（X11 下没有这种东西），所以 API 与 Windows 版
 //! 完全不同：
 //!

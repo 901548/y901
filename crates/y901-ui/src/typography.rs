@@ -101,6 +101,54 @@ impl Default for FontWeight {
     }
 }
 
+/// OpenType/CSS 语义的字体宽度轴（`usWidthClass`，合法范围 `1..=9`）。
+///
+/// 数值越小越窄，`5` 为常规宽度。该类型只表达请求的宽度类别；实际命中哪个
+/// face/variation 由后端的 catalog 与 resolver 决定。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FontStretch(u16);
+
+impl FontStretch {
+    /// 最窄宽度（`1`，ultra-condensed）。
+    pub const ULTRA_CONDENSED: Self = Self(1);
+    /// 极窄宽度（`2`，extra-condensed）。
+    pub const EXTRA_CONDENSED: Self = Self(2);
+    /// 窄宽度（`3`，condensed）。
+    pub const CONDENSED: Self = Self(3);
+    /// 半窄宽度（`4`，semi-condensed）。
+    pub const SEMI_CONDENSED: Self = Self(4);
+    /// 常规宽度（`5`，normal）。
+    pub const NORMAL: Self = Self(5);
+    /// 半宽宽度（`6`，semi-expanded）。
+    pub const SEMI_EXPANDED: Self = Self(6);
+    /// 宽宽度（`7`，expanded）。
+    pub const EXPANDED: Self = Self(7);
+    /// 极宽宽度（`8`，extra-expanded）。
+    pub const EXTRA_EXPANDED: Self = Self(8);
+    /// 最宽宽度（`9`，ultra-expanded）。
+    pub const ULTRA_EXPANDED: Self = Self(9);
+
+    /// 构造合法宽度类别；`1..=9` 之外返回 `None`，不会静默钳制。
+    pub const fn new(class: u16) -> Option<Self> {
+        if class >= 1 && class <= 9 {
+            Some(Self(class))
+        } else {
+            None
+        }
+    }
+
+    /// 原始 `usWidthClass` 数值。
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+}
+
+impl Default for FontStretch {
+    fn default() -> Self {
+        Self::NORMAL
+    }
+}
+
 /// 字体字形样式。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FontStyle {
@@ -143,6 +191,14 @@ impl FontFallback {
     /// fallback 字体族数量。
     pub fn len(&self) -> usize {
         self.0.len()
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.0
+            .iter()
+            .fold(std::mem::size_of_val(self.0.as_slice()), |bytes, family| {
+                bytes.saturating_add(family.as_str().len())
+            })
     }
 }
 
@@ -252,6 +308,10 @@ impl FontLanguage {
     /// 规范化后的小写标签。
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(self.0.len())
     }
 
     /// 去掉最后一个子标签后的父标签；单子标签返回 `None`。
@@ -514,6 +574,7 @@ impl FontGeneration {
 pub struct TypographyStyle {
     family: FontFamily,
     weight: FontWeight,
+    stretch: FontStretch,
     style: FontStyle,
     size: Option<f32>,
     fallback: FontFallback,
@@ -534,6 +595,7 @@ impl TypographyStyle {
         Self {
             family: family.into(),
             weight: FontWeight::NORMAL,
+            stretch: FontStretch::NORMAL,
             style: FontStyle::Normal,
             size: None,
             fallback: FontFallback::empty(),
@@ -559,6 +621,7 @@ impl TypographyStyle {
             } else {
                 FontWeight::NORMAL
             },
+            stretch: FontStretch::NORMAL,
             style: if style.italic {
                 FontStyle::Italic
             } else {
@@ -580,6 +643,12 @@ impl TypographyStyle {
     /// 设置字重。
     pub fn with_weight(mut self, weight: FontWeight) -> Self {
         self.weight = weight;
+        self
+    }
+
+    /// 设置 OpenType 宽度轴（`usWidthClass`）。
+    pub fn with_stretch(mut self, stretch: FontStretch) -> Self {
+        self.stretch = stretch;
         self
     }
 
@@ -635,6 +704,11 @@ impl TypographyStyle {
         self.weight
     }
 
+    /// 请求的 OpenType 宽度轴。
+    pub fn stretch(&self) -> FontStretch {
+        self.stretch
+    }
+
     /// 字形样式。
     pub fn style(&self) -> FontStyle {
         self.style
@@ -677,6 +751,7 @@ impl TypographyStyle {
         TypographyStyleKey {
             family: self.family.clone(),
             weight: self.weight,
+            stretch: self.stretch,
             style: self.style,
             size_bits: self.size.map(f32::to_bits),
             fallback: self.fallback.clone(),
@@ -691,11 +766,24 @@ impl TypographyStyle {
 pub(crate) struct TypographyStyleKey {
     family: FontFamily,
     weight: FontWeight,
+    stretch: FontStretch,
     style: FontStyle,
     size_bits: Option<u32>,
     fallback: FontFallback,
     language: Option<FontLanguage>,
     line_height_bits: u64,
+}
+
+impl TypographyStyleKey {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(self.family.as_str().len())
+            .saturating_add(self.fallback.retained_bytes());
+        if let Some(language) = &self.language {
+            bytes = bytes.saturating_add(language.retained_bytes());
+        }
+        bytes
+    }
 }
 
 fn normalized_size(size: Option<f32>) -> Option<f32> {
@@ -885,6 +973,19 @@ mod tests {
     }
 
     #[test]
+    fn font_stretch_accepts_only_opentype_width_classes() {
+        assert_eq!(FontStretch::new(0), None);
+        assert_eq!(FontStretch::new(10), None);
+        for class in 1..=9 {
+            assert_eq!(FontStretch::new(class).map(FontStretch::get), Some(class));
+        }
+        assert_eq!(FontStretch::default(), FontStretch::NORMAL);
+        assert_eq!(FontStretch::NORMAL.get(), 5);
+        assert_eq!(FontStretch::CONDENSED.get(), 3);
+        assert_eq!(FontStretch::ULTRA_EXPANDED.get(), 9);
+    }
+
+    #[test]
     fn font_generation_is_a_composed_context_and_revision() {
         let a = FontGeneration::from_parts(7, 1).expect("valid generation");
         let b = FontGeneration::from_parts(8, 1).expect("valid generation");
@@ -925,6 +1026,7 @@ mod tests {
         assert_eq!(style.family().as_str(), "DejaVu Sans");
         assert_eq!(style.weight(), FontWeight::BOLD);
         assert_eq!(style.style(), FontStyle::Normal);
+        assert_eq!(style.stretch(), FontStretch::NORMAL);
         assert_eq!(style.size(), Some(18.0));
 
         let base = TypographyStyle::new("DejaVu Sans").with_size(16.0);
@@ -937,6 +1039,16 @@ mod tests {
         assert_ne!(
             base.cache_key(),
             base.clone().with_style(FontStyle::Italic).cache_key()
+        );
+        assert_ne!(
+            base.cache_key(),
+            base.clone()
+                .with_stretch(FontStretch::CONDENSED)
+                .cache_key()
+        );
+        assert_eq!(
+            base.clone().with_stretch(FontStretch::CONDENSED).stretch(),
+            FontStretch::CONDENSED
         );
         assert_ne!(base.cache_key(), base.clone().with_size(17.0).cache_key());
         assert_ne!(

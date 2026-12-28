@@ -1,5 +1,7 @@
 # Quick start (5 minutes)
 
+> 版本基线 / Version baseline: `0.16.0`
+
 This walks you from an empty directory to a running Y901 window. The repository also
 contains the same minimal program at
 [`crates/y901/examples/hello.rs`](../crates/y901/examples/hello.rs); run it from a
@@ -35,6 +37,10 @@ y901 = "0.16.0"
 > `y901 = { path = "crates/y901" }`.
 > `0.16.0` is the current published release; `0.15.0` was the previous
 > crates.io release.
+> The new v0.17–v0.19 controls and examples described below (`CodeEditor`,
+> `RichTextEditor`, `MarkdownViewer`, `LineChart` / `BarChart`, `FileExplorer`,
+> `component_gallery`, `developer_tools`) exist in the current checkout only and
+> are not part of the published `0.16.0` package.
 
 ## 3. Write `src/main.rs`
 
@@ -104,6 +110,18 @@ clicks. The loop redraws only what changed.
 
 - Start from the standalone application template:
   `cargo run --manifest-path templates/y901-app/Cargo.toml`.
+- Browse the current official examples in
+  [`examples/README.md`](../examples/README.md): `component_gallery` covers the
+  current widget, form, data-view, editor, chart and file-tree matrix, and
+  `developer_tools` demonstrates
+  `DebugProbe` plus the F12 Inspector overlay.
+
+  ```powershell
+  cargo run --locked -p y901 --example hello
+  cargo run --locked -p y901 --example component_gallery
+  cargo run --locked -p y901 --example developer_tools --features devtools
+  ```
+
 - Learn the widget model: `docs/FRAMEWORK_GUIDE.md` (component development guide) and
   `docs/FRAMEWORK.md` (architecture).
 - Copy the app-level patterns for timers, status bars and accordions from

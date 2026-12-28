@@ -9,8 +9,9 @@
 use std::ops::Range;
 
 use y901_ui::{
-    Command, Constraints, Edges, EventCtx, EventResult, FlexItem, Json, Pos, Rect, RenderCtx, Role,
-    ScrollDelta, ScrollSource, Semantics, Size, State, TextMetrics, TextStyle, UiEvent, Widget,
+    Axis, Command, Constraints, Edges, EventCtx, EventResult, FlexItem, InputKind, Json, NodeInfo,
+    Pos, Rect, RenderCtx, Role, ScrollDelta, ScrollSource, Semantics, Size, State, TextMetrics,
+    TextStyle, UiEvent, Widget,
 };
 
 /// 滚动条宽度（逻辑像素）。
@@ -375,8 +376,17 @@ impl ScrollView {
     /// 返回是否真的改变了偏移；到达边界或增量无效时返回 `false`，
     /// 调用方/事件路由据此放行给外层滚动容器（scroll chaining）。
     pub fn scroll_by(&mut self, delta: ScrollDelta, _source: ScrollSource) -> bool {
-        let dx = if delta.x.is_finite() { delta.x } else { 0.0 };
-        let dy = if delta.y.is_finite() { delta.y } else { 0.0 };
+        let scale = crate::normalized_scale(self.scale);
+        let dx = if delta.x.is_finite() {
+            delta.x * scale
+        } else {
+            0.0
+        };
+        let dy = if delta.y.is_finite() {
+            delta.y * scale
+        } else {
+            0.0
+        };
         if dx == 0.0 && dy == 0.0 {
             return false;
         }
@@ -444,7 +454,14 @@ impl ScrollView {
         item_extent: f32,
         overscan: usize,
     ) -> VirtualWindow {
-        fixed_virtual_window(item_count, item_extent, self.inner.h, self.offset, overscan)
+        let scale = crate::normalized_scale(self.scale);
+        fixed_virtual_window(
+            item_count,
+            item_extent,
+            self.inner.h / scale,
+            self.offset / scale,
+            overscan,
+        )
     }
 
     /// 按当前偏移/视口返回等尺寸项目的可见下标区间（含 `overscan`）。
@@ -458,7 +475,11 @@ impl ScrollView {
             .range()
     }
 
-    /// 伴随滚动条的 id（`{容器 id}.bar`），供外部工具 `query` / `invoke` 定位。
+    /// 伴随滚动条的 id（`{容器 id}.bar`）。
+    ///
+    /// 内容实际溢出、竖向滚动条可见时，该 id 会作为 `ScrollView` 的无障碍
+    /// 虚拟子节点出现，支持 `step(delta)` 与 `set_value(value)` 动作，外部工具
+    /// 可通过快照 `query` 并 `dispatch_to` 该 id 驱动滚动；不可见时不导出。
     ///
     /// 返回：借用字符串。副作用：无。
     pub fn bar_id(&self) -> &str {
@@ -466,8 +487,88 @@ impl ScrollView {
     }
 
     /// 伴随水平滚动条的 id（`{容器 id}.hbar`）。
+    ///
+    /// 仅当启用水平滚动且内容实际溢出时，作为虚拟无障碍节点导出；动作契约
+    /// 与 [`Self::bar_id`] 相同。
     pub fn horizontal_bar_id(&self) -> &str {
         &self.hbar.id
+    }
+
+    /// 虚拟无障碍节点 id 对应的滚动条方向。
+    fn virtual_bar_orientation(&self, target: &str) -> Option<BarOrientation> {
+        if target == self.bar.id {
+            Some(BarOrientation::Vertical)
+        } else if target == self.hbar.id {
+            Some(BarOrientation::Horizontal)
+        } else {
+            None
+        }
+    }
+
+    fn bar_for(&self, orientation: BarOrientation) -> &Scrollbar {
+        match orientation {
+            BarOrientation::Vertical => &self.bar,
+            BarOrientation::Horizontal => &self.hbar,
+        }
+    }
+
+    /// 滚动条当前偏移与最大偏移（像素）。
+    fn bar_axis_metrics(&self, orientation: BarOrientation) -> (f32, f32) {
+        match orientation {
+            BarOrientation::Vertical => (self.offset, self.max_offset()),
+            BarOrientation::Horizontal => (self.offset_x, self.max_offset_x()),
+        }
+    }
+
+    /// 把可见滚动条导出为无障碍虚拟节点；隐藏或尚未布局时返回 None。
+    fn virtual_bar_node(&self, orientation: BarOrientation) -> Option<NodeInfo> {
+        let bar = self.bar_for(orientation);
+        if !bar.visible || bar.rect.is_empty() {
+            return None;
+        }
+        let (offset, max) = self.bar_axis_metrics(orientation);
+        let step = 48.0 * crate::normalized_scale(self.scale);
+        let mut semantics = Semantics::default()
+            .exposed(true)
+            .label("scrollbar")
+            .disabled(self.disabled)
+            .value(format!("{offset}"))
+            .value_range(0.0, max.max(0.0) as f64)
+            .value_step(step as f64)
+            .orientation(match orientation {
+                BarOrientation::Vertical => Axis::Vertical,
+                BarOrientation::Horizontal => Axis::Horizontal,
+            })
+            .state(
+                "orientation",
+                match orientation {
+                    BarOrientation::Vertical => "vertical",
+                    BarOrientation::Horizontal => "horizontal",
+                },
+            )
+            .state("offset", offset)
+            .state("max_offset", max.max(0.0));
+        if !self.disabled {
+            semantics = semantics
+                .action_spec_named("step", InputKind::Number, "delta")
+                .action_spec_named("set_value", InputKind::Number, "value");
+        }
+        Some(NodeInfo {
+            id: bar.id.clone(),
+            rect: bar.rect,
+            role: Role::SCROLLBAR,
+            focused: false,
+            children: Vec::new(),
+            active_descendant: None,
+            semantics,
+        })
+    }
+
+    /// 校验虚拟滚动条目标并返回其方向；禁用或隐藏时失败闭合。
+    fn exported_bar_orientation(&self, target: &str) -> Option<BarOrientation> {
+        let orientation = self.virtual_bar_orientation(target)?;
+        let bar = self.bar_for(orientation);
+        (!self.disabled && bar.visible && !bar.rect.is_empty()).then_some(orientation)
     }
 
     fn max_offset(&self) -> f32 {
@@ -608,13 +709,67 @@ impl Widget for ScrollView {
         Some(&mut self.kids)
     }
 
+    fn a11y_virtual_children(&self) -> Vec<NodeInfo> {
+        [BarOrientation::Vertical, BarOrientation::Horizontal]
+            .into_iter()
+            .filter_map(|orientation| self.virtual_bar_node(orientation))
+            .collect()
+    }
+
+    fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
+        let orientation = self.virtual_bar_orientation(target)?;
+        let bar = self.bar_for(orientation);
+        (bar.visible && !bar.rect.is_empty()).then(|| self.id.clone())
+    }
+
+    fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
+        let orientation = self.exported_bar_orientation(target)?;
+        let UiEvent::Action { name, args } = event else {
+            return None;
+        };
+        let (offset, max) = self.bar_axis_metrics(orientation);
+        let step = 48.0 * crate::normalized_scale(self.scale);
+        let target_offset = match name.as_str() {
+            "step" => {
+                let delta = args.get("delta")?.as_f64()?;
+                if !delta.is_finite() {
+                    return None;
+                }
+                let delta = delta.clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+                (offset + delta * step).clamp(0.0, max)
+            }
+            "set_value" => {
+                let value = args.get("value")?.as_f64()?;
+                if !value.is_finite() {
+                    return None;
+                }
+                let value = value.clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+                value.clamp(0.0, max)
+            }
+            _ => return None,
+        };
+        if (target_offset - offset).abs() < 0.01 {
+            return None;
+        }
+        Some(match orientation {
+            BarOrientation::Vertical => UiEvent::Action {
+                name: "scroll_to".to_string(),
+                args: Json::obj().set("y", target_offset as f64),
+            },
+            BarOrientation::Horizontal => UiEvent::Action {
+                name: "scroll_to_x".to_string(),
+                args: Json::obj().set("x", target_offset as f64),
+            },
+        })
+    }
+
     fn measure(
         &mut self,
         metrics: &dyn TextMetrics,
         c: Constraints,
         cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        self.scale = metrics.scale();
+        self.scale = crate::normalized_scale(metrics.scale());
         // 默认只放开竖向主轴，保留视口宽度约束供文字正常换行；
         // 显式启用水平滚动后改为自然宽高测量。
         // （`kids` 正常恰好 1 个；这里用 `first_mut` 而不是 `[0]`，
@@ -665,7 +820,7 @@ impl Widget for ScrollView {
         metrics: &dyn TextMetrics,
         cache: &mut y901_ui::layout::LayoutCache,
     ) {
-        self.scale = metrics.scale();
+        self.scale = crate::normalized_scale(metrics.scale());
         self.viewport = rect;
         let bar_w = BAR_WIDTH * self.scale;
         let mut show_bar = self.content_h > rect.h + 0.5;
@@ -875,6 +1030,9 @@ impl Widget for ScrollView {
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         if let UiEvent::Focus(focused) = event {
+            if self.disabled && *focused {
+                return EventResult::Ignored;
+            }
             let visible = *focused && ctx.is_focus_visible();
             if self.focused == *focused && self.focus_visible == visible {
                 return EventResult::Ignored;
@@ -975,7 +1133,7 @@ impl Widget for ScrollView {
                 if !self.inner.contains(*pos) {
                     return EventResult::Ignored;
                 }
-                let step = *delta / 120.0 * 48.0 * self.scale;
+                let step = *delta / 120.0 * 48.0;
                 let delta = if mods.shift {
                     if !self.horizontal_scroll {
                         return EventResult::Ignored;
@@ -1003,7 +1161,10 @@ impl Widget for ScrollView {
                 }
             }
             UiEvent::Action { name, args } if name == "scroll_to_ratio" => {
-                let ratio = args.get("ratio").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let Some(ratio) = crate::action_arg_finite_f32(args, "ratio") else {
+                    return EventResult::Ignored;
+                };
+                let ratio = ratio.clamp(0.0, 1.0);
                 if self.set_offset(ratio * self.max_offset()) {
                     EventResult::Relayout
                 } else {
@@ -1011,7 +1172,9 @@ impl Widget for ScrollView {
                 }
             }
             UiEvent::Action { name, args } if name == "scroll_to_x" => {
-                let x = args.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let Some(x) = crate::action_arg_finite_f32(args, "x") else {
+                    return EventResult::Ignored;
+                };
                 if self.set_offset_x(x) {
                     EventResult::Relayout
                 } else {
@@ -1019,7 +1182,10 @@ impl Widget for ScrollView {
                 }
             }
             UiEvent::Action { name, args } if name == "scroll_to_ratio_x" => {
-                let ratio = args.get("ratio").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let Some(ratio) = crate::action_arg_finite_f32(args, "ratio") else {
+                    return EventResult::Ignored;
+                };
+                let ratio = ratio.clamp(0.0, 1.0);
                 if self.set_offset_x(ratio * self.max_offset_x()) {
                     EventResult::Relayout
                 } else {
@@ -1027,7 +1193,9 @@ impl Widget for ScrollView {
                 }
             }
             UiEvent::Action { name, args } if name == "scroll_to" => {
-                let y = args.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let Some(y) = crate::action_arg_finite_f32(args, "y") else {
+                    return EventResult::Ignored;
+                };
                 if self.set_offset(y) {
                     EventResult::Relayout
                 } else {
@@ -1488,12 +1656,25 @@ struct ScrollbarState {
 }
 
 impl Widget for Scrollbar {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
 
+    /// 内容不超出视口时滚动条不参与绘制、命中、无障碍与索引。
+    fn is_open(&self) -> bool {
+        self.visible
+    }
+
     fn role(&self) -> Role {
         Role("scrollbar")
+    }
+
+    fn is_disabled(&self) -> bool {
+        self.disabled
     }
 
     fn measure(
@@ -1502,7 +1683,7 @@ impl Widget for Scrollbar {
         c: Constraints,
         _cache: &mut y901_ui::layout::LayoutCache,
     ) -> Size {
-        self.scale = m.scale();
+        self.set_scale(m.scale());
         match self.orientation {
             BarOrientation::Vertical => c.constrain(Size::new(BAR_WIDTH * self.scale, c.max.h)),
             BarOrientation::Horizontal => {
@@ -1523,7 +1704,7 @@ impl Widget for Scrollbar {
         _cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
-        self.scale = m.scale();
+        self.set_scale(m.scale());
         self.visible = self.total > self.viewport;
         self.refresh_ratios();
     }
@@ -1621,7 +1802,7 @@ impl Widget for Scrollbar {
 
     fn semantics(&self) -> Semantics {
         Semantics::default()
-            .exposed(true)
+            .exposed(self.visible)
             .label("scrollbar")
             .disabled(self.disabled)
             .state("offset", self.offset)
@@ -2262,6 +2443,275 @@ mod thumb_geometry_tests {
     }
 
     #[test]
+    fn scroll_actions_validate_arguments_before_changing_offsets() {
+        let metrics = FixedMetrics;
+        let mut cache = y901_ui::layout::LayoutCache::new();
+        let mut scroll = ScrollView::new(
+            "scroll-action-arguments",
+            Box::new(SizedScrollChild {
+                natural: Size::new(300.0, 200.0),
+                rect: Rect::ZERO,
+            }),
+        )
+        .horizontal_scroll(true);
+        let size = scroll.measure(
+            &metrics,
+            Constraints::loose(Size::new(100.0, 80.0)),
+            &mut cache,
+        );
+        scroll.arrange(Rect::from_size(size), &metrics, &mut cache);
+        assert!(scroll.max_offset() > 0.0);
+        assert!(scroll.max_offset_x() > 0.0);
+        assert!(scroll.set_offset(30.0));
+        assert!(scroll.set_offset_x(20.0));
+        let before = (scroll.offset(), scroll.offset_x());
+
+        for (name, key) in [
+            ("scroll_to_ratio", "ratio"),
+            ("scroll_to_x", "x"),
+            ("scroll_to_ratio_x", "ratio"),
+            ("scroll_to", "y"),
+        ] {
+            for args in [
+                Json::obj(),
+                Json::obj().set(key, Json::Str("0.5".into())),
+                Json::obj().set(key, Json::from(f64::NAN)),
+                Json::obj().set(key, Json::from(f64::INFINITY)),
+                Json::obj().set(key, Json::from(f64::NEG_INFINITY)),
+            ] {
+                let mut ctx = EventCtx::new(None, size);
+                assert_eq!(
+                    scroll.event(
+                        &mut ctx,
+                        &UiEvent::Action {
+                            name: name.into(),
+                            args
+                        }
+                    ),
+                    EventResult::Ignored,
+                    "{name} 对缺失、非数值或非有限参数必须忽略"
+                );
+                assert_eq!((scroll.offset(), scroll.offset_x()), before);
+            }
+        }
+
+        let mut ctx = EventCtx::new(None, size);
+        assert_eq!(
+            scroll.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "scroll_to_ratio".into(),
+                    args: Json::obj().set("ratio", 2.0),
+                }
+            ),
+            EventResult::Relayout
+        );
+        assert_eq!(scroll.offset(), scroll.max_offset());
+        assert_eq!(scroll.offset_x(), 20.0);
+
+        let mut ctx = EventCtx::new(None, size);
+        assert_eq!(
+            scroll.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "scroll_to_ratio_x".into(),
+                    args: Json::obj().set("ratio", -3.0),
+                }
+            ),
+            EventResult::Relayout
+        );
+        assert_eq!(scroll.offset_x(), 0.0);
+        assert_eq!(scroll.offset(), scroll.max_offset());
+
+        let mut ctx = EventCtx::new(None, size);
+        assert_eq!(
+            scroll.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "scroll_to_x".into(),
+                    args: Json::obj().set("x", 25.0),
+                }
+            ),
+            EventResult::Relayout
+        );
+        assert_eq!(scroll.offset_x(), 25.0);
+
+        let mut ctx = EventCtx::new(None, size);
+        assert_eq!(
+            scroll.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "scroll_to".into(),
+                    args: Json::obj().set("y", 15.0),
+                }
+            ),
+            EventResult::Relayout
+        );
+        assert_eq!(scroll.offset(), 15.0);
+
+        let mut ctx = EventCtx::new(None, size);
+        assert_eq!(
+            scroll.event(
+                &mut ctx,
+                &UiEvent::Action {
+                    name: "scroll_to".into(),
+                    args: Json::obj().set("y", 15.0),
+                }
+            ),
+            EventResult::Handled,
+            "合法但未改变偏移的动作仍然是 Handled"
+        );
+    }
+
+    #[test]
+    fn scroll_view_exports_visible_bars_as_virtual_a11y_nodes() {
+        use y901_ui::UiTree;
+
+        let scroll = ScrollView::new(
+            "scroll",
+            Box::new(SizedScrollChild {
+                natural: Size::new(120.0, 300.0),
+                rect: Rect::ZERO,
+            }),
+        );
+        let mut tree = UiTree::new(Box::new(scroll));
+        tree.layout(Size::new(100.0, 80.0), &FixedMetrics);
+
+        let snapshot = tree.snapshot();
+        let bar = snapshot
+            .find("scroll.bar")
+            .expect("内容溢出时必须导出竖向滚动条虚拟节点");
+        assert_eq!(bar.role, Role::SCROLLBAR);
+        assert!(bar.semantics.exposed_to_ai);
+        let actions: Vec<&str> = bar
+            .semantics
+            .actions
+            .iter()
+            .map(|action| action.name.as_str())
+            .collect();
+        assert!(actions.contains(&"step"));
+        assert!(actions.contains(&"set_value"));
+        assert_eq!(
+            tree.a11y_focus_target("scroll.bar").as_deref(),
+            Some("scroll")
+        );
+
+        let set = UiEvent::Action {
+            name: "set_value".into(),
+            args: Json::obj().set("value", 50.0),
+        };
+        assert_eq!(tree.dispatch_to("scroll.bar", &set), EventResult::Relayout);
+        assert_eq!(
+            tree.node_as_mut::<ScrollView>("scroll")
+                .expect("根 ScrollView")
+                .offset(),
+            50.0
+        );
+
+        let step = UiEvent::Action {
+            name: "step".into(),
+            args: Json::obj().set("delta", 1.0),
+        };
+        assert_eq!(tree.dispatch_to("scroll.bar", &step), EventResult::Relayout);
+        assert_eq!(
+            tree.node_as_mut::<ScrollView>("scroll")
+                .expect("根 ScrollView")
+                .offset(),
+            98.0,
+            "Increment 应让滚动偏移前进一个行步长"
+        );
+    }
+
+    #[test]
+    fn scroll_view_virtual_bars_fail_closed_when_hidden_or_given_bad_actions() {
+        use y901_ui::UiTree;
+
+        let hidden = ScrollView::new(
+            "scroll",
+            Box::new(SizedScrollChild {
+                natural: Size::new(80.0, 40.0),
+                rect: Rect::ZERO,
+            }),
+        );
+        let mut tree = UiTree::new(Box::new(hidden));
+        tree.layout(Size::new(100.0, 80.0), &FixedMetrics);
+        assert!(tree.snapshot().find("scroll.bar").is_none());
+        assert!(tree.snapshot().find("scroll.hbar").is_none());
+        assert_eq!(tree.a11y_focus_target("scroll.bar"), None);
+        assert_eq!(
+            tree.dispatch_to(
+                "scroll.bar",
+                &UiEvent::Action {
+                    name: "set_value".into(),
+                    args: Json::obj().set("value", 20.0),
+                }
+            ),
+            EventResult::Ignored
+        );
+
+        let horizontal = ScrollView::new(
+            "scroll",
+            Box::new(SizedScrollChild {
+                natural: Size::new(300.0, 40.0),
+                rect: Rect::ZERO,
+            }),
+        )
+        .horizontal_scroll(true);
+        let mut tree = UiTree::new(Box::new(horizontal));
+        tree.layout(Size::new(100.0, 80.0), &FixedMetrics);
+        let snapshot = tree.snapshot();
+        assert!(snapshot.find("scroll.hbar").is_some());
+        assert!(snapshot.find("scroll.bar").is_none());
+
+        let set = UiEvent::Action {
+            name: "set_value".into(),
+            args: Json::obj().set("value", 80.0),
+        };
+        assert_eq!(tree.dispatch_to("scroll.hbar", &set), EventResult::Relayout);
+        assert_eq!(
+            tree.node_as_mut::<ScrollView>("scroll")
+                .expect("根 ScrollView")
+                .offset_x(),
+            80.0
+        );
+
+        for event in [
+            UiEvent::Action {
+                name: "set_value".into(),
+                args: Json::obj(),
+            },
+            UiEvent::Action {
+                name: "set_value".into(),
+                args: Json::obj().set("value", Json::Str("80".into())),
+            },
+            UiEvent::Action {
+                name: "set_value".into(),
+                args: Json::obj().set("value", f64::NAN),
+            },
+            UiEvent::Action {
+                name: "step".into(),
+                args: Json::obj().set("delta", f64::INFINITY),
+            },
+            UiEvent::Action {
+                name: "click".into(),
+                args: Json::obj(),
+            },
+        ] {
+            assert_eq!(
+                tree.dispatch_to("scroll.hbar", &event),
+                EventResult::Ignored,
+                "非法/不支持的动作必须失败闭合"
+            );
+            assert_eq!(
+                tree.node_as_mut::<ScrollView>("scroll")
+                    .expect("根 ScrollView")
+                    .offset_x(),
+                80.0
+            );
+        }
+    }
+
+    #[test]
     fn shift_wheel_and_horizontal_arrows_scroll_the_horizontal_axis() {
         let metrics = FixedMetrics;
         let mut cache = y901_ui::layout::LayoutCache::new();
@@ -2682,6 +3132,59 @@ mod thumb_geometry_tests {
             "2x DPI 下 120 单位滚轮应只移动 48×2=96px，实际 {}",
             scroll.offset()
         );
+    }
+
+    #[test]
+    fn precise_scroll_and_virtual_window_convert_logical_units_at_dpi_scale() {
+        struct ScaledMetrics(f32);
+        impl TextMetrics for ScaledMetrics {
+            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+                Size::new(text.chars().count() as f32 * 8.0, 16.0 * self.0)
+            }
+            fn line_height(&self, _style: &TextStyle) -> f32 {
+                16.0 * self.0
+            }
+            fn scale(&self) -> f32 {
+                self.0
+            }
+        }
+
+        let metrics = ScaledMetrics(2.0);
+        let mut cache = y901_ui::layout::LayoutCache::new();
+        let mut scroll = ScrollView::new("scroll-precise-scaled", Box::new(ScrollChild));
+        let size = scroll.measure(
+            &metrics,
+            Constraints::tight(Size::new(400.0, 200.0)),
+            &mut cache,
+        );
+        scroll.arrange(Rect::from_size(size), &metrics, &mut cache);
+
+        let mut ctx = EventCtx::new(None, size);
+        assert_eq!(
+            scroll.event(
+                &mut ctx,
+                &UiEvent::Scroll {
+                    pos: Pos::new(10.0, 10.0),
+                    delta: ScrollDelta::vertical(-24.0),
+                    source: ScrollSource::Touch,
+                },
+            ),
+            EventResult::Relayout
+        );
+        assert!(
+            (scroll.offset() - 48.0).abs() < 0.01,
+            "2x DPI 下 24 逻辑像素增量必须移动 48 物理像素，实际 {}",
+            scroll.offset()
+        );
+
+        scroll.offset = 80.0;
+        let window = scroll.virtual_window(100, 20.0, 1);
+        assert_eq!(
+            window.range(),
+            1..8,
+            "虚拟窗口必须把物理视口/偏移换算回逻辑像素后再计算"
+        );
+        assert_eq!(window.total_extent, 2000.0);
     }
 
     #[test]
@@ -3198,6 +3701,15 @@ mod thumb_geometry_tests {
         assert!(semantics.disabled);
         assert!(semantics.actions.is_empty());
 
+        let mut focus_ctx = EventCtx::new(None, size);
+        focus_ctx.focus_visible = true;
+        assert_eq!(
+            scroll.event(&mut focus_ctx, &UiEvent::Focus(true)),
+            EventResult::Ignored,
+            "禁用滚动容器不得接受直接 Focus(true)"
+        );
+        assert!(!scroll.focused && !scroll.focus_visible);
+
         let mut ctx = EventCtx::new(None, size);
         let before = scroll.offset();
         assert_eq!(
@@ -3267,11 +3779,17 @@ mod thumb_geometry_tests {
 
     #[test]
     fn disabled_standalone_scrollbar_ignores_pointer_and_reports_disabled() {
+        use y901_ui::UiTree;
+
         let mut bar = Scrollbar::new("bar", "target")
             .tracker(400.0, 100.0, 0.0)
             .disabled(true);
         bar.arrange_at(Rect::new(0.0, 0.0, BAR_WIDTH, 100.0), 0.25, 0.0, true);
         assert!(bar.is_disabled());
+        assert!(
+            <Scrollbar as Widget>::is_disabled(&bar),
+            "Widget::is_disabled 必须与语义 disabled 一致"
+        );
         assert!(bar.semantics().disabled);
 
         let mut ctx = EventCtx::new(None, Size::new(BAR_WIDTH, 100.0));
@@ -3291,5 +3809,215 @@ mod thumb_geometry_tests {
 
         assert!(bar.set_disabled(false));
         assert!(!bar.is_disabled());
+
+        let mut tree = UiTree::new(Box::new(
+            Scrollbar::new("sb", "target").tracker(400.0, 100.0, 0.0),
+        ));
+        tree.layout(Size::new(BAR_WIDTH, 100.0), &FixedMetrics);
+        assert!(tree.with_node_mut("sb", &mut |widget| {
+            let scrollbar = widget
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<Scrollbar>())
+                .expect("Scrollbar downcast");
+            assert!(scrollbar.set_disabled(true));
+        }));
+        assert!(tree.node_semantics("sb").expect("滚动条节点存在").disabled);
+    }
+
+    struct NestedScrollContent {
+        kids: Vec<Box<dyn Widget>>,
+        natural: Size,
+        inner_height: f32,
+        rect: Rect,
+    }
+
+    impl NestedScrollContent {
+        fn new(inner: Box<dyn Widget>, natural: Size, inner_height: f32) -> Self {
+            Self {
+                kids: vec![inner],
+                natural,
+                inner_height,
+                rect: Rect::ZERO,
+            }
+        }
+    }
+
+    impl Widget for NestedScrollContent {
+        fn id(&self) -> &str {
+            "scroll.nested.content"
+        }
+
+        fn measure(
+            &mut self,
+            metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            cache: &mut y901_ui::layout::LayoutCache,
+        ) -> Size {
+            if let Some(kid) = self.kids.first_mut() {
+                cache.measure(
+                    kid.as_mut(),
+                    metrics,
+                    Constraints::loose(Size::new(self.natural.w, self.inner_height)),
+                );
+            }
+            constraints.constrain(self.natural)
+        }
+
+        fn arrange(
+            &mut self,
+            rect: Rect,
+            metrics: &dyn TextMetrics,
+            cache: &mut y901_ui::layout::LayoutCache,
+        ) {
+            self.rect = rect;
+            if let Some(kid) = self.kids.first_mut() {
+                kid.arrange(
+                    Rect::new(rect.x, rect.y, self.natural.w, self.inner_height),
+                    metrics,
+                    cache,
+                );
+            }
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn children(&self) -> &[Box<dyn Widget>] {
+            &self.kids
+        }
+
+        fn children_mut_for_traversal(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
+            Some(&mut self.kids)
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    #[test]
+    fn nested_scroll_views_chain_wheel_only_after_inner_reaches_boundary() {
+        use y901_ui::{Modifiers, UiTree};
+
+        let inner = ScrollView::new(
+            "scroll.inner",
+            Box::new(SizedScrollChild {
+                natural: Size::new(100.0, 300.0),
+                rect: Rect::ZERO,
+            }),
+        );
+        let outer = ScrollView::new(
+            "scroll.outer",
+            Box::new(NestedScrollContent::new(
+                Box::new(inner),
+                Size::new(100.0, 500.0),
+                80.0,
+            )),
+        );
+        let mut tree = UiTree::new(Box::new(outer));
+        tree.layout(Size::new(100.0, 50.0), &FixedMetrics);
+        assert_eq!(
+            tree.hit_test(Pos::new(10.0, 10.0)).as_deref(),
+            Some("scroll.sized-child"),
+            "测试点必须命中内层滚动区域"
+        );
+
+        let wheel = UiEvent::Wheel {
+            pos: Pos::new(10.0, 10.0),
+            delta: -120.0,
+            mods: Modifiers::default(),
+        };
+
+        assert_eq!(tree.dispatch(&wheel), EventResult::Relayout);
+        tree.layout(Size::new(100.0, 50.0), &FixedMetrics);
+        let inner_offset = tree
+            .node_as_mut::<ScrollView>("scroll.inner")
+            .expect("inner ScrollView")
+            .offset();
+        let outer_offset = tree
+            .node_as_mut::<ScrollView>("scroll.outer")
+            .expect("outer ScrollView")
+            .offset();
+        assert!(inner_offset > 0.0, "内层应消费滚轮并滚动");
+        assert_eq!(outer_offset, 0.0, "内层能滚动时不得同时拉动外层");
+
+        let mut chained = false;
+        for _ in 0..16 {
+            let before_inner = tree
+                .node_as_mut::<ScrollView>("scroll.inner")
+                .expect("inner ScrollView")
+                .offset();
+            let result = tree.dispatch(&wheel);
+            tree.layout(Size::new(100.0, 50.0), &FixedMetrics);
+            let after_inner = tree
+                .node_as_mut::<ScrollView>("scroll.inner")
+                .expect("inner ScrollView")
+                .offset();
+            let after_outer = tree
+                .node_as_mut::<ScrollView>("scroll.outer")
+                .expect("outer ScrollView")
+                .offset();
+            if (after_inner - before_inner).abs() < 0.001 && after_outer > 0.0 {
+                assert_eq!(
+                    result,
+                    EventResult::Relayout,
+                    "链式滚动必须由外层返回 Relayout"
+                );
+                chained = true;
+                break;
+            }
+            assert!(
+                after_outer <= 0.001,
+                "内层还有滚动空间时外层不得移动：inner={after_inner}, outer={after_outer}"
+            );
+        }
+        assert!(chained, "内层到达底部后，同向滚轮必须继续滚动外层");
+        let inner_max = tree
+            .node_as_mut::<ScrollView>("scroll.inner")
+            .expect("inner ScrollView")
+            .max_offset();
+        let final_inner = tree
+            .node_as_mut::<ScrollView>("scroll.inner")
+            .expect("inner ScrollView")
+            .offset();
+        assert!(
+            (final_inner - inner_max).abs() < 0.01,
+            "链式滚动必须发生在内层真实边界：{final_inner}/{inner_max}"
+        );
+    }
+
+    #[test]
+    fn hidden_scrollbar_is_closed_for_snapshot_and_hit_testing() {
+        use y901_ui::{Align, Flex, UiTree};
+
+        fn tree_for(total: f32) -> UiTree {
+            let bar = Scrollbar::new("bar", "viewer").tracker(total, 100.0, 0.0);
+            UiTree::new(Box::new(
+                Flex::column("root").align(Align::Start).push(Box::new(bar)),
+            ))
+        }
+
+        let mut hidden = tree_for(40.0);
+        hidden.layout(Size::new(200.0, 120.0), &FixedMetrics);
+        assert!(
+            hidden.snapshot().find("bar").is_none(),
+            "内容未溢出的滚动条不得进入无障碍快照"
+        );
+        assert_ne!(
+            hidden.hit_test(Pos::new(2.0, 10.0)).as_deref(),
+            Some("bar"),
+            "不可见滚动条不得被命中"
+        );
+
+        let mut shown = tree_for(400.0);
+        shown.layout(Size::new(200.0, 120.0), &FixedMetrics);
+        let snapshot = shown.snapshot();
+        let node = snapshot.find("bar").expect("可见滚动条必须进入快照");
+        assert!(node.semantics.exposed_to_ai);
+        assert_eq!(node.semantics.label, "scrollbar");
+        assert_eq!(
+            shown.hit_test(Pos::new(2.0, 10.0)).as_deref(),
+            Some("bar"),
+            "可见滚动条必须参与命中"
+        );
     }
 }

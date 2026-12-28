@@ -1,10 +1,11 @@
 //! DockLayout：IDE 风格的四区停靠容器（左 / 中 / 右 / 底）。
 //!
 //! 与 [`crate::SplitView`] 的差别：一个容器同时管理四块区域，适合编辑器、
-//! 调试器和工具面板。侧栏/底栏使用像素尺寸，中心区域吃剩余空间；1px 分隔条
-//! 可拖拽，焦点在容器上时也可用方向键调整，`F6` / `Shift+F6` 在多个分隔条
-//! 之间切换。尺寸可通过 [`DockLayout::state`] / [`DockLayout::apply_state`]
-//! 做应用级持久化，也可由外部动作或 [`DockLayout::reset_widths`] 重置。
+//! 调试器和工具面板。侧栏/底栏使用逻辑像素尺寸（布局时按 DPI 换算为物理
+//! 像素），中心区域吃剩余空间；1px 逻辑像素分隔条可拖拽，焦点在容器上时
+//! 也可用方向键调整，`F6` / `Shift+F6` 在多个分隔条之间切换。尺寸可通过
+//! [`DockLayout::state`] / [`DockLayout::apply_state`] 做应用级持久化，也可
+//! 由外部动作或 [`DockLayout::reset_widths`] 重置。
 //!
 //! 底栏横跨整宽；这不是完整的可拖拽标签/浮层 Dock 管理器，只提供稳定的
 //! 四区布局底座。
@@ -57,6 +58,14 @@ fn sanitize_size(px: f32) -> f32 {
         px.max(0.0)
     } else {
         0.0
+    }
+}
+
+fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
     }
 }
 
@@ -245,7 +254,7 @@ pub struct DockLayout {
     focus_visible: bool,
     /// 整个 Dock 的分隔条是否禁用。
     disabled: bool,
-    /// 最近一次布局的 DPI 缩放；命中热区必须与绘制使用同一口径。
+    /// 最近一次布局的有效 DPI 缩放；布局、命中热区与绘制共用同一口径。
     scale: f32,
 }
 
@@ -475,7 +484,7 @@ impl DockLayout {
         }
     }
 
-    /// 当前请求的左/右/底尺寸 `(left, right, bottom)`。
+    /// 当前请求的左/右/底逻辑像素尺寸 `(left, right, bottom)`。
     pub fn widths(&self) -> (f32, f32, f32) {
         (self.left_width, self.right_width, self.bottom_height)
     }
@@ -507,7 +516,7 @@ impl DockLayout {
         self.apply_state(self.defaults)
     }
 
-    /// 读取某一区域的请求尺寸。
+    /// 读取某一区域的请求逻辑像素尺寸。
     pub const fn width(&self, side: DockSide) -> f32 {
         match side {
             DockSide::Left => self.left_width,
@@ -691,6 +700,12 @@ impl DockLayout {
         }
     }
 
+    fn splitter_is_exported(&self, side: DockSide) -> bool {
+        !self.disabled
+            && self.is_side_visible(side)
+            && self.divider_rect(side).is_some_and(|rect| !rect.is_empty())
+    }
+
     fn splitter_id(&self, side: DockSide) -> String {
         format!("{}#split-{}", self.id, side.label())
     }
@@ -716,7 +731,7 @@ impl DockLayout {
         }
         let bar = self.divider_rect(side).filter(|rect| !rect.is_empty())?;
         let (min, max) = self.side_limit(side, self.rect);
-        let width = self.stored_width(side);
+        let width = self.arranged_width(Self::side_slot(side));
         Some(y901_ui::NodeInfo {
             id: self.splitter_id(side),
             rect: bar,
@@ -748,27 +763,28 @@ impl DockLayout {
 
     /// 当前面板的实际宽度；布局前回退到请求值。
     fn arranged_width(&self, slot: usize) -> f32 {
+        let scale = self.scale;
         match slot {
             SLOT_LEFT => self
                 .layout
                 .left
-                .map(|rect| rect.w)
+                .map(|rect| rect.w / scale)
                 .unwrap_or(self.left_width),
             SLOT_RIGHT => self
                 .layout
                 .right
-                .map(|rect| rect.w)
+                .map(|rect| rect.w / scale)
                 .unwrap_or(self.right_width),
             SLOT_BOTTOM => self
                 .layout
                 .bottom
-                .map(|rect| rect.h)
+                .map(|rect| rect.h / scale)
                 .unwrap_or(self.bottom_height),
             _ => 0.0,
         }
     }
 
-    /// 某一侧允许的 `(min, max)`；拖动和键盘共用同一套夹紧。
+    /// 某一侧允许的逻辑像素 `(min, max)`；拖动、键盘与无障碍动作共用同一套夹紧。
     fn side_limit(&self, side: DockSide, rect: Rect) -> (f32, f32) {
         let (other, dividers) = match side {
             DockSide::Left => {
@@ -803,11 +819,12 @@ impl DockLayout {
             }
             DockSide::Bottom => (0.0, 0.0),
         };
+        let scale = self.scale;
         let max = match side {
             DockSide::Left | DockSide::Right => {
-                (rect.w - other - dividers - self.min_center).max(0.0)
+                (rect.w.max(0.0) / scale - other - dividers - self.min_center).max(0.0)
             }
-            DockSide::Bottom => (rect.h - DIVIDER).max(0.0),
+            DockSide::Bottom => (rect.h.max(0.0) / scale - DIVIDER).max(0.0),
         };
         (self.min_panel.min(max), max)
     }
@@ -829,16 +846,18 @@ impl DockLayout {
             return;
         }
         let (min, max) = self.side_limit(side, rect);
+        let scale = self.scale;
+        let divider = DIVIDER * scale;
         let desired = match side {
-            DockSide::Left => pos.x - rect.x,
-            DockSide::Right => rect.right() - pos.x - DIVIDER,
-            DockSide::Bottom => rect.bottom() - pos.y - DIVIDER,
+            DockSide::Left => (pos.x - rect.x) / scale,
+            DockSide::Right => (rect.right() - pos.x - divider) / scale,
+            DockSide::Bottom => (rect.bottom() - pos.y - divider) / scale,
         };
         let _ = self.apply_width(side, desired.clamp(min, max));
     }
 
     fn divider_at(&self, pos: Pos) -> Option<DockSide> {
-        let slop = HIT_SLOP * self.scale.max(0.0);
+        let slop = HIT_SLOP * self.scale;
         let near = |bar: Rect| {
             !bar.is_empty()
                 && pos.x >= bar.x - slop
@@ -870,30 +889,33 @@ impl DockLayout {
         let has_left = self.has_left();
         let has_right = self.has_right();
         let has_bottom = self.has_bottom();
+        let scale = self.scale;
+        let divider = DIVIDER * scale;
         let width = rect.w.max(0.0);
         let height = rect.h.max(0.0);
 
         let mut left_w = if has_left {
-            self.left_width.clamp(0.0, width)
+            (self.left_width * scale).clamp(0.0, width)
         } else {
             0.0
         };
         let mut right_w = if has_right {
-            self.right_width.clamp(0.0, width)
+            (self.right_width * scale).clamp(0.0, width)
         } else {
             0.0
         };
         let mut dividers = 0.0;
         if has_left {
-            dividers += DIVIDER;
+            dividers += divider;
         }
         if has_right {
-            dividers += DIVIDER;
+            dividers += divider;
         }
 
-        let mut available_center = (width - left_w - right_w - dividers).max(0.0);
-        if available_center < self.min_center {
-            let mut deficit = self.min_center - available_center;
+        let min_center = self.min_center * scale;
+        let mut available_center = width - left_w - right_w - dividers;
+        if available_center < min_center {
+            let mut deficit = min_center - available_center;
             let take = deficit.min(right_w);
             right_w -= take;
             deficit -= take;
@@ -901,19 +923,20 @@ impl DockLayout {
             left_w -= take;
             available_center = (width - left_w - right_w - dividers).max(0.0);
         }
+        available_center = available_center.max(0.0);
 
         let mut bottom_h = if has_bottom {
-            self.bottom_height.clamp(0.0, (height - DIVIDER).max(0.0))
+            (self.bottom_height * scale).clamp(0.0, (height - divider).max(0.0))
         } else {
             0.0
         };
         let top_h = if has_bottom {
-            (height - bottom_h - DIVIDER).max(0.0)
+            (height - bottom_h - divider).max(0.0)
         } else {
             height
         };
         if has_bottom {
-            bottom_h = (height - top_h - DIVIDER).max(0.0);
+            bottom_h = (height - top_h - divider).max(0.0);
         }
 
         let mut x = rect.x;
@@ -923,21 +946,21 @@ impl DockLayout {
             out
         });
         let left_divider = has_left.then(|| {
-            let out = Rect::new(x, rect.y, DIVIDER, top_h);
-            x += DIVIDER;
+            let out = Rect::new(x, rect.y, divider, top_h);
+            x += divider;
             out
         });
         let center = Rect::new(x, rect.y, available_center, top_h);
         x += available_center;
         let right_divider = has_right.then(|| {
-            let out = Rect::new(x, rect.y, DIVIDER, top_h);
-            x += DIVIDER;
+            let out = Rect::new(x, rect.y, divider, top_h);
+            x += divider;
             out
         });
         let right = has_right.then(|| Rect::new(x, rect.y, right_w, top_h));
-        let bottom_divider = has_bottom.then(|| Rect::new(rect.x, rect.y + top_h, rect.w, DIVIDER));
+        let bottom_divider = has_bottom.then(|| Rect::new(rect.x, rect.y + top_h, rect.w, divider));
         let bottom =
-            has_bottom.then(|| Rect::new(rect.x, rect.y + top_h + DIVIDER, rect.w, bottom_h));
+            has_bottom.then(|| Rect::new(rect.x, rect.y + top_h + divider, rect.w, bottom_h));
 
         DockRects {
             left,
@@ -985,6 +1008,30 @@ impl Widget for DockLayout {
         Some(&mut self.kids)
     }
 
+    fn for_each_state_child(&self, f: &mut dyn FnMut(&dyn Widget)) {
+        for slot in 0..SLOT_COUNT {
+            if let Some(index) = self.slots[slot] {
+                if let Some(child) = self.kids.get(index) {
+                    f(child.as_ref());
+                }
+            } else if let Some(child) = self.hidden[slot].as_ref() {
+                f(child.as_ref());
+            }
+        }
+    }
+
+    fn for_each_state_child_mut(&mut self, f: &mut dyn FnMut(&mut dyn Widget)) {
+        for slot in 0..SLOT_COUNT {
+            if let Some(index) = self.slots[slot] {
+                if let Some(child) = self.kids.get_mut(index) {
+                    f(child.as_mut());
+                }
+            } else if let Some(child) = self.hidden[slot].as_mut() {
+                f(child.as_mut());
+            }
+        }
+    }
+
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
     }
@@ -1008,7 +1055,7 @@ impl Widget for DockLayout {
         cache: &mut y901_ui::layout::LayoutCache,
     ) {
         self.rect = rect;
-        self.scale = metrics.scale();
+        self.scale = sanitize_scale(metrics.scale());
         self.layout = self.compute_layout(rect);
 
         let left = self.layout.left;
@@ -1055,6 +1102,9 @@ impl Widget for DockLayout {
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
         if let UiEvent::Focus(focused) = event {
+            if self.disabled && *focused {
+                return EventResult::Ignored;
+            }
             let visible = *focused && ctx.is_focus_visible();
             let changed = self.focused != *focused || self.focus_visible != visible;
             self.focused = *focused;
@@ -1278,7 +1328,7 @@ impl Widget for DockLayout {
             }
             ctx.fill_rect(bar, color);
             if !disabled && self.focused && self.focus_visible && self.active == Some(side) {
-                let scale = ctx.scale().max(0.0);
+                let scale = sanitize_scale(ctx.scale());
                 let hit = HIT_SLOP * scale;
                 let focus = match side {
                     DockSide::Left | DockSide::Right => {
@@ -1366,15 +1416,12 @@ impl Widget for DockLayout {
 
     fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
         let side = self.virtual_splitter_side(target)?;
-        self.is_side_visible(side).then(|| self.id.clone())
+        self.splitter_is_exported(side).then(|| self.id.clone())
     }
 
     fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
-        if self.disabled {
-            return None;
-        }
         let side = self.virtual_splitter_side(target)?;
-        if !self.is_side_visible(side) {
+        if !self.splitter_is_exported(side) {
             return None;
         }
         let UiEvent::Action { name, args } = event else {
@@ -1390,7 +1437,7 @@ impl Widget for DockLayout {
                 if !delta.is_finite() {
                     return None;
                 }
-                let current = self.stored_width(side);
+                let current = self.arranged_width(Self::side_slot(side));
                 let (min, max) = self.side_limit(side, self.rect);
                 let target = (current + delta as f32 * KEY_STEP).clamp(min, max);
                 if (target - current).abs() < 1e-6 {
@@ -1403,7 +1450,7 @@ impl Widget for DockLayout {
                 if !value.is_finite() {
                     return None;
                 }
-                let current = self.stored_width(side);
+                let current = self.arranged_width(Self::side_slot(side));
                 let (min, max) = self.side_limit(side, self.rect);
                 let target = (value as f32).clamp(min, max);
                 if (target - current).abs() < 1e-6 {
@@ -1441,6 +1488,22 @@ mod tests {
 
         fn scale(&self) -> f32 {
             1.0
+        }
+    }
+
+    struct ScaledMetrics(f32);
+
+    impl TextMetrics for ScaledMetrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 7.0, 14.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            14.0
+        }
+
+        fn scale(&self) -> f32 {
+            self.0
         }
     }
 
@@ -1482,6 +1545,116 @@ mod tests {
 
         fn rect(&self) -> Rect {
             self.rect.get()
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    /// 支持动态增删子节点的容器探针，用于验证 `add_node` / `insert_node` 的
+    /// 重复 id 冲突检查；`DockLayout::children_mut` 固定为 `None`，不能充当宿主。
+    struct ChildHost {
+        id: &'static str,
+        kids: Vec<Box<dyn Widget>>,
+        rect: Rc<Cell<Rect>>,
+    }
+
+    impl ChildHost {
+        fn new(id: &'static str) -> (Self, Rc<Cell<Rect>>) {
+            let rect = Rc::new(Cell::new(Rect::ZERO));
+            (
+                Self {
+                    id,
+                    kids: Vec::new(),
+                    rect: Rc::clone(&rect),
+                },
+                rect,
+            )
+        }
+    }
+
+    impl Widget for ChildHost {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn children(&self) -> &[Box<dyn Widget>] {
+            &self.kids
+        }
+
+        fn children_mut(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
+            Some(&mut self.kids)
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::ZERO)
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect.set(rect);
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect.get()
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    struct StateProbe {
+        id: &'static str,
+        value: Rc<Cell<i32>>,
+        rect: Rect,
+    }
+
+    impl StateProbe {
+        fn new(id: &'static str, value: i32) -> (Self, Rc<Cell<i32>>) {
+            let value = Rc::new(Cell::new(value));
+            (
+                Self {
+                    id,
+                    value: Rc::clone(&value),
+                    rect: Rect::ZERO,
+                },
+                value,
+            )
+        }
+    }
+
+    impl Widget for StateProbe {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(Size::ZERO)
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn save_state(&self) -> Option<Box<dyn std::any::Any>> {
+            Some(Box::new(self.value.get()))
+        }
+
+        fn restore_state(&mut self, state: Box<dyn std::any::Any>) {
+            if let Ok(value) = state.downcast::<i32>() {
+                self.value.set(*value);
+            }
         }
 
         fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
@@ -1562,14 +1735,16 @@ mod tests {
     struct UnmountProbe {
         id: &'static str,
         rect: Rect,
+        mounted: Rc<Cell<usize>>,
         unmounted: Rc<Cell<usize>>,
     }
 
     impl UnmountProbe {
-        fn new(id: &'static str, unmounted: Rc<Cell<usize>>) -> Self {
+        fn new(id: &'static str, mounted: Rc<Cell<usize>>, unmounted: Rc<Cell<usize>>) -> Self {
             Self {
                 id,
                 rect: Rect::ZERO,
+                mounted,
                 unmounted,
             }
         }
@@ -1599,6 +1774,10 @@ mod tests {
 
         fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
 
+        fn on_mount(&mut self, _ctx: &mut y901_ui::MountCtx) {
+            self.mounted.set(self.mounted.get() + 1);
+        }
+
         fn on_unmount(&mut self) {
             self.unmounted.set(self.unmounted.get() + 1);
         }
@@ -1606,6 +1785,17 @@ mod tests {
 
     fn arrange_dock(dock: &mut DockLayout, width: f32, height: f32) {
         let metrics = Metrics;
+        let mut cache = LayoutCache::new();
+        let size = dock.measure(
+            &metrics,
+            Constraints::loose(Size::new(width, height)),
+            &mut cache,
+        );
+        dock.arrange(Rect::from_size(size), &metrics, &mut cache);
+    }
+
+    fn arrange_dock_scaled(dock: &mut DockLayout, width: f32, height: f32, scale: f32) {
+        let metrics = ScaledMetrics(scale);
         let mut cache = LayoutCache::new();
         let size = dock.measure(
             &metrics,
@@ -1662,6 +1852,62 @@ mod tests {
 
         assert_eq!(dock.center_rect().w, 200.0);
         assert_eq!(dock.right_rect().expect("right").w, 58.0);
+    }
+
+    #[test]
+    fn min_center_handles_negative_overflow_without_panel_spill() {
+        let (left, _) = Probe::new("left");
+        let (center, _) = Probe::new("center");
+        let (right, _) = Probe::new("right");
+        let mut dock = DockLayout::new("dock", Box::new(center))
+            .left(Box::new(left), 400.0)
+            .right(Box::new(right), 400.0)
+            .min_center(200.0);
+
+        arrange_dock(&mut dock, 500.0, 400.0);
+        assert_eq!(dock.left_rect().expect("left").w, 298.0);
+        assert_eq!(dock.center_rect().w, 200.0);
+        assert_eq!(dock.right_rect().expect("right").w, 0.0);
+        for rect in [
+            dock.left_rect().expect("left"),
+            dock.divider_rect(DockSide::Left).expect("left divider"),
+            dock.center_rect(),
+            dock.divider_rect(DockSide::Right).expect("right divider"),
+            dock.right_rect().expect("right"),
+        ] {
+            assert!(
+                rect.x >= 0.0 && rect.right() <= 500.0 + 1e-4,
+                "min_center 收缩后不得向容器外溢出: {rect:?}"
+            );
+        }
+
+        let (left, _) = Probe::new("left");
+        let (center, _) = Probe::new("center");
+        let (right, _) = Probe::new("right");
+        let mut narrow = DockLayout::new("narrow", Box::new(center))
+            .left(Box::new(left), 240.0)
+            .right(Box::new(right), 280.0)
+            .min_center(240.0);
+        arrange_dock(&mut narrow, 100.0, 80.0);
+        assert_eq!(narrow.left_rect().expect("left").w, 0.0);
+        assert_eq!(narrow.right_rect().expect("right").w, 0.0);
+        assert_eq!(
+            narrow.center_rect().w,
+            98.0,
+            "容器扣除两条分隔线后的全部宽度都应留给中心区"
+        );
+        for rect in [
+            narrow.left_rect().expect("left"),
+            narrow.divider_rect(DockSide::Left).expect("left divider"),
+            narrow.center_rect(),
+            narrow.divider_rect(DockSide::Right).expect("right divider"),
+            narrow.right_rect().expect("right"),
+        ] {
+            assert!(
+                rect.x >= 0.0 && rect.right() <= 100.0 + 1e-4,
+                "极窄容器不得出现越界面板: {rect:?}"
+            );
+        }
     }
 
     #[test]
@@ -2058,14 +2304,17 @@ mod tests {
                 .as_deref(),
             Some("dock#split-left")
         );
+        layout_tree(&mut tree);
         assert_eq!(
             tree.dispatch_to("dock#split-right", &step(1.0)),
             EventResult::Relayout
         );
+        layout_tree(&mut tree);
         assert_eq!(
             tree.dispatch_to("dock#split-bottom", &step(1.0)),
             EventResult::Relayout
         );
+        layout_tree(&mut tree);
         assert_eq!(
             tree.node_as_mut::<DockLayout>("dock")
                 .expect("dock")
@@ -2073,16 +2322,17 @@ mod tests {
             (216.0, 256.0, 136.0)
         );
 
-        // 左栏最大宽度 = 800 - 右栏 240 - 两条分隔线 2 - 中心最小 240。
+        // 左栏最大宽度 = 800 - 右栏 256 - 两条分隔线 2 - 中心最小 240。
         assert_eq!(
             tree.dispatch_to("dock#split-left", &set(Json::Num(9999.0))),
             EventResult::Relayout
         );
+        layout_tree(&mut tree);
         assert_eq!(
             tree.node_as_mut::<DockLayout>("dock")
                 .expect("dock")
                 .widths(),
-            (318.0, 256.0, 136.0)
+            (302.0, 256.0, 136.0)
         );
 
         // 已到边界：继续步进不能再产生动作，也不能持续触发重排。
@@ -2094,7 +2344,7 @@ mod tests {
             tree.node_as_mut::<DockLayout>("dock")
                 .expect("dock")
                 .widths(),
-            (318.0, 256.0, 136.0)
+            (302.0, 256.0, 136.0)
         );
 
         // 非法输入一律拒绝，宽度保持不变。
@@ -2110,8 +2360,67 @@ mod tests {
             tree.node_as_mut::<DockLayout>("dock")
                 .expect("dock")
                 .widths(),
-            (318.0, 256.0, 136.0)
+            (302.0, 256.0, 136.0)
         );
+    }
+
+    #[test]
+    fn splitter_virtual_values_follow_arranged_width_when_constrained() {
+        let (left, _) = Probe::new("left");
+        let (center, _) = Probe::new("center");
+        let (right, _) = Probe::new("right");
+        let mut dock = DockLayout::new("dock", Box::new(center))
+            .left(Box::new(left), 240.0)
+            .right(Box::new(right), 240.0)
+            .min_center(200.0);
+        arrange_dock(&mut dock, 300.0, 400.0);
+
+        assert_eq!(dock.widths().0, 240.0);
+        assert_eq!(dock.widths().1, 240.0);
+        assert_eq!(dock.left_rect().expect("left").w, 98.0);
+        assert_eq!(dock.right_rect().expect("right").w, 0.0);
+
+        let children = dock.a11y_virtual_children();
+        let left_node = children
+            .iter()
+            .find(|node| node.id == dock.splitter_id(DockSide::Left))
+            .expect("left splitter");
+        let right_node = children
+            .iter()
+            .find(|node| node.id == dock.splitter_id(DockSide::Right))
+            .expect("right splitter");
+        assert_eq!(left_node.semantics.value, "98");
+        assert_eq!(
+            left_node
+                .semantics
+                .state
+                .get("width")
+                .and_then(Json::as_f64),
+            Some(98.0)
+        );
+        assert_eq!(left_node.semantics.value_range, Some((80.0, 98.0)));
+        assert_eq!(right_node.semantics.value, "0");
+        assert_eq!(right_node.semantics.value_range, Some((0.0, 0.0)));
+
+        let step = |delta: f64| UiEvent::Action {
+            name: "step".to_string(),
+            args: Json::obj().set("delta", delta),
+        };
+        let right_id = dock.splitter_id(DockSide::Right);
+        assert_eq!(
+            dock.a11y_virtual_event(&right_id, &step(1.0)),
+            None,
+            "实际宽度已为 0 且没有增长空间时不得发出虚假重排动作"
+        );
+
+        let left_id = dock.splitter_id(DockSide::Left);
+        match dock.a11y_virtual_event(&left_id, &step(-1.0)) {
+            Some(UiEvent::Action { name, args }) => {
+                assert_eq!(name, "set_left_width");
+                assert_eq!(args.get("value").and_then(Json::as_f64), Some(82.0));
+            }
+            _ => panic!("step 必须从实际排布宽度 98 减到 82，而不是从请求宽度 240 计算"),
+        }
     }
 
     #[test]
@@ -2298,6 +2607,113 @@ mod tests {
     }
 
     #[test]
+    fn hidden_dock_panels_participate_in_duplicate_id_validation() {
+        let (center, _) = Probe::new("shared");
+        let (hidden, _) = Probe::new("shared");
+        let mut dock = DockLayout::new("dock", Box::new(center)).left(Box::new(hidden), 160.0);
+        assert!(dock.hide_side(DockSide::Left));
+        assert_eq!(
+            y901_ui::UiTree::duplicate_ids_in(&dock),
+            vec!["shared".to_string()],
+            "隐藏面板与可见树同 id 必须在挂载前被发现"
+        );
+        assert!(
+            y901_ui::UiTree::try_new(Box::new(dock)).is_err(),
+            "隐藏面板的重复 id 不能绕过 UiTree::try_new 校验"
+        );
+
+        let (center, _) = Probe::new("center");
+        let (hidden, _) = Probe::new("conflict");
+        let mut dock = DockLayout::new("dock", Box::new(center)).left(Box::new(hidden), 160.0);
+        assert!(dock.hide_side(DockSide::Left));
+        let (mut host, _) = ChildHost::new("host");
+        host.kids.push(Box::new(dock));
+        let mut tree = y901_ui::UiTree::new(Box::new(host));
+
+        let (replacement_center, _) = Probe::new("dup-in-replacement");
+        let (replacement_hidden, _) = Probe::new("dup-in-replacement");
+        let mut replacement = DockLayout::new("replacement-dock", Box::new(replacement_center))
+            .left(Box::new(replacement_hidden), 160.0);
+        assert!(replacement.hide_side(DockSide::Left));
+        let error = match tree.try_replace_root(Box::new(replacement)) {
+            Ok(_) => panic!("root replacement must reject duplicates in hidden dock panels"),
+            Err(error) => error,
+        };
+        assert_eq!(error.ids(), &["dup-in-replacement".to_string()]);
+
+        let (replacement, _) = Probe::new("conflict");
+        assert!(
+            !tree.add_node("host", Box::new(replacement)),
+            "add_node 必须拒绝与隐藏面板冲突的新子树"
+        );
+        assert!(tree.find_path("conflict").is_none());
+
+        let (replacement, _) = Probe::new("conflict");
+        assert!(
+            !tree.insert_node("host", 0, Box::new(replacement)),
+            "insert_node 必须拒绝与隐藏面板冲突的新子树"
+        );
+        assert!(tree.find_path("conflict").is_none());
+        assert_eq!(tree.debug_verify_invariants(), Ok(()));
+    }
+
+    #[test]
+    fn add_and_insert_node_reject_hidden_duplicate_inside_candidate_dock() {
+        let (host, _) = ChildHost::new("host");
+        let mut tree = y901_ui::UiTree::new(Box::new(host));
+
+        let (center, _) = Probe::new("duplicate");
+        let (hidden, _) = Probe::new("duplicate");
+        let mut candidate =
+            DockLayout::new("candidate", Box::new(center)).left(Box::new(hidden), 120.0);
+        assert!(candidate.hide_side(DockSide::Left));
+        assert!(!tree.add_node("host", Box::new(candidate)));
+        assert!(tree.find_path("candidate").is_none());
+
+        let (center, _) = Probe::new("duplicate");
+        let (hidden, _) = Probe::new("duplicate");
+        let mut candidate =
+            DockLayout::new("candidate", Box::new(center)).left(Box::new(hidden), 120.0);
+        assert!(candidate.hide_side(DockSide::Left));
+        assert!(!tree.insert_node("host", 0, Box::new(candidate)));
+        assert!(tree.find_path("candidate").is_none());
+        assert_eq!(tree.debug_verify_invariants(), Ok(()));
+    }
+
+    #[test]
+    fn widget_state_migration_includes_hidden_dock_panels() {
+        let (left_old, _) = StateProbe::new("left-state", 7);
+        let (center_old, _) = StateProbe::new("center-state", 3);
+        let dock = DockLayout::new("dock", Box::new(center_old)).left(Box::new(left_old), 160.0);
+        let mut old_tree = y901_ui::UiTree::new(Box::new(dock));
+        assert!(old_tree
+            .node_as_mut::<DockLayout>("dock")
+            .expect("dock")
+            .hide_side(DockSide::Left));
+
+        let states = old_tree.save_widget_states();
+        assert!(
+            states.contains_key("left-state"),
+            "隐藏面板仍属于 Dock 的逻辑子树，必须保存其状态"
+        );
+        assert!(states.contains_key("center-state"));
+
+        let (left_new, left_value) = StateProbe::new("left-state", 0);
+        let (center_new, center_value) = StateProbe::new("center-state", 0);
+        let replacement =
+            DockLayout::new("dock", Box::new(center_new)).left(Box::new(left_new), 160.0);
+        let mut new_tree = y901_ui::UiTree::new(Box::new(replacement));
+        assert!(new_tree
+            .node_as_mut::<DockLayout>("dock")
+            .expect("dock")
+            .hide_side(DockSide::Left));
+        new_tree.restore_widget_states(states);
+
+        assert_eq!(left_value.get(), 7);
+        assert_eq!(center_value.get(), 3);
+    }
+
+    #[test]
     fn hiding_focused_panel_clears_framework_focus_and_semantics() {
         let (left, left_focused) = FocusProbe::new("left");
         let (center, _) = FocusProbe::new("center");
@@ -2444,6 +2860,7 @@ mod tests {
         struct StrokeRec {
             theme: y901_ui::Theme,
             strokes: Vec<(Rect, y901_ui::Color, f32, f32)>,
+            scale: f32,
         }
         impl TextMetrics for StrokeRec {
             fn measure_text(&self, _: &str, _: &TextStyle) -> Size {
@@ -2453,7 +2870,7 @@ mod tests {
                 0.0
             }
             fn scale(&self) -> f32 {
-                1.0
+                self.scale
             }
         }
         impl RenderCtx for StrokeRec {
@@ -2502,6 +2919,7 @@ mod tests {
         let mut rec = StrokeRec {
             theme,
             strokes: Vec::new(),
+            scale: 1.0,
         };
         dock.render(&mut rec);
         assert!(rec.strokes.is_empty(), "指针聚焦不得绘制焦点环");
@@ -2515,6 +2933,7 @@ mod tests {
         let mut rec = StrokeRec {
             theme,
             strokes: Vec::new(),
+            scale: 1.0,
         };
         dock.render(&mut rec);
         assert_eq!(
@@ -2537,6 +2956,7 @@ mod tests {
         let mut rec = StrokeRec {
             theme,
             strokes: Vec::new(),
+            scale: 1.0,
         };
         dock.render(&mut rec);
         assert_eq!(
@@ -2548,6 +2968,34 @@ mod tests {
                 (theme.tokens().radius.sm - ring.offset).max(0.0),
             )],
             "F6 切换活动分隔条后焦点环必须跟随"
+        );
+
+        let (scaled_center, _) = Probe::new("scaled-center");
+        let (scaled_left, _) = Probe::new("scaled-left");
+        let mut scaled = DockLayout::new("scaled-dock", Box::new(scaled_center))
+            .left(Box::new(scaled_left), 200.0);
+        arrange_dock_scaled(&mut scaled, 1000.0, 600.0, 2.0);
+        let mut scaled_ctx = EventCtx::new(None, Size::new(1000.0, 600.0));
+        scaled_ctx.focus_visible = true;
+        assert_eq!(
+            scaled.event(&mut scaled_ctx, &UiEvent::Focus(true)),
+            EventResult::Redraw
+        );
+        let mut rec = StrokeRec {
+            theme,
+            strokes: Vec::new(),
+            scale: 2.0,
+        };
+        scaled.render(&mut rec);
+        assert_eq!(
+            rec.strokes,
+            vec![(
+                Rect::new(396.0, 4.0, 10.0, 592.0),
+                ring.color,
+                ring.width * 2.0,
+                (theme.tokens().radius.sm * 2.0 - ring.offset * 2.0).max(0.0),
+            )],
+            "2x DPI 下焦点环必须围绕 2px 物理分隔条并同步缩放"
         );
     }
 
@@ -2645,9 +3093,10 @@ mod tests {
 
     #[test]
     fn unmount_reaches_visible_and_hidden_panels_once() {
+        let mounted = Rc::new(Cell::new(0));
         let unmounted = Rc::new(Cell::new(0));
-        let left = UnmountProbe::new("left", Rc::clone(&unmounted));
-        let center = UnmountProbe::new("center", Rc::clone(&unmounted));
+        let left = UnmountProbe::new("left", Rc::clone(&mounted), Rc::clone(&unmounted));
+        let center = UnmountProbe::new("center", Rc::clone(&mounted), Rc::clone(&unmounted));
         let mut dock = DockLayout::new("dock", Box::new(center)).left(Box::new(left), 200.0);
         arrange_dock(&mut dock, 800.0, 600.0);
         assert!(dock.hide_side(DockSide::Left));
@@ -2657,43 +3106,276 @@ mod tests {
     }
 
     #[test]
-    fn divider_hit_slop_scales_with_dpi() {
-        struct ScaledMetrics(f32);
-        impl TextMetrics for ScaledMetrics {
-            fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
-                Size::new(text.chars().count() as f32 * 7.0, 14.0)
-            }
-            fn line_height(&self, _style: &TextStyle) -> f32 {
-                14.0
-            }
-            fn scale(&self) -> f32 {
-                self.0
-            }
-        }
+    fn hidden_panel_mounts_once_and_survives_tree_mutation() {
+        let mounted = Rc::new(Cell::new(0));
+        let unmounted = Rc::new(Cell::new(0));
+        let left = UnmountProbe::new("left", Rc::clone(&mounted), Rc::clone(&unmounted));
+        let center = UnmountProbe::new("center", Rc::clone(&mounted), Rc::clone(&unmounted));
+        let mut dock = DockLayout::new("dock", Box::new(center)).left(Box::new(left), 200.0);
+        assert!(dock.hide_side(DockSide::Left));
+        let mut tree = y901_ui::UiTree::new(Box::new(dock));
+        assert_eq!(mounted.get(), 2, "初始隐藏面板也属于逻辑控件树");
 
+        assert!(tree.with_node_mut("dock", &mut |widget| {
+            let dock = widget
+                .as_any_mut()
+                .expect("DockLayout as_any_mut")
+                .downcast_mut::<DockLayout>()
+                .expect("DockLayout type");
+            assert!(dock.show_side(DockSide::Left));
+        }));
+        assert_eq!(mounted.get(), 2, "显示隐藏面板不得重复挂载");
+        assert!(tree.with_node_mut("dock", &mut |widget| {
+            let dock = widget
+                .as_any_mut()
+                .expect("DockLayout as_any_mut")
+                .downcast_mut::<DockLayout>()
+                .expect("DockLayout type");
+            assert!(dock.hide_side(DockSide::Left));
+        }));
+        assert_eq!(mounted.get(), 2);
+        assert_eq!(unmounted.get(), 0);
+    }
+
+    #[test]
+    fn divider_hit_slop_scales_with_dpi() {
         let (center, _) = Probe::new("center");
         let (left, _) = Probe::new("left");
         let mut dock = DockLayout::new("dock", Box::new(center)).left(Box::new(left), 200.0);
-        let metrics = ScaledMetrics(2.0);
-        let mut cache = LayoutCache::new();
-        let size = dock.measure(
-            &metrics,
-            Constraints::loose(Size::new(1000.0, 600.0)),
-            &mut cache,
-        );
-        dock.arrange(Rect::from_size(size), &metrics, &mut cache);
+        arrange_dock_scaled(&mut dock, 1000.0, 600.0, 2.0);
 
+        assert_eq!(dock.left_rect(), Some(Rect::new(0.0, 0.0, 400.0, 600.0)));
+        assert_eq!(
+            dock.divider_rect(DockSide::Left),
+            Some(Rect::new(400.0, 0.0, 2.0, 600.0))
+        );
         let center_y = 100.0;
         assert_eq!(
-            dock.cursor_at(Pos::new(208.0, center_y)),
+            dock.cursor_at(Pos::new(408.0, center_y)),
             Cursor::ResizeHorizontal,
-            "2x DPI 下 4px 逻辑热区 = 8px 物理像素"
+            "2x DPI 下 2px 物理分隔条外仍有 8px 物理热区"
         );
         assert_eq!(
-            dock.cursor_at(Pos::new(210.0, center_y)),
+            dock.cursor_at(Pos::new(411.0, center_y)),
             Cursor::Default,
             "超出 2x 缩放热区后不得命中"
         );
+    }
+
+    #[test]
+    fn scaled_layout_uses_physical_pixels_and_scales_minimums() {
+        let (left, _) = Probe::new("left");
+        let (center, _) = Probe::new("center");
+        let (right, _) = Probe::new("right");
+        let (bottom, _) = Probe::new("bottom");
+        let mut dock = DockLayout::new("dock", Box::new(center))
+            .left(Box::new(left), 200.0)
+            .right(Box::new(right), 240.0)
+            .bottom(Box::new(bottom), 120.0)
+            .min_center(240.0)
+            .min_panel(80.0);
+
+        arrange_dock_scaled(&mut dock, 1000.0, 600.0, 2.0);
+
+        assert_eq!(dock.widths(), (200.0, 240.0, 120.0));
+        assert_eq!(dock.left_rect(), Some(Rect::new(0.0, 0.0, 400.0, 358.0)));
+        assert_eq!(dock.center_rect(), Rect::new(402.0, 0.0, 480.0, 358.0));
+        assert_eq!(dock.right_rect(), Some(Rect::new(884.0, 0.0, 116.0, 358.0)));
+        assert_eq!(
+            dock.bottom_rect(),
+            Some(Rect::new(0.0, 360.0, 1000.0, 240.0))
+        );
+        assert_eq!(
+            dock.divider_rect(DockSide::Left),
+            Some(Rect::new(400.0, 0.0, 2.0, 358.0))
+        );
+        assert_eq!(
+            dock.divider_rect(DockSide::Right),
+            Some(Rect::new(882.0, 0.0, 2.0, 358.0))
+        );
+        assert_eq!(
+            dock.divider_rect(DockSide::Bottom),
+            Some(Rect::new(0.0, 358.0, 1000.0, 2.0))
+        );
+
+        assert_eq!(dock.side_limit(DockSide::Left, dock.rect), (80.0, 200.0));
+        assert_eq!(dock.side_limit(DockSide::Right, dock.rect), (58.0, 58.0));
+        assert_eq!(dock.side_limit(DockSide::Bottom, dock.rect), (80.0, 299.0));
+    }
+
+    #[test]
+    fn scaled_keyboard_step_and_limits_use_logical_pixels() {
+        let (left, _) = Probe::new("left");
+        let (center, _) = Probe::new("center");
+        let mut dock = DockLayout::new("dock", Box::new(center))
+            .left(Box::new(left), 200.0)
+            .min_center(240.0)
+            .min_panel(80.0);
+        arrange_dock_scaled(&mut dock, 1000.0, 600.0, 2.0);
+        assert_eq!(dock.left_rect().expect("left").w, 400.0);
+
+        let mut ctx = EventCtx::new(None, Size::new(1000.0, 600.0));
+        dock.event(&mut ctx, &UiEvent::Focus(true));
+        let right = UiEvent::Key {
+            key: Key::Right,
+            modifiers: Modifiers::default(),
+        };
+        assert!(matches!(
+            dock.event(&mut ctx, &right),
+            EventResult::Relayout
+        ));
+        assert_eq!(dock.widths().0, 216.0);
+        arrange_dock_scaled(&mut dock, 1000.0, 600.0, 2.0);
+        assert_eq!(
+            dock.left_rect().expect("left").w,
+            432.0,
+            "方向键步进 16 逻辑像素，在 2x DPI 下应改变 32 物理像素"
+        );
+
+        let home = UiEvent::Key {
+            key: Key::Home,
+            modifiers: Modifiers::default(),
+        };
+        assert!(matches!(dock.event(&mut ctx, &home), EventResult::Relayout));
+        assert_eq!(dock.widths().0, 80.0);
+        arrange_dock_scaled(&mut dock, 1000.0, 600.0, 2.0);
+        assert_eq!(dock.left_rect().expect("left").w, 160.0);
+
+        let end = UiEvent::Key {
+            key: Key::End,
+            modifiers: Modifiers::default(),
+        };
+        assert!(matches!(dock.event(&mut ctx, &end), EventResult::Relayout));
+        assert_eq!(dock.widths().0, 259.0);
+        arrange_dock_scaled(&mut dock, 1000.0, 600.0, 2.0);
+        assert_eq!(dock.left_rect().expect("left").w, 518.0);
+    }
+
+    #[test]
+    fn scaled_drag_converts_physical_pointer_to_logical_width() {
+        let drag = |dock: &mut DockLayout, from: Pos, to: Pos| {
+            let mut ctx = EventCtx::new(None, Size::new(1600.0, 600.0));
+            assert!(matches!(
+                dock.event(
+                    &mut ctx,
+                    &UiEvent::MouseDown {
+                        pos: from,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::default(),
+                    }
+                ),
+                EventResult::Relayout
+            ));
+            dock.event(&mut ctx, &UiEvent::MouseMove { pos: to });
+            dock.event(
+                &mut ctx,
+                &UiEvent::MouseUp {
+                    pos: to,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                },
+            );
+        };
+
+        let (left, _) = Probe::new("left");
+        let (center, _) = Probe::new("center");
+        let mut left_dock =
+            DockLayout::new("left-dock", Box::new(center)).left(Box::new(left), 200.0);
+        arrange_dock_scaled(&mut left_dock, 1600.0, 600.0, 2.0);
+        drag(
+            &mut left_dock,
+            Pos::new(400.0, 100.0),
+            Pos::new(600.0, 100.0),
+        );
+        assert_eq!(left_dock.widths().0, 300.0);
+        arrange_dock_scaled(&mut left_dock, 1600.0, 600.0, 2.0);
+        assert_eq!(
+            left_dock.left_rect().expect("left"),
+            Rect::new(0.0, 0.0, 600.0, 600.0)
+        );
+
+        let (right, _) = Probe::new("right");
+        let (center, _) = Probe::new("center");
+        let mut right_dock =
+            DockLayout::new("right-dock", Box::new(center)).right(Box::new(right), 240.0);
+        arrange_dock_scaled(&mut right_dock, 1600.0, 600.0, 2.0);
+        drag(
+            &mut right_dock,
+            Pos::new(1118.0, 100.0),
+            Pos::new(900.0, 100.0),
+        );
+        assert_eq!(right_dock.widths().1, 349.0);
+        arrange_dock_scaled(&mut right_dock, 1600.0, 600.0, 2.0);
+        assert_eq!(
+            right_dock.right_rect().expect("right"),
+            Rect::new(902.0, 0.0, 698.0, 600.0)
+        );
+
+        let (bottom, _) = Probe::new("bottom");
+        let (center, _) = Probe::new("center");
+        let mut bottom_dock =
+            DockLayout::new("bottom-dock", Box::new(center)).bottom(Box::new(bottom), 120.0);
+        arrange_dock_scaled(&mut bottom_dock, 1600.0, 600.0, 2.0);
+        drag(
+            &mut bottom_dock,
+            Pos::new(100.0, 358.0),
+            Pos::new(100.0, 300.0),
+        );
+        assert_eq!(bottom_dock.widths().2, 149.0);
+        arrange_dock_scaled(&mut bottom_dock, 1600.0, 600.0, 2.0);
+        assert_eq!(
+            bottom_dock.bottom_rect().expect("bottom"),
+            Rect::new(0.0, 302.0, 1600.0, 298.0)
+        );
+    }
+
+    #[test]
+    fn scaled_splitter_semantics_keep_logical_values_and_physical_rects() {
+        let (left, _) = Probe::new("left");
+        let (center, _) = Probe::new("center");
+        let (right, _) = Probe::new("right");
+        let (bottom, _) = Probe::new("bottom");
+        let mut dock = DockLayout::new("dock", Box::new(center))
+            .left(Box::new(left), 200.0)
+            .right(Box::new(right), 240.0)
+            .bottom(Box::new(bottom), 120.0)
+            .min_center(240.0)
+            .min_panel(80.0);
+        arrange_dock_scaled(&mut dock, 1600.0, 1000.0, 2.0);
+
+        let children = dock.a11y_virtual_children();
+        for (side, value, range) in [
+            (DockSide::Left, "200", (80.0, 318.0)),
+            (DockSide::Right, "240", (80.0, 358.0)),
+            (DockSide::Bottom, "120", (80.0, 499.0)),
+        ] {
+            let node = children
+                .iter()
+                .find(|node| node.id == dock.splitter_id(side))
+                .unwrap_or_else(|| panic!("缺少分隔条虚拟节点 {}", side.label()));
+            assert_eq!(node.rect, dock.divider_rect(side).expect("物理分隔条矩形"));
+            if side == DockSide::Bottom {
+                assert_eq!(node.rect, Rect::new(0.0, 758.0, 1600.0, 2.0));
+            } else {
+                assert_eq!(node.rect.w, 2.0);
+            }
+            assert_eq!(node.semantics.value, value);
+            assert_eq!(node.semantics.value_range, Some(range));
+            assert_eq!(node.semantics.value_step, Some(KEY_STEP as f64));
+        }
+
+        let left_id = dock.splitter_id(DockSide::Left);
+        let step = UiEvent::Action {
+            name: "step".to_string(),
+            args: Json::obj().set("delta", 1.0),
+        };
+        match dock.a11y_virtual_event(&left_id, &step) {
+            Some(UiEvent::Action { name, args }) => {
+                assert_eq!(name, "set_left_width");
+                assert_eq!(args.get("value").and_then(Json::as_f64), Some(216.0));
+            }
+            _ => panic!("step 必须转换为逻辑像素宽度动作"),
+        }
     }
 
     #[test]
@@ -2715,6 +3397,27 @@ mod tests {
             dock.a11y_virtual_children().is_empty(),
             "禁用 Dock 不得暴露 splitter 虚拟子节点"
         );
+        assert_eq!(dock.a11y_virtual_parent("dock#split-left"), None);
+        assert!(dock
+            .a11y_virtual_event(
+                "dock#split-left",
+                &UiEvent::Action {
+                    name: "click".to_string(),
+                    args: Json::Null,
+                },
+            )
+            .is_none());
+
+        let mut focus_ctx = EventCtx::new(None, Size::new(800.0, 600.0));
+        focus_ctx.focus_visible = true;
+        assert_eq!(
+            dock.event(&mut focus_ctx, &UiEvent::Focus(true)),
+            EventResult::Ignored,
+            "禁用 Dock 不得接受直接 Focus(true)"
+        );
+        assert!(!dock.focused && !dock.focus_visible);
+        assert_eq!(dock.active, None, "禁用期间不得重建活动分隔条");
+        assert_eq!(dock.semantics().active_descendant, None);
 
         let before = dock.widths().0;
         let mut ctx = EventCtx::new(None, Size::new(800.0, 600.0));

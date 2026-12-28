@@ -260,6 +260,31 @@ impl PlatformRuntime for RuntimeInitError {
     ) -> Result<(), String> {
         Err(self.error.clone())
     }
+
+    fn try_run_many(
+        &mut self,
+        _options_list: Vec<Options>,
+        _make: y901_runtime::TryWindowFactory,
+    ) -> Result<(), String> {
+        Err(self.error.clone())
+    }
+
+    fn try_run_session(
+        &mut self,
+        _initial: Vec<Options>,
+        _make: y901_runtime::session::TrySessionWindowFactory,
+    ) -> Result<(), String> {
+        Err(self.error.clone())
+    }
+
+    fn try_run_session_with_handle(
+        &mut self,
+        _initial: Vec<Options>,
+        _make: y901_runtime::session::TrySessionWindowFactory,
+        _on_ready: Box<dyn FnOnce(SessionHandle)>,
+    ) -> Result<(), String> {
+        Err(self.error.clone())
+    }
 }
 
 /// 在浏览器里把一个指定 canvas 挂成新的 runtime 实例。
@@ -443,5 +468,67 @@ mod runtime_init_tests {
     #[test]
     fn try_create_runtime_is_ok_on_native_targets() {
         assert!(try_create_runtime().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod web_dispose_registry_tests {
+    const WASM_ENTRY: &str = include_str!("wasm_entry.rs");
+
+    fn fn_body<'a>(src: &'a str, signature: &str) -> &'a str {
+        let start = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("missing function signature: {signature}"));
+        let end = src[start..]
+            .find("\n}\n")
+            .map(|offset| start + offset + 2)
+            .unwrap_or_else(|| panic!("missing function end: {signature}"));
+        &src[start..end]
+    }
+
+    #[test]
+    fn every_runtime_registration_installs_a_weak_dispose_hook() {
+        let install = fn_body(WASM_ENTRY, "fn install_dispose_hook(");
+        assert!(install.contains("Rc::downgrade(entry)"));
+        assert!(install.contains(".set_dispose_hook("));
+        assert!(install.contains("remove_runtime_entry(&entry)"));
+        assert!(
+            !install.contains("Rc::clone(entry)"),
+            "销毁钩子不得强持有 RuntimeEntry"
+        );
+
+        for signature in ["fn register_external_runtime(", "fn start_with("] {
+            let registration = fn_body(WASM_ENTRY, signature);
+            assert!(
+                registration.contains("install_dispose_hook(&entry);"),
+                "{signature} 必须在登记前安装销毁钩子"
+            );
+        }
+    }
+
+    #[test]
+    fn registry_removal_only_releases_the_slot_when_the_entry_was_present() {
+        let remove = fn_body(WASM_ENTRY, "fn remove_runtime_entry(");
+        let removed_binding = remove
+            .find("let removed = RUNTIMES.with(")
+            .expect("移除结果必须被记录");
+        let ptr_eq = remove
+            .find("Rc::ptr_eq(existing, entry)")
+            .expect("必须按条目身份查找");
+        let guard = remove.find("if removed {").expect("必须按移除结果分支");
+        let release = remove
+            .find("release_registered(&entry.id, &entry.canvas_id)")
+            .expect("仅真正移除后释放槽位");
+        assert!(
+            removed_binding < ptr_eq && ptr_eq < guard && guard < release,
+            "重复 remove（例如 dispose 钩子后再由 finish_disposal 收尾）不得误释放新槽位"
+        );
+    }
+
+    #[test]
+    fn explicit_disposal_keeps_the_existing_finish_path() {
+        let finish = fn_body(WASM_ENTRY, "fn finish_disposal(");
+        assert!(finish.contains("state.dispose();"));
+        assert!(finish.contains("remove_runtime_entry(entry);"));
     }
 }

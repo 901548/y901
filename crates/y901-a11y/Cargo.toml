@@ -24,7 +24,10 @@ accesskit_windows = { version = "0.35", optional = true }
 windows = { version = "0.62", optional = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-accesskit_unix = { version = "0.24", optional = true }
+# 上游 accesskit_unix 0.24.x 仍锁 zbus 5.19（RUSTSEC-2026-0724，无 5.x 修复）。
+# 使用 crates.io 上 API 相同、已移植到 zbus 6.9 的固定版本端口，并通过 Cargo
+# 依赖别名保持现有 `accesskit_unix::Adapter` 源码路径；待官方支持 zbus 6 后回切。
+accesskit_unix = { package = "nexaccess-unix", version = "=0.3.11", optional = true }
 
 [features]
 default = []

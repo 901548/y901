@@ -282,14 +282,79 @@ pub fn rebase_subtree_to_surface(root: &mut NodeInfo, origin: y901_ui::Rect) -> 
     }
 
     let mut staged = root.clone();
-    if !rebase_subtree_in_place(&mut staged, origin.x, origin.y) {
+    if !rebase_subtree_in_place(&mut staged, origin.x as f64, origin.y as f64, 1.0, 1.0) {
         return false;
     }
     *root = staged;
     true
 }
 
-fn rebase_subtree_in_place(node: &mut NodeInfo, origin_x: f32, origin_y: f32) -> bool {
+/// 把原生弹层子树重基准并缩放到目标表面的物理像素空间。
+///
+/// 主窗口快照里的弹层矩形使用主表面 DPI 下的物理像素，而原生弹层可能位于
+/// 不同输出，拥有独立整数或分数缩放。`origin` 是弹层在主窗口客户区中的
+/// 矩形，`surface_width`/`surface_height` 是目标表面实际分配的物理像素尺寸；
+/// 子节点相对 `origin` 平移后按该比例缩放，根节点固定为
+/// `(0, 0, surface_width, surface_height)`。这样渲染与无障碍边界使用同一
+/// 表面物理坐标系，输入仍由平台按主窗口坐标系投回。
+///
+/// 该函数同样是事务式的：任一节点非有限、溢出或目标尺寸非法时不修改原树。
+pub fn rebase_subtree_to_surface_with_size(
+    root: &mut NodeInfo,
+    origin: y901_ui::Rect,
+    surface_width: f32,
+    surface_height: f32,
+) -> bool {
+    let valid_origin = origin.x.is_finite()
+        && origin.y.is_finite()
+        && origin.w.is_finite()
+        && origin.h.is_finite()
+        && origin.w > 0.0
+        && origin.h > 0.0;
+    let valid_surface = surface_width.is_finite()
+        && surface_height.is_finite()
+        && surface_width > 0.0
+        && surface_height > 0.0;
+    if !valid_origin || !valid_surface {
+        return false;
+    }
+
+    let scale_x = surface_width as f64 / origin.w as f64;
+    let scale_y = surface_height as f64 / origin.h as f64;
+    if !scale_x.is_finite() || !scale_y.is_finite() || scale_x <= 0.0 || scale_y <= 0.0 {
+        return false;
+    }
+
+    let mut staged = root.clone();
+    if !rebase_subtree_in_place(
+        &mut staged,
+        origin.x as f64,
+        origin.y as f64,
+        scale_x,
+        scale_y,
+    ) {
+        return false;
+    }
+    staged.rect = y901_ui::Rect::new(0.0, 0.0, surface_width, surface_height);
+    *root = staged;
+    true
+}
+
+fn finite_f32(value: f64) -> Option<f32> {
+    if !value.is_finite() || value < f32::MIN as f64 || value > f32::MAX as f64 {
+        None
+    } else {
+        Some(value as f32)
+    }
+}
+
+fn rebase_subtree_in_place(
+    node: &mut NodeInfo,
+    origin_x: f64,
+    origin_y: f64,
+    scale_x: f64,
+    scale_y: f64,
+) -> bool {
     if !node.rect.x.is_finite()
         || !node.rect.y.is_finite()
         || !node.rect.w.is_finite()
@@ -297,16 +362,22 @@ fn rebase_subtree_in_place(node: &mut NodeInfo, origin_x: f32, origin_y: f32) ->
     {
         return false;
     }
-    let x = node.rect.x - origin_x;
-    let y = node.rect.y - origin_y;
-    if !x.is_finite() || !y.is_finite() {
+    let Some(x) = finite_f32((node.rect.x as f64 - origin_x) * scale_x) else {
         return false;
-    }
-    node.rect.x = x;
-    node.rect.y = y;
+    };
+    let Some(y) = finite_f32((node.rect.y as f64 - origin_y) * scale_y) else {
+        return false;
+    };
+    let Some(w) = finite_f32(node.rect.w as f64 * scale_x) else {
+        return false;
+    };
+    let Some(h) = finite_f32(node.rect.h as f64 * scale_y) else {
+        return false;
+    };
+    node.rect = y901_ui::Rect::new(x, y, w, h);
     node.children
         .iter_mut()
-        .all(|child| rebase_subtree_in_place(child, origin_x, origin_y))
+        .all(|child| rebase_subtree_in_place(child, origin_x, origin_y, scale_x, scale_y))
 }
 
 /// 给一棵没有名称的 UIA 根补上固定回退名称。
@@ -2077,6 +2148,42 @@ mod tests {
             "平移溢出必须 fail closed"
         );
         assert_eq!(popup.rect, Rect::new(f32::MAX, 200.0, 120.0, 40.0));
+        assert_eq!(popup.children[0].rect, Rect::new(310.0, 210.0, 100.0, 20.0));
+    }
+
+    #[test]
+    fn native_popup_rebase_scales_to_physical_surface_size() {
+        let mut popup = node("menu", "menu");
+        popup.rect = Rect::new(300.0, 200.0, 120.0, 40.0);
+        let mut item = node("menu#item0", "menu_item");
+        item.rect = Rect::new(310.0, 210.0, 100.0, 20.0);
+        popup.children.push(item);
+
+        assert!(rebase_subtree_to_surface_with_size(
+            &mut popup,
+            Rect::new(300.0, 200.0, 120.0, 40.0),
+            180.0,
+            60.0,
+        ));
+        assert_eq!(popup.rect, Rect::new(0.0, 0.0, 180.0, 60.0));
+        assert_eq!(popup.children[0].rect, Rect::new(15.0, 15.0, 150.0, 30.0));
+    }
+
+    #[test]
+    fn native_popup_scaled_rebase_is_transactional_on_invalid_surface_size() {
+        let mut popup = node("menu", "menu");
+        popup.rect = Rect::new(300.0, 200.0, 120.0, 40.0);
+        let mut item = node("menu#item0", "menu_item");
+        item.rect = Rect::new(310.0, 210.0, 100.0, 20.0);
+        popup.children.push(item);
+
+        assert!(!rebase_subtree_to_surface_with_size(
+            &mut popup,
+            Rect::new(300.0, 200.0, 120.0, 40.0),
+            0.0,
+            60.0,
+        ));
+        assert_eq!(popup.rect, Rect::new(300.0, 200.0, 120.0, 40.0));
         assert_eq!(popup.children[0].rect, Rect::new(310.0, 210.0, 100.0, 20.0));
     }
 

@@ -25,10 +25,10 @@
 use y901_render::soft::SoftBackend;
 use y901_render::MyFontEngine;
 use y901_runtime::session::{
-    run_with_spawner, SessionHandle, SessionSpawner, SessionWindowFactory, WindowControlReceiver,
-    WindowControlSource,
+    run_with_spawner, run_with_spawner_try, SessionHandle, SessionSpawner, SessionWindowFactory,
+    TrySessionWindowFactory, WindowControlReceiver, WindowControlSource,
 };
-use y901_runtime::{EventSource, Host, Options, PlatformRuntime, WindowSize};
+use y901_runtime::{EventSource, Host, Options, PlatformRuntime, TryWindowFactory, WindowSize};
 use y901_ui::{PopupHosting, Size, UiTree};
 
 use crate::window::X11Window;
@@ -55,30 +55,73 @@ fn new_font_locator_cache() -> FontLocatorCache {
     }
 }
 
-fn platform_font_policy() -> y901_ui::FontPolicy {
-    y901_ui::FontPolicy::with_fallback(y901_ui::FontFallback::new(
-        [
-            "DejaVu Sans",
-            "Noto Sans",
-            "Noto Sans Arabic",
-            "Noto Sans Hebrew",
-            "Noto Sans Devanagari",
-            "Noto Sans Thai",
+const X11_FALLBACK_FAMILY_NAMES: &[&str] = &[
+    "DejaVu Sans",
+    "Noto Sans",
+    "Noto Sans Arabic",
+    "Noto Sans Hebrew",
+    "Noto Sans Devanagari",
+    "Noto Sans Thai",
+    "Noto Sans CJK SC",
+    "Noto Sans CJK JP",
+    "Noto Sans CJK KR",
+    "Noto Sans CJK TC",
+    "Noto Sans Symbols",
+    "Noto Sans Symbols 2",
+    "Noto Emoji",
+    "Symbola",
+    "Liberation Sans",
+    "WenQuanYi Zen Hei",
+    "Droid Sans Fallback",
+];
+
+const X11_LANGUAGE_FALLBACKS: &[(&str, &[&str])] = &[
+    (
+        "zh-hans",
+        &[
             "Noto Sans CJK SC",
-            "Noto Sans CJK JP",
-            "Noto Sans CJK KR",
-            "Noto Sans CJK TC",
-            "Noto Sans Symbols",
-            "Noto Sans Symbols 2",
-            "Noto Emoji",
-            "Symbola",
-            "Liberation Sans",
             "WenQuanYi Zen Hei",
             "Droid Sans Fallback",
-        ]
-        .into_iter()
-        .map(y901_ui::FontFamily::new),
-    ))
+        ],
+    ),
+    (
+        "zh-hant",
+        &[
+            "Noto Sans CJK TC",
+            "WenQuanYi Zen Hei",
+            "Droid Sans Fallback",
+        ],
+    ),
+    (
+        "zh",
+        &[
+            "Noto Sans CJK SC",
+            "Noto Sans CJK TC",
+            "WenQuanYi Zen Hei",
+            "Droid Sans Fallback",
+        ],
+    ),
+    ("ja", &["Noto Sans CJK JP"]),
+    ("ko", &["Noto Sans CJK KR"]),
+    ("ar", &["Noto Sans Arabic"]),
+    ("he", &["Noto Sans Hebrew"]),
+    ("hi", &["Noto Sans Devanagari"]),
+    ("th", &["Noto Sans Thai"]),
+];
+
+fn platform_fallback(names: &[&str]) -> y901_ui::FontFallback {
+    y901_ui::FontFallback::new(names.iter().map(|name| y901_ui::FontFamily::new(*name)))
+}
+
+fn platform_font_policy() -> y901_ui::FontPolicy {
+    let mut policy =
+        y901_ui::FontPolicy::with_fallback(platform_fallback(X11_FALLBACK_FAMILY_NAMES));
+    for (language, families) in X11_LANGUAGE_FALLBACKS {
+        let language = y901_ui::FontLanguage::parse(language)
+            .expect("X11 内置语言标签必须通过 FontLanguage 校验");
+        policy.set_language_fallback(language, platform_fallback(families));
+    }
+    policy
 }
 
 fn build_self_engine(
@@ -92,9 +135,7 @@ fn build_self_engine(
 ) -> Result<MyFontEngine, String> {
     let requested = y901_ui::FontFamily::new(family);
     let policy = context.policy();
-    let mut selected = Vec::with_capacity(1 + policy.fallback().len());
-    selected.push(requested.clone());
-    selected.extend(policy.fallback().families().iter().cloned());
+    let selected = y901_render::backend_font::catalog_refresh_families(&requested, &policy);
 
     #[cfg(target_os = "linux")]
     {
@@ -134,24 +175,16 @@ fn build_self_engine(
         &selected,
     );
 
-    let primary = y901_render::resolve_font_path(family);
-    let mut engine = MyFontEngine::new(y901_render::load_font(&primary)?, size_px, cell)?
-        .with_font_selection(
-            requested,
-            y901_ui::FontWeight::NORMAL,
-            y901_ui::FontStyle::Normal,
-        );
-    let mut registered = 0usize;
-    for path in y901_render::platform_fallback_paths() {
-        if path == primary {
-            continue;
-        }
-        if let Ok(bytes) = y901_render::load_font(&path) {
-            if engine.push_fallback(bytes) {
-                registered += 1;
-            }
-        }
-    }
+    let (primary, face_index) = y901_render::resolve_font_face(family);
+    let mut engine =
+        MyFontEngine::new_with_face(y901_render::load_font(&primary)?, face_index, size_px, cell)?
+            .with_font_selection(
+                requested,
+                y901_ui::FontWeight::NORMAL,
+                y901_ui::FontStyle::Normal,
+            );
+    let registered =
+        y901_render::register_platform_fallback_faces(&mut engine, &primary, face_index);
     if registered > 0 {
         eprintln!("[y901] 已注册 {registered} 个回退字体面（复杂文本用）");
     }
@@ -653,7 +686,7 @@ fn run_session_window(
     id: y901_runtime::session::WindowId,
     options: Options,
     session: SessionHandle,
-    make: Arc<Mutex<SessionWindowFactory>>,
+    make: Arc<Mutex<TrySessionWindowFactory>>,
     mut control: WindowControlReceiver,
 ) -> Result<(), String> {
     #[cfg(feature = "desktop-debug")]
@@ -665,7 +698,7 @@ fn run_session_window(
     } = create_configured_window(&options)?;
     let (mut host, mut tree) = {
         let mut guard = make.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard(id, options.clone(), session)
+        guard(id, options.clone(), session)?
     };
 
     let waker = window.waker();
@@ -740,6 +773,23 @@ impl SessionSpawner for X11Runtime {
         options: Options,
         session: SessionHandle,
         make: Arc<Mutex<SessionWindowFactory>>,
+        control: WindowControlReceiver,
+        on_exit: Box<dyn FnOnce(Result<(), String>) + Send>,
+    ) -> Result<std::thread::JoinHandle<Result<(), String>>, String> {
+        let make: Arc<Mutex<TrySessionWindowFactory>> =
+            Arc::new(Mutex::new(Box::new(move |id, options, session| {
+                let mut guard = make.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                Ok(guard(id, options, session))
+            })));
+        self.spawn_session_window_try(id, options, session, make, control, on_exit)
+    }
+
+    fn spawn_session_window_try(
+        &mut self,
+        id: y901_runtime::session::WindowId,
+        options: Options,
+        session: SessionHandle,
+        make: Arc<Mutex<TrySessionWindowFactory>>,
         control: WindowControlReceiver,
         on_exit: Box<dyn FnOnce(Result<(), String>) + Send>,
     ) -> Result<std::thread::JoinHandle<Result<(), String>>, String> {
@@ -821,6 +871,19 @@ impl PlatformRuntime for X11Runtime {
         make: y901_runtime::WindowFactory,
     ) -> Result<(), String> {
         let make = std::sync::Arc::new(std::sync::Mutex::new(make));
+        let make: TryWindowFactory = Box::new(move |index| {
+            let mut guard = make.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            Ok(guard(index))
+        });
+        self.try_run_many(options_list, make)
+    }
+
+    fn try_run_many(
+        &mut self,
+        options_list: Vec<Options>,
+        make: y901_runtime::TryWindowFactory,
+    ) -> Result<(), String> {
+        let make = std::sync::Arc::new(std::sync::Mutex::new(make));
         let factory_order = FactoryOrder::new();
         let handles: Vec<(usize, std::thread::JoinHandle<Result<(), String>>)> = options_list
             .into_iter()
@@ -839,7 +902,7 @@ impl PlatformRuntime for X11Runtime {
                         let turn = ticket.wait_for_turn();
                         let (host, tree) = {
                             let mut guard = make.lock().unwrap_or_else(|e| e.into_inner());
-                            guard(i)
+                            guard(i)?
                         };
                         drop(turn);
                         // `X11Runtime` 是零字节结构体：每线程自建一个即可。
@@ -885,6 +948,23 @@ impl PlatformRuntime for X11Runtime {
         on_ready: Box<dyn FnOnce(SessionHandle)>,
     ) -> Result<(), String> {
         y901_runtime::run_session_with_handle_spawner(self, initial, make, on_ready)
+    }
+
+    fn try_run_session(
+        &mut self,
+        initial: Vec<Options>,
+        make: TrySessionWindowFactory,
+    ) -> Result<(), String> {
+        run_with_spawner_try(self, initial, make)
+    }
+
+    fn try_run_session_with_handle(
+        &mut self,
+        initial: Vec<Options>,
+        make: TrySessionWindowFactory,
+        on_ready: Box<dyn FnOnce(SessionHandle)>,
+    ) -> Result<(), String> {
+        y901_runtime::run_session_with_handle_spawner_try(self, initial, make, on_ready)
     }
 }
 
@@ -986,8 +1066,58 @@ mod options_tests {
 
 #[cfg(test)]
 mod platform_policy_tests {
-    use super::platform_font_policy;
-    use y901_ui::FontFamily;
+    use super::{platform_font_policy, X11_FALLBACK_FAMILY_NAMES};
+    use std::sync::Arc;
+    use y901_render::backend_font::{
+        catalog_refresh_families, FaceSlot, FontCatalog, FontContext, FontResolver, FontStretch,
+        VariationKey,
+    };
+    use y901_ui::{FontFamily, FontLanguage, FontPolicy, FontStyle, FontWeight};
+
+    fn language(tag: &str) -> FontLanguage {
+        FontLanguage::parse(tag).expect("valid language tag")
+    }
+
+    fn names(families: &[FontFamily]) -> Vec<&str> {
+        families.iter().map(FontFamily::as_str).collect()
+    }
+
+    fn language_names<'a>(policy: &'a FontPolicy, tag: &str) -> Vec<&'a str> {
+        policy
+            .language_fallback(&language(tag))
+            .unwrap_or_else(|| panic!("missing language fallback for {tag}"))
+            .families()
+            .iter()
+            .map(FontFamily::as_str)
+            .collect()
+    }
+
+    fn chain_names<'a>(policy: &'a FontPolicy, tag: &str) -> Vec<&'a str> {
+        policy
+            .language_fallback_chain(&language(tag))
+            .flat_map(|fallback| fallback.families())
+            .map(FontFamily::as_str)
+            .collect()
+    }
+
+    fn fixture_catalog(context: &FontContext, families: &[(&str, &[u8])]) -> FontCatalog {
+        let mut builder = FontCatalog::builder(context.identity());
+        for (family, bytes) in families {
+            let slot = Arc::new(
+                FaceSlot::from_bytes(context.identity(), bytes.to_vec(), 0, VariationKey::empty())
+                    .expect("fixture face slot"),
+            );
+            builder
+                .add_face(
+                    FontFamily::new(*family),
+                    FontWeight::NORMAL,
+                    FontStyle::Normal,
+                    slot,
+                )
+                .expect("fixture catalog face");
+        }
+        builder.build()
+    }
 
     #[test]
     fn production_policy_is_deterministic_and_prioritizes_latin_then_cjk() {
@@ -1001,6 +1131,162 @@ mod platform_policy_tests {
         assert!(families.contains(&FontFamily::new("Noto Sans CJK SC")));
         assert!(families.contains(&FontFamily::new("Noto Emoji")));
         assert_eq!(policy, platform_font_policy());
+    }
+
+    #[test]
+    fn production_policy_maps_languages_within_the_global_family_list() {
+        let policy = platform_font_policy();
+        assert_eq!(
+            language_names(&policy, "zh-hans"),
+            [
+                "Noto Sans CJK SC",
+                "WenQuanYi Zen Hei",
+                "Droid Sans Fallback",
+            ]
+        );
+        assert_eq!(
+            language_names(&policy, "zh-hant"),
+            [
+                "Noto Sans CJK TC",
+                "WenQuanYi Zen Hei",
+                "Droid Sans Fallback",
+            ]
+        );
+        assert_eq!(
+            language_names(&policy, "zh"),
+            [
+                "Noto Sans CJK SC",
+                "Noto Sans CJK TC",
+                "WenQuanYi Zen Hei",
+                "Droid Sans Fallback",
+            ]
+        );
+        assert_eq!(language_names(&policy, "ja"), ["Noto Sans CJK JP"]);
+        assert_eq!(language_names(&policy, "ko"), ["Noto Sans CJK KR"]);
+        assert_eq!(language_names(&policy, "ar"), ["Noto Sans Arabic"]);
+
+        let global = names(policy.fallback().families());
+        for (_, fallback) in policy.language_fallbacks() {
+            let mapped = names(fallback.families());
+            let mut unique = mapped.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            assert_eq!(
+                unique.len(),
+                mapped.len(),
+                "language fallback must not repeat a family"
+            );
+            for family in mapped {
+                assert!(
+                    global.contains(&family),
+                    "mapped family {family} must exist in the X11 fallback list"
+                );
+            }
+        }
+        assert!(policy
+            .language_fallbacks()
+            .windows(2)
+            .all(|pair| pair[0].0 < pair[1].0));
+    }
+
+    #[test]
+    fn language_chain_prefers_exact_then_parent_and_unknown_languages_stay_global() {
+        let policy = platform_font_policy();
+        let zh = language_names(&policy, "zh");
+        let zh_hant = language_names(&policy, "zh-hant");
+        let zh_hant_tw = chain_names(&policy, "zh-hant-tw");
+        assert_eq!(&zh_hant_tw[..zh_hant.len()], zh_hant.as_slice());
+        assert_eq!(&zh_hant_tw[zh_hant.len()..], zh.as_slice());
+        assert_eq!(zh_hant_tw.first(), Some(&"Noto Sans CJK TC"));
+
+        let zh_hans = language_names(&policy, "zh-hans");
+        let zh_hans_cn = chain_names(&policy, "zh-hans-cn");
+        assert_eq!(&zh_hans_cn[..zh_hans.len()], zh_hans.as_slice());
+        assert_eq!(&zh_hans_cn[zh_hans.len()..], zh.as_slice());
+
+        for unknown in ["eo", "und", "xx-unknown"] {
+            assert!(policy
+                .language_fallback_chain(&language(unknown))
+                .next()
+                .is_none());
+        }
+
+        let refreshed = catalog_refresh_families(&FontFamily::new("Requested"), &policy);
+        let mut expected = vec!["Requested"];
+        expected.extend(X11_FALLBACK_FAMILY_NAMES);
+        assert_eq!(
+            names(&refreshed),
+            expected,
+            "language mappings must not duplicate or reorder the global refresh families"
+        );
+    }
+
+    #[test]
+    fn resolver_candidates_follow_exact_parent_and_global_language_order() {
+        let policy = platform_font_policy();
+        let context = FontContext::with_policy(policy.clone()).expect("font context");
+        let catalog = fixture_catalog(
+            &context,
+            &[
+                ("DejaVu Sans", crate::test_fonts::LATIN),
+                ("Noto Sans CJK SC", crate::test_fonts::CJK),
+                ("Noto Sans CJK TC", crate::test_fonts::CJK),
+                ("Noto Sans CJK JP", crate::test_fonts::CJK),
+                ("Noto Sans CJK KR", crate::test_fonts::CJK),
+                ("Noto Sans Arabic", crate::test_fonts::LATIN),
+            ],
+        );
+        let resolver = FontResolver::new(&catalog, &policy);
+        let missing = FontFamily::new("Definitely Missing Family");
+        let first = |tag: Option<&str>| {
+            resolver
+                .resolve_for_language(
+                    &missing,
+                    FontWeight::NORMAL,
+                    FontStyle::Normal,
+                    FontStretch::NORMAL,
+                    tag.map(language).as_ref(),
+                )
+                .expect("language fallback resolution")
+                .family()
+                .as_str()
+                .to_string()
+        };
+
+        assert_eq!(first(None), "DejaVu Sans");
+        assert_eq!(first(Some("zh-hans-cn")), "Noto Sans CJK SC");
+        assert_eq!(first(Some("zh-hant-tw")), "Noto Sans CJK TC");
+        assert_eq!(first(Some("ja")), "Noto Sans CJK JP");
+        assert_eq!(first(Some("ko")), "Noto Sans CJK KR");
+        assert_eq!(first(Some("ar")), "Noto Sans Arabic");
+        assert_eq!(first(Some("eo")), "DejaVu Sans");
+
+        let ids = |tag: Option<&str>| {
+            resolver
+                .candidates_for_language(
+                    &missing,
+                    FontWeight::NORMAL,
+                    FontStyle::Normal,
+                    FontStretch::NORMAL,
+                    tag.map(language).as_ref(),
+                )
+                .iter()
+                .map(|slot| slot.id().clone())
+                .collect::<Vec<_>>()
+        };
+        let global = ids(None);
+        assert_eq!(
+            ids(Some("eo")),
+            global,
+            "unknown language must keep the global candidate order"
+        );
+        let zh_hans = ids(Some("zh-hans-cn"));
+        assert_ne!(zh_hans.first(), global.first());
+        assert_eq!(
+            zh_hans.len(),
+            global.len(),
+            "language reordering must not drop or duplicate faces"
+        );
     }
 }
 

@@ -393,6 +393,18 @@ impl DatePicker {
     /// 设置禁用状态。禁用时不参与聚焦，也不响应打开/选择事件。
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        if disabled {
+            self.focused = false;
+            self.focus_visible = false;
+            self.pressed = false;
+            if self.pending_open {
+                self.pending_open = false;
+                self.open.set(false);
+            } else if self.open.get() {
+                self.open.set(false);
+                self.pending_close = true;
+            }
+        }
         self
     }
 
@@ -631,7 +643,11 @@ impl DatePicker {
             text: self.text.clone(),
         };
         self.open.set(true);
-        ctx.request_popup(Box::new(move || Box::new(calendar)), self.box_rect());
+        ctx.request_popup_following(
+            Box::new(move || Box::new(calendar)),
+            self.id.clone(),
+            self.box_rect(),
+        );
     }
 
     fn request_open_now(&mut self, ctx: &mut EventCtx) -> bool {
@@ -989,6 +1005,7 @@ impl Widget for DatePicker {
         if actionable {
             semantics = semantics
                 .has_popup(PopupKind::Grid)
+                .action("click")
                 .action("select")
                 .action("expand")
                 .action("collapse");
@@ -1295,6 +1312,47 @@ impl Calendar {
         })
     }
 
+    fn virtual_target_is_exported(&self, target: &str) -> bool {
+        if !self.open.get() || self.layout().is_none() {
+            return false;
+        }
+        let Some(suffix) = target
+            .strip_prefix(self.id.as_str())
+            .and_then(|suffix| suffix.strip_prefix('#'))
+        else {
+            return false;
+        };
+        match suffix {
+            "nav-row" | "weekday-row" | "nav-prev" | "nav-next" | "nav-prev-cell"
+            | "nav-next-cell" => true,
+            _ => {
+                if let Some(column) = suffix
+                    .strip_prefix("weekday-")
+                    .and_then(|value| value.parse::<usize>().ok())
+                {
+                    return column < GRID_COLS;
+                }
+                if let Some(row) = suffix
+                    .strip_prefix("row-")
+                    .and_then(|value| value.parse::<usize>().ok())
+                {
+                    if row >= GRID_ROWS {
+                        return false;
+                    }
+                    let dates = self.grid_dates();
+                    let start = row * GRID_COLS;
+                    return dates
+                        .get(start..start + GRID_COLS)
+                        .is_some_and(|cells| cells.iter().any(Option::is_some));
+                }
+                if let Some(date) = suffix.strip_prefix("day-").and_then(Date::parse) {
+                    return self.grid_index(date).is_some();
+                }
+                false
+            }
+        }
+    }
+
     fn day_rect(&self, index: usize, layout: CalendarLayout) -> Rect {
         let column = index % GRID_COLS;
         let row = index / GRID_COLS;
@@ -1358,7 +1416,11 @@ impl Widget for Calendar {
     }
 
     fn focusable(&self) -> bool {
-        true
+        self.open.get()
+    }
+
+    fn is_open(&self) -> bool {
+        self.open.get()
     }
 
     fn measure(
@@ -1388,7 +1450,17 @@ impl Widget for Calendar {
         self.rect
     }
 
+    fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
+        crate::style::popup_ink_overflow(metrics, self.typography.as_ref())
+    }
+
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        if !self.open.get() {
+            self.pressed = None;
+            self.focused = false;
+            self.focus_visible = false;
+            return EventResult::Ignored;
+        }
         if ctx.scale().is_finite() && ctx.scale() > 0.0 {
             self.scale = ctx.scale();
         }
@@ -1546,7 +1618,7 @@ impl Widget for Calendar {
     }
 
     fn render(&mut self, ctx: &mut dyn RenderCtx) {
-        if self.rect.w <= 0.0 || self.rect.h <= 0.0 {
+        if !self.open.get() || self.rect.w <= 0.0 || self.rect.h <= 0.0 {
             return;
         }
         let tokens = {
@@ -1575,6 +1647,7 @@ impl Widget for Calendar {
         let border_width = tokens.border.width * scale;
         let cell_radius = tokens.radius.md * scale;
         let typography = self.typography.clone();
+        crate::style::paint_popup_shadow(ctx, self.rect, panel_radius);
         ctx.fill_round_rect(self.rect, background, panel_radius);
         ctx.stroke_round_rect(self.rect, border, border_width, panel_radius);
 
@@ -1724,6 +1797,9 @@ impl Widget for Calendar {
     }
 
     fn semantics(&self) -> Semantics {
+        if !self.open.get() {
+            return Semantics::default().exposed(false);
+        }
         let mut semantics = Semantics::default()
             .exposed(true)
             .label(self.semantics_label())
@@ -1739,6 +1815,9 @@ impl Widget for Calendar {
     }
 
     fn a11y_virtual_children(&self) -> Vec<y901_ui::NodeInfo> {
+        if !self.open.get() {
+            return Vec::new();
+        }
         let Some(layout) = self.layout() else {
             return Vec::new();
         };
@@ -1879,12 +1958,14 @@ impl Widget for Calendar {
     }
 
     fn a11y_virtual_parent(&self, target: &str) -> Option<String> {
-        target
-            .starts_with(self.id.as_str())
+        self.virtual_target_is_exported(target)
             .then(|| self.id.clone())
     }
 
     fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
+        if !self.virtual_target_is_exported(target) {
+            return None;
+        }
         let suffix = target.strip_prefix(self.id.as_str())?;
         let (action_name, args) = match suffix {
             "#nav-prev" if self.can_shift_months(-1) => {
@@ -1925,6 +2006,7 @@ impl Drop for Calendar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::typography_test_support::{expected_popup_shadow_overflow, GaussianShadowCall};
     use std::cell::RefCell;
     use y901_ui::layout::LayoutCache;
     use y901_ui::theme::{
@@ -2360,10 +2442,39 @@ mod tests {
         assert!(semantics.disabled);
         assert_eq!(semantics.expanded, Some(false));
         assert_eq!(semantics.has_popup, None, "禁用控件不得声明可展开浮层");
-        for action in ["select", "expand", "collapse"] {
+        for action in ["click", "select", "expand", "collapse"] {
             assert!(
                 !has_action(&semantics, action),
                 "禁用控件不得暴露 {action} 动作"
+            );
+        }
+    }
+
+    #[test]
+    fn disabling_after_programmatic_open_clears_unmounted_open_intent() {
+        let mut picker = DatePicker::new("d");
+        assert!(picker.open());
+        assert!(picker.is_open());
+        assert!(picker.wants_tick());
+
+        let picker = picker.disabled(true);
+        assert!(!picker.is_open(), "禁用后不得保留尚未挂载的打开意图");
+        assert!(
+            !picker.wants_tick(),
+            "未挂载的打开意图被清除后不得继续请求 Tick"
+        );
+        assert_eq!(picker.semantics().expanded, Some(false));
+    }
+
+    #[test]
+    fn enabled_picker_semantics_declares_click_and_popup_actions() {
+        let mut picker = DatePicker::new("d");
+        arrange_picker(&mut picker);
+        let semantics = picker.semantics();
+        for action in ["click", "select", "expand", "collapse"] {
+            assert!(
+                has_action(&semantics, action),
+                "可用日期字段必须声明 {action} 动作"
             );
         }
     }
@@ -2545,6 +2656,57 @@ mod tests {
                     && args.get("date").and_then(|value| value.as_str())
                         == Some("2024-02-16")
         ));
+    }
+
+    #[test]
+    fn programmatic_close_hides_calendar_virtuals_immediately() {
+        use y901_ui::json::Json;
+        use y901_ui::{Flex, UiTree};
+
+        let mut tree = UiTree::new(Box::new(
+            Flex::column("root").push(Box::new(
+                DatePicker::new("d")
+                    .label("截止日期")
+                    .value(date(2024, 2, 15)),
+            )),
+        ));
+        tree.layout(Size::new(400.0, 300.0), &Metrics::new(1.0));
+        assert!(tree.set_focus(Some("d".to_string())).is_ok());
+        assert_eq!(tree.dispatch(&key(Key::Enter)), EventResult::Redraw);
+        assert!(tree.has_popup());
+        tree.layout(Size::new(400.0, 300.0), &Metrics::new(1.0));
+
+        let day_target = "d-calendar#day-2024-02-15";
+        let before = tree.snapshot();
+        assert!(before.find("d-calendar").is_some());
+        assert!(before.find(day_target).is_some());
+
+        assert!(tree.node_as_mut::<DatePicker>("d").expect("picker").close());
+        assert!(
+            tree.has_popup(),
+            "close 只登记 pending_close，实际摘除要等下一次分发"
+        );
+        let after = tree.snapshot();
+        assert!(
+            after.find("d-calendar").is_none(),
+            "关闭后的日历不得继续出现在语义树中"
+        );
+        assert!(after.find(day_target).is_none());
+        assert_eq!(tree.a11y_focus_target(day_target), None);
+
+        let action = UiEvent::Action {
+            name: "select".to_string(),
+            args: Json::Null,
+        };
+        assert_eq!(tree.dispatch_to(day_target, &action), EventResult::Ignored);
+        assert!(!tree.has_popup(), "下一次分发应摘除已关闭的浮层");
+        assert_eq!(
+            tree.node_as_mut::<DatePicker>("d")
+                .expect("picker")
+                .current_value(),
+            Some(date(2024, 2, 15))
+        );
+        assert_eq!(tree.focus(), Some("d"));
     }
 
     #[test]
@@ -3138,6 +3300,7 @@ mod tests {
         theme: Theme,
         scale: f32,
         fills: Vec<RecordedFill>,
+        gaussian_shadows: Vec<GaussianShadowCall>,
         strokes: Vec<RecordedStroke>,
         texts: Vec<RecordedText>,
         opacity_stack: Vec<f32>,
@@ -3153,6 +3316,7 @@ mod tests {
                 theme,
                 scale,
                 fills: Vec::new(),
+                gaussian_shadows: Vec::new(),
                 strokes: Vec::new(),
                 texts: Vec::new(),
                 opacity_stack: Vec::new(),
@@ -3208,6 +3372,18 @@ mod tests {
                 radius,
                 opacity: self.current_opacity(),
             });
+        }
+
+        fn fill_gaussian_shadow(
+            &mut self,
+            rect: Rect,
+            color: Color,
+            radius: f32,
+            offset: (f32, f32),
+            sigma: f32,
+        ) {
+            self.gaussian_shadows
+                .push((rect, color, radius, offset, sigma));
         }
 
         fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
@@ -3609,6 +3785,21 @@ mod tests {
             .find(|fill| fill.rect == calendar.rect)
             .expect("浮层背景");
         assert_eq!(panel_fill.radius, tokens.radius.lg);
+        assert_eq!(
+            recorder.gaussian_shadows,
+            vec![(
+                calendar.rect,
+                Color::rgba(0.0, 0.0, 0.0, tokens.shadow.alpha),
+                tokens.radius.lg,
+                (0.0, tokens.shadow.offset_y),
+                tokens.shadow.blur * 0.5,
+            )],
+            "Calendar 必须按主题投影令牌绘制阴影"
+        );
+        assert_eq!(
+            calendar.ink_overflow(&recorder),
+            Some(expected_popup_shadow_overflow(&recorder))
+        );
         let panel_stroke = recorder
             .strokes
             .iter()
@@ -4064,7 +4255,7 @@ mod tests {
         assert!(recorder.opacity_pushes.is_empty());
         assert!(recorder.fills.iter().all(|fill| fill.opacity == 1.0));
 
-        let bounded = calendar(
+        let mut bounded = calendar(
             date(2024, 2, 10),
             None,
             Some(date(2024, 2, 10)),
@@ -4086,6 +4277,16 @@ mod tests {
         let enabled_cell = find_virtual_node(&children, &enabled_day).expect("合法日期格");
         assert!(!enabled_cell.semantics.disabled);
         assert!(has_action(&enabled_cell.semantics, "select"));
+        assert_eq!(
+            bounded.a11y_virtual_parent("cal#nav-next").as_deref(),
+            Some("cal")
+        );
+        assert_eq!(
+            bounded.a11y_virtual_parent("cal#row-0").as_deref(),
+            Some("cal")
+        );
+        assert_eq!(bounded.a11y_virtual_parent("cal#unknown"), None);
+        assert_eq!(bounded.a11y_virtual_parent("cal2#nav-next"), None);
 
         let action = |name: &str| UiEvent::Action {
             name: name.to_string(),
@@ -4125,6 +4326,61 @@ mod tests {
                 if name == "shift_month"
                     && args.get("months").and_then(|value| value.as_f64()) == Some(1.0)
         ));
+
+        bounded.rect = Rect::ZERO;
+        assert_eq!(bounded.a11y_virtual_parent(&enabled_day), None);
+        assert!(bounded
+            .a11y_virtual_event(&enabled_day, &action("select"))
+            .is_none());
+    }
+
+    #[test]
+    fn closed_calendar_fails_closed_for_events_semantics_and_virtual_nodes() {
+        let mut popup = calendar(date(2024, 2, 15), Some(date(2024, 2, 15)), None, None);
+        let layout = popup.layout().expect("日历布局");
+        let next_day = date(2024, 2, 16);
+        let next_rect = popup.day_rect(popup.grid_index(next_day).expect("次日格"), layout);
+        popup.pressed = Some(CalendarPress::Day(next_day));
+        popup.focused = true;
+        popup.focus_visible = true;
+        popup.open.set(false);
+        assert!(!popup.is_open());
+        assert!(!popup.focusable());
+
+        let mut ctx = event_ctx(1.0);
+        assert_eq!(
+            popup.event(&mut ctx, &mouse_down(center(next_rect))),
+            EventResult::Ignored
+        );
+        assert_eq!(popup.pressed, None);
+        assert!(!popup.focused);
+        assert!(!popup.focus_visible);
+        assert_eq!(
+            popup.event(&mut ctx, &key(Key::Enter)),
+            EventResult::Ignored
+        );
+        assert_eq!(popup.shared.get(), None);
+        assert_eq!(popup.active, date(2024, 2, 15));
+        assert!(ctx.close_popup_requests.is_empty());
+
+        let semantics = popup.semantics();
+        assert!(!semantics.exposed_to_ai);
+        assert!(!has_action(&semantics, "select"));
+        assert!(semantics.active_descendant.is_none());
+
+        assert!(popup.a11y_virtual_children().is_empty());
+        assert_eq!(popup.a11y_virtual_parent("cal#nav-next"), None);
+        let day_id = popup.day_id(next_day);
+        let action = UiEvent::Action {
+            name: "select".to_string(),
+            args: y901_ui::json::Json::Null,
+        };
+        assert!(popup.a11y_virtual_event(&day_id, &action).is_none());
+
+        let mut recorder = Recorder::default();
+        popup.render(&mut recorder);
+        assert!(recorder.fills.is_empty());
+        assert!(recorder.texts.is_empty());
     }
 
     #[test]
@@ -4272,6 +4528,10 @@ mod tests {
             &mut cache,
         );
         assert_eq!(calendar_size, Size::new(POPUP_LOGICAL_W, POPUP_LOGICAL_H));
+        assert_eq!(
+            calendar.ink_overflow(&calendar_probe),
+            Some(expected_popup_shadow_overflow(&calendar_probe))
+        );
         calendar.arrange(
             Rect::new(0.0, 0.0, calendar_size.w, calendar_size.h),
             &calendar_probe,
@@ -4455,6 +4715,11 @@ mod tests {
             &probe,
             Constraints::loose(Size::new(400.0, 400.0)),
             &mut cache,
+        );
+        assert_eq!(
+            calendar.ink_overflow(&probe),
+            Some(expected_popup_shadow_overflow(&probe)),
+            "未启用 Typography 的 Calendar 仍必须报告主题投影 halo"
         );
         calendar.arrange(
             Rect::new(0.0, 0.0, calendar_size.w, calendar_size.h),

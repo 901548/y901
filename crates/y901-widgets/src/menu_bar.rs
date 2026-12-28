@@ -23,8 +23,9 @@ use std::rc::Rc;
 use y901_ui::theme::ThemeTokens;
 use y901_ui::widget::FlexItem;
 use y901_ui::{
-    Constraints, EventCtx, EventPhase, EventResult, Key, PopupKind, Pos, Rect, RenderCtx, Role,
-    Semantics, Size, State, TextMetrics, TextStyle, TypographyStyle, UiEvent, Widget,
+    Constraints, EventCtx, EventPhase, EventResult, InputKind, Key, PopupKind, Pos, Rect,
+    RenderCtx, Role, Semantics, Size, State, TextMetrics, TextStyle, TypographyStyle, UiEvent,
+    Widget,
 };
 
 use crate::overlay::Menu;
@@ -209,12 +210,11 @@ impl MenuBar {
         self.entries.is_empty()
     }
 
-    /// 清掉"某个菜单处于打开态"的视觉标记。
+    /// 清掉“某个菜单处于打开态”的视觉标记。
     ///
-    /// **为什么需要应用调用**：菜单项被点中后 `Menu` 自己关闭浮层并发动作命令，
-    /// 而 `MenuBar` 收不到那个事件（浮层不是它的子节点），于是标题高亮会一直留着、
-    /// `active_index()` 也一直返回 `Some(i)`。框架目前没有"我的浮层还开着吗"的查询
-    /// API，所以在应用处理完菜单动作后显式调一次是唯一可靠的做法。
+    /// 通常不需要应用手动调用：浮层被框架关闭时，`UiTree` 会通过
+    /// `Widget::on_popup_closed` 通知菜单栏并同步清理内部打开态。该方法保留给
+    /// 需要显式取消菜单高亮/键盘选中状态的应用场景。
     ///
     /// 返回：`true` = 确实清掉了（需要重绘）。
     pub fn clear_open_state(&mut self) -> bool {
@@ -386,7 +386,7 @@ impl MenuBar {
         }
         let opened_state = Rc::new(Cell::new(true));
         let watch = opened_state.clone();
-        ctx.request_popup(
+        ctx.request_popup_following(
             Box::new(move || {
                 // 作为浮层内容时必须先 open()，否则 render/event 都以它为门直接忽略。
                 let mut menu = Menu::new(menu_id)
@@ -401,6 +401,7 @@ impl MenuBar {
                 menu.open();
                 Box::new(menu)
             }),
+            self.id.clone(),
             anchor,
         );
         self.opened = Some(index);
@@ -475,6 +476,16 @@ impl Widget for MenuBar {
     fn pointer_capture_lost(&mut self) {
         self.hovered = None;
         self.pressed_title = None;
+    }
+
+    fn on_popup_closed(&mut self, popup_id: &str) {
+        if self
+            .opened
+            .is_some_and(|index| self.popup_id(index) == popup_id)
+        {
+            self.opened = None;
+            self.opened_state = None;
+        }
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
@@ -764,6 +775,9 @@ impl Widget for MenuBar {
             .disabled(!self.focusable())
             .prop("menus", self.entries.len().to_string())
             .state("active", self.active.map(|i| i as u32).unwrap_or(u32::MAX));
+        if self.focusable() {
+            s = s.action_spec_named("open", InputKind::Number, "index");
+        }
         if let Some(i) = self
             .active_index()
             .filter(|index| self.visible_title_index(*index).is_some() && self.menu_enabled(*index))
@@ -825,10 +839,12 @@ impl Widget for MenuBar {
             return None;
         }
         match event {
-            UiEvent::Action { name, .. } if name == "click" => Some(UiEvent::Action {
-                name: "open".to_string(),
-                args: y901_ui::Json::obj().set("index", index as i32),
-            }),
+            UiEvent::Action { name, .. } if name == "click" || name == "open" => {
+                Some(UiEvent::Action {
+                    name: "open".to_string(),
+                    args: y901_ui::Json::obj().set("index", index as i32),
+                })
+            }
             _ => None,
         }
     }
@@ -1533,6 +1549,13 @@ mod tests {
         assert!(props.contains(&("menus", "3")));
         assert!(props.contains(&("menu0", "File")));
         assert!(props.contains(&("menu2", "View")));
+        let open = s
+            .actions
+            .iter()
+            .find(|action| action.name == "open")
+            .expect("根菜单栏必须声明可被动作网关调用的 open");
+        assert_eq!(open.input, InputKind::Number);
+        assert_eq!(open.arg_name(), "index");
         assert_eq!(
             s.state.get("active").and_then(|v| v.as_f64()),
             Some(u32::MAX as f64)
@@ -1549,6 +1572,21 @@ mod tests {
             assert_eq!(child.semantics.has_popup, Some(PopupKind::Menu));
             assert!(child.semantics.controls.is_empty());
         }
+        let canonical = b
+            .a11y_virtual_event(
+                "bar#item1",
+                &UiEvent::Action {
+                    name: "open".to_string(),
+                    args: y901_ui::Json::obj(),
+                },
+            )
+            .expect("virtual menu title must accept its declared open action");
+        assert!(matches!(
+            canonical,
+            UiEvent::Action { ref name, ref args }
+                if name == "open"
+                    && args.get("index").and_then(|v| v.as_f64()) == Some(1.0)
+        ));
 
         let mut ctx = EventCtx::new(None, Size::new(400.0, 200.0));
         assert_eq!(
@@ -1635,6 +1673,34 @@ mod tests {
     }
 
     #[test]
+    fn external_popup_close_synchronizes_menu_bar_state() {
+        let mut tree = UiTree::new(Box::new(bar()));
+        tree.layout(Size::new(400.0, 300.0), &Metrics);
+        assert_eq!(
+            tree.dispatch_to(
+                "bar",
+                &UiEvent::Action {
+                    name: "open".to_string(),
+                    args: y901_ui::Json::obj().set("index", 0),
+                },
+            ),
+            EventResult::Redraw
+        );
+        assert!(tree.popup_rect("bar.menu0").is_some());
+
+        assert!(tree.close_popup("bar.menu0"));
+        let menu_bar = tree.node_as_mut::<MenuBar>("bar").expect("menu bar");
+        let children = menu_bar.a11y_virtual_children();
+        assert_eq!(children[0].semantics.expanded, None);
+        assert!(children[0].semantics.controls.is_empty());
+        assert_eq!(
+            menu_bar.active_index(),
+            Some(0),
+            "外部关闭后保留键盘 active，但不得保留 opened 视觉/无障碍状态"
+        );
+    }
+
+    #[test]
     fn disabled_menus_and_items_cannot_open_or_expose_actions() {
         let mut tree = UiTree::new(Box::new(
             MenuBar::new("bar")
@@ -1662,6 +1728,14 @@ mod tests {
         assert!(children[1].semantics.disabled);
         assert!(children[1].semantics.actions.is_empty());
         assert!(children[1].semantics.has_popup.is_none());
+        let bar_semantics = tree
+            .node_as_mut::<MenuBar>("bar")
+            .expect("menu bar")
+            .semantics();
+        assert!(bar_semantics
+            .actions
+            .iter()
+            .any(|action| action.name == "open"));
 
         assert_eq!(
             tree.dispatch_to(
@@ -1696,6 +1770,7 @@ mod tests {
             all_disabled.is_disabled(),
             "树级 disabled 必须与语义/焦点一致"
         );
+        assert!(all_disabled.semantics().actions.is_empty());
         let mut ctx = EventCtx::new(None, Size::new(400.0, 40.0));
         assert_eq!(
             all_disabled.event(&mut ctx, &UiEvent::Focus(true)),

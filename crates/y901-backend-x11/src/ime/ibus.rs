@@ -35,16 +35,21 @@ use rustbus::message_builder::{MarshalledMessage, MessageBuilder};
 use rustbus::params::{Base, Container, Param};
 use y901_ui::{CompositionAttribute, CompositionAttributeRange, TextStoreSnapshot};
 
-use super::{drain, ImeClient, ImeEvent, KeyOutcome};
+use super::{push_event, ImeClient, ImeEvent, KeyOutcome};
 
 /// IBus 服务名 / 根对象 / 上下文接口。
 const SERVICE: &str = "org.freedesktop.IBus";
 const ROOT: &str = "/org/freedesktop/IBus";
 const IFACE: &str = "org.freedesktop.IBus.InputContext";
 const SERVICE_IFACE: &str = "org.freedesktop.IBus.Service";
-/// 能力位：`PREEDIT_TEXT = 1<<0`、`FOCUS = 1<<1`、`SURROUNDING_TEXT = 1<<2`。
-/// 必须先设，否则 `FocusIn` 报 not support focus。
-const CAPS: u32 = 1 | 2 | 4;
+/// IBus `IBusCapabilite` 能力位（与上游 `ibus/ibusshare.h` 一致）。
+///
+/// 只声明本客户端真正处理的三项：预编辑文本、焦点与 surrounding-text。
+/// 不声明候选表/辅助文本能力，避免让引擎误以为客户端会渲染 lookup table。
+const IBUS_CAP_PREEDIT_TEXT: u32 = 1 << 0;
+const IBUS_CAP_FOCUS: u32 = 1 << 3;
+const IBUS_CAP_SURROUNDING_TEXT: u32 = 1 << 5;
+const CAPS: u32 = IBUS_CAP_PREEDIT_TEXT | IBUS_CAP_FOCUS | IBUS_CAP_SURROUNDING_TEXT;
 
 /// 一次 IBus 连接调用的超时（信号轮询也用这个粒度，保证主循环不被卡住）。
 const POLL_MS: u64 = 10;
@@ -94,6 +99,30 @@ struct SurroundingText {
     anchor: u32,
 }
 
+/// 最近一次发送给 IBus 的载荷及对应只读快照。
+///
+/// 载荷相同但修订号变化时只刷新快照，不重复调用 `SetSurroundingText`。
+#[derive(Clone, Debug)]
+struct SurroundingContext {
+    snapshot: TextStoreSnapshot,
+    payload: SurroundingText,
+}
+
+/// 连接线程交给主线程的原始信号；快照在 `take_events` 时由主线程绑定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum IbusSignal {
+    Preedit {
+        text: String,
+        cursor: Option<usize>,
+        attributes: Vec<CompositionAttributeRange>,
+    },
+    Commit(String),
+    DeleteSurroundingText {
+        offset_chars: i32,
+        count_chars: u32,
+    },
+}
+
 /// 把只读文本存储快照转换成 IBus 载荷；任何契约不满足都返回 `None`。
 ///
 /// - 仅可编辑正文且显式声明 surrounding-text 能力才可发送；
@@ -126,10 +155,10 @@ fn surrounding_text_payload(snapshot: &TextStoreSnapshot) -> Option<SurroundingT
 /// IBus 输入法客户端。
 pub struct IbusIme {
     tx: Sender<Cmd>,
-    rx: Receiver<ImeEvent>,
+    rx: Receiver<IbusSignal>,
     ctx_path: String,
     thread: Option<JoinHandle<()>>,
-    last_surrounding: Option<SurroundingText>,
+    last_surrounding: Option<SurroundingContext>,
     composition_active: bool,
 }
 
@@ -158,7 +187,7 @@ impl IbusIme {
         let ctx_path = create_context(&mut conn, engine, initial_focus)?;
         let ctx_for_thread = ctx_path.clone();
         let (tx, cmd_rx) = channel::<Cmd>();
-        let (evt_tx, rx) = channel::<ImeEvent>();
+        let (evt_tx, rx) = channel::<IbusSignal>();
         let thread = std::thread::Builder::new()
             .name("y901-ibus".to_string())
             .spawn(move || conn_loop(conn, ctx_for_thread, cmd_rx, evt_tx))
@@ -253,21 +282,30 @@ impl ImeClient for IbusIme {
         if self.composition_active {
             return;
         }
-        let payload = snapshot.and_then(surrounding_text_payload);
-        match payload {
-            Some(payload) => {
-                if self.last_surrounding.as_ref() == Some(&payload) {
-                    return;
-                }
-                self.send(Cmd::SurroundingText {
-                    text: payload.text.clone(),
-                    cursor: payload.cursor,
-                    anchor: payload.anchor,
-                });
-                self.last_surrounding = Some(payload);
-            }
-            None => self.clear_surrounding_text(),
+        let Some(snapshot) = snapshot else {
+            self.clear_surrounding_text();
+            return;
+        };
+        let Some(payload) = surrounding_text_payload(snapshot) else {
+            self.clear_surrounding_text();
+            return;
+        };
+        let changed = self
+            .last_surrounding
+            .as_ref()
+            .map(|context| &context.payload)
+            != Some(&payload);
+        if changed {
+            self.send(Cmd::SurroundingText {
+                text: payload.text.clone(),
+                cursor: payload.cursor,
+                anchor: payload.anchor,
+            });
         }
+        self.last_surrounding = Some(SurroundingContext {
+            snapshot: snapshot.clone(),
+            payload,
+        });
     }
 
     fn focus_in(&mut self) {
@@ -289,16 +327,43 @@ impl ImeClient for IbusIme {
     }
 
     fn take_events(&mut self) -> Vec<ImeEvent> {
-        let events = drain(&self.rx);
-        for event in &events {
-            match event {
+        let mut events = Vec::new();
+        while let Ok(signal) = self.rx.try_recv() {
+            let event = match signal {
+                IbusSignal::Preedit {
+                    text,
+                    cursor,
+                    attributes,
+                } => ImeEvent::Preedit {
+                    text,
+                    cursor,
+                    attributes,
+                },
+                IbusSignal::Commit(text) => ImeEvent::Commit(text),
+                IbusSignal::DeleteSurroundingText {
+                    offset_chars,
+                    count_chars,
+                } => {
+                    let Some(context) = self.last_surrounding.as_ref() else {
+                        continue;
+                    };
+                    ImeEvent::DeleteSurroundingText {
+                        snapshot: context.snapshot.clone(),
+                        offset_chars,
+                        count_chars,
+                    }
+                }
+            };
+            match &event {
                 ImeEvent::Preedit { text, .. } => {
                     self.composition_active = !text.is_empty();
                 }
                 ImeEvent::Commit(_) => {
                     self.composition_active = false;
                 }
+                ImeEvent::DeleteSurroundingText { .. } => {}
             }
+            push_event(&mut events, event);
         }
         events
     }
@@ -486,7 +551,12 @@ fn create_context(conn: &mut RpcConn, engine: &str, initial_focus: bool) -> Resu
 }
 
 /// 连接线程主循环：处理命令（按键/焦点/候选位置）并把信号转成事件。
-fn conn_loop(mut conn: RpcConn, ctx_path: String, cmd_rx: Receiver<Cmd>, evt_tx: Sender<ImeEvent>) {
+fn conn_loop(
+    mut conn: RpcConn,
+    ctx_path: String,
+    cmd_rx: Receiver<Cmd>,
+    evt_tx: Sender<IbusSignal>,
+) {
     loop {
         // 1) 先处理主线程命令（非阻塞）
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -627,7 +697,7 @@ fn conn_loop(mut conn: RpcConn, ctx_path: String, cmd_rx: Receiver<Cmd>, evt_tx:
             match member.as_str() {
                 "CommitText" => {
                     if let Some(text) = text_of(&parsed.params) {
-                        if !text.is_empty() && evt_tx.send(ImeEvent::Commit(text)).is_err() {
+                        if !text.is_empty() && evt_tx.send(IbusSignal::Commit(text)).is_err() {
                             return;
                         }
                     }
@@ -635,7 +705,7 @@ fn conn_loop(mut conn: RpcConn, ctx_path: String, cmd_rx: Receiver<Cmd>, evt_tx:
                 "UpdatePreeditText" | "UpdatePreeditTextWithMode" => {
                     if let Some((text, cursor, attributes)) = preedit_of(&parsed.params) {
                         if evt_tx
-                            .send(ImeEvent::Preedit {
+                            .send(IbusSignal::Preedit {
                                 text,
                                 cursor,
                                 attributes,
@@ -648,7 +718,7 @@ fn conn_loop(mut conn: RpcConn, ctx_path: String, cmd_rx: Receiver<Cmd>, evt_tx:
                 }
                 "HidePreeditText" => {
                     if evt_tx
-                        .send(ImeEvent::Preedit {
+                        .send(IbusSignal::Preedit {
                             text: String::new(),
                             cursor: None,
                             attributes: Vec::new(),
@@ -656,6 +726,20 @@ fn conn_loop(mut conn: RpcConn, ctx_path: String, cmd_rx: Receiver<Cmd>, evt_tx:
                         .is_err()
                     {
                         return;
+                    }
+                }
+                "DeleteSurroundingText" => {
+                    if let Some((offset_chars, count_chars)) = delete_surrounding_of(&parsed.params)
+                    {
+                        if evt_tx
+                            .send(IbusSignal::DeleteSurroundingText {
+                                offset_chars,
+                                count_chars,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
                     }
                 }
                 _ => {}
@@ -706,6 +790,25 @@ fn param_u32(param: &Param<'_, '_>) -> Option<u32> {
         Param::Base(Base::Int16(value)) => u32::try_from(*value).ok(),
         _ => None,
     }
+}
+
+/// 严格提取 IBus `DeleteSurroundingText(gint offset, guint n_chars)` 参数。
+///
+/// 只接受恰好两个参数且类型分别为 `Int32`/`Uint32`；任何变体、数量错误、
+/// 零长度或类型强转都 fail closed，不猜测其他 ABI 形态。
+fn delete_surrounding_of(params: &[Param<'_, '_>]) -> Option<(i32, u32)> {
+    let [offset, count] = params else {
+        return None;
+    };
+    let offset_chars = match offset {
+        Param::Base(Base::Int32(value)) => *value,
+        _ => return None,
+    };
+    let count_chars = match count {
+        Param::Base(Base::Uint32(value)) if *value > 0 => *value,
+        _ => return None,
+    };
+    Some((offset_chars, count_chars))
 }
 
 fn ibus_attributes(text: &str, params: &[Param<'_, '_>]) -> Vec<CompositionAttributeRange> {
@@ -876,10 +979,15 @@ fn find_text_in_container(c: &Container<'_, '_>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{char_offset_to_byte, find_text, preedit_of, surrounding_text_payload, IbusIme};
+    use super::{
+        char_offset_to_byte, delete_surrounding_of, find_text, preedit_of,
+        surrounding_text_payload, Cmd, IbusIme, IbusSignal, SurroundingContext, CAPS,
+        IBUS_CAP_FOCUS, IBUS_CAP_PREEDIT_TEXT, IBUS_CAP_SURROUNDING_TEXT,
+    };
     use crate::ime::ImeClient;
     use rustbus::params::{Array, Base, Container, Dict, Param, Variant};
     use rustbus::signature::Type;
+    use std::sync::mpsc::channel;
     use y901_ui::{
         CompositionAttribute, CompositionAttributeRange, DocumentSelection, TextStoreCapabilities,
         TextStoreRevision, TextStoreSnapshot,
@@ -1147,6 +1255,176 @@ mod tests {
         assert!(
             surrounding_text_payload(&no_capability).is_none(),
             "未协商 surrounding-text 能力时不得发送"
+        );
+    }
+
+    #[test]
+    fn capabilities_declare_only_preedit_focus_and_surrounding() {
+        assert_eq!(
+            CAPS,
+            IBUS_CAP_PREEDIT_TEXT | IBUS_CAP_FOCUS | IBUS_CAP_SURROUNDING_TEXT
+        );
+        assert_eq!(CAPS, 0b10_1001);
+        assert_eq!(CAPS & (1 << 1), 0, "不声明 AUXILIARY_TEXT");
+        assert_eq!(CAPS & (1 << 2), 0, "不声明未实现的 LOOKUP_TABLE");
+        assert_eq!(CAPS & (1 << 4), 0, "不声明 PROPERTY");
+    }
+
+    #[test]
+    fn delete_surrounding_parser_requires_exact_signed_offset_and_positive_count() {
+        let valid = [Param::Base(Base::Int32(-2)), Param::Base(Base::Uint32(3))];
+        assert_eq!(delete_surrounding_of(&valid), Some((-2, 3)));
+
+        let zero = [Param::Base(Base::Int32(0)), Param::Base(Base::Uint32(0))];
+        assert_eq!(delete_surrounding_of(&zero), None);
+
+        let unsigned_offset = [Param::Base(Base::Uint32(2)), Param::Base(Base::Uint32(1))];
+        assert_eq!(delete_surrounding_of(&unsigned_offset), None);
+
+        let signed_count = [Param::Base(Base::Int32(-1)), Param::Base(Base::Int32(1))];
+        assert_eq!(delete_surrounding_of(&signed_count), None);
+
+        assert_eq!(delete_surrounding_of(&valid[..1]), None, "缺参数必须拒绝");
+        let extra = [
+            Param::Base(Base::Int32(-1)),
+            Param::Base(Base::Uint32(1)),
+            Param::Base(Base::Boolean(true)),
+        ];
+        assert_eq!(delete_surrounding_of(&extra), None, "多余参数必须拒绝");
+    }
+
+    fn test_snapshot(revision: u64, text: &str, cursor: usize) -> TextStoreSnapshot {
+        TextStoreSnapshot::capture(
+            TextStoreRevision::new(revision),
+            text,
+            0..text.len(),
+            DocumentSelection::new(cursor, cursor),
+            true,
+            false,
+            TextStoreCapabilities::READ_ONLY_SURROUNDING.with_delete_surrounding_text(true),
+        )
+        .expect("测试快照必须合法")
+    }
+
+    fn test_context(revision: u64, text: &str, cursor: usize) -> SurroundingContext {
+        let snapshot = test_snapshot(revision, text, cursor);
+        let payload = surrounding_text_payload(&snapshot).expect("有效载荷");
+        SurroundingContext { snapshot, payload }
+    }
+
+    fn test_ime(
+        rx: std::sync::mpsc::Receiver<IbusSignal>,
+        last_surrounding: Option<SurroundingContext>,
+    ) -> (IbusIme, std::sync::mpsc::Receiver<Cmd>) {
+        let (tx, cmd_rx) = channel();
+        (
+            IbusIme {
+                tx,
+                rx,
+                ctx_path: "/test/context".to_string(),
+                thread: None,
+                last_surrounding,
+                composition_active: false,
+            },
+            cmd_rx,
+        )
+    }
+
+    #[test]
+    fn same_surrounding_payload_refreshes_snapshot_without_duplicate_dbus_call() {
+        let (evt_tx, evt_rx) = channel::<IbusSignal>();
+        let (mut ime, cmd_rx) = test_ime(evt_rx, None);
+        let first = test_snapshot(1, "abcd", 4);
+        let second = test_snapshot(2, "abcd", 4);
+        let moved = test_snapshot(3, "abcd", 2);
+
+        ime.set_surrounding_text(Some(&first));
+        match cmd_rx.try_recv().expect("首次必须发送 surrounding-text") {
+            Cmd::SurroundingText {
+                text,
+                cursor,
+                anchor,
+            } => {
+                assert_eq!(text, "abcd");
+                assert_eq!((cursor, anchor), (4, 4));
+            }
+            _ => panic!("应发送 Cmd::SurroundingText"),
+        }
+
+        ime.set_surrounding_text(Some(&second));
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "载荷相同不得重复调用 SetSurroundingText"
+        );
+        assert_eq!(
+            ime.last_surrounding
+                .as_ref()
+                .expect("缓存仍存在")
+                .snapshot
+                .revision(),
+            TextStoreRevision::new(2),
+            "相同载荷仍须刷新修订号快照"
+        );
+
+        ime.set_surrounding_text(Some(&moved));
+        match cmd_rx.try_recv().expect("光标变化必须重发") {
+            Cmd::SurroundingText { cursor, anchor, .. } => {
+                assert_eq!((cursor, anchor), (2, 2));
+            }
+            _ => panic!("应发送 Cmd::SurroundingText"),
+        }
+        drop(evt_tx);
+    }
+
+    #[test]
+    fn take_events_binds_snapshot_drops_without_context_and_keeps_delete_order() {
+        let snapshot = test_snapshot(5, "abcd", 4);
+        let context = test_context(5, "abcd", 4);
+        assert_eq!(context.snapshot, snapshot);
+        let (evt_tx, evt_rx) = channel::<IbusSignal>();
+        let (mut ime, _cmd_rx) = test_ime(evt_rx, Some(context));
+        let preedit = IbusSignal::Preedit {
+            text: "ni".to_string(),
+            cursor: Some(2),
+            attributes: Vec::new(),
+        };
+        evt_tx.send(preedit.clone()).unwrap();
+        evt_tx
+            .send(IbusSignal::DeleteSurroundingText {
+                offset_chars: -2,
+                count_chars: 1,
+            })
+            .unwrap();
+        evt_tx.send(preedit.clone()).unwrap();
+        evt_tx.send(preedit).unwrap();
+        evt_tx.send(IbusSignal::Commit("你".to_string())).unwrap();
+
+        let events = ime.take_events();
+        assert_eq!(events.len(), 4, "删除分隔的相同预编辑不得被误去重");
+        assert!(matches!(&events[0], crate::ime::ImeEvent::Preedit { text, .. } if text == "ni"));
+        assert_eq!(
+            events[1],
+            crate::ime::ImeEvent::DeleteSurroundingText {
+                snapshot,
+                offset_chars: -2,
+                count_chars: 1,
+            }
+        );
+        assert!(matches!(&events[2], crate::ime::ImeEvent::Preedit { text, .. } if text == "ni"));
+        assert_eq!(events[3], crate::ime::ImeEvent::Commit("你".to_string()));
+        assert!(!ime.composition_active);
+
+        let (evt_tx, evt_rx) = channel::<IbusSignal>();
+        let (mut ime, _cmd_rx) = test_ime(evt_rx, None);
+        evt_tx
+            .send(IbusSignal::DeleteSurroundingText {
+                offset_chars: -1,
+                count_chars: 1,
+            })
+            .unwrap();
+        assert!(
+            ime.take_events().is_empty(),
+            "没有 surrounding 上下文时必须丢弃删除信号"
         );
     }
 

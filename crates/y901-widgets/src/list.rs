@@ -210,3 +210,144 @@ impl Widget for VerticalList {
             .prop("count", self.children.len().to_string())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use y901_ui::layout::LayoutCache;
+    use y901_ui::{Pos, TextStyle};
+
+    struct ScaledMetrics(f32);
+
+    impl TextMetrics for ScaledMetrics {
+        fn measure_text(&self, text: &str, _style: &TextStyle) -> Size {
+            Size::new(text.chars().count() as f32 * 8.0, 16.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            16.0
+        }
+
+        fn scale(&self) -> f32 {
+            self.0
+        }
+    }
+
+    struct FixedChild {
+        id: &'static str,
+        natural: Size,
+        rect: Rect,
+    }
+
+    impl FixedChild {
+        fn new(id: &'static str, natural: Size) -> Self {
+            Self {
+                id,
+                natural,
+                rect: Rect::ZERO,
+            }
+        }
+    }
+
+    impl Widget for FixedChild {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn measure(
+            &mut self,
+            _metrics: &dyn TextMetrics,
+            constraints: Constraints,
+            _cache: &mut LayoutCache,
+        ) -> Size {
+            constraints.constrain(self.natural)
+        }
+
+        fn arrange(&mut self, rect: Rect, _metrics: &dyn TextMetrics, _cache: &mut LayoutCache) {
+            self.rect = rect;
+        }
+
+        fn rect(&self) -> Rect {
+            self.rect
+        }
+
+        fn render(&mut self, _ctx: &mut dyn RenderCtx) {}
+    }
+
+    #[test]
+    fn vertical_list_measure_arrange_scaling_and_semantics() {
+        let mut list = VerticalList::new("vertical.list")
+            .label("rows")
+            .padding(Edges::all(5.0))
+            .gap(4.0)
+            .push(Box::new(FixedChild::new("row.0", Size::new(100.0, 20.0))))
+            .push(Box::new(FixedChild::new("row.1", Size::new(100.0, 30.0))));
+        let metrics = ScaledMetrics(2.0);
+        let mut cache = LayoutCache::new();
+
+        let measured = list.measure(
+            &metrics,
+            Constraints::loose(Size::new(400.0, 600.0)),
+            &mut cache,
+        );
+        assert_eq!(measured, Size::new(120.0, 78.0));
+
+        let rect = Rect::new(0.0, 0.0, 200.0, 100.0);
+        list.arrange(rect, &metrics, &mut cache);
+        let children = list.children();
+        assert_eq!(children[0].rect(), Rect::new(10.0, 10.0, 180.0, 20.0));
+        assert_eq!(children[1].rect(), Rect::new(10.0, 38.0, 180.0, 30.0));
+        assert_eq!(list.rect(), rect);
+        assert_eq!(list.role(), Role::LIST);
+
+        let semantics = list.semantics();
+        assert!(semantics.exposed_to_ai);
+        assert_eq!(semantics.label, "rows");
+        assert!(semantics
+            .props
+            .iter()
+            .any(|(key, value)| key == "count" && value == "2"));
+        assert_eq!(
+            list.event(
+                &mut EventCtx::new(None, rect.size()),
+                &UiEvent::MouseMove {
+                    pos: Pos::new(1.0, 1.0)
+                }
+            ),
+            EventResult::Ignored
+        );
+    }
+
+    #[test]
+    fn vertical_list_fixed_padding_and_gap_ignore_metrics_scale() {
+        let mut list = VerticalList::new("vertical.fixed")
+            .padding(Edges::all(5.0))
+            .gap(4.0)
+            .padding_fixed(Edges::all(1.0))
+            .gap_fixed(2.0)
+            .push(Box::new(FixedChild::new("fixed.0", Size::new(20.0, 20.0))))
+            .push(Box::new(FixedChild::new("fixed.1", Size::new(20.0, 20.0))));
+        let metrics = ScaledMetrics(3.0);
+        let mut cache = LayoutCache::new();
+
+        let measured = list.measure(
+            &metrics,
+            Constraints::loose(Size::new(500.0, 500.0)),
+            &mut cache,
+        );
+        assert_eq!(measured, Size::new(22.0, 44.0));
+
+        let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+        list.arrange(rect, &metrics, &mut cache);
+        let children = list.children();
+        assert_eq!(children[0].rect(), Rect::new(1.0, 1.0, 98.0, 20.0));
+        assert_eq!(children[1].rect(), Rect::new(1.0, 23.0, 98.0, 20.0));
+    }
+
+    #[test]
+    fn vertical_list_preserves_flex_item_contract() {
+        let item = FlexItem::fill();
+        let list = VerticalList::new("vertical.flex").flex_item(item);
+        assert_eq!(list.flex(), item);
+    }
+}

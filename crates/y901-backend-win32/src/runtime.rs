@@ -8,10 +8,10 @@ use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETHIGHCONTRAST};
 use y901_runtime::session::{
-    run_with_spawner, SessionHandle, SessionSpawner, SessionWindowFactory, WindowControlReceiver,
-    WindowControlSource, WindowId,
+    run_with_spawner, run_with_spawner_try, SessionHandle, SessionSpawner, SessionWindowFactory,
+    TrySessionWindowFactory, WindowControlReceiver, WindowControlSource, WindowId,
 };
-use y901_runtime::{Host, Options, PlatformRuntime};
+use y901_runtime::{Host, Options, PlatformRuntime, TryWindowFactory};
 use y901_ui::theme::SystemTheme;
 use y901_ui::{PopupHosting, UiTree};
 
@@ -333,6 +333,19 @@ impl PlatformRuntime for Win32Runtime {
         options_list: Vec<Options>,
         make: y901_runtime::WindowFactory,
     ) -> Result<(), String> {
+        let make = std::sync::Arc::new(std::sync::Mutex::new(make));
+        let make: TryWindowFactory = Box::new(move |index| {
+            let mut guard = make.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            Ok(guard(index))
+        });
+        self.try_run_many(options_list, make)
+    }
+
+    fn try_run_many(
+        &mut self,
+        options_list: Vec<Options>,
+        make: y901_runtime::TryWindowFactory,
+    ) -> Result<(), String> {
         // `FnMut` 不能直接被多个线程共享，用 `Arc<Mutex<>>` 包一层。
         let make = std::sync::Arc::new(std::sync::Mutex::new(make));
         let factory_order = FactoryOrder::new();
@@ -353,7 +366,7 @@ impl PlatformRuntime for Win32Runtime {
                     let turn = ticket.wait_for_turn();
                     let (mut host, mut tree) = {
                         let mut guard = make.lock().unwrap_or_else(|e| e.into_inner());
-                        guard(i)
+                        guard(i)?
                     };
                     host.attach_waker(std::sync::Arc::new(WindowWaker(window.wake_handle())));
                     apply_ui_options(&mut tree, &options);
@@ -399,6 +412,23 @@ impl PlatformRuntime for Win32Runtime {
     ) -> Result<(), String> {
         y901_runtime::run_session_with_handle_spawner(self, initial, make, on_ready)
     }
+
+    fn try_run_session(
+        &mut self,
+        initial: Vec<Options>,
+        make: TrySessionWindowFactory,
+    ) -> Result<(), String> {
+        run_with_spawner_try(self, initial, make)
+    }
+
+    fn try_run_session_with_handle(
+        &mut self,
+        initial: Vec<Options>,
+        make: TrySessionWindowFactory,
+        on_ready: Box<dyn FnOnce(SessionHandle)>,
+    ) -> Result<(), String> {
+        y901_runtime::run_session_with_handle_spawner_try(self, initial, make, on_ready)
+    }
 }
 
 type SessionExitCallback = Box<dyn FnOnce(Result<(), String>) + Send>;
@@ -428,6 +458,76 @@ impl Drop for SessionExitGuard {
     }
 }
 
+fn adapt_legacy_session_factory(
+    make: Arc<Mutex<SessionWindowFactory>>,
+) -> Arc<Mutex<TrySessionWindowFactory>> {
+    Arc::new(Mutex::new(Box::new(move |id, options, session| {
+        let mut guard = make.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(guard(id, options, session))
+    })))
+}
+
+fn spawn_session_window_thread(
+    id: WindowId,
+    options: Options,
+    session: SessionHandle,
+    make: Arc<Mutex<TrySessionWindowFactory>>,
+    control: WindowControlReceiver,
+    on_exit: Box<dyn FnOnce(Result<(), String>) + Send>,
+) -> Result<std::thread::JoinHandle<Result<(), String>>, String> {
+    std::thread::Builder::new()
+        .name(format!("y901-window-{}", id.get()))
+        .spawn(move || {
+            // 会话窗口的退出回报必须覆盖正常返回、工厂/建窗/帧循环错误与 panic。
+            // 这里先收口线程体，再统一调用一次 on_exit；panic payload 不跨线程泄漏。
+            let mut control = control;
+            let mut exit = SessionExitGuard::new(on_exit);
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || -> Result<(), String> {
+                    #[cfg(feature = "desktop-debug")]
+                    let _debug_startup = mark_debug_ui_thread(&options)?;
+
+                    let mut window = Window::create(&options)?;
+                    let (mut host, mut tree) = {
+                        let mut factory =
+                            make.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        factory(id, options.clone(), session.clone())?
+                    };
+
+                    let waker: Arc<dyn y901_runtime::Waker> =
+                        Arc::new(WindowWaker(window.wake_handle()));
+                    host.attach_waker(Arc::clone(&waker));
+                    apply_ui_options(&mut tree, &options);
+                    window.resize(&mut tree);
+                    control.set_waker(waker);
+
+                    run_session_window_loop(
+                        &mut window,
+                        &mut tree,
+                        host.as_mut(),
+                        &mut control,
+                        &options,
+                    )
+                },
+            )) {
+                Ok(result) => result,
+                Err(payload) => {
+                    let message = if let Some(message) = payload.downcast_ref::<&str>() {
+                        (*message).to_string()
+                    } else if let Some(message) = payload.downcast_ref::<String>() {
+                        message.clone()
+                    } else {
+                        "非字符串 panic payload".to_string()
+                    };
+                    Err(format!("窗口线程 panic：{message}"))
+                }
+            };
+            exit.finish(result.clone());
+            result
+        })
+        .map_err(|error| format!("启动窗口线程失败：{error}"))
+}
+
 impl SessionSpawner for Win32Runtime {
     fn spawn_session_window(
         &mut self,
@@ -438,57 +538,26 @@ impl SessionSpawner for Win32Runtime {
         control: WindowControlReceiver,
         on_exit: Box<dyn FnOnce(Result<(), String>) + Send>,
     ) -> Result<std::thread::JoinHandle<Result<(), String>>, String> {
-        std::thread::Builder::new()
-            .name(format!("y901-window-{}", id.get()))
-            .spawn(move || {
-                // 会话窗口的退出回报必须覆盖正常返回、工厂/建窗/帧循环错误与 panic。
-                // 这里先收口线程体，再统一调用一次 on_exit；panic payload 不跨线程泄漏。
-                let mut control = control;
-                let mut exit = SessionExitGuard::new(on_exit);
-                let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                    || -> Result<(), String> {
-                        #[cfg(feature = "desktop-debug")]
-                        let _debug_startup = mark_debug_ui_thread(&options)?;
+        spawn_session_window_thread(
+            id,
+            options,
+            session,
+            adapt_legacy_session_factory(make),
+            control,
+            on_exit,
+        )
+    }
 
-                        let mut window = Window::create(&options)?;
-                        let (mut host, mut tree) = {
-                            let mut factory =
-                                make.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                            factory(id, options.clone(), session.clone())
-                        };
-
-                        let waker: Arc<dyn y901_runtime::Waker> =
-                            Arc::new(WindowWaker(window.wake_handle()));
-                        host.attach_waker(Arc::clone(&waker));
-                        apply_ui_options(&mut tree, &options);
-                        window.resize(&mut tree);
-                        control.set_waker(waker);
-
-                        run_session_window_loop(
-                            &mut window,
-                            &mut tree,
-                            host.as_mut(),
-                            &mut control,
-                            &options,
-                        )
-                    },
-                )) {
-                    Ok(result) => result,
-                    Err(payload) => {
-                        let message = if let Some(message) = payload.downcast_ref::<&str>() {
-                            (*message).to_string()
-                        } else if let Some(message) = payload.downcast_ref::<String>() {
-                            message.clone()
-                        } else {
-                            "非字符串 panic payload".to_string()
-                        };
-                        Err(format!("窗口线程 panic：{message}"))
-                    }
-                };
-                exit.finish(result.clone());
-                result
-            })
-            .map_err(|error| format!("启动窗口线程失败：{error}"))
+    fn spawn_session_window_try(
+        &mut self,
+        id: WindowId,
+        options: Options,
+        session: SessionHandle,
+        make: Arc<Mutex<TrySessionWindowFactory>>,
+        control: WindowControlReceiver,
+        on_exit: Box<dyn FnOnce(Result<(), String>) + Send>,
+    ) -> Result<std::thread::JoinHandle<Result<(), String>>, String> {
+        spawn_session_window_thread(id, options, session, make, control, on_exit)
     }
 }
 

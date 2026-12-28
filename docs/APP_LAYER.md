@@ -142,8 +142,9 @@ Widget event
 `Result<(AppHost<A>, UiTree), AppError>`；失败时不会返回半初始化的宿主或树。
 `AppHost::new` / `new_in_session` 保留原签名，内部对错误 panic，作为兼容外壳。
 `run_app` 使用 `try_new`，因此首帧前的契约错误会通过现有 `Result<(), String>`
-返回；`run_app_many` 与 `run_app_session*` 的运行时窗口工厂签名不携带
-`Result`，仍通过兼容外壳创建宿主。
+返回；`run_app_many` 与 `run_app_session*` 分别使用 `try_run_many` /
+`try_run_session*` 与 `AppHost::try_new*`，窗口工厂返回的契约错误同样通过
+`Result<(), String>` 返回（多窗口错误包含窗口序号），不会经过 panic 外壳。
 
 运行期 `Host::idle` 的签名不能返回 `Result`。当消息处理触发重建且
 `App::view` 产生上述错误时，`AppHost` 不会 panic，也不会替换当前树或命令表：

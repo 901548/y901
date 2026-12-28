@@ -151,6 +151,8 @@ pub struct CommandPalette {
     ///
     /// 只在键盘/程序化聚焦时为真，用于决定是否绘制主题焦点环；指针聚焦不画。
     focus_visible: bool,
+    /// 框架 `UiEvent::Focus(bool)` 的本地镜像，供敏感写回事件做失败关闭门控。
+    focused: bool,
     scale: f32,
     tokens: ThemeTokens,
     /// 可选的完整 Typography 样式；`None` 保持旧的 `TextStyle` 路径。
@@ -184,6 +186,7 @@ impl CommandPalette {
             last_ime_caret_rect: None,
             text_store_revision: TextStoreRevision::new(0),
             focus_visible: false,
+            focused: false,
             scale: 1.0,
             tokens: ThemeTokens::DEFAULT,
             typography: None,
@@ -260,6 +263,7 @@ impl CommandPalette {
         let was_open = self.open;
         self.open = false;
         self.focus_visible = false;
+        self.focused = false;
         self.preedit.clear();
         if was_open {
             self.bump_text_store_revision();
@@ -272,6 +276,14 @@ impl CommandPalette {
         self.open
     }
 
+    /// 组件记录的聚焦状态（框架 `UiEvent::Focus(bool)` 的镜像）。
+    ///
+    /// 权威来源仍是 `UiTree::focus()`；正常派发路径下两者一致。该状态只用于
+    /// IME 删除等必须确认控件仍持有焦点的敏感写回门控，不改变打开/关闭语义。
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
     /// 当前查询文字。
     pub fn query(&self) -> &str {
         &self.query
@@ -282,10 +294,10 @@ impl CommandPalette {
     /// 这会清空 preedit，并把高亮重置到第一条结果。
     pub fn set_query(&mut self, query: impl Into<String>) {
         let next = single_line_text(query);
-        let changed = self.query != next || !self.preedit.is_empty();
+        let query_changed = self.query != next;
         self.query = next;
         self.preedit.clear();
-        if changed {
+        if query_changed {
             self.touch_ime_text_state();
         } else {
             self.invalidate_ime_anchor();
@@ -606,9 +618,10 @@ impl CommandPalette {
             .return_focus_target()
             .filter(|target| *target != self.id())
             .map(str::to_string);
-        let store_changed = self.open || !self.preedit.is_empty();
+        let store_changed = self.open;
         self.open = false;
         self.focus_visible = false;
+        self.focused = false;
         self.preedit.clear();
         if store_changed {
             self.bump_text_store_revision();
@@ -632,6 +645,11 @@ impl CommandPalette {
 
     fn touch_ime_text_state(&mut self) {
         self.bump_text_store_revision();
+        self.invalidate_ime_anchor();
+    }
+
+    /// 仅 preedit 内容或生命周期变化：保持已提交修订号不变，只使上一帧坐标失效。
+    fn touch_ime_preedit_state(&mut self) {
         self.invalidate_ime_anchor();
     }
 
@@ -723,8 +741,7 @@ impl Widget for CommandPalette {
 
     /// opt-in Typography 下的墨迹溢出（脏区外扩用）；未设置时保持默认 `None`。
     fn ink_overflow(&self, metrics: &dyn TextMetrics) -> Option<f32> {
-        let typography = self.typography.as_ref()?;
-        Some(crate::style::typography_ink_overflow(metrics, typography))
+        crate::style::popup_ink_overflow(metrics, self.typography.as_ref())
     }
 
     fn measure(
@@ -764,6 +781,7 @@ impl Widget for CommandPalette {
 
         match event {
             UiEvent::Focus(true) => {
+                self.focused = true;
                 self.focus_visible = ctx.is_focus_visible();
                 if self.return_focus.is_none() && self.captured_return_focus.is_none() {
                     if let Some(previous) = ctx.focus.as_ref() {
@@ -776,11 +794,9 @@ impl Widget for CommandPalette {
             }
             UiEvent::Focus(false) => {
                 let had_preedit = !self.preedit.is_empty();
+                self.focused = false;
                 self.focus_visible = false;
                 self.preedit.clear();
-                if had_preedit {
-                    self.bump_text_store_revision();
-                }
                 self.invalidate_ime_anchor();
                 ctx.clear_ime_candidate();
                 if had_preedit {
@@ -870,7 +886,7 @@ impl Widget for CommandPalette {
                 }
                 let anchor = self.last_ime_anchor;
                 self.preedit = text;
-                self.touch_ime_text_state();
+                self.touch_ime_preedit_state();
                 if let Some(anchor) = anchor {
                     ctx.set_ime_candidate(anchor);
                 }
@@ -883,11 +899,62 @@ impl Widget for CommandPalette {
                 }
                 let anchor = self.last_ime_anchor;
                 self.preedit = text;
-                self.touch_ime_text_state();
+                self.touch_ime_preedit_state();
                 if let Some(anchor) = anchor {
                     ctx.set_ime_candidate(anchor);
                 }
                 EventResult::Redraw
+            }
+            UiEvent::DeleteSurroundingText(request) => {
+                if !self.open || !self.focused {
+                    return EventResult::Ignored;
+                }
+                let cursor = self.query.len();
+                if !request.matches_buffer(
+                    self.text_store_revision,
+                    &self.query,
+                    DocumentSelection::new(cursor, cursor),
+                ) {
+                    return EventResult::Ignored;
+                }
+                self.query.replace_range(request.range(), "");
+                self.preedit.clear();
+                self.touch_ime_text_state();
+                ctx.clear_ime_candidate();
+                self.rebuild_filter(true);
+                EventResult::Relayout
+            }
+            UiEvent::ReplaceTextRange(request) => {
+                if !self.open || !self.focused {
+                    return EventResult::Ignored;
+                }
+                let replacement = single_line_text(request.replacement().to_owned());
+                if replacement != request.replacement() {
+                    return EventResult::Ignored;
+                }
+                let cursor = self.query.len();
+                if !request.matches_buffer(
+                    self.text_store_revision,
+                    &self.query,
+                    DocumentSelection::new(cursor, cursor),
+                ) {
+                    return EventResult::Ignored;
+                }
+                let range = request.range();
+                let had_preedit = !self.preedit.is_empty();
+                let replaced = &self.query[range.clone()] != replacement.as_str();
+                if replaced {
+                    self.query.replace_range(range, &replacement);
+                }
+                if replaced || had_preedit {
+                    self.preedit.clear();
+                    self.touch_ime_text_state();
+                    ctx.clear_ime_candidate();
+                    self.rebuild_filter(true);
+                    EventResult::Relayout
+                } else {
+                    EventResult::Ignored
+                }
             }
             UiEvent::MouseUp {
                 pos,
@@ -951,6 +1018,7 @@ impl Widget for CommandPalette {
         ctx.fill_rect(self.rect, Color::rgba(0.0, 0.0, 0.0, 0.55));
         let panel_radius = tokens.radius.lg * scale;
         let border_width = tokens.border.width * scale;
+        crate::style::paint_popup_shadow(ctx, self.panel, panel_radius);
         ctx.fill_round_rect(self.panel, panel_bg, panel_radius);
         ctx.stroke_round_rect(self.panel, panel_border, border_width, panel_radius);
 
@@ -1295,11 +1363,13 @@ impl Widget for CommandPalette {
             let mut semantics = Semantics::default()
                 .exposed(true)
                 .label(command.title.clone())
-                .action("select")
                 .selected(highlighted)
                 .disabled(command.disabled)
                 .state("highlighted", highlighted)
                 .prop("command_id", command.id.clone());
+            if !command.disabled {
+                semantics = semantics.action("select");
+            }
             if let Some(shortcut) = command.shortcut.as_ref() {
                 semantics = semantics
                     .description(shortcut.clone())
@@ -1370,6 +1440,14 @@ impl Widget for CommandPalette {
 
     fn a11y_virtual_event(&self, target: &str, event: &UiEvent) -> Option<UiEvent> {
         let index = self.filtered_index_from_virtual(target)?;
+        let disabled = self
+            .filtered
+            .get(index)
+            .and_then(|command_index| self.commands.get(*command_index))
+            .is_none_or(|command| command.disabled);
+        if disabled {
+            return None;
+        }
         match event {
             UiEvent::Action { name, .. } if name == "click" || name == "select" => {
                 Some(UiEvent::Action {
@@ -1543,6 +1621,7 @@ fn shaped_logical_end_x(shape: &VisualLineShape, text: &str, direction: TextDire
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::typography_test_support::GaussianShadowCall;
     use crate::TextInput;
     use y901_ui::layout::LayoutCache;
     use y901_ui::theme::{
@@ -2399,7 +2478,11 @@ mod tests {
         );
         let after_compose = Widget::ime_text_store_snapshot(&palette, capabilities)
             .expect("取消组合后必须恢复快照");
-        assert!(after_compose.revision() > initial.revision());
+        assert_eq!(
+            after_compose.revision(),
+            initial.revision(),
+            "preedit lifecycle must not advance the committed revision"
+        );
         assert_eq!(after_compose.text(), "e\u{0301}x");
 
         let text = format!("{}e\u{0301}x{}", "a".repeat(600), "b".repeat(600));
@@ -2423,6 +2506,156 @@ mod tests {
         assert!(Widget::ime_text_store_snapshot(&palette, capabilities).is_none());
         assert!(Widget::ime_caret_rect(&palette).is_none());
         assert!(Widget::ime_anchor(&palette).is_none());
+    }
+
+    #[test]
+    fn ime_delete_surrounding_text_updates_query_and_rejects_stale_revisions() {
+        let mut palette = sample();
+        palette.open();
+        palette.set_query("a中x");
+        arrange(&mut palette);
+        let capabilities =
+            TextStoreCapabilities::READ_ONLY_SURROUNDING.with_delete_surrounding_text(true);
+        let revision = palette.text_store_revision;
+        let snapshot = Widget::ime_text_store_snapshot(&palette, capabilities)
+            .expect("open palette query must expose a writable snapshot");
+        let request = y901_ui::TextStoreDeleteRequest::from_wayland(&snapshot, 31, 1, 0)
+            .expect("delete trailing x");
+
+        let mut event_ctx = ctx();
+        assert_eq!(
+            palette.event(&mut event_ctx, &UiEvent::DeleteSurroundingText(request)),
+            EventResult::Ignored,
+            "打开但未聚焦的面板不得接受直接投递的 IME 写回"
+        );
+        assert_eq!(palette.query, "a中x");
+        assert_eq!(
+            palette.event(&mut event_ctx, &UiEvent::Focus(true)),
+            EventResult::Handled
+        );
+        assert!(palette.is_focused());
+        assert_eq!(
+            palette.event(&mut event_ctx, &UiEvent::DeleteSurroundingText(request)),
+            EventResult::Relayout
+        );
+        assert_eq!(palette.query, "a中");
+        assert!(palette.text_store_revision > revision);
+        let before_stale = palette.query.clone();
+        assert_eq!(
+            palette.event(&mut event_ctx, &UiEvent::DeleteSurroundingText(request)),
+            EventResult::Ignored
+        );
+        assert_eq!(palette.query, before_stale);
+
+        let fresh = Widget::ime_text_store_snapshot(&palette, capabilities)
+            .expect("fresh snapshot after query deletion");
+        let delete_during_preedit = y901_ui::TextStoreDeleteRequest::from_wayland(&fresh, 32, 3, 0)
+            .expect("delete 中 on the pre-composition revision");
+        let revision_before_composition = palette.text_store_revision;
+        let _ = palette.event(&mut event_ctx, &UiEvent::Compose("ni".into()));
+        assert_eq!(
+            palette.text_store_revision, revision_before_composition,
+            "preedit lifecycle must not advance the committed revision"
+        );
+        assert_eq!(
+            palette.event(
+                &mut event_ctx,
+                &UiEvent::DeleteSurroundingText(delete_during_preedit)
+            ),
+            EventResult::Relayout
+        );
+        assert_eq!(palette.query, "a");
+        assert_eq!(palette.preedit, "");
+        assert!(palette.text_store_revision > revision_before_composition);
+        assert_eq!(
+            palette.event(&mut event_ctx, &UiEvent::Focus(false)),
+            EventResult::Handled
+        );
+        assert!(!palette.is_focused());
+    }
+
+    #[test]
+    fn ime_replace_text_range_updates_query_filter_and_rejects_stale_or_newline() {
+        let mut palette = sample();
+        palette.open();
+        palette.set_query("a中x");
+        arrange(&mut palette);
+        let capabilities =
+            TextStoreCapabilities::READ_ONLY_SURROUNDING.with_delete_surrounding_text(true);
+        let revision = palette.text_store_revision;
+        let snapshot = Widget::ime_text_store_snapshot(&palette, capabilities)
+            .expect("open palette query must expose a writable snapshot");
+        let request = y901_ui::TextStoreReplaceRequest::from_snapshot(&snapshot, 31, 1..4, "文")
+            .expect("replace the complete CJK cluster");
+
+        let mut event_ctx = ctx();
+        assert_eq!(
+            palette.event(&mut event_ctx, &UiEvent::ReplaceTextRange(request.clone())),
+            EventResult::Ignored,
+            "打开但未聚焦的面板不得接受直接投递的 IME 写回"
+        );
+        assert_eq!(palette.query, "a中x");
+        assert_eq!(
+            palette.event(&mut event_ctx, &UiEvent::Focus(true)),
+            EventResult::Handled
+        );
+        assert_eq!(
+            palette.event(&mut event_ctx, &UiEvent::ReplaceTextRange(request.clone())),
+            EventResult::Relayout
+        );
+        assert_eq!(palette.query, "a文x");
+        assert!(palette.text_store_revision > revision);
+        let before_stale = palette.query.clone();
+        assert_eq!(
+            palette.event(&mut event_ctx, &UiEvent::ReplaceTextRange(request)),
+            EventResult::Ignored
+        );
+        assert_eq!(palette.query, before_stale);
+
+        let fresh = Widget::ime_text_store_snapshot(&palette, capabilities)
+            .expect("fresh snapshot after query replacement");
+        let newline = y901_ui::TextStoreReplaceRequest::from_snapshot(&fresh, 32, 0..0, "\n")
+            .expect("empty-range insertion request");
+        let before_invalid = palette.text_store_revision;
+        assert_eq!(
+            palette.event(&mut event_ctx, &UiEvent::ReplaceTextRange(newline)),
+            EventResult::Ignored
+        );
+        assert_eq!(palette.query, before_stale);
+        assert_eq!(palette.text_store_revision, before_invalid);
+
+        let filter_snapshot = Widget::ime_text_store_snapshot(&palette, capabilities)
+            .expect("snapshot before filter-rebuilding replacement");
+        let filter_request =
+            y901_ui::TextStoreReplaceRequest::from_snapshot(&filter_snapshot, 33, 0..5, "git")
+                .expect("replace the whole query");
+        assert_eq!(
+            palette.event(&mut event_ctx, &UiEvent::ReplaceTextRange(filter_request)),
+            EventResult::Relayout
+        );
+        assert_eq!(palette.query, "git");
+        assert_eq!(
+            palette.filtered_commands().len(),
+            2,
+            "replacement must rebuild the filtered command list"
+        );
+
+        let preedit_snapshot = Widget::ime_text_store_snapshot(&palette, capabilities)
+            .expect("snapshot before composition");
+        let clear_request =
+            y901_ui::TextStoreReplaceRequest::from_snapshot(&preedit_snapshot, 34, 0..3, "")
+                .expect("delete query during composition");
+        let revision_before_compose = palette.text_store_revision;
+        let _ = palette.event(&mut event_ctx, &UiEvent::Compose("ni".into()));
+        assert_eq!(palette.text_store_revision, revision_before_compose);
+        assert_eq!(
+            palette.event(&mut event_ctx, &UiEvent::ReplaceTextRange(clear_request)),
+            EventResult::Relayout
+        );
+        assert_eq!(palette.query, "");
+        assert_eq!(palette.preedit, "");
+        assert_eq!(palette.filtered_commands().len(), 3);
+        assert!(palette.text_store_revision > revision_before_compose);
     }
 
     #[test]
@@ -2662,11 +2895,22 @@ mod tests {
         let children = palette.a11y_virtual_children();
         let child = &children[1].children[0];
         assert!(child.semantics.disabled);
-        assert!(child
-            .semantics
-            .actions
-            .iter()
-            .any(|action| action.name == "select"));
+        assert!(
+            child.semantics.actions.is_empty(),
+            "disabled options must not expose executable semantic actions"
+        );
+        assert!(
+            palette
+                .a11y_virtual_event(
+                    &child.id,
+                    &UiEvent::Action {
+                        name: "click".to_string(),
+                        args: Json::Null,
+                    },
+                )
+                .is_none(),
+            "disabled options must reject virtual accessibility actions"
+        );
     }
 
     #[test]
@@ -2779,6 +3023,7 @@ mod tests {
         theme: Theme,
         scale: f32,
         fills: Vec<RecordedFill>,
+        gaussian_shadows: Vec<GaussianShadowCall>,
         strokes: Vec<RecordedStroke>,
         texts: Vec<RecordedText>,
         directional_texts: Vec<RecordedDirectionalText>,
@@ -2796,6 +3041,7 @@ mod tests {
                 theme,
                 scale,
                 fills: Vec::new(),
+                gaussian_shadows: Vec::new(),
                 strokes: Vec::new(),
                 texts: Vec::new(),
                 directional_texts: Vec::new(),
@@ -2878,6 +3124,18 @@ mod tests {
 
         fn fill_round_rect(&mut self, rect: Rect, _color: Color, radius: f32) {
             self.fills.push(RecordedFill { rect, radius });
+        }
+
+        fn fill_gaussian_shadow(
+            &mut self,
+            rect: Rect,
+            color: Color,
+            radius: f32,
+            offset: (f32, f32),
+            sigma: f32,
+        ) {
+            self.gaussian_shadows
+                .push((rect, color, radius, offset, sigma));
         }
 
         fn stroke_rect(&mut self, rect: Rect, color: Color, width: f32) {
@@ -3040,6 +3298,30 @@ mod tests {
             .expect("面板描边");
         assert_eq!(panel_stroke.width, tokens.border.width);
         assert_eq!(panel_stroke.radius, tokens.radius.lg);
+        assert_eq!(
+            recorder.gaussian_shadows.len(),
+            1,
+            "面板必须绘制一层主题投影"
+        );
+        let (shadow_rect, shadow_color, shadow_radius, shadow_offset, shadow_sigma) =
+            recorder.gaussian_shadows[0];
+        assert_eq!(shadow_rect, panel);
+        assert_eq!(shadow_radius, tokens.radius.lg);
+        assert_eq!(
+            shadow_color,
+            Color::rgba(0.0, 0.0, 0.0, tokens.shadow.alpha)
+        );
+        assert_eq!(shadow_offset, (0.0, tokens.shadow.offset_y));
+        assert_eq!(
+            shadow_sigma,
+            tokens.shadow.blur * 0.5,
+            "blur 半径按 CSS 语义换算为 σ"
+        );
+        assert_eq!(
+            palette.ink_overflow(&recorder),
+            Some(tokens.shadow.offset_y + (3.0 * tokens.shadow.blur * 0.5).ceil()),
+            "面板脏区边距必须覆盖投影 halo"
+        );
 
         let query = palette.query_rect();
         let query_fill = recorder
@@ -3555,7 +3837,9 @@ mod tests {
 
     #[test]
     fn typography_command_palette_uses_styled_measure_and_render_hooks() {
-        use crate::typography_test_support::{probe_typography, StyledProbe};
+        use crate::typography_test_support::{
+            expected_popup_shadow_overflow, probe_typography, StyledProbe,
+        };
 
         let typography = probe_typography();
         let mut palette = CommandPalette::new("styled.palette")
@@ -3582,7 +3866,12 @@ mod tests {
         assert_eq!(palette.list_rect(), Rect::new(96.0, 294.0, 608.0, 72.0));
         assert_eq!(palette.item_rect(0), Rect::new(96.0, 294.0, 608.0, 36.0));
         assert_eq!(palette.item_rect(1), Rect::new(96.0, 330.0, 608.0, 36.0));
-        assert_eq!(palette.ink_overflow(&probe), Some(6.0));
+        let shadow_overflow = expected_popup_shadow_overflow(&probe);
+        assert!(
+            shadow_overflow >= 6.0,
+            "默认主题投影应覆盖 Typography 墨迹外扩"
+        );
+        assert_eq!(palette.ink_overflow(&probe), Some(shadow_overflow));
 
         palette.render(&mut probe);
         assert_eq!(probe.legacy_draws.get(), 0);
@@ -3615,7 +3904,7 @@ mod tests {
 
     #[test]
     fn legacy_command_palette_without_typography_never_uses_styled_hooks() {
-        use crate::typography_test_support::StyledProbe;
+        use crate::typography_test_support::{expected_popup_shadow_overflow, StyledProbe};
 
         let mut palette = CommandPalette::new("legacy.palette")
             .label("Commands")
@@ -3629,7 +3918,10 @@ mod tests {
         palette.measure(&probe, Constraints::tight(Size::new(W, H)), &mut cache);
         palette.arrange(Rect::new(0.0, 0.0, W, H), &probe, &mut cache);
         palette.open();
-        assert_eq!(palette.ink_overflow(&probe), None);
+        assert_eq!(
+            palette.ink_overflow(&probe),
+            Some(expected_popup_shadow_overflow(&probe))
+        );
 
         palette.render(&mut probe);
         assert_eq!(probe.legacy_draws.get(), 5);

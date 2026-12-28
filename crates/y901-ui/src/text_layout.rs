@@ -213,6 +213,33 @@ pub struct LaidOutText {
     pub text_len: usize,
 }
 
+pub(crate) fn laid_out_text_retained_bytes(layout: &LaidOutText) -> usize {
+    let mut bytes = std::mem::size_of::<LaidOutText>().saturating_add(
+        layout
+            .lines
+            .capacity()
+            .saturating_mul(std::mem::size_of::<LineBox>()),
+    );
+    for line in &layout.lines {
+        bytes = bytes.saturating_add(
+            line.carets
+                .capacity()
+                .saturating_mul(std::mem::size_of::<TextCaret>()),
+        );
+        bytes = bytes.saturating_add(
+            line.glyphs
+                .capacity()
+                .saturating_mul(std::mem::size_of::<TextGlyph>()),
+        );
+        bytes = bytes.saturating_add(
+            line.runs
+                .capacity()
+                .saturating_mul(std::mem::size_of::<TextRun>()),
+        );
+    }
+    bytes
+}
+
 impl LaidOutText {
     /// 汇总为控件布局阶段使用的紧凑测量结果。
     pub fn measurement(&self) -> TextMeasurement {
@@ -510,6 +537,13 @@ pub struct TextLayoutCache {
     entry: Option<TextLayoutCacheEntry>,
 }
 
+/// 单个控件缓存项允许保留的估算字节数上限。
+///
+/// 超限布局仍会正常返回并可用于本次布局/绘制，但不会替换既有缓存项，
+/// 后续调用需重新计算。该预算覆盖输入文本、样式键与 `LaidOutText` 的
+/// 容器容量，不包含分配器元数据。
+const TEXT_LAYOUT_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+
 struct TextLayoutCacheEntry {
     text: String,
     style: LayoutStyleKey,
@@ -519,6 +553,18 @@ struct TextLayoutCacheEntry {
     scale_bits: u32,
     font_generation: FontGeneration,
     layout: Arc<LaidOutText>,
+}
+
+impl TextLayoutCacheEntry {
+    fn retained_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(self.text.capacity())
+            .saturating_add(laid_out_text_retained_bytes(&self.layout));
+        if let Some(typography) = &self.typography {
+            bytes = bytes.saturating_add(typography.retained_bytes());
+        }
+        bytes
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -557,6 +603,12 @@ impl TextLayoutCache {
     /// 缓存是否为空。
     pub fn is_empty(&self) -> bool {
         self.entry.is_none()
+    }
+
+    fn store_entry_with_budget(&mut self, entry: TextLayoutCacheEntry, max_bytes: usize) {
+        if entry.retained_bytes() <= max_bytes {
+            self.entry = Some(entry);
+        }
     }
 
     /// 返回给定文本/样式/宽度下的共享排版结果。
@@ -689,7 +741,7 @@ impl TextLayoutCache {
                 .with_wrap_mode(options.wrap_mode);
         }
         let layout = engine.layout_shared(text, style, width);
-        self.entry = Some(TextLayoutCacheEntry {
+        let entry = TextLayoutCacheEntry {
             text: text.to_string(),
             style: style_key,
             typography: typography_key,
@@ -698,7 +750,8 @@ impl TextLayoutCache {
             scale_bits,
             font_generation,
             layout: Arc::clone(&layout),
-        });
+        };
+        self.store_entry_with_budget(entry, TEXT_LAYOUT_CACHE_MAX_BYTES);
         layout
     }
 }
@@ -1739,6 +1792,44 @@ mod tests {
             "FontGeneration 变化必须使文本布局缓存 miss"
         );
         assert!(metrics.calls.get() > calls);
+    }
+
+    #[test]
+    fn oversized_entry_does_not_replace_existing_layout_cache_entry() {
+        let metrics = mono();
+        let style = TextStyle::default();
+        let mut cache = TextLayoutCache::new();
+        let small = cache.layout_shared(&metrics, "small", &style, 0.0);
+        assert_eq!(cache.len(), 1);
+
+        let mut source = TextLayoutCache::new();
+        let large_text = "a considerably larger label";
+        let large = source.layout_shared(&metrics, large_text, &style, 0.0);
+        let large_entry = TextLayoutCacheEntry {
+            text: large_text.to_owned(),
+            style: LayoutStyleKey::from_style(&style),
+            typography: None,
+            options: None,
+            width_bits: 0.0f32.to_bits(),
+            scale_bits: 1.0f32.to_bits(),
+            font_generation: FontGeneration::legacy(0),
+            layout: Arc::clone(&large),
+        };
+        assert!(
+            large_entry.retained_bytes() > std::mem::size_of::<TextLayoutCacheEntry>(),
+            "估算字节必须覆盖布局载荷"
+        );
+
+        cache.store_entry_with_budget(large_entry, 1);
+        assert_eq!(cache.len(), 1, "超预算条目不得替换既有缓存项");
+        let again = cache.layout_shared(&metrics, "small", &style, 0.0);
+        assert!(Arc::ptr_eq(&small, &again), "既有缓存项必须继续命中");
+
+        let existing = cache.entry.take().expect("既有缓存项");
+        assert!(existing.retained_bytes() > 1);
+        let mut empty = TextLayoutCache::new();
+        empty.store_entry_with_budget(existing, 1);
+        assert!(empty.is_empty(), "空缓存同样不得保留超过单条预算的布局");
     }
 
     #[test]

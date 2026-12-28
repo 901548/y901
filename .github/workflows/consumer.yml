@@ -1,5 +1,8 @@
 name: Consumer smoke
 
+permissions:
+  contents: read
+
 # 用 **crates.io 上已发布** 的 y901 编译一个下游工程。
 #
 # 为什么单开一个 workflow：仓库内测试全是 path 依赖，本地全绿不代表发布包可用。

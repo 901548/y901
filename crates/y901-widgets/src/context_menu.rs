@@ -31,6 +31,8 @@ pub struct ContextMenu {
     open: Rc<Cell<bool>>,
     /// 整个宿主是否禁用。禁用时鼠标、键盘和无障碍动作都不得打开菜单。
     disabled: bool,
+    /// 菜单已打开时被运行时禁用：下一次 Tick 请求关闭浮层。
+    pending_close: bool,
     focused: bool,
     focus_visible: bool,
     /// 可选的完整 Typography 样式；弹出时转发给内部 `Menu`。
@@ -49,6 +51,7 @@ impl ContextMenu {
             rect: Rect::ZERO,
             open: Rc::new(Cell::new(false)),
             disabled: false,
+            pending_close: false,
             focused: false,
             focus_visible: false,
             typography: None,
@@ -89,6 +92,9 @@ impl ContextMenu {
         if disabled {
             self.focused = false;
             self.focus_visible = false;
+            if self.open.replace(false) {
+                self.pending_close = true;
+            }
         }
         true
     }
@@ -180,9 +186,21 @@ impl ContextMenu {
             0.0,
         )
     }
+
+    fn flush_pending_close(&mut self, ctx: &mut EventCtx) -> bool {
+        if !std::mem::take(&mut self.pending_close) {
+            return false;
+        }
+        ctx.request_close_popup(self.menu_id());
+        true
+    }
 }
 
 impl Widget for ContextMenu {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -200,6 +218,10 @@ impl Widget for ContextMenu {
         // 空菜单或全部菜单项禁用时，宿主没有任何可观察动作。把它视为禁用
         // 可让焦点遍历、事件门控与无障碍状态保持一致。
         self.disabled || !self.has_enabled_item()
+    }
+
+    fn wants_tick(&self) -> bool {
+        self.pending_close
     }
 
     fn measure(
@@ -225,6 +247,7 @@ impl Widget for ContextMenu {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &UiEvent) -> EventResult {
+        let flushed_close = matches!(event, UiEvent::Tick) && self.flush_pending_close(ctx);
         if let UiEvent::Focus(focused) = event {
             if self.is_disabled() && *focused {
                 return EventResult::Ignored;
@@ -238,7 +261,14 @@ impl Widget for ContextMenu {
             return EventResult::Redraw;
         }
         if self.is_disabled() {
-            return EventResult::Ignored;
+            return if flushed_close {
+                EventResult::Redraw
+            } else {
+                EventResult::Ignored
+            };
+        }
+        if flushed_close {
+            return EventResult::Redraw;
         }
         // 外部工具/读屏器不需要坐标：按索引直接执行菜单项回调。
         // 声明了 `select` 就必须有真实处理器，不能只让调试网关看到一条空契约。
@@ -396,6 +426,11 @@ mod tests {
         // 右键弹出后再渲染
         tree.dispatch(&right_click(Pos::new(60.0, 60.0)));
         tree.layout(Size::new(W as f32, H as f32), &soft);
+        // 弹层开启动画从 progress=0 开始，此时隔离层整组透明；
+        // 像素测试验证的是稳定态，先把动画推进到完成。
+        tree.tick_animations(std::time::Duration::from_millis(
+            y901_ui::animation::POPUP_OPEN_MS,
+        ));
         tree.invalidate_all();
         soft.clear();
         tree.render(&mut soft);
@@ -790,6 +825,48 @@ mod tests {
         assert!(menu.set_disabled(false));
         assert!(!menu.is_disabled());
         assert!(menu.focusable());
+    }
+
+    #[test]
+    fn disabling_open_host_closes_popup_on_next_tick() {
+        let menu = ContextMenu::new("ctx", vec!["复制".into(), "粘贴".into()]);
+        let mut tree = UiTree::new(Box::new(menu));
+        tree.layout(Size::new(W as f32, H as f32), &soft());
+        tree.dispatch(&right_click(Pos::new(40.0, 40.0)));
+        assert_eq!(tree.popups().len(), 1, "前置：右键应打开菜单浮层");
+
+        assert!(tree.with_node_mut("ctx", &mut |widget| {
+            let menu = widget
+                .as_any_mut()
+                .and_then(|any| any.downcast_mut::<ContextMenu>())
+                .expect("ContextMenu");
+            assert!(menu.set_disabled(true));
+        }));
+        let host = tree.node_semantics("ctx").expect("宿主节点存在");
+        assert!(host.disabled, "禁用后宿主语义必须同步");
+        assert!(host.controls.is_empty(), "禁用后不得继续声明 controls");
+        assert_eq!(
+            tree.tick_subscribers(),
+            0,
+            "订阅计数在 Tick 分发后才更新，前置为 0"
+        );
+
+        let result = tree.dispatch(&UiEvent::Tick);
+        assert!(
+            result.needs_redraw(),
+            "禁用已打开宿主后的下一次 Tick 必须请求关闭浮层"
+        );
+        assert!(
+            tree.popups().is_empty(),
+            "运行时禁用后已打开的菜单浮层不得继续停留"
+        );
+        assert_eq!(tree.tick_subscribers(), 0, "关闭请求完成后应退订 Tick");
+
+        assert_eq!(
+            tree.dispatch_to("ctx", &UiEvent::Tick),
+            EventResult::Ignored,
+            "禁用宿主不应响应后续 Tick"
+        );
     }
 
     #[test]

@@ -1,5 +1,7 @@
 # 无障碍集成指南
 
+> 版本基线 / Version baseline: `0.16.0`
+
 > 事实基线：crates.io 最新已发布版本为 `0.16.0`（上一版 `0.15.0`）；`y901::app` 为实验性 v1。本文描述当前源码的无障碍映射与平台接线，
 > 不把旧版本验收日志当成当前版本的证据。所有真实读屏器验收以
 > [PLATFORMS.md](PLATFORMS.md) 与 [STATUS.md](STATUS.md) 为准。
@@ -60,6 +62,9 @@ Widget::semantics / UiTree 语义树
 - `dispatch_action_request` 使用最近一次推送的 `NodeIdMap` 反查 Y901 节点，并用
   `UiTree::a11y_focus_target` 校验节点仍存在。真实控件按记录的默认激活动作精确回派；
   虚拟子节点保留 `click` 给父容器翻译；已删除节点返回 `NodeGone`。
+- `ListView` / `Table` / `TreeView` / `MenuBar` 的虚拟节点同时接受平台默认
+  `click` 与其语义声明的规范动作名，且只为当前导出、可见/可排序的目标生成父容器
+  索引动作；小数、非有限值、越界索引与禁用态均 fail closed。
 - 文本选区：设置了 `Semantics::text_selection` 的非敏感节点会额外生成一个
   `Role::TextRun` 子节点，`value` 来自 `Semantics::value`，`character_lengths`
   按字素簇的 UTF-8 字节长度生成（病态超长簇退回逐 `char`）。文本控件节点持有
@@ -70,8 +75,10 @@ Widget::semantics / UiTree 语义树
   工具网关。
 - `labelled_by`、`described_by`、`controls`、`active_descendant` 的悬空引用会被丢弃。
   敏感节点屏蔽 `described_by`，但保留 `labelled_by`（字段名通常仍是必要的名称语义）。
-- 几何 bounds 来自语义 `rect`；原生弹层子树通过 `rebase_subtree_to_surface` 转为
-  surface-local 坐标，失败时 fail-closed/不提交该更新。
+- 几何 bounds 来自语义 `rect`；原生弹层子树通过
+  `rebase_subtree_to_surface_with_size` 平移到 surface-local 坐标并按目标表面实际
+  物理尺寸缩放（兼容独立整数或分数缩放），根 bounds 固定为完整表面尺寸。任一
+  坐标或尺寸非法时事务式失败，不提交独立根更新并保留主树中的弹层子树（fail open）。
 
 ### 1.4 敏感字段
 
@@ -133,12 +140,21 @@ AccessKit 的 `NodeId` 由 Y901 节点 id 的 FNV-1a 64 哈希生成，碰撞时
 ### 2.2 Linux AT-SPI
 
 - 使用 `accesskit_unix::Adapter` 经 D-Bus 暴露 AT-SPI，不绑定具体窗口类型。
+- 依赖在 crate 内仍以 `accesskit_unix` 别名导入；实际包是精确固定的
+  `nexaccess-unix 0.3.11`（基于 `zbus 6.9.0`），用于避开上游 `zbus 5.19`
+  的 `RUSTSEC-2026-0724`。待官方 AccessKit 支持 `zbus >= 6.9` 后评估回切；
+  该第三方端口的来源、许可证与行为差异需持续复核，详见
+  [DEPENDENCIES.md](DEPENDENCIES.md)。
 - 已接入主窗口与原生弹层的独立 AT-SPI root bounds 与 window focused 状态。
 - 实验性原生 Wayland 后端在同时启用 `wayland,a11y` 后接入同一个
-  `accesskit_unix` 桥，仅暴露主 surface；Wayland 没有全局窗口原点，因此根
-  bounds 固定为 surface-local 物理像素 `(0,0)..(width,height)`，不能当作真实
-  桌面全局坐标。键盘焦点来自 `wl_keyboard` 的 enter/leave，动作经该窗口最近一次
-  推送的 `NodeIdMap` 回派，未知或已删除节点直接丢弃。适配器失败不影响窗口生命周期。
+  `accesskit_unix` 桥：主 surface 与每个原生 `xdg_popup` surface 各自拥有独立
+  AT-SPI 根，各自维护最近一次推送的 `NodeIdMap`。Wayland 没有全局窗口原点，
+  因此所有根 bounds 固定为 surface-local 物理像素 `(0,0)..(width,height)`，不能
+  当作真实桌面全局坐标。键盘焦点来自 `wl_keyboard` 的 enter/leave，并按
+  `keyboard_surface` 区分主窗口与具体弹层；动作经产生它的适配器的映射回派，
+  未知、已删除或合成根节点直接丢弃。适配器失败不影响窗口生命周期。
+- 独立弹层根只在当前帧成功提交且 AT-SPI 客户端已连接时才从主树过滤对应弹层；
+  快照缺失、重基准失败或适配器未激活时 fail-open，弹层仍留在主树中。
 - 弹层 adapter 未激活或提交失败时 fail-open：弹层仍保留在主树，不因无障碍失败阻断
   原生弹层；动作队列与 UIA 同类，上限 256。
 - 同时存在 IBus raw D-Bus 与 AT-SPI D-Bus 两套连接，二者职责独立。
@@ -147,12 +163,15 @@ AccessKit 的 `NodeId` 由 Y901 节点 id 的 FNV-1a 64 哈希生成，碰撞时
   更新状态文本、复选框 `click` 切换 `Checked`、`EditableText.SetTextContents`
   更新输入框，并检查滑块 `Value` 的 0.4 / 0.0..1.0 / 0.1 以及密码
   `PasswordText` 不暴露 `Text`/`EditableText`、口令原文不进入 AT-SPI 树。
+- 迁移到固定 `nexaccess-unix` 端口后已重跑该私有总线冒烟：AT-SPI 树、按钮/
+  复选框动作、文本编辑、滑块值与密码脱敏均通过；X11 `a11y,shaping` 单测与
+  workspace `--all-features --lib` 也通过。
 - 该脚本证明 AT-SPI 自动化客户端能看到并操作真实 AccessKit 适配器树，但没有
   启动 Orca；读屏器朗读、焦点顺序、真实桌面会话与原生弹层多根验收仍未执行
   （**NOT VERIFIED**）。
-- Wayland 的 AT-SPI 适配器目前只有 crate 级单测覆盖（surface-local bounds、
-  焦点同步、最近映射动作回派与 fail-open），尚未在真实 GNOME/KDE compositor
-  或 Orca 下验收（**NOT VERIFIED**）。
+- Wayland 的 AT-SPI 适配器（主 surface 与每个原生弹层的独立根）目前只有 crate
+  级单测覆盖（surface-local bounds、焦点同步、独立映射动作回派、主树过滤与
+  fail-open），尚未在真实 GNOME/KDE compositor 或 Orca 下验收（**NOT VERIFIED**）。
 
 ### 2.3 Web ARIA 镜像
 
@@ -234,8 +253,8 @@ AccessKit 的 `NodeId` 由 Y901 节点 id 的 FNV-1a 64 哈希生成，碰撞时
   顺序与完整控件矩阵仍未验收（**NOT VERIFIED**）。Linux AT-SPI 自动化树/动作
   冒烟在历史环境中已通过、本轮未重跑；Orca 人工朗读与真实桌面验收仍未执行；
   Web 当前浏览器读屏器验收也未重跑（**NOT VERIFIED**）。
-- 实验性 Wayland AT-SPI 只覆盖主 surface，且 bounds 为 surface-local 坐标；
-  没有 `xdg_popup` 独立 AT-SPI 根，也没有真实 GNOME/KDE/Orca 验收
+- 实验性 Wayland AT-SPI 已覆盖主 surface 与每个原生 `xdg_popup` 的独立根，但
+  bounds 仍是 surface-local 坐标，且没有真实 GNOME/KDE/Orca 验收
   （**NOT VERIFIED**）。
   [A11Y_ACCEPTANCE.md](A11Y_ACCEPTANCE.md) 是已归档说明，不能作为新版本证据。
 

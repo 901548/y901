@@ -6,7 +6,8 @@
 
 use crate::color::{Color, TextStyle};
 use crate::event::{EventResult, FocusSource, MouseButton, PointerId, PointerKind, UiEvent};
-use crate::geometry::{Edges, Pos, Rect, Size};
+use crate::geometry::{Affine2D, Edges, Pos, Rect, Size};
+use crate::image::TextureId;
 use crate::text_store::{TextStoreCapabilities, TextStoreSnapshot};
 use crate::theme::ThemeTokens;
 use crate::typography::{FontGeneration, FontMetrics, TypographyStyle};
@@ -64,6 +65,15 @@ pub struct PopupRequest {
     pub anchor: Rect,
     /// 是否模态（阻塞底层事件）。
     pub modal: bool,
+}
+
+/// `EventCtx::popup_requests` 中某个请求的动态锚点元数据。
+///
+/// 独立于公开的 [`PopupRequest`] 保存，避免给它增加字段而破坏下游结构体字面量。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FollowingPopupRequest {
+    pub index: usize,
+    pub owner: String,
 }
 
 /// 鼠标光标形状。框架只声明"想要什么"，具体映射到平台由应用层负责。
@@ -209,6 +219,11 @@ impl Role {
     pub const GROUP: Role = Role("group");
     /// 状态栏或状态摘要（读屏器作为 polite live region 播报）。
     pub const STATUS: Role = Role("status");
+    /// 图像、图表等以视觉内容为主的节点。
+    ///
+    /// 无障碍层映射为 AccessKit `Image` / ARIA `img`；调用方仍需提供
+    /// 非空的 `label` 或 `description`，不能只依赖像素表达信息。
+    pub const IMAGE: Role = Role("image");
 
     /// 角色名；语义树与主题查表都用它作为稳定标识。
     pub const fn as_str(self) -> &'static str {
@@ -1013,6 +1028,74 @@ pub struct TextLayoutReport {
     pub diagnostics_dropped: usize,
 }
 
+impl TextLayoutReport {
+    /// 估算本报告及其嵌套容器当前保留的字节数。
+    ///
+    /// 计入各 `Vec` 的 `capacity()` 与嵌套 payload，不包含分配器元数据；
+    /// 该值是缓存预算的保守估算，不是进程 RSS 的精确测量。
+    #[doc(hidden)]
+    pub fn retained_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes = bytes.saturating_add(
+            self.graphemes
+                .capacity()
+                .saturating_mul(std::mem::size_of::<TextGraphemeSpan>()),
+        );
+        bytes = bytes.saturating_add(
+            self.fragments
+                .capacity()
+                .saturating_mul(std::mem::size_of::<TextFragmentOwnership>()),
+        );
+        for fragment in &self.fragments {
+            bytes = bytes.saturating_add(
+                fragment
+                    .clusters
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<TextClusterOwnership>()),
+            );
+            for cluster in &fragment.clusters {
+                bytes = bytes.saturating_add(
+                    cluster
+                        .glyph_ordinals
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<u32>()),
+                );
+                bytes = bytes.saturating_add(
+                    cluster
+                        .grapheme_ordinals
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<u32>()),
+                );
+            }
+            bytes = bytes.saturating_add(
+                fragment
+                    .glyphs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<TextGlyphOwnership>()),
+            );
+        }
+        bytes = bytes.saturating_add(
+            self.associations
+                .capacity()
+                .saturating_mul(std::mem::size_of::<TextGlyphAssociation>()),
+        );
+        bytes = bytes.saturating_add(
+            self.diagnostics
+                .capacity()
+                .saturating_mul(std::mem::size_of::<TextMissingGlyphDiagnostic>()),
+        );
+        for diagnostic in &self.diagnostics {
+            bytes = bytes.saturating_add(
+                diagnostic
+                    .codepoints
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            );
+        }
+        bytes
+    }
+}
+
 /// [`TextMetrics`] 的 layout-local report 查询结果。
 ///
 /// **Experimental**：`Available` 中的 `Arc` 与后端 shaped-layout 缓存共享同一
@@ -1589,6 +1672,21 @@ fn finite_gradient_rect(rect: Rect) -> bool {
         && rect.h > 0.0
 }
 
+/// 标准正态分布 CDF，用于默认 Gaussian 阴影壳层采样。
+///
+/// Abramowitz–Stegun 7.1.26 有理逼近，最大绝对误差约 `1.5e-7`；只在
+/// `y901-ui` 的兜底路径使用，不替代后端的可分离卷积。
+fn gaussian_cdf(x: f32) -> f32 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    let t = 1.0 / (1.0 + 0.327_591_1 * ax);
+    let poly = ((((1.061_405_4 * t - 1.453_152_1) * t + 1.421_413_8) * t - 0.284_496_72) * t
+        + 0.254_829_6)
+        * t;
+    let erf = sign * (1.0 - poly * (-ax * ax).exp());
+    0.5 * (1.0 + erf)
+}
+
 fn radial_gradient_t(center: (f32, f32), radius: f32, x: f32, y: f32) -> f32 {
     ((x - center.0).hypot(y - center.1) / radius).clamp(0.0, 1.0)
 }
@@ -1652,6 +1750,189 @@ fn fill_gradient_grid<C: RenderCtx + ?Sized>(
 
 /// 圆角抗锯齿的竖直超采样数（每个像素行内部再切几份）。
 pub const AA_SAMPLES: usize = 4;
+
+/// 离屏图层合成到父目标时使用的混合模式。
+///
+/// 所有模式都保持**图层隔离**：层内图元先写入独立目标，弹栈时再把整层一次性
+/// 合成到父目标；组透明度只在这次合成中乘一次。`Normal`、`Add` 使用预乘
+/// alpha 快速公式；其余模式遵循 W3C Compositing and Blending Level 1 的
+/// 可分离/不可分离混合公式，再与目标按 Porter-Duff source-over 组合。
+///
+/// 该枚举标记为 `#[non_exhaustive]`：后续可以增加更多模式，后端遇到不支持的
+/// 模式必须 fail closed（返回 `false`），不得静默退化成 `Normal`。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum BlendMode {
+    /// 标准预乘 source-over：`src + dst * (1 - src_alpha)`，等价于旧的 `push_layer`。
+    #[default]
+    Normal,
+    /// 预乘 alpha 逐通道相加并钳制到 `[0, 1]`：`clamp(dst + src, 0, 1)`。
+    ///
+    /// RGB 与 alpha 都相加，适用于发光、粒子叠加等效果；这是 Y901 的扩展
+    /// 模式，不属于 W3C `mix-blend-mode` 列表。
+    Add,
+    /// W3C Multiply：`Cb * Cs`。
+    Multiply,
+    /// W3C Screen：`Cb + Cs - Cb * Cs`。
+    Screen,
+    /// W3C Overlay：按 backdrop 决定 multiply/screen。
+    Overlay,
+    /// W3C Darken：逐通道 `min(Cb, Cs)`。
+    Darken,
+    /// W3C Lighten：逐通道 `max(Cb, Cs)`。
+    Lighten,
+    /// W3C ColorDodge：按 source 提亮 backdrop。
+    ColorDodge,
+    /// W3C ColorBurn：按 source 压暗 backdrop。
+    ColorBurn,
+    /// W3C HardLight：按 source 决定 multiply/screen。
+    HardLight,
+    /// W3C SoftLight：带平滑过渡的柔光。
+    SoftLight,
+    /// W3C Difference：逐通道 `|Cb - Cs|`。
+    Difference,
+    /// W3C Exclusion：`Cb + Cs - 2 * Cb * Cs`。
+    Exclusion,
+    /// W3C Hue：采用 source 的色相，保留 backdrop 的饱和度与亮度。
+    Hue,
+    /// W3C Saturation：采用 source 的饱和度，保留 backdrop 的色相与亮度。
+    Saturation,
+    /// W3C Color：保留 backdrop 的亮度，采用 source 的色相与饱和度。
+    Color,
+    /// W3C Luminosity：保留 backdrop 的色相与饱和度，采用 source 的亮度。
+    Luminosity,
+}
+
+/// 图层遮罩采样模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MaskMode {
+    /// 使用遮罩纹理的 alpha 通道。
+    #[default]
+    Alpha,
+    /// 使用相对亮度 `0.2126 R + 0.7152 G + 0.0722 B`，并乘以 alpha。
+    Luminance,
+}
+
+/// 隔离图层弹栈时使用的遮罩源。
+///
+/// 遮罩纹理与普通图片纹理共用 [`TextureId`] 空间。`rect` 是遮罩在父目标
+/// 设备像素坐标系中的放置矩形；`rect` 内的采样坐标按 `(p - rect.origin) /
+/// rect.size` 线性映射到整张遮罩纹理，边缘钳制到最后一个 texel。`rect` 外
+/// 的遮罩值为 `0`，随后再应用 `invert`。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerMask {
+    /// 遮罩纹理句柄；必须指向已上传、有效的纹理。
+    pub texture: TextureId,
+    /// 遮罩值提取模式。
+    pub mode: MaskMode,
+    /// 是否对提取后的遮罩值取反（`1 - m`）。
+    pub invert: bool,
+    /// 遮罩在父目标设备像素坐标中的放置矩形。
+    pub rect: Rect,
+}
+
+impl LayerMask {
+    /// 构造一个遮罩。
+    pub const fn new(texture: TextureId, mode: MaskMode, invert: bool, rect: Rect) -> Self {
+        Self {
+            texture,
+            mode,
+            invert,
+            rect,
+        }
+    }
+
+    /// 句柄与放置矩形是否满足基本有效性。
+    pub fn is_valid(&self) -> bool {
+        self.texture.is_valid()
+            && self.rect.x.is_finite()
+            && self.rect.y.is_finite()
+            && self.rect.w.is_finite()
+            && self.rect.h.is_finite()
+            && self.rect.right().is_finite()
+            && self.rect.bottom().is_finite()
+            && !self.rect.is_empty()
+    }
+}
+
+/// 一次隔离图层录制的完整描述。
+///
+/// 这是 [`RenderCtx::push_layer_spec`] 的参数集合，也是旧快捷方法
+/// [`RenderCtx::push_layer`]、[`RenderCtx::push_layer_with_blend`] 的统一
+/// 语义来源。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerSpec {
+    /// 图层局部设备像素边界。
+    ///
+    /// 没有 `transform`/`gaussian_blur` 时，它与旧 `push_layer` 相同，会与
+    /// 当前裁剪链求交；启用二者时，内容先在 `bounds` 内完整录制，外层裁剪在
+    /// 最终合成阶段应用，避免裁剪边先截断再模糊/变换而产生边缘误差。
+    pub bounds: Rect,
+    /// 组透明度；非有限值按 `0` 处理并钳制到 `[0, 1]`。
+    pub opacity: f32,
+    /// 合成到父目标时使用的混合模式。
+    pub blend: BlendMode,
+    /// 可选的图层遮罩。
+    pub mask: Option<LayerMask>,
+    /// 可选的仿射变换，将图层局部设备坐标映射到父设备坐标。
+    ///
+    /// 该矩阵必须可逆；奇异或非有限矩阵使压栈 fail closed。仿射只作用于
+    /// 图层合成，不改变调用方后续绘制坐标，也不改变布局/命中测试。
+    pub transform: Option<Affine2D>,
+    /// 合成前对图层执行的 σ 高斯模糊；`0.0` 表示不模糊。
+    ///
+    /// 模糊核在图层局部设备像素中计算，截断到 `3σ`。负值、NaN 或无穷值
+    /// 使压栈 fail closed。
+    pub gaussian_blur: f32,
+}
+
+impl Default for LayerSpec {
+    fn default() -> Self {
+        Self {
+            bounds: Rect::ZERO,
+            opacity: 1.0,
+            blend: BlendMode::Normal,
+            mask: None,
+            transform: None,
+            gaussian_blur: 0.0,
+        }
+    }
+}
+
+impl LayerSpec {
+    /// 以边界与组透明度构造一个普通 `Normal` 图层。
+    pub fn new(bounds: Rect, opacity: f32) -> Self {
+        Self {
+            bounds,
+            opacity,
+            ..Self::default()
+        }
+    }
+
+    /// 指定混合模式。
+    pub fn with_blend(mut self, blend: BlendMode) -> Self {
+        self.blend = blend;
+        self
+    }
+
+    /// 指定遮罩。
+    pub fn with_mask(mut self, mask: LayerMask) -> Self {
+        self.mask = Some(mask);
+        self
+    }
+
+    /// 指定仿射变换。
+    pub fn with_transform(mut self, transform: Affine2D) -> Self {
+        self.transform = Some(transform);
+        self
+    }
+
+    /// 指定高斯模糊 σ。
+    pub fn with_gaussian_blur(mut self, sigma: f32) -> Self {
+        self.gaussian_blur = sigma;
+        self
+    }
+}
 
 /// 渲染上下文：框架唯一的出图接口。后端实现它（D3D11 / 软件 / 测试记录器），组件只往里画。为什么继承 `TextMetrics`：测量与绘制必须用**同一套字体度量**，否则文字会与布局错位。
 pub trait RenderCtx: TextMetrics {
@@ -1995,6 +2276,27 @@ pub trait RenderCtx: TextMetrics {
         offset: (f32, f32),
         blur: f32,
     ) {
+        self.fill_shadow_with_spread(rect, color, radius, offset, blur, 0.0);
+    }
+
+    /// 绘制带 `spread` 的圆角外阴影。
+    ///
+    /// 语义是在原始投射圆角矩形上四边同时外扩 `spread`（负值内收），圆角半径
+    /// 同步加 `spread` 后再钳制；随后再按 `offset` 平移、按 `blur` 做线性衰减。
+    /// 若收缩后形状宽或高不大于 0，则不产生任何绘制。`spread` 是形状扩展量，
+    /// 不是高斯模糊半径，也不等价于完整 CSS 阴影。
+    ///
+    /// 默认实现与 [`RenderCtx::fill_shadow`] 的分层近似一致；旧方法等价于
+    /// `spread == 0.0`。`spread` 非有限时同样不产生绘制。
+    fn fill_shadow_with_spread(
+        &mut self,
+        rect: Rect,
+        color: Color,
+        radius: f32,
+        offset: (f32, f32),
+        blur: f32,
+        spread: f32,
+    ) {
         if !rect.x.is_finite()
             || !rect.y.is_finite()
             || !rect.w.is_finite()
@@ -2011,15 +2313,31 @@ pub trait RenderCtx: TextMetrics {
             || !offset.1.is_finite()
             || !blur.is_finite()
             || blur < 0.0
+            || !spread.is_finite()
         {
             return;
         }
 
-        let shape = Rect::new(rect.x + offset.0, rect.y + offset.1, rect.w, rect.h);
+        let expanded_w = rect.w + 2.0 * spread;
+        let expanded_h = rect.h + 2.0 * spread;
+        if !expanded_w.is_finite()
+            || !expanded_h.is_finite()
+            || expanded_w <= 0.0
+            || expanded_h <= 0.0
+        {
+            return;
+        }
+        let shape = Rect::new(
+            rect.x + offset.0 - spread,
+            rect.y + offset.1 - spread,
+            expanded_w,
+            expanded_h,
+        );
         if !shape.x.is_finite() || !shape.y.is_finite() {
             return;
         }
-        let radius = radius.clamp(0.0, shape.w.min(shape.h) * 0.5);
+        let base_radius = radius.clamp(0.0, rect.w.min(rect.h) * 0.5);
+        let radius = (base_radius + spread).clamp(0.0, shape.w.min(shape.h) * 0.5);
         if blur <= 0.0 {
             self.fill_round_rect(shape, color, radius);
             return;
@@ -2087,6 +2405,27 @@ pub trait RenderCtx: TextMetrics {
         offset: (f32, f32),
         blur: f32,
     ) {
+        self.fill_inner_shadow_with_spread(rect, color, radius, offset, blur, 0.0);
+    }
+
+    /// 绘制带 `spread` 的圆角内阴影。
+    ///
+    /// 原始 `rect` 仍是唯一裁剪区域，不随 `spread` 改变。投射形状相对原形状
+    /// 平移 `offset` 后四边内缩 `spread`（负值外扩），圆角半径同步减 `spread`
+    /// 后再钳制；因此正 `spread` 会缩小未阴影的“孔洞”、扩大内阴影范围，
+    /// 负值则相反。若孔洞收缩为空，整个原形状内部都按完全投影处理。
+    ///
+    /// 默认实现使用与 [`RenderCtx::fill_inner_shadow`] 相同的单元格采样兜底；
+    /// 旧方法等价于 `spread == 0.0`。`spread` 非有限时不产生绘制。
+    fn fill_inner_shadow_with_spread(
+        &mut self,
+        rect: Rect,
+        color: Color,
+        radius: f32,
+        offset: (f32, f32),
+        blur: f32,
+        spread: f32,
+    ) {
         if !finite_gradient_rect(rect)
             || !finite_color(color)
             || color.a <= 0.0
@@ -2095,12 +2434,29 @@ pub trait RenderCtx: TextMetrics {
             || !offset.1.is_finite()
             || !blur.is_finite()
             || blur < 0.0
+            || !spread.is_finite()
         {
             return;
         }
 
-        let radius = radius.clamp(0.0, rect.w.min(rect.h) * 0.5);
-        let shifted = Rect::new(rect.x + offset.0, rect.y + offset.1, rect.w, rect.h);
+        let original_radius = radius.clamp(0.0, rect.w.min(rect.h) * 0.5);
+        let hole_w = rect.w - 2.0 * spread;
+        let hole_h = rect.h - 2.0 * spread;
+        if !hole_w.is_finite() || !hole_h.is_finite() {
+            return;
+        }
+        let hole_empty = hole_w <= 0.0 || hole_h <= 0.0;
+        let shifted = Rect::new(
+            rect.x + offset.0 + spread,
+            rect.y + offset.1 + spread,
+            hole_w.max(0.0),
+            hole_h.max(0.0),
+        );
+        let shifted_radius = if hole_empty {
+            0.0
+        } else {
+            (original_radius - spread).clamp(0.0, shifted.w.min(shifted.h) * 0.5)
+        };
         let softness = (2.0 * blur).max(1.0);
         let alpha = color.a.clamp(0.0, 1.0);
         let cols = (rect.w.ceil() as i32).clamp(1, GRADIENT_STEPS as i32);
@@ -2123,8 +2479,12 @@ pub trait RenderCtx: TextMetrics {
                 if inside <= 0.0 {
                     continue;
                 }
-                let falloff =
-                    (0.5 + rounded_rect_sdf(cx, cy, shifted, radius) / softness).clamp(0.0, 1.0);
+                let falloff = if hole_empty {
+                    1.0
+                } else {
+                    (0.5 + rounded_rect_sdf(cx, cy, shifted, shifted_radius) / softness)
+                        .clamp(0.0, 1.0)
+                };
                 let coverage = inside * falloff;
                 if coverage <= 0.0 {
                     continue;
@@ -2134,6 +2494,118 @@ pub trait RenderCtx: TextMetrics {
                     color.with_alpha(alpha * coverage),
                 );
             }
+        }
+    }
+
+    /// 绘制真正的 σ 高斯圆角外阴影。
+    ///
+    /// 与 [`RenderCtx::fill_shadow`] 的线性 SDF 衰减不同，这里把平移、扩展后的
+    /// 圆角形状与各向同性高斯核
+    /// `G(x, y) = exp(-(x²+y²)/(2σ²)) / (2πσ²)` 做卷积，截断到 `3σ`。
+    /// `sigma` 是高斯标准差（像素），必须有限且 `>= 0`；`sigma <= 0` 时退化为
+    /// 普通抗锯边圆角填充。`offset` 与 `spread` 的几何语义同
+    /// [`RenderCtx::fill_shadow_with_spread`]。
+    ///
+    /// 默认实现使用按高斯 CDF 分层的圆角矩形近似，供不实现图层模糊的旧后端
+    /// 使用；内置 Soft/GPU/D3D11 后端以图层隔离 + 可分离高斯卷积覆盖。
+    fn fill_gaussian_shadow(
+        &mut self,
+        rect: Rect,
+        color: Color,
+        radius: f32,
+        offset: (f32, f32),
+        sigma: f32,
+    ) {
+        self.fill_gaussian_shadow_with_spread(rect, color, radius, offset, sigma, 0.0);
+    }
+
+    /// 绘制带 `spread` 的 σ 高斯圆角外阴影。
+    ///
+    /// 先按 `spread` 外扩（负值内收）并同步调整圆角半径，再平移 `offset`，
+    /// 最后与标准差为 `sigma`（像素）的二维高斯核卷积。截断半径为 `3 * sigma`，
+    /// 核能量归一化，因此阴影总覆盖量不随 `sigma` 漂移。非有限输入、空矩形、
+    /// `color.a <= 0`、负 `sigma` 或收缩后形状为空时不产生任何绘制。
+    ///
+    /// 默认实现按高斯 CDF 增量绘制嵌套圆角壳层；这是旧后端的可移植兜底，
+    /// 不依赖离屏层。支持 [`LayerSpec::gaussian_blur`] 的后端应覆盖为精确的
+    /// 可分离卷积，避免壳层离散化误差。
+    fn fill_gaussian_shadow_with_spread(
+        &mut self,
+        rect: Rect,
+        color: Color,
+        radius: f32,
+        offset: (f32, f32),
+        sigma: f32,
+        spread: f32,
+    ) {
+        if !finite_gradient_rect(rect)
+            || !finite_color(color)
+            || color.a <= 0.0
+            || !radius.is_finite()
+            || !offset.0.is_finite()
+            || !offset.1.is_finite()
+            || !sigma.is_finite()
+            || sigma < 0.0
+            || !spread.is_finite()
+        {
+            return;
+        }
+        let expanded_w = rect.w + 2.0 * spread;
+        let expanded_h = rect.h + 2.0 * spread;
+        if !expanded_w.is_finite()
+            || !expanded_h.is_finite()
+            || expanded_w <= 0.0
+            || expanded_h <= 0.0
+        {
+            return;
+        }
+        let shape = Rect::new(
+            rect.x + offset.0 - spread,
+            rect.y + offset.1 - spread,
+            expanded_w,
+            expanded_h,
+        );
+        if !shape.x.is_finite() || !shape.y.is_finite() {
+            return;
+        }
+        let base_radius = radius.clamp(0.0, rect.w.min(rect.h) * 0.5);
+        let shape_radius = (base_radius + spread).clamp(0.0, shape.w.min(shape.h) * 0.5);
+        if sigma <= 0.0 {
+            self.fill_round_rect(shape, color, shape_radius);
+            return;
+        }
+
+        // 从最外壳（+3σ）向最内壳（-3σ）依次绘制。每层先求该边界处的目标
+        // 高斯覆盖率 Φ(-e/σ)，再反解 source-over 增量，使嵌套累计结果贴近
+        // 连续高斯 CDF，而不是线性衰减。
+        const SHELLS: usize = 24;
+        let alpha = color.a.clamp(0.0, 1.0);
+        let mut previous = 0.0f32;
+        for index in 0..SHELLS {
+            let t = index as f32 / (SHELLS - 1) as f32;
+            let expansion = 3.0 * sigma * (1.0 - 2.0 * t);
+            let target = gaussian_cdf(-expansion / sigma).clamp(0.0, 1.0);
+            let step = if previous >= 1.0 {
+                0.0
+            } else {
+                ((target - previous) / (1.0 - previous)).clamp(0.0, 1.0)
+            };
+            previous = previous + step * (1.0 - previous);
+            if step <= 0.0 {
+                continue;
+            }
+            let layer_rect = Rect::new(
+                shape.x - expansion,
+                shape.y - expansion,
+                shape.w + 2.0 * expansion,
+                shape.h + 2.0 * expansion,
+            );
+            if layer_rect.w <= 0.0 || layer_rect.h <= 0.0 {
+                continue;
+            }
+            let layer_radius =
+                (shape_radius + expansion).clamp(0.0, layer_rect.w.min(layer_rect.h) * 0.5);
+            self.fill_round_rect(layer_rect, color.with_alpha(alpha * step), layer_radius);
         }
     }
 
@@ -2393,10 +2865,63 @@ pub trait RenderCtx: TextMetrics {
     /// 但生产 `UiTree` 目前没有调用者。`bounds` 与 `push_clip` 同为设备像素坐标，
     /// 不跟随变换缩放。
     ///
-    /// 默认实现返回 `false`：旧后端与测试 mock 不必实现即可编译，且不会静默假装
-    /// 支持组透明度。
+    /// 默认实现返回 `false`。旧后端只需保留/实现本方法即可维持原有行为；
+    /// 支持混合模式的后端应实现 [`RenderCtx::push_layer_with_blend`]，并保持
+    /// 本方法严格等价于 `Normal`。
     fn push_layer(&mut self, _bounds: Rect, _opacity: f32) -> bool {
         false
+    }
+
+    /// 压入一个带指定混合模式的离屏 layer（图层隔离 + 组透明度）。
+    ///
+    /// `Normal` 与 [`RenderCtx::push_layer`] 的 source-over 语义完全相同；`Add`
+    /// 在弹栈时按预乘 alpha 逐通道相加并钳制。`bounds`、失败配对规则和组透明度
+    /// 语义均与 `push_layer` 相同。
+    ///
+    /// 默认实现仅在 `Normal` 时委托给 [`RenderCtx::push_layer`]；其他模式通过
+    /// `push_layer(Rect::ZERO, opacity)` 走既有“无效 bounds 压入占位层”契约并
+    /// 返回 `false`，保证调用方随后配对调用 [`RenderCtx::pop_layer`] 时不会误弹
+    /// 外层，同时避免旧后端把新语义静默退化成 `Normal`。不支持的模式必须 fail
+    /// closed，调用方不得绘制层内容。
+    fn push_layer_with_blend(&mut self, bounds: Rect, opacity: f32, mode: BlendMode) -> bool {
+        match mode {
+            BlendMode::Normal => self.push_layer(bounds, opacity),
+            _ => {
+                let _ = self.push_layer(Rect::ZERO, opacity);
+                false
+            }
+        }
+    }
+
+    /// 按完整 [`LayerSpec`] 压入一个隔离图层。
+    ///
+    /// 这是混合模式、遮罩、仿射变换与高斯模糊的统一入口。返回 `false` 时
+    /// 后端**必须已经压入占位层**，调用方仍需配对调用 [`RenderCtx::pop_layer`]，
+    /// 且不得向该层绘制内容；支持的后端会丢弃占位层内容，不会误弹外层。
+    ///
+    /// 默认实现只把无遮罩、无变换、无模糊的请求转发给
+    /// [`RenderCtx::push_layer_with_blend`]；任何扩展能力都 fail closed。
+    fn push_layer_spec(&mut self, spec: LayerSpec) -> bool {
+        if spec.mask.is_none()
+            && spec.transform.is_none()
+            && spec.gaussian_blur.is_finite()
+            && spec.gaussian_blur == 0.0
+        {
+            self.push_layer_with_blend(spec.bounds, spec.opacity, spec.blend)
+        } else {
+            let _ = self.push_layer(Rect::ZERO, spec.opacity);
+            false
+        }
+    }
+
+    /// 压入带遮罩的普通图层（`Normal` 混合、无变换、无模糊）。
+    fn push_layer_with_mask(&mut self, bounds: Rect, opacity: f32, mask: LayerMask) -> bool {
+        self.push_layer_spec(LayerSpec::new(bounds, opacity).with_mask(mask))
+    }
+
+    /// 压入带仿射变换的普通图层（`Normal` 混合、无遮罩、无模糊）。
+    fn push_layer_with_affine(&mut self, bounds: Rect, transform: Affine2D, opacity: f32) -> bool {
+        self.push_layer_spec(LayerSpec::new(bounds, opacity).with_transform(transform))
     }
 
     /// 弹出栈顶 layer 并合成（默认空实现，必须与 [`RenderCtx::push_layer`] 配对）。
@@ -2485,6 +3010,9 @@ pub struct EventCtx {
     /// 本次分发中组件提交的浮层请求（分发结束后由 `UiTree` 统一挂载）。
     #[doc(hidden)]
     pub popup_requests: Vec<PopupRequest>,
+    /// 与 `popup_requests` 同下标对应的 owner 绑定；仅由 `request_popup_following`
+    /// 系列方法写入。公开请求列表仍保持原样，供既有内部测试和诊断读取。
+    pub(crate) following_popup_requests: Vec<FollowingPopupRequest>,
     /// 请求关闭的浮层 id（分发结束后由树执行）。
     pub close_popup_requests: Vec<String>,
     /// 组件请求启动的属性动画（`key`, `Animate`）。
@@ -2535,6 +3063,7 @@ impl EventCtx {
             ime_candidate: None,
             ime_candidate_cleared: false,
             popup_requests: Vec::new(),
+            following_popup_requests: Vec::new(),
             close_popup_requests: Vec::new(),
             anim_requests: Vec::new(),
             // 默认 1.0：测试与非布局路径行为不变；真实值由 `UiTree` 在 `layout()` 后写入。
@@ -2714,6 +3243,32 @@ impl EventCtx {
         self.redraw = true;
     }
 
+    /// 请求打开一个锚点跟随指定 owner 控件移动的非模态浮层。
+    ///
+    /// `owner` 必须是树内（或更早打开浮层内）控件的稳定 id；浮层在每次布局时
+    /// 重新解析 owner 的当前矩形，因此滚动、容器重排、窗口缩放后锚点会同步移动。
+    /// owner 暂时隐藏、被移除或落在尚未布局的后续浮层里时，浮层保留上一次锚点，
+    /// 不会跳回 `(0, 0)`。若要锚定指针坐标等一次性位置，继续使用
+    /// [`EventCtx::request_popup`]。
+    pub fn request_popup_following(
+        &mut self,
+        factory: Box<dyn FnOnce() -> Box<dyn Widget>>,
+        owner: impl Into<String>,
+        anchor: Rect,
+    ) {
+        let index = self.popup_requests.len();
+        self.popup_requests.push(PopupRequest {
+            factory,
+            anchor,
+            modal: false,
+        });
+        self.following_popup_requests.push(FollowingPopupRequest {
+            index,
+            owner: owner.into(),
+        });
+        self.redraw = true;
+    }
+
     /// 请求关闭一个浮层。
     ///
     /// 为什么需要它：控件可以通过 `request_popup` **开**浮层，
@@ -2754,6 +3309,47 @@ impl EventCtx {
             modal: true,
         });
         self.redraw = true;
+    }
+
+    /// 请求打开一个锚点跟随指定 owner 控件移动的模态浮层。
+    ///
+    /// 跟随与失败闭合语义同 [`EventCtx::request_popup_following`]；仅把请求标记为
+    /// 模态，底层控件在浮层关闭前不接收事件。
+    pub fn request_modal_popup_following(
+        &mut self,
+        factory: Box<dyn FnOnce() -> Box<dyn Widget>>,
+        owner: impl Into<String>,
+        anchor: Rect,
+    ) {
+        let index = self.popup_requests.len();
+        self.popup_requests.push(PopupRequest {
+            factory,
+            anchor,
+            modal: true,
+        });
+        self.following_popup_requests.push(FollowingPopupRequest {
+            index,
+            owner: owner.into(),
+        });
+        self.redraw = true;
+    }
+
+    /// 取走本次分发积累的浮层请求，并把 owner 元数据按请求下标合并。
+    ///
+    /// 外部手动改过 `popup_requests` 时，越界元数据会被安全忽略；缺省 owner 的
+    /// 请求仍按传统静态锚点处理。
+    pub(crate) fn take_popup_requests(&mut self) -> Vec<(PopupRequest, Option<String>)> {
+        let requests = std::mem::take(&mut self.popup_requests);
+        let metadata = std::mem::take(&mut self.following_popup_requests);
+        let mut owners: Vec<Option<String>> = (0..requests.len()).map(|_| None).collect();
+        for item in metadata {
+            if let Some(slot) = owners.get_mut(item.index) {
+                if !item.owner.is_empty() {
+                    *slot = Some(item.owner);
+                }
+            }
+        }
+        requests.into_iter().zip(owners).collect()
     }
 
     /// 把组件返回值与本次累积的"请求重绘/重排"合并。组件不需要自己拼 `EventResult`。
@@ -3496,6 +4092,7 @@ pub trait Widget {
     /// 返回：`true` 表示愿意接收焦点。默认 `false`。
     /// 约束：返回 true **不等于**当前持有焦点——焦点由 `UiTree::focus_path` 决定，
     /// 组件应通过 `UiEvent::Focus(bool)` 得知自己拿到/失去焦点。
+    /// 禁用控件应返回 `false`；`UiTree` 仍会按 `is_disabled()` 做树级兜底门控。
     fn focusable(&self) -> bool {
         false
     }
@@ -3567,6 +4164,27 @@ pub trait Widget {
         None
     }
 
+    /// 保存/迁移状态时遍历子控件（默认走 [`Widget::children`]）。
+    ///
+    /// 容器若还持有不进入当前活动树、但属于同一逻辑控件的子节点
+    /// （例如 `DockLayout` 的隐藏面板），应覆盖本方法把它们一并暴露出来。
+    #[doc(hidden)]
+    fn for_each_state_child(&self, f: &mut dyn FnMut(&dyn Widget)) {
+        for child in self.children() {
+            f(child.as_ref());
+        }
+    }
+
+    /// 恢复状态时可变遍历子控件（默认走 [`Widget::children_mut_for_traversal`]）。
+    #[doc(hidden)]
+    fn for_each_state_child_mut(&mut self, f: &mut dyn FnMut(&mut dyn Widget)) {
+        if let Some(children) = self.children_mut_for_traversal() {
+            for child in children {
+                f(child.as_mut());
+            }
+        }
+    }
+
     /// 恢复由 [`Widget::save_state`] 产生的内部状态。
     ///
     /// 默认实现忽略状态，因此不实现状态迁移的控件保持原行为。实现方应自行
@@ -3581,6 +4199,12 @@ pub trait Widget {
     ///
     /// 默认空实现：不关心指针捕获的控件无需改动。
     fn pointer_capture_lost(&mut self) {}
+
+    /// 框架关闭任意 Popup 后的通知（默认空实现）。
+    ///
+    /// 收到通知时树已经移除该浮层，控件只应同步自身状态，不得假设还能访问浮层。
+    #[doc(hidden)]
+    fn on_popup_closed(&mut self, _popup_id: &str) {}
 
     /// 声明本控件是拖放目标。
     ///
@@ -3743,6 +4367,15 @@ pub trait Widget {
     /// 返回：`Some(self as &mut dyn Any)` 才能被 `downcast_mut`；默认 `None`（不支持）。
     /// 副作用：返回的是可变借用，调用方拿到的期间不能再借用树。
     /// 失败：`None` 表示该组件不支持向下转型，调用方应回退到"重建节点"。
+    ///
+    /// **逃逸警告**：通过返回的 `Any` 修改内部字段不会触发 `UiTree` 的缓存失效、
+    /// 索引重建或布局请求。仅视觉/语义状态变更优先经
+    /// [`crate::UiTree::with_node_state_mut`] / [`crate::UiTree::with_popup_state_mut`]；
+    /// 几何或结构变更使用 [`crate::UiTree::with_node_mut`] /
+    /// [`crate::UiTree::with_popup_mut`]；增删或替换子节点、修改自身或后代 id
+    /// 必须走 `UiTree` 的结构接口（`add_node` / `insert_node` / `remove_node` /
+    /// `replace_root` 或重新打开浮层），否则会绕过挂载/卸载生命周期与 generation，
+    /// 并可由 [`crate::UiTree::debug_verify_invariants`] 检出索引不一致。
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         None
     }
@@ -3778,7 +4411,13 @@ pub trait Widget {
     /// 返回：`Some(&mut Vec<..>)` 才能被 `add_node` / `insert_node` / `remove_node`
     /// 修改；默认 `None`（叶子）。
     /// 副作用：调用方拿到可变借用期间不能再借用树。
-    /// 注意：直接改这个 Vec **不会**触发布局失效——请走 `UiTree` 的增删接口。
+    ///
+    /// **结构性逃逸警告**：直接增删、重排或替换这个 Vec **不会**触发布局缓存失效、
+    /// 索引重建、挂载/卸载回调或 generation 分配，也不能通过 [`crate::UiTree::with_node_mut`]
+    /// 的回调进行。结构性修改必须走 `UiTree` 的 `add_node` / `insert_node` /
+    /// `remove_node` / `replace_root`（浮层内部则关闭后用新控件重新打开）。
+    /// 公开的原始可变接口只应为测试/诊断或由框架自身布局实现使用；调试构建可用
+    /// [`crate::UiTree::debug_verify_invariants`] 检查重复 id、索引与绘制序是否脱节。
     fn children_mut(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
         None
     }
@@ -3794,6 +4433,10 @@ pub trait Widget {
     /// 返回：与 `children_mut()` 相同的借用；默认实现直接转调它，
     /// 因此自定义控件行为不变。带"标脏"副作用的实现应覆盖本方法，只返回子节点。
     /// 副作用：**不得**有任何副作用（框架依赖这一点）。
+    ///
+    /// **结构不可变契约**：调用方（框架遍历）只读不写，**不得**增删、重排或替换
+    /// 返回的 Vec。需要结构变更请走 `UiTree` 的增删接口；违反该契约会绕过挂载/
+    /// 卸载生命周期并使节点索引、绘制序与焦点路径失配。
     fn children_mut_for_traversal(&mut self) -> Option<&mut Vec<Box<dyn Widget>>> {
         self.children_mut()
     }
@@ -4009,10 +4652,15 @@ pub trait Widget {
         Edges::ZERO
     }
 
-    /// 本节点墨迹越出 `rect()` 的量（像素，四边统一取最大值）。
+    /// 本节点绘制内容越出 `rect()` 的量（像素，四边统一取最大值）。
     ///
     /// 返回：`Some(margin)` = 本节点自己的墨迹边距；`None` = 沿用框架的树级默认
     /// （用 `TextStyle::default()` 度量算出的那一份）。
+    ///
+    /// 该边距同时覆盖文字墨迹与图层外溢（例如 `LayerSpec::gaussian_blur` 的
+    /// blur halo 或阴影扩散）：`UiTree` 在标脏扩展与局部重绘候选筛选中都使用它，
+    /// 节点消失/移动时也会按旧边距清理原位置。因此自绘图层特效的控件必须把
+    /// 模糊/阴影超出 `rect()` 的部分计入返回值，否则局部重绘会留下残影。
     ///
     /// **为什么必须是 per-node**：树级默认只按 16px 算一次（实测边距 4.63px），
     /// 而 `TextLabel::size(24/32/48)` 的真实墨迹溢出随字号线性增长
@@ -4328,6 +4976,46 @@ mod shadow_contract_tests {
     }
 
     #[test]
+    fn default_shadow_with_spread_expands_and_collapses_exactly() {
+        let mut recorder = ShadowRecorder {
+            size: Size::new(100.0, 100.0),
+            calls: Vec::new(),
+            rects: Vec::new(),
+        };
+        recorder.fill_shadow_with_spread(
+            Rect::new(10.0, 10.0, 20.0, 20.0),
+            Color::WHITE,
+            4.0,
+            (2.0, 3.0),
+            0.0,
+            3.0,
+        );
+        assert_eq!(
+            recorder.calls,
+            vec![(Rect::new(9.0, 10.0, 26.0, 26.0), Color::WHITE, 7.0)]
+        );
+
+        recorder.calls.clear();
+        recorder.fill_shadow_with_spread(
+            Rect::new(10.0, 10.0, 8.0, 8.0),
+            Color::WHITE,
+            4.0,
+            (0.0, 0.0),
+            0.0,
+            -4.0,
+        );
+        recorder.fill_shadow_with_spread(
+            Rect::new(10.0, 10.0, 8.0, 8.0),
+            Color::WHITE,
+            4.0,
+            (0.0, 0.0),
+            0.0,
+            f32::NAN,
+        );
+        assert!(recorder.calls.is_empty());
+    }
+
+    #[test]
     fn default_inner_shadow_fallback_clips_to_shape_and_decays_inward() {
         let mut recorder = ShadowRecorder {
             size: Size::new(100.0, 100.0),
@@ -4437,6 +5125,116 @@ mod shadow_contract_tests {
         );
         assert!(recorder.rects.is_empty());
         assert!(recorder.calls.is_empty());
+    }
+
+    #[test]
+    fn default_inner_shadow_spread_can_close_the_uneshadowed_hole() {
+        let mut recorder = ShadowRecorder {
+            size: Size::new(100.0, 100.0),
+            calls: Vec::new(),
+            rects: Vec::new(),
+        };
+        recorder.fill_inner_shadow_with_spread(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::WHITE,
+            2.0,
+            (0.0, 0.0),
+            2.0,
+            4.0,
+        );
+        // spread=4 把 4×4 的未阴影孔洞四边各收 4px，孔洞为空；原形状内部的
+        // 64 个单元格都应取得原形状 SDF 覆盖率，而不是留下衰减空洞。
+        assert_eq!(recorder.rects.len(), 64);
+        assert!(recorder.rects.iter().all(|(_, color)| color.a > 0.0));
+
+        recorder.rects.clear();
+        recorder.fill_inner_shadow_with_spread(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::WHITE,
+            2.0,
+            (0.0, 0.0),
+            2.0,
+            f32::INFINITY,
+        );
+        assert!(recorder.rects.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod blend_mode_contract_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct LegacyLayerBackend {
+        stack: Vec<Option<(Rect, f32)>>,
+    }
+
+    impl TextMetrics for LegacyLayerBackend {
+        fn measure_text(&self, _text: &str, _style: &TextStyle) -> Size {
+            Size::new(0.0, 0.0)
+        }
+
+        fn line_height(&self, _style: &TextStyle) -> f32 {
+            0.0
+        }
+
+        fn scale(&self) -> f32 {
+            1.0
+        }
+    }
+
+    impl RenderCtx for LegacyLayerBackend {
+        fn size(&self) -> Size {
+            Size::new(100.0, 100.0)
+        }
+
+        fn fill_rect(&mut self, _rect: Rect, _color: Color) {}
+
+        fn stroke_rect(&mut self, _rect: Rect, _color: Color, _width: f32) {}
+
+        fn draw_text(&mut self, _origin: Pos, _text: &str, _style: &TextStyle) -> f32 {
+            0.0
+        }
+
+        fn push_clip(&mut self, _rect: Rect) {}
+
+        fn pop_clip(&mut self) {}
+
+        fn push_layer(&mut self, bounds: Rect, opacity: f32) -> bool {
+            let valid = !bounds.is_empty();
+            self.stack.push(valid.then_some((bounds, opacity)));
+            valid
+        }
+
+        fn pop_layer(&mut self) {
+            self.stack.pop();
+        }
+    }
+
+    #[test]
+    fn blend_mode_defaults_to_normal_and_non_normal_fails_closed_with_balanced_pop() {
+        assert_eq!(BlendMode::default(), BlendMode::Normal);
+        let mut backend = LegacyLayerBackend::default();
+        let bounds = Rect::new(0.0, 0.0, 10.0, 10.0);
+        assert!(backend.push_layer_with_blend(bounds, 0.5, BlendMode::Normal));
+        assert_eq!(backend.stack.len(), 1);
+
+        assert!(
+            !backend.push_layer_with_blend(bounds, 0.5, BlendMode::Add),
+            "旧后端未实现 Add 时不得静默退化为 Normal"
+        );
+        assert_eq!(backend.stack.len(), 2, "不支持的模式必须压入可配对占位层");
+        assert_eq!(backend.stack[1], None);
+
+        backend.pop_layer();
+        assert_eq!(backend.stack.len(), 1);
+        assert_eq!(
+            backend.stack[0],
+            Some((bounds, 0.5)),
+            "占位层的 pop 不得误弹外层 Normal 图层"
+        );
+        backend.pop_layer();
+        assert!(backend.stack.is_empty());
     }
 }
 

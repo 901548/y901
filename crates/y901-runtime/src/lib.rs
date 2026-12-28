@@ -360,6 +360,13 @@ pub trait Host {
 /// 抽成别名也是为了让 `run_many` 的签名可读（否则 clippy 报 `type_complexity`）。
 pub type WindowFactory = Box<dyn FnMut(usize) -> (Box<dyn Host>, UiTree) + Send>;
 
+/// 可失败窗口工厂：与 [`WindowFactory`] 相同，但允许在窗口启动前报告错误。
+///
+/// 供需要把应用初始化失败以 `Result` 返回、而不是 panic 的调用方（例如
+/// `y901::run_app_many`）使用。工厂返回的 `Err` 会带上窗口序号，作为
+/// [`PlatformRuntime::try_run_many`] 的错误返回；不会创建半初始化窗口。
+pub type TryWindowFactory = Box<dyn FnMut(usize) -> Result<(Box<dyn Host>, UiTree), String> + Send>;
+
 /// 平台侧：每个后端实现一次。
 pub trait PlatformRuntime {
     /// 跑完整主循环（建窗 → 事件 → 重绘 → 直到关闭）。
@@ -434,6 +441,30 @@ pub trait PlatformRuntime {
         Ok(())
     }
 
+    /// 运行**多个窗口**，并允许窗口工厂返回初始化错误。
+    ///
+    /// 语义与 [`PlatformRuntime::run_many`] 相同，但窗口工厂返回 `Result`：
+    /// `Err(error)` 会中止对应窗口的启动并以 `窗口 {i}: {error}` 返回。
+    /// 错误文本始终带窗口序号；`make(i)` 的索引、调用顺序与失败后是否继续
+    /// 启动其他窗口由具体后端实现（与 `run_many` 一致）。
+    ///
+    /// 默认实现为串行：遇到工厂或运行错误立即返回，不继续后续窗口。Win32、
+    /// X11 与 Wayland 覆写为各自的多窗口模型。WASM 仍是单 page/canvas，不支持
+    /// 该多窗口契约。
+    fn try_run_many(
+        &mut self,
+        options_list: Vec<Options>,
+        mut make: TryWindowFactory,
+    ) -> Result<(), String> {
+        for (i, options) in options_list.into_iter().enumerate() {
+            let (host, tree) = make(i).map_err(|error| format!("窗口 {i}: {error}"))?;
+            if let Err(error) = self.run(host, Box::new(move || tree), options) {
+                return Err(format!("窗口 {i}: {error}"));
+            }
+        }
+        Ok(())
+    }
+
     /// 运行一个可动态管理窗口的应用会话。
     ///
     /// `initial` 是启动时的窗口列表；之后应用可以保存
@@ -477,6 +508,36 @@ pub trait PlatformRuntime {
         let _ = (initial, make, on_ready);
         Err("run_session_with_handle: 当前后端不支持运行期多窗口会话".to_string())
     }
+
+    /// 运行一个可动态管理窗口的应用会话，并允许窗口工厂返回初始化错误。
+    ///
+    /// 与 [`PlatformRuntime::run_session`] 语义相同；窗口工厂返回 `Err(error)`
+    /// 时，该窗口线程以错误收尾并记录到 `SessionEvent::Closed { error }` 与
+    /// 会话返回错误中，而不是通过 panic 传递。默认实现返回 unsupported 错误；
+    /// Win32、X11 与 Wayland 覆写该方法。
+    fn try_run_session(
+        &mut self,
+        initial: Vec<Options>,
+        make: crate::session::TrySessionWindowFactory,
+    ) -> Result<(), String> {
+        let _ = (initial, make);
+        Err("run_session: 当前后端不支持运行期多窗口会话".to_string())
+    }
+
+    /// 运行可动态管理窗口的应用会话，暴露会话句柄，并允许窗口工厂返回初始化错误。
+    ///
+    /// `on_ready` 的调用时机与约束同 [`PlatformRuntime::run_session_with_handle`]。
+    /// 工厂错误会进入会话错误汇总，不会以 panic 传播。默认实现返回 unsupported
+    /// 错误；Win32、X11 与 Wayland 覆写该方法。
+    fn try_run_session_with_handle(
+        &mut self,
+        initial: Vec<Options>,
+        make: crate::session::TrySessionWindowFactory,
+        on_ready: Box<dyn FnOnce(crate::session::SessionHandle)>,
+    ) -> Result<(), String> {
+        let _ = (initial, make, on_ready);
+        Err("run_session_with_handle: 当前后端不支持运行期多窗口会话".to_string())
+    }
 }
 
 /// 后端实现 `PlatformRuntime::run_session_with_handle` 的内部桥接。
@@ -492,6 +553,23 @@ pub fn run_session_with_handle_spawner<S: crate::session::SessionSpawner>(
     on_ready: Box<dyn FnOnce(crate::session::SessionHandle)>,
 ) -> Result<(), String> {
     crate::session::run_with_spawner_with_handle(spawner, initial, make, move |handle| {
+        on_ready(handle)
+    })
+}
+
+/// 后端实现 `PlatformRuntime::try_run_session_with_handle` 的内部桥接。
+///
+/// 与 [`run_session_with_handle_spawner`] 相同，但接受可失败窗口工厂。
+/// 业务代码应使用 [`PlatformRuntime::try_run_session_with_handle`]，不要直接
+/// 调用本函数。
+#[doc(hidden)]
+pub fn run_session_with_handle_spawner_try<S: crate::session::SessionSpawner>(
+    spawner: &mut S,
+    initial: Vec<Options>,
+    make: crate::session::TrySessionWindowFactory,
+    on_ready: Box<dyn FnOnce(crate::session::SessionHandle)>,
+) -> Result<(), String> {
+    crate::session::run_with_spawner_with_handle_try(spawner, initial, make, move |handle| {
         on_ready(handle)
     })
 }
@@ -724,7 +802,8 @@ impl Options {
     ///
     /// 与 [`Options::theme`] 互斥，后写者生效。自定义主题不参与自动跟随；
     /// 需要自定义配色时请自行监听平台事件并调用
-    /// [`Host::take_theme_request`]。
+    /// [`Host::take_theme_request`]；显式主题请求成功应用后，该窗口的自动系统
+    /// 主题跟随会永久关闭，避免后续系统变化覆盖用户选择。
     pub fn theme_mode(mut self, mode: y901_ui::theme::ThemeMode) -> Self {
         self.theme_mode = Some(mode);
         // 后写者生效：模式选择会清掉固定主题，保证语义唯一。
@@ -746,7 +825,8 @@ impl Options {
 
     /// 实验性：浮层超出窗口客户区时使用平台原生弹层。
     ///
-    /// 默认关闭。当前 Win32 支持，X11/Web 会继续走窗口内浮层。
+    /// 默认关闭。当前 Win32、X11（实验性）与 Wayland（实验性）支持；
+    /// Web 继续走窗口内浮层。
     pub fn native_popups(mut self, enabled: bool) -> Self {
         self.native_popups = enabled;
         self
@@ -1090,6 +1170,16 @@ pub enum RawEvent {
         /// 平台 IME 事实源的单调世代；语义与 `Ime::epoch` 相同。
         epoch: u64,
     },
+    /// 带修订号与世代校验的 IME 周围文本删除事务。
+    ImeDelete {
+        /// 已由平台后端基于最近只读快照构造、但尚未执行的删除请求。
+        request: y901_ui::TextStoreDeleteRequest,
+    },
+    /// 带修订号与世代校验的 IME 原子区间替换事务。
+    ImeReplace {
+        /// 已由平台后端基于最近只读快照构造、但尚未执行的替换请求。
+        request: y901_ui::TextStoreReplaceRequest,
+    },
     /// 客户区尺寸变化。
     Resize {
         /// 新的客户区宽度。
@@ -1244,6 +1334,8 @@ pub fn translate(raw: &RawEvent, viewport: Size) -> Option<UiEvent> {
             }
         }
         RawEvent::ImePreedit { preedit, .. } => Some(UiEvent::ComposeSnapshot(preedit.clone())),
+        RawEvent::ImeDelete { request } => Some(UiEvent::DeleteSurroundingText(*request)),
+        RawEvent::ImeReplace { request } => Some(UiEvent::ReplaceTextRange(request.clone())),
         RawEvent::Resize { w: _, h: _ } => {
             let _ = viewport;
             Some(UiEvent::Resize)
@@ -1315,6 +1407,69 @@ mod tests {
         assert_eq!(snapshot.text(), "\u{4E2D}ab");
         assert_eq!(snapshot.selection(), Some((3, 4)));
         assert_eq!(snapshot.cursor(), Some(4));
+    }
+
+    #[test]
+    fn ime_delete_translates_with_revision_and_epoch_preserved() {
+        let capabilities = y901_ui::TextStoreCapabilities::READ_ONLY_SURROUNDING
+            .with_delete_surrounding_text(true);
+        let snapshot = y901_ui::TextStoreSnapshot::capture(
+            y901_ui::TextStoreRevision::new(9),
+            "a中b",
+            0..5,
+            y901_ui::DocumentSelection::new(4, 4),
+            true,
+            false,
+            capabilities,
+        )
+        .expect("valid snapshot");
+        let request = y901_ui::TextStoreDeleteRequest::from_wayland(&snapshot, 55, 3, 0)
+            .expect("delete 中 immediately before cursor");
+        let event = translate(&RawEvent::ImeDelete { request }, Size::new(100.0, 100.0))
+            .expect("delete event");
+        assert_eq!(event, UiEvent::DeleteSurroundingText(request));
+        let UiEvent::DeleteSurroundingText(decoded) = event else {
+            unreachable!();
+        };
+        assert_eq!(decoded.revision(), y901_ui::TextStoreRevision::new(9));
+        assert_eq!(decoded.epoch(), 55);
+        assert_eq!(decoded.range(), 1..4);
+    }
+
+    #[test]
+    fn ime_replace_translates_with_revision_selection_and_payload_preserved() {
+        let capabilities = y901_ui::TextStoreCapabilities::READ_ONLY_SURROUNDING
+            .with_delete_surrounding_text(true);
+        let selection = y901_ui::DocumentSelection::new(4, 0);
+        let snapshot = y901_ui::TextStoreSnapshot::capture(
+            y901_ui::TextStoreRevision::new(11),
+            "a中b",
+            0..5,
+            selection,
+            true,
+            false,
+            capabilities,
+        )
+        .expect("valid snapshot");
+        let request = y901_ui::TextStoreReplaceRequest::from_snapshot(&snapshot, 77, 1..4, "文x")
+            .expect("valid replacement");
+        let event = translate(
+            &RawEvent::ImeReplace {
+                request: request.clone(),
+            },
+            Size::new(100.0, 100.0),
+        )
+        .expect("replace event");
+        assert_eq!(event, UiEvent::ReplaceTextRange(request));
+        let UiEvent::ReplaceTextRange(decoded) = event else {
+            unreachable!();
+        };
+        assert_eq!(decoded.revision(), y901_ui::TextStoreRevision::new(11));
+        assert_eq!(decoded.epoch(), 77);
+        assert_eq!(decoded.selection(), selection);
+        assert_eq!(decoded.range(), 1..4);
+        assert_eq!(decoded.replacement(), "文x");
+        assert_eq!(decoded.replacement_len(), 4);
     }
 
     #[test]
